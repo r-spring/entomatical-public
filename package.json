@@ -1,0 +1,799 @@
+{
+  "name": "entomatical",
+  "displayName": "Entomatical",
+  "description": "Manage Claude Code, Codex, Grok and Antigravity tasks in Git worktrees, with checks, orchestration and optional dictation.",
+  "publisher": "r-spring",
+  "version": "0.8.25",
+  "license": "SEE LICENSE IN LICENSE",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/r-spring/entomatical-public.git"
+  },
+  "homepage": "https://github.com/r-spring/entomatical-public",
+  "bugs": {
+    "url": "https://github.com/r-spring/entomatical-public/issues"
+  },
+  "categories": [
+    "Other"
+  ],
+  "keywords": [
+    "coding agents",
+    "task board",
+    "git worktree",
+    "claude code",
+    "codex",
+    "grok",
+    "antigravity",
+    "orchestration",
+    "dictation"
+  ],
+  "engines": {
+    "vscode": "^1.140.0"
+  },
+  "main": "./out/extension.js",
+  "activationEvents": [
+    "onStartupFinished",
+    "onWebviewPanel:entomatical.boardTab"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false
+    }
+  },
+  "contributes": {
+    "keybindings": [
+      {
+        "key": "f8",
+        "command": "entomatical.dictateTerminal",
+        "when": "terminalFocus"
+      }
+    ],
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "entomatical",
+          "title": "Entomatical",
+          "icon": "media/icon.svg"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "entomatical.switchAccount",
+        "title": "Entomatical: Switch Claude Account"
+      },
+      {
+        "command": "entomatical.login",
+        "title": "Entomatical: Add Account"
+      },
+      {
+        "command": "entomatical.loginCodex",
+        "title": "Entomatical: Add Codex Account"
+      },
+      {
+        "command": "entomatical.usePanel",
+        "title": "Entomatical: Open Tasks in Claude Code Panel"
+      },
+      {
+        "command": "entomatical.useTerminal",
+        "title": "Entomatical: Use Terminal Instead"
+      },
+      {
+        "command": "entomatical.enableCodexPanelBridge",
+        "title": "Entomatical: Enable Immediate Codex Panel"
+      },
+      {
+        "command": "entomatical.disableCodexPanelBridge",
+        "title": "Entomatical: Restore Original Codex Panel"
+      },
+      {
+        "command": "entomatical.task.rename",
+        "title": "Rename"
+      },
+      {
+        "command": "entomatical.task.generateTitle",
+        "title": "Generate title with Haiku"
+      },
+      {
+        "command": "entomatical.task.followUp",
+        "title": "Follow-up"
+      },
+      {
+        "command": "entomatical.task.switchAccount",
+        "title": "Switch account"
+      },
+      {
+        "command": "entomatical.task.asana",
+        "title": "Asana task"
+      },
+      {
+        "command": "entomatical.task.obsidian",
+        "title": "Obsidian note"
+      },
+      {
+        "command": "entomatical.task.subtask",
+        "title": "New subtask"
+      },
+      {
+        "command": "entomatical.task.done",
+        "title": "Mark done"
+      },
+      {
+        "command": "entomatical.task.reopen",
+        "title": "Reopen"
+      },
+      {
+        "command": "entomatical.task.finish",
+        "title": "Finish (commit, merge, push, remove worktree)"
+      },
+      {
+        "command": "entomatical.task.merge",
+        "title": "Merge"
+      },
+      {
+        "command": "entomatical.task.discard",
+        "title": "Discard worktree"
+      },
+      {
+        "command": "entomatical.task.delete",
+        "title": "Delete task"
+      },
+      {
+        "command": "entomatical.task.pauseRun",
+        "title": "Pause run"
+      },
+      {
+        "command": "entomatical.task.resumeRun",
+        "title": "Resume run"
+      },
+      {
+        "command": "entomatical.task.stopRun",
+        "title": "Stop run"
+      },
+      {
+        "command": "entomatical.task.archiveRun",
+        "title": "Archive run"
+      },
+      {
+        "command": "entomatical.task.makeOrchestrator",
+        "title": "Allow delegation"
+      },
+      {
+        "command": "entomatical.speechSettings",
+        "title": "Entomatical: Speech Settings"
+      },
+      {
+        "command": "entomatical.setSpeechApiKey",
+        "title": "Entomatical: Set Speech API Key"
+      },
+      {
+        "command": "entomatical.clearSpeechApiKey",
+        "title": "Entomatical: Remove Speech API Key"
+      },
+      {
+        "command": "entomatical.cancelDictation",
+        "title": "Entomatical: Cancel Dictation"
+      },
+      {
+        "command": "entomatical.dictateTerminal",
+        "title": "Entomatical: Dictate into Terminal"
+      },
+      {
+        "command": "entomatical.configureLocalSpeech",
+        "title": "Entomatical: Choose Local Speech Folder"
+      },
+      {
+        "command": "entomatical.chooseWhisperModel",
+        "title": "Entomatical: Choose Local Speech Model"
+      },
+      {
+        "command": "entomatical.parakeetTools",
+        "title": "Entomatical: Parakeet Tools"
+      },
+      {
+        "command": "entomatical.parakeetSettings",
+        "title": "Entomatical: Parakeet Settings"
+      },
+      {
+        "command": "entomatical.parakeetFiles",
+        "title": "Entomatical: Parakeet: Transcribe Audio Files"
+      },
+      {
+        "command": "entomatical.parakeetDetails",
+        "title": "Entomatical: Parakeet: Last Transcription Details"
+      },
+      {
+        "command": "entomatical.parakeetHelp",
+        "title": "Entomatical: Parakeet: Show Installed CLI Help"
+      },
+      {
+        "command": "entomatical.contextSource",
+        "title": "Entomatical: Choose Context Source"
+      },
+      {
+        "command": "entomatical.obsidianFolder",
+        "title": "Entomatical: Choose Obsidian Folder"
+      },
+      {
+        "command": "entomatical.obsidianRefresh",
+        "title": "Entomatical: Refresh Obsidian Notes"
+      },
+      {
+        "command": "entomatical.asanaProject",
+        "title": "Entomatical: Choose Asana Project"
+      },
+      {
+        "command": "entomatical.asanaToken",
+        "title": "Entomatical: Set Asana Token"
+      },
+      {
+        "command": "entomatical.asanaRefresh",
+        "title": "Entomatical: Refresh Asana Tasks"
+      },
+      {
+        "command": "entomatical.openBoardTab",
+        "title": "Entomatical: Open Board in Editor Tab",
+        "icon": "$(link-external)"
+      },
+      {
+        "command": "entomatical.reviewPrompt",
+        "title": "Entomatical: Review Prompt (Experimental)"
+      },
+      {
+        "command": "entomatical.openErrorLog",
+        "title": "Entomatical: Open error log"
+      },
+      {
+        "command": "entomatical.uploadVault",
+        "title": "Entomatical: Upload to Vault"
+      }
+    ],
+    "views": {
+      "entomatical": [
+        {
+          "type": "webview",
+          "id": "entomatical.board",
+          "name": "Board"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Entomatical",
+      "properties": {
+        "entomatical.notifications": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show a notification when a task started from the board needs input or finishes."
+        },
+        "entomatical.quietStartup": {
+          "type": "boolean",
+          "default": true,
+          "description": "On startup or reload, show the Entomatical board and the session tabs that were open, nothing else: close the right (secondary) sidebar and turn off chatgpt.openOnStartup, so Codex does not open and load its sidebar there."
+        },
+        "entomatical.codexStart": {
+          "type": "string",
+          "enum": [
+            "editor",
+            "terminal"
+          ],
+          "default": "editor",
+          "enumDescriptions": [
+            "Ask and Auto open a terminal for approvals. Bypass opens in Codex's editor before the first turn with the permission-aware panel bridge, or after the background turn otherwise. Needs the Codex extension (openai.chatgpt).",
+            "The Codex CLI runs in a terminal in the task's worktree, with follow-ups, Stop and Resume from the board."
+          ],
+          "description": "Where a Codex task runs."
+        },
+        "entomatical.codexPath": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "description": "The Codex CLI that runs Codex tasks, sign-in and usage reads. Empty: in WSL when chatgpt.runCodexInWindowsSubsystemForLinux is on (the `codex` on the Ubuntu distro's PATH), else chatgpt.cliExecutable, else the `codex` installed on PATH (for example `npm i -g @openai/codex`). Never the Codex extension's bundled copy. Takes effect after a window reload."
+        },
+        "entomatical.autoStart": {
+          "type": "boolean",
+          "default": true,
+          "description": "Start a task's Claude session as soon as it is added."
+        },
+        "entomatical.maxRunning": {
+          "type": "number",
+          "default": 0,
+          "minimum": 0,
+          "description": "How many cards may be in Running before a new auto-started or Start after card waits in Queued for a slot. 0: no limit. Start on a card always goes ahead."
+        },
+        "entomatical.workflow.localBudget": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 3,
+          "description": "How many local preparation steps of an imported plan may run at once. Payload work on external worker stays one job regardless."
+        },
+        "entomatical.contextSource": {
+          "type": "string",
+          "enum": [
+            "asana",
+            "obsidian",
+            "none"
+          ],
+          "default": "asana",
+          "scope": "resource",
+          "description": "The context source shown for new cards. Existing card links remain active when it changes."
+        },
+        "entomatical.obsidian.folder": {
+          "type": "string",
+          "default": "",
+          "scope": "resource",
+          "description": "The local Obsidian vault or folder whose Markdown notes cards can link to. Set it with Entomatical: Choose Obsidian Folder."
+        },
+        "entomatical.asana.project": {
+          "type": "string",
+          "default": "",
+          "scope": "resource",
+          "description": "The Asana project (its id or link) whose tasks cards can be linked to. Set it with Entomatical: Choose Asana Project. The token comes from ASANA_PAT, else Entomatical: Set Asana Token."
+        },
+        "entomatical.speech.provider": {
+          "type": "string",
+          "enum": [
+            "local",
+            "parakeet",
+            "openai",
+            "groq",
+            "deepgram"
+          ],
+          "default": "local",
+          "enumDescriptions": [
+            "Local whisper.cpp. Requires a whisper-cli executable and model file. Audio stays on this machine.",
+            "Local Parakeet via parakeet-cli. Transcribes after Stop or silence; audio stays on this machine.",
+            "OpenAI Transcriptions API. Requires your API key; audio is uploaded to OpenAI.",
+            "Groq Whisper API. Requires your API key; audio is uploaded to Groq.",
+            "Deepgram Nova API. Requires your API key; audio is uploaded to Deepgram."
+          ],
+          "description": "Speech recognition provider. Independent local and cloud options do not use Claude or Codex login tokens.",
+          "scope": "application"
+        },
+        "entomatical.speech.whisperPath": {
+          "type": "string",
+          "default": "",
+          "description": "Optional advanced executable override. Usually discovered from the Whisper folder.",
+          "scope": "application"
+        },
+        "entomatical.speech.modelPath": {
+          "type": "string",
+          "default": "",
+          "description": "Selected local model. Choose from the model dropdown on the board.",
+          "scope": "application"
+        },
+        "entomatical.speech.silenceSeconds": {
+          "type": "number",
+          "default": 4,
+          "minimum": 0.5,
+          "maximum": 60,
+          "description": "Local Whisper or Parakeet dictation stops by itself after this many seconds of silence, in tenths of a second (for example 1.2 or 4.5). Text still in progress is put in the text box.",
+          "scope": "application"
+        },
+        "entomatical.speech.language": {
+          "type": "string",
+          "default": "en",
+          "description": "Language code, or auto for automatic detection (Deepgram uses detect_language). Parakeet detects language automatically and ignores this setting.",
+          "scope": "application"
+        },
+        "entomatical.speech.model": {
+          "type": "string",
+          "default": "",
+          "description": "Optional cloud model override. Blank uses gpt-transcribe (OpenAI), whisper-large-v3-turbo (Groq), or nova-3 (Deepgram).",
+          "scope": "application"
+        },
+        "entomatical.speech.whisperFolder": {
+          "type": "string",
+          "default": "",
+          "scope": "application",
+          "description": "Local Whisper installation folder. Select it from the board to discover executables and model files."
+        },
+        "entomatical.speech.parakeetFolder": {
+          "type": "string",
+          "default": "",
+          "scope": "application",
+          "description": "Parakeet installation folder. If empty, looks in the Whisper folder for parakeet-cli and compatible Parakeet models."
+        },
+        "entomatical.speech.parakeetPath": {
+          "type": "string",
+          "default": "",
+          "scope": "application",
+          "description": "Optional advanced parakeet-cli executable override. Never uses whisper-cli."
+        },
+        "entomatical.speech.parakeetModelPath": {
+          "type": "string",
+          "default": "",
+          "scope": "application",
+          "description": "Selected Parakeet TDT GGML model. Separate from the Whisper model selection."
+        },
+        "entomatical.speech.parakeetThreads": {
+          "type": "integer",
+          "default": 4,
+          "scope": "application",
+          "description": "CPU threads passed to parakeet-cli. Minimum 1. Applies to dictation and file transcription.",
+          "minimum": 1
+        },
+        "entomatical.speech.parakeetUseGpu": {
+          "type": "boolean",
+          "default": true,
+          "scope": "application",
+          "description": "Use GPU acceleration. Turn off to pass --no-gpu and run on CPU."
+        },
+        "entomatical.speech.parakeetGpuDevice": {
+          "type": "integer",
+          "default": 0,
+          "scope": "application",
+          "description": "Zero-based GPU device index passed to --device. The installed CLI help lists detected devices. Ignored for computation when Use GPU is off.",
+          "minimum": 0
+        },
+        "entomatical.speech.parakeetPrintSegments": {
+          "type": "boolean",
+          "default": false,
+          "scope": "application",
+          "description": "Include segments and token timing/probability fields in Last Transcription Details. Details contain recognized speech and remain in memory until replaced or the window closes."
+        },
+        "entomatical.speech.parakeetQuiet": {
+          "type": "boolean",
+          "default": false,
+          "scope": "application",
+          "description": "Suppress most Parakeet model and timing diagnostics (--no-prints). Startup backend and audio-decoder messages may still appear. Does not suppress requested segment details."
+        },
+        "entomatical.deliver.everyTurns": {
+          "type": "integer",
+          "default": 3,
+          "minimum": 0,
+          "description": "Bring a card's work into the main folder at the end of every N turns, and when the card reaches Review. 0: only Finish does."
+        },
+        "entomatical.finish.vaults": {
+          "type": "object",
+          "default": {},
+          "scope": "machine",
+          "additionalProperties": {
+            "type": "object",
+            "required": [
+              "command"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "type": "string",
+                "description": "What the vault is called in Finish's dialog and on the card. Default: the helper's file name."
+              },
+              "command": {
+                "type": "string",
+                "description": "The full path of the installed helper. It is run as it is, with no shell. A file inside the repo is refused."
+              },
+              "args": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "default": [],
+                "description": "The helper's arguments for an upload, exactly as given here."
+              },
+              "verifyArgs": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Optional: arguments with which the helper exits 0 only when the vault already holds the repo as it is now. Used before another upload when the branch moved or the last upload did not report a result. Without it you are asked instead."
+              },
+              "timeoutSeconds": {
+                "type": "number",
+                "default": 600,
+                "minimum": 1,
+                "maximum": 3600,
+                "description": "How long the helper may run, PIN and touch included, before its terminal is closed and the upload is left pending."
+              }
+            }
+          },
+          "markdownDescription": "Finish to an encrypted vault, for a repo with no Git remote to push to. An object from a repo's main folder (full path) to its upload helper, for example `{ \"/home/user/sample-project\": { \"name\": \"recovery vault\", \"command\": \"/home/user/.local/bin/sample-vault\", \"args\": [\"push\"] } }`.\n\nFinish of a repo listed here merges into the local branch only, whatever the branch tracks: no Git remote is fetched or pushed. After the merge, your own Finish (its dialog shows the vault and the command) runs the helper in a terminal, where it asks for your PIN and a touch itself. The helper gets the window's own environment; `terminal.integrated.env.*` is not applied to it. If it does not finish, the merge stays and the card says the upload is pending; **Entomatical: Upload to Vault** tries it again. An automatic finish and `board.js finish <id>` merge and stop at upload pending.\n\nRead from your user settings only: a workspace's or folder's settings cannot set it. A repo not listed here finishes as before."
+        },
+        "entomatical.orchestrator.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable card delegation and saved plan runs. Turning this off hides Allow delegation and disables agent requests through the board inbox."
+        },
+        "entomatical.orchestrator.caps": {
+          "type": "object",
+          "default": {
+            "open": 4,
+            "total": 600,
+            "depth": 4,
+            "followUps": 3,
+            "pending": 3,
+            "watchers": 3,
+            "perWatcher": 4
+          },
+          "description": "Caps the board enforces on every run (docs/agents/README.md): open (unfinished, uncancelled cards at once), total (default 600; root-wide cards over the run; adjustable at plan approval), depth (default 4, maximum 8), followUps (per child), pointsFiveHour (refuse opening a card on an account past this many points of its 5-hour window; unset = no limit), points (the run's measured budget: points of the 5-hour window its cards' runs moved, across accounts; at 80 % the master is told, at 100 % the run is paused, each once; unset = no budget). pending (notices before a watcher), watchers (maximum coordinators) and perWatcher (cards per watcher) apply only when automatic watchers are explicitly enabled during run approval."
+        },
+        "entomatical.orchestrator.childNotifications": {
+          "type": "boolean",
+          "default": false,
+          "description": "Show the usual 'needs your input' and 'finished' notifications for cards an orchestrator opened. Off: the run raises one notification per event that matters (started, a card needs you, paused, finished)."
+        },
+        "entomatical.orchestrator.claimAfterMinutes": {
+          "type": "number",
+          "default": 30,
+          "minimum": 0,
+          "description": "board.js claim (F95): how long a card's holder must sit in Review, Queued or Needs input with no live session before an orchestrator may take its cards without asking. A holder that is Done or cancelled needs no wait, nor one from an earlier run of the same plan file."
+        },
+        "entomatical.battleRoyale.enabled": {
+          "type": "boolean",
+          "default": false,
+          "markdownDescription": "Show the **Battle Royale** button on the new-task form. Off (the default) hides it and refuses every battle.\n\nBattle Royale gives one prompt to several models at once: each contestant gets its own card, running in its card terminal with every permission (Bypass) and nobody to answer its questions or approve its plan. You then compare the results and keep the best one. The board's Haiku title, Done when, parent and Allow delegation setting apply to every contestant; the form's account, model, effort and permission do not. Contestants are set in `#entomatical.battleRoyale.contestants#`. By default the arena is cleared first (see `#entomatical.battleRoyale.clearArena#`). It costs as much as every contestant together."
+        },
+        "entomatical.battleRoyale.contestants": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 8,
+          "items": {
+            "type": "object",
+            "required": [
+              "provider"
+            ],
+            "additionalProperties": false,
+            "properties": {
+              "provider": {
+                "type": "string",
+                "enum": [
+                  "claude",
+                  "codex",
+                  "grok",
+                  "antigravity"
+                ],
+                "description": "Which CLI this contestant runs on."
+              },
+              "model": {
+                "type": "string",
+                "description": "Model short name or id, for example fable, opus, sol or carbon. Empty: the provider's default (Sol for Codex). Ignored for Grok."
+              },
+              "effort": {
+                "type": "string",
+                "description": "Effort, for example max, high or ultra. Empty: the provider's default (for Codex, the model's top effort). Ignored for Grok."
+              },
+              "account": {
+                "type": "string",
+                "description": "Account name as the board's account list shows it. Empty: the form's account when it is this provider's, else this provider's first signed-in account."
+              }
+            }
+          },
+          "default": [
+            {
+              "provider": "claude",
+              "model": "fable",
+              "effort": "max"
+            },
+            {
+              "provider": "codex",
+              "model": "sol"
+            },
+            {
+              "provider": "grok"
+            },
+            {
+              "provider": "antigravity",
+              "model": "carbon",
+              "effort": "high"
+            }
+          ],
+          "markdownDescription": "Battle Royale's contestants, one card each, in this order: how many fight (2 to 8) and on which provider, model, effort and account. A provider may appear more than once (its cards are then titled Claude 1, Claude 2 and so on). A contestant whose account is not signed in is skipped with a warning; fewer than two left refuses the battle."
+        },
+        "entomatical.battleRoyale.clearArena": {
+          "type": "boolean",
+          "default": true,
+          "markdownDescription": "Before a battle, clear the arena: every running card and run on this window's boards is warned, given 30 seconds to save its work, then stopped and parked in Review, and leftover agent processes are ended. Off: nothing is stopped, and the contestants run beside the cards already running."
+        }
+      }
+    },
+    "menus": {
+      "webview/context": [
+        {
+          "command": "entomatical.reviewPrompt",
+          "when": "webviewId =~ /^entomatical\\.board/ && webviewSection == 'draft'",
+          "group": "entomatical@9"
+        },
+        {
+          "command": "entomatical.task.rename",
+          "when": "webviewId =~ /^entomatical\\.board/ && webviewSection == 'entomaticalTask'",
+          "group": "entomatical@0"
+        },
+        {
+          "command": "entomatical.task.generateTitle",
+          "when": "webviewId =~ /^entomatical\\.board/ && webviewSection == 'entomaticalTask'",
+          "group": "entomatical@1"
+        },
+        {
+          "command": "entomatical.task.followUp",
+          "when": "webviewId =~ /^entomatical\\.board/ && webviewSection == 'entomaticalTask' && entomaticalOwn",
+          "group": "entomatical@2"
+        },
+        {
+          "command": "entomatical.task.switchAccount",
+          "when": "webviewId =~ /^entomatical\\.board/ && webviewSection == 'entomaticalTask' && entomaticalCanSwitch",
+          "group": "entomatical@2"
+        },
+        {
+          "command": "entomatical.task.asana",
+          "when": "webviewId =~ /^entomatical\\.board/ && webviewSection == 'entomaticalTask' && entomaticalAsana",
+          "group": "entomatical@2"
+        },
+        {
+          "command": "entomatical.task.obsidian",
+          "when": "webviewId =~ /^entomatical\\.board/ && webviewSection == 'entomaticalTask' && entomaticalObsidian",
+          "group": "entomatical@2"
+        },
+        {
+          "command": "entomatical.task.subtask",
+          "when": "webviewId =~ /^entomatical\\.board/ && webviewSection == 'entomaticalTask'",
+          "group": "entomatical@3"
+        },
+        {
+          "command": "entomatical.task.done",
+          "when": "webviewId =~ /^entomatical\\.board/ && webviewSection == 'entomaticalTask' && !entomaticalDone",
+          "group": "entomatical@4"
+        },
+        {
+          "command": "entomatical.task.reopen",
+          "when": "webviewId =~ /^entomatical\\.board/ && webviewSection == 'entomaticalTask' && entomaticalDone",
+          "group": "entomatical@5"
+        },
+        {
+          "command": "entomatical.task.finish",
+          "when": "webviewId =~ /^entomatical\\.board/ && webviewSection == 'entomaticalTask' && entomaticalCanFinish",
+          "group": "entomatical@6"
+        },
+        {
+          "command": "entomatical.task.merge",
+          "when": "webviewId =~ /^entomatical\\.board/ && webviewSection == 'entomaticalTask' && entomaticalCanMerge",
+          "group": "entomatical@7"
+        },
+        {
+          "command": "entomatical.task.discard",
+          "when": "webviewId =~ /^entomatical\\.board/ && webviewSection == 'entomaticalTask' && entomaticalCanMerge",
+          "group": "entomatical@8"
+        },
+        {
+          "command": "entomatical.task.delete",
+          "when": "webviewId =~ /^entomatical\\.board/ && webviewSection == 'entomaticalTask'",
+          "group": "entomatical@9"
+        },
+        {
+          "command": "entomatical.task.pauseRun",
+          "when": "webviewId =~ /^entomatical\\.board/ && webviewSection == 'entomaticalTask' && entomaticalMaster && !entomaticalPaused",
+          "group": "entomatical@3"
+        },
+        {
+          "command": "entomatical.task.resumeRun",
+          "when": "webviewId =~ /^entomatical\\.board/ && webviewSection == 'entomaticalTask' && entomaticalMaster && entomaticalPaused",
+          "group": "entomatical@3"
+        },
+        {
+          "command": "entomatical.task.stopRun",
+          "when": "webviewId =~ /^entomatical\\.board/ && webviewSection == 'entomaticalTask' && entomaticalMaster",
+          "group": "entomatical@3"
+        },
+        {
+          "command": "entomatical.task.archiveRun",
+          "when": "webviewId =~ /^entomatical\\.board/ && webviewSection == 'entomaticalTask' && entomaticalMaster && entomaticalDone",
+          "group": "entomatical@3"
+        },
+        {
+          "command": "entomatical.task.makeOrchestrator",
+          "when": "webviewId =~ /^entomatical\\.board/ && webviewSection == 'entomaticalTask' && entomaticalCanOrchestrate",
+          "group": "entomatical@3"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "entomatical.task.rename",
+          "when": "false"
+        },
+        {
+          "command": "entomatical.task.generateTitle",
+          "when": "false"
+        },
+        {
+          "command": "entomatical.task.followUp",
+          "when": "false"
+        },
+        {
+          "command": "entomatical.task.switchAccount",
+          "when": "false"
+        },
+        {
+          "command": "entomatical.task.asana",
+          "when": "false"
+        },
+        {
+          "command": "entomatical.task.obsidian",
+          "when": "false"
+        },
+        {
+          "command": "entomatical.task.subtask",
+          "when": "false"
+        },
+        {
+          "command": "entomatical.task.done",
+          "when": "false"
+        },
+        {
+          "command": "entomatical.task.reopen",
+          "when": "false"
+        },
+        {
+          "command": "entomatical.task.finish",
+          "when": "false"
+        },
+        {
+          "command": "entomatical.task.merge",
+          "when": "false"
+        },
+        {
+          "command": "entomatical.task.discard",
+          "when": "false"
+        },
+        {
+          "command": "entomatical.task.delete",
+          "when": "false"
+        },
+        {
+          "command": "entomatical.task.pauseRun",
+          "when": "false"
+        },
+        {
+          "command": "entomatical.task.resumeRun",
+          "when": "false"
+        },
+        {
+          "command": "entomatical.task.stopRun",
+          "when": "false"
+        },
+        {
+          "command": "entomatical.task.archiveRun",
+          "when": "false"
+        },
+        {
+          "command": "entomatical.task.makeOrchestrator",
+          "when": "false"
+        }
+      ],
+      "view/title": [
+        {
+          "command": "entomatical.openBoardTab",
+          "when": "view == 'entomatical.board'",
+          "group": "navigation"
+        }
+      ]
+    }
+  },
+  "scripts": {
+    "build": "tsc -p .",
+    "watch": "tsc -p . --watch",
+    "test": "tsc -p . && node test/run.js test/*.test.js",
+    "parity": "node tools/parity.js",
+    "build:wrapper": "pwsh -NoProfile -File wrapper/build.ps1",
+    "package": "node tools/package.js",
+    "package:linux": "node tools/package.js --os linux",
+    "package:windows": "node tools/package.js --os windows",
+    "vsix-check": "node tools/vsix-check.js",
+    "install-global": "npm run package:windows && code --install-extension dist/entomatical-windows.vsix --force",
+    "install-linux": "npm run package:linux && ${ENTOMATICAL_EDITOR:-codium} --install-extension dist/entomatical-linux.vsix --force",
+    "install-marketplace:windows": "code --install-extension r-spring.entomatical",
+    "install-marketplace:linux": "${ENTOMATICAL_EDITOR:-codium} --install-extension r-spring.entomatical"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/vscode": "~1.140.0",
+    "typescript": "^5.9.0"
+  },
+  "icon": "media/icon.png",
+  "dependencies": {
+    "@xterm/addon-fit": "0.11.0",
+    "@xterm/headless": "6.0.0",
+    "@xterm/xterm": "6.0.0",
+    "node-pty": "1.2.0-beta.18"
+  },
+  "allowScripts": {
+    "node-pty@1.2.0-beta.18": true
+  }
+}
