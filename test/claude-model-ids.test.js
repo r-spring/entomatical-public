@@ -71,3 +71,20 @@ test("F99 every Claude model goes in the settings file as its full id; no model 
   grok.provider = "grok";
   assert.equal(settings(board, grok).model, "haiku");
 });
+
+// Every model the claude binary lists (the user, 28 November 2026): a card picked on an older version by its exact id runs that version.
+test("a Claude card on an exact id the binary lists keeps it and hands it to Claude Code as it is; unlisted, the id is its family", () => {
+  const { setClaudeListed } = require("../out/models.js");
+  const board = open();
+  setClaudeListed([{ id: "claude-opus-4-8", label: "Opus 4.8", efforts: ["low", "medium", "high", "xhigh", "max"] }]);
+  try {
+    const card = board.add("older", "x", undefined, undefined, "claude-opus-4-8", "high");
+    assert.equal(card.model, "claude-opus-4-8", "stored as given");
+    assert.equal(settings(board, card).model, "claude-opus-4-8");
+    assert.equal(board.modelOf(card), undefined, "the card's model already names what it runs");
+    assert.equal(board.add("current", "x", undefined, undefined, "claude-opus-5-5").model, "opus", "the current id is still its family");
+  } finally { setClaudeListed([]); }
+  const unlisted = board.add("unlisted", "x", undefined, undefined, "claude-opus-4-8");
+  assert.equal(unlisted.model, "opus");
+  assert.equal(settings(board, unlisted).model, CLAUDE_MODEL_IDS.opus);
+});

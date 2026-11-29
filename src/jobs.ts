@@ -85,3 +85,23 @@ export function startWorker(input: string, env: Record<string, string> = {}) {
 export function alive(pid: number) {
   try { process.kill(pid, 0); return true; } catch { return false; }
 }
+
+/** Runs fn while holding `<file>.lock` (created exclusively), so a read, change and write of file by two windows cannot interleave. */
+export function withLock<T>(file: string, fn: () => T): T {
+  const lock = `${file}.lock`, until = Date.now() + 2000;
+  for (;;) {
+    try { fs.writeFileSync(lock, `${process.pid}\n`, { flag: "wx" }); break; } catch (e) {
+      // Windows answers EPERM, not EEXIST, while the holder is deleting the lock: the name stays taken until the delete completes
+      // (18 November 2026: "three processes saving at once" failed there about one run in two). It is held, so wait like any other.
+      const code = (e as NodeJS.ErrnoException).code;
+      if (code !== "EEXIST" && !(process.platform === "win32" && code === "EPERM")) throw e;
+    }
+    // shortcut: a lock older than 10 s is taken as left by a crashed window (a save takes milliseconds); two takers racing on it can both proceed.
+    let stale = false;
+    try { stale = Date.now() - fs.statSync(lock).mtimeMs > 10_000; } catch { /* gone meanwhile: the next try takes it, within the same deadline */ }
+    if (stale) { try { fs.rmSync(lock, { force: true }); continue; } catch { /* still held open: wait for it within the deadline */ } }
+    if (Date.now() > until) throw new Error(`${file} is being saved by another window; try again.`);
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+  }
+  try { return fn(); } finally { fs.rmSync(lock, { force: true }); }
+}

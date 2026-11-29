@@ -104,13 +104,15 @@ test("launch receipts: exact replay, the first prompt still carries the text thr
 // ---- the extension's handlers (src/extension.ts) with a stand-in board and the real compile module ----
 
 function hostFixture(autoStart = true) {
-  const added = [], starts = [], sent = [], warnings = [], errors = [];
+  const added = [], starts = [], sent = [], warnings = [], errors = [], ruleCalls = [];
   const forbid = () => { throw new Error("This test must not open a window or launch a process."); };
   const vscode = {
     workspace: { getConfiguration: () => ({ get: (key, fallback) => (key === "autoStart" ? autoStart : key === "maxRunning" ? 0 : key === "claudeProcessWrapper" ? undefined : fallback) }) },
     window: { showErrorMessage: (m) => { errors.push(m); }, showInformationMessage: forbid, showWarningMessage: (m) => { warnings.push(m); }, setStatusBarMessage: () => ({ dispose() {} }) },
   };
-  const stubs = { "./compile": compile, "./queue": require("../out/queue.js"), "./models": require("../out/models.js"), "./plan": require("../out/plan.js") };
+  const stubs = { "./compile": compile, "./queue": require("../out/queue.js"), "./models": require("../out/models.js"), "./plan": require("../out/plan.js"),
+    // Any model call that would write a Done when at Add task is counted (the raw Add task test below).
+    "./text-actions": { completionRule: async () => { ruleCalls.push(1); throw new Error("no rule writer here"); }, generateText: async () => { ruleCalls.push(1); throw new Error("no helper here"); } } };
   const filename = require.resolve("../out/extension.js");
   const extension = new Module(filename, module);
   extension.filename = filename;
@@ -126,20 +128,32 @@ function hostFixture(autoStart = true) {
   const board = {
     dir: freshDir(), tasks, external: new Map(),
     add(title, prompt, account, parentId, model, effort, completion, step) {
-      added.push({ title, prompt, account, model, effort, step });
-      const task = { id: `card-${tasks.length + 1}`, status: "queued", title: title || prompt.slice(0, 20), prompt, account, model, effort, ...step };
+      added.push({ title, prompt, account, model, effort, step, completion });
+      const task = { id: `card-${tasks.length + 1}`, status: "queued", title: title || prompt.slice(0, 20), prompt, account, model, effort, completion, ...step };
       tasks.push(task); return task;
     },
     get: (id) => tasks.find((t) => t.id === id),
-    mustOwn() {}, configDirOf: () => "/acct", refresh() {}, reconcile() {}, resetUnstarted: () => false, waitingToStart: () => true, live: () => [],
+    mustOwn() {}, configDirOf: () => "/acct", refresh() {}, reconcile() {}, resetUnstarted: () => false, endBackgroundToResume: async () => false, waitingToStart: () => true, live: () => [],
     terminal: () => ({ show() {} }),
     update(task, patch) { Object.assign(task, patch); },
     async start(task) { if (task.failStart) throw new Error("the terminal could not open"); starts.push(task.id); return { show() {} }; },
     startInPanel: forbid,
     async send(task, text) { sent.push({ id: task.id, text }); },
   };
-  return { handle: (m) => extension.exports.handle(board, m), board, added, starts, sent, warnings, errors, tasks };
+  return { handle: (m) => extension.exports.handle(board, m), board, added, starts, sent, warnings, errors, tasks, ruleCalls };
 }
+
+// Plan "Redesign Done when", step 2: a draft no helper shaped is still a direct start. No completion record, no criteria block, no call.
+test("host: a raw Add task is a direct start: the prompt as typed, no completion record, no model call, started at once", async () => {
+  const f = hostFixture();
+  await f.handle({ type: "create", title: "", prompt: "Fix Retry checks on Windows", ...CONTROLS, autoTitle: false, autoRule: false, helpers: [] });
+  assert.deepEqual(f.added.map((a) => [a.prompt, a.completion, a.step.spec]), [["Fix Retry checks on Windows", undefined, undefined]]);
+  assert.deepEqual([f.starts, f.ruleCalls, f.warnings, f.errors], [["card-1"], [], [], []]);
+  // A Done when the board names but the host never saved is not installed either: the text still goes as written, with a warning.
+  await f.handle({ type: "create", title: "", prompt: "Fix Retry checks on Windows", ...CONTROLS, autoTitle: false, autoRule: false, helpers: [], done: { requestId: "never-saved", kind: "refine" } });
+  assert.deepEqual([f.added[1].prompt, f.added[1].completion, f.starts.length, f.ruleCalls.length], ["Fix Retry checks on Windows", undefined, 2, 0]);
+  assert.match(f.warnings[0], /without the Done when shown with the draft: its saved proposal is missing/);
+});
 const createMessage = (c, extra = {}) => ({ type: "create", title: "Export", prompt: c.text, ...CONTROLS, autoTitle: false, helpers: [{ requestId: "req-new", kind: "improve", edited: false }], ...extra });
 
 test("host: Add task binds the applied result before the start, keeps the four settings, and Start records an exact replay (AC-G, AC-G2)", async () => {
@@ -385,10 +399,22 @@ test("Board: the specification is saved in tasks.json with the settings the card
     assert.deepEqual([task.spec.execution.model, task.spec.execution.effort, task.spec.execution.permission, task.spec.execution.source], ["opus", "high", "edits", "user-selection"]);
     const saved = JSON.parse(fs.readFileSync(path.join(board.dir, "tasks.json"), "utf8")).find((t) => t.id === task.id);
     assert.equal(saved.spec.revisions[0].text, c.text, "persisted before any start");
+    // A Done when applied with the draft (plan "Redesign Done when", step 2): one completion record, saved with the card. Its doneWhen
+    // reads back as exactly its conditions, also for texts a sentence or number split would break.
+    const { doneRecord, doneWhenConditions } = require("../out/done-review.js");
+    const from = { helper: "refine", requestId: "req-done", at: "2026-11-27T10:00:00.000Z" };
+    const texts = ["The export has a header row. It names every column, e.g. Name", "Rows match the filter in version 2. of the table:"];
+    const record = doneRecord({ version: "done-proposal-2026-11-27", goal: "CSV export works.", conditions: [{ text: texts[0], evidence: "Open the\nexported file.", check: "build", basis: "stated" }, { text: texts[1] }] }, from, "claude-fable-5-2");
+    assert.deepEqual(doneWhenConditions(record.doneWhen), texts);
+    assert.deepEqual(record.conditions[0], { text: texts[0], evidence: "Open the exported file.", check: "build", basis: "stated" });
+    for (const one of [texts[0], texts[1], "Step 1 ends before step 2. Then 3. follows"]) assert.deepEqual(doneWhenConditions(doneRecord({ goal: "g", conditions: [{ text: one }] }, from).doneWhen), [one], one);
+    assert.throws(() => doneRecord({ goal: "g", conditions: [{ text: "  " }] }, from), /no condition/);
+    const withDone = board.add("Export with a Done when", "Add CSV export.", undefined, undefined, "opus", "high", record);
     board.dispose();
     fs.writeFileSync(path.join(board.dir, "owner.json"), JSON.stringify({ pid: 999999999, at: Date.now() - 600_000 })); // the window closed: a reload
     const again = new Board(repo, path.join(repo, "hook.js")); boards.push(again);
     const back = again.get(task.id);
+    assert.deepEqual(again.get(withDone.id).completion, record, "the record reads back whole after a reload");
     const spec = compile.readSpec(back.spec);
     assert.equal(spec.specId, task.spec.specId);
     const launch = compile.launchReceipt(spec, back, "launch");

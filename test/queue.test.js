@@ -25,6 +25,10 @@ test("a watched card (an orchestrator's child, a plan step) releases its Start a
     [card("a", "review", { watchedBy: "m", completion: { commands: ["npm test"] }, checks: { status: "complete" } }), "Starts after card a"],
     [card("a", "review", { openedBy: "m" }), "Starts after card a"], // watchedBy defaults to openedBy
     [card("a", "review", { watchedBy: "m", interrupted: true }), "Waiting: card a was interrupted"],
+    [card("a", "done", { openedBy: "m", branch: "task/a" }), "Waiting for card a to be integrated"],
+    [card("a", "done", { openedBy: "m", branch: "task/a", integrated: { into: "other" } }), "Waiting for card a to be integrated"],
+    [card("a", "done", { openedBy: "m", branch: "task/a", integrated: { into: "m" } }), undefined],
+    [card("a", "done", { openedBy: "m", cancelled: true }), "Blocked: card a was cancelled"],
     [card("a", "done", { watchedBy: "m" }), undefined],
   ]) assert.equal(q.waitReason(b, [a, b], 0), wait, JSON.stringify(a));
   // Fails on the code before: a watched card in Review with its checks passed released b before its watcher had merged it.

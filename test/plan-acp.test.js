@@ -172,7 +172,8 @@ test("a plan with a Grok step and an Antigravity step runs headless through ACP 
   board.recordChecks(grok, { status: "complete", run: "mock", revision: grok.checks.revision });
   await until("Grok step merged and Done", () => grok.status === "done");
   // The extension's startHeld starts what the queue releases (src/extension.ts); a board alone does not, so the test does it the same way.
-  assert.deepEqual(toStart(board.tasks, 0).map((t) => t.id), [agy.id], "the Antigravity step is released once the Grok step is Done");
+  await until("the Antigravity step is released after Grok integration and cleanup", () => toStart(board.tasks, 0).some((t) => t.id === agy.id));
+  assert.deepEqual(toStart(board.tasks, 0).map((t) => t.id), [agy.id]);
   await board.startHeadless(agy);
   await until("Antigravity step settles", () => agy.checks?.status === "running");
   board.recordChecks(agy, { status: "complete", run: "mock", revision: agy.checks.revision });

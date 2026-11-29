@@ -8,6 +8,8 @@ import { inCatalogue, type Catalogue } from "./checks";
 import type { StatusRecord } from "./status-line";
 import type { Usage } from "./sessions";
 import { snapshotProblem, type Selection as ProfileSelection } from "./profiles";
+import { finished, needsParentIntegration } from "./queue";
+import { claudeName } from "./models";
 
 export const DEFAULT_CAPS: Caps = { open: 4, total: 600, depth: 4, followUps: 3, pending: 3, watchers: 3, perWatcher: 4 };
 /** Caps from settings or a root plan proposal. Approval fixes one budget for the whole tree. */
@@ -27,15 +29,20 @@ export const EXTRA_CAPS = ["pointsFiveHour", "points", "mayClaim"];
 export const RUNTIMES = ["claude", "codex", "grok", "antigravity"] as const;
 export type Runtime = typeof RUNTIMES[number];
 export const OPS = ["add", "send", "receive", "stop", "resume", "done", "cancel", "adopt", "rebind", "ready", "note", "plan", "discard", "switch", "finish", "screen", "type",
-  "claim", "claim-tree", "request-takeover", "handoff", "turn-done", "submit", "integrate", "readiness", "council"] as const;
+  "claim", "claim-tree", "request-takeover", "transfer", "handoff", "turn-done", "submit", "integrate", "readiness", "council"] as const;
 export type Op = typeof OPS[number];
+/** F95: `transfer` was `handoff` until 27 November 2026 ("handoff" now means only the docs, F101); the old name is still accepted and read as transfer. */
+const OP_ALIASES: Partial<Record<string, Op>> = { handoff: "transfer" };
 export interface RunPolicy { allow: string[]; deny: string[]; noSync: boolean }
-/** Accept both the UI aliases and the full Claude model identifiers reported by sessions. */
-export const normalizeModel = (model: string) => /^claude-(opus|sonnet|haiku|fable)(?:-[\d-]+)?$/i.exec(model)?.[1].toLowerCase() ?? model;
+/**
+ * Accept both the UI aliases and the full Claude model identifiers reported by sessions: a full id becomes its family's short name,
+ * unless it is another version the claude binary lists, which stays the exact id it is (models.ts claudeName, 28 November 2026).
+ */
+export const normalizeModel = (model: string) => claudeName(model);
 export interface Request {
   v: 1; op: Op; by: string; session: string | null; at: string; nonce: string;
   title?: string; prompt?: string; parent?: string | null; account?: string | null; model?: string | null; effort?: string | null; permission?: string | null;
-  completion?: { commands: string[]; doneWhen?: string; goal?: string } | null; autoRule?: boolean; after?: string[]; start?: "auto" | "manual"; mayOpen?: boolean;
+  completion?: { commands: string[]; doneWhen?: string; goal?: string; conditions?: { text: string; evidence: string; check: string; basis: string }[] } | null; autoRule?: boolean; after?: string[]; start?: "auto" | "manual"; mayOpen?: boolean;
   id?: string; text?: string; self?: true; inferredEditor?: true;
   runtime?: Runtime;
   /** screen (F89): how many lines of the card terminal to return. type (F89): named keys, Enter after the text, type over the user's input. */
@@ -45,13 +52,13 @@ export interface Request {
   watch?: string[];
   caps?: Partial<Caps>;
   policy?: RunPolicy;
-  /** claim, claim-tree, request-takeover, handoff (F95): why, for the audit record and the user. handoff: the receiving card. */
+  /** claim, claim-tree, request-takeover, transfer (F95): why, for the audit record and the user. transfer: the receiving card. */
   reason?: string; to?: string;
   /** Phase 3: the client's protocol (GOVERNED_PROTOCOL carries governed fields); governed runs refuse older clients. */
   protocol?: number;
   /** Phase 3 add: the child's profile ref, its bounded assignment, and a narrowed delegation for a coordinator. */
   profile?: string; assignment?: Assignment; delegate?: Partial<Delegation>;
-  /** Phase 3 submit: the handoff of a governed child. */
+  /** Phase 3 submit: the submission of a governed child. */
   head?: string; base?: string; summary?: string; files?: string[]; claimedChecks?: string[]; limitations?: string; decisions?: string[]; covers?: string[];
   /** Phase 5 council (the root only): convene a checkpoint, reconcile its findings, retry a member, or show the record. */
   action?: "convene" | "reconcile" | "retry" | "show"; checkpoint?: string; member?: string; dispositions?: unknown[];
@@ -63,7 +70,7 @@ const FIELDS: Record<Op, string[]> = {
   add: ["title", "prompt", "parent", "account", "model", "effort", "permission", "completion", "autoRule", "after", "start", "mayOpen", "runtime", "role", "judge", "watch", "profile", "assignment", "delegate"],
   send: ["id", "text"], receive: ["inferredEditor"], stop: ["id"], resume: ["id"], done: ["id"], cancel: ["id"], adopt: ["id"], rebind: [], ready: [], note: ["text"], plan: ["caps", "policy"],
   discard: ["id"], switch: ["id", "account"], finish: ["self", "id"], screen: ["id", "lines"], type: ["id", "text", "keys", "enter", "override"],
-  claim: ["id", "reason"], "claim-tree": ["id", "reason"], "request-takeover": ["id", "reason"], handoff: ["id", "self", "to", "reason"], "turn-done": [],
+  claim: ["id", "reason"], "claim-tree": ["id", "reason"], "request-takeover": ["id", "reason"], transfer: ["id", "self", "to", "reason"], handoff: ["id", "self", "to", "reason"], "turn-done": [],
   submit: ["head", "base", "summary", "files", "claimedChecks", "limitations", "decisions", "covers"],
   integrate: ["id"], readiness: ["id"], council: ["action", "checkpoint", "member", "dispositions"],
 };
@@ -77,7 +84,7 @@ export function validateRequest(raw: unknown, nonce: string): { request: Request
   const r = raw as Record<string, unknown>;
   if (r.v !== 1) return e("Unknown request version");
   if (typeof r.op !== "string" || !(OPS as readonly string[]).includes(r.op)) return e(`Unknown op ${String(r.op)}`);
-  const op = r.op as Op;
+  const op = OP_ALIASES[r.op] ?? r.op as Op;
   if (typeof r.by !== "string" || !ID.test(r.by)) return e("Missing by: run this from a task session (ENTOMATICAL_TASK)");
   if (r.session !== undefined && r.session !== null && typeof r.session !== "string") return e("session must be a string");
   for (const k of Object.keys(r)) if (!COMMON.includes(k) && !FIELDS[op].includes(k)) return e(`Unknown field "${k}" for ${op}`);
@@ -109,9 +116,29 @@ export function validateRequest(raw: unknown, nonce: string): { request: Request
       if (request.parent && !ID.test(request.parent)) return e("parent is not a card id");
       request.account = str("account", 200, false) ?? null; request.model = str("model", 40, false) ?? null; request.effort = str("effort", 20, false) ?? null; request.permission = str("permission", 20, false) ?? null;
       if (r.completion !== undefined && r.completion !== null) {
+        if (typeof r.completion !== "object" || Array.isArray(r.completion)) return e("completion must be an object or null");
         const c = r.completion as Record<string, unknown>;
-        if (!c || typeof c !== "object" || !Array.isArray(c.commands) || c.commands.length > 10 || !c.commands.every((x) => typeof x === "string" && x.length <= 400)) return e("completion needs commands: up to ten strings");
-        request.completion = { commands: c.commands as string[], ...(typeof c.doneWhen === "string" ? { doneWhen: c.doneWhen.slice(0, 1000) } : {}), ...(typeof c.goal === "string" ? { goal: c.goal.slice(0, 1000) } : {}) };
+        for (const k of Object.keys(c)) if (!["commands", "doneWhen", "goal", "conditions"].includes(k)) return e(`Unknown completion field "${k}"`);
+        // JSON Schema maxLength measures Unicode code points, not UTF-16 code units.
+        const fits = (v: unknown, cap: number): v is string => typeof v === "string" && [...v].length <= cap;
+        if (!Array.isArray(c.commands) || c.commands.length > 10 || !c.commands.every((x) => fits(x, 400))) return e("completion.commands must be an array of up to ten strings of at most 400 characters");
+        for (const k of ["doneWhen", "goal"]) if (c[k] !== undefined && !fits(c[k], 1000)) return e(`completion.${k} must be text of at most 1000 characters`);
+        request.completion = { commands: c.commands, ...(typeof c.doneWhen === "string" ? { doneWhen: c.doneWhen } : {}), ...(typeof c.goal === "string" ? { goal: c.goal } : {}) };
+        // The board writes the numbered condition list and binds named catalogue checks.
+        if (c.conditions !== undefined) {
+          if (!Array.isArray(c.conditions) || !c.conditions.length || c.conditions.length > 12) return e("completion.conditions must be an array of one to twelve conditions");
+          const conditions: NonNullable<NonNullable<Request["completion"]>["conditions"]> = [];
+          for (const [i, x] of c.conditions.entries()) {
+            const at = `completion.conditions[${i}]`;
+            if (!x || typeof x !== "object" || Array.isArray(x)) return e(`${at} must be an object`);
+            for (const k of Object.keys(x)) if (!["text", "check", "evidence"].includes(k)) return e(`Unknown field ${at}.${k}`);
+            if (!fits(x.text, 400) || !x.text.trim()) return e(`${at}.text must be nonblank text of at most 400 characters`);
+            if (x.check !== undefined && !fits(x.check, 80)) return e(`${at}.check must be text of at most 80 characters`);
+            if (x.evidence !== undefined && !fits(x.evidence, 400)) return e(`${at}.evidence must be text of at most 400 characters`);
+            conditions.push({ text: x.text.replace(/\s+/g, " ").trim(), evidence: (x.evidence ?? "").replace(/\s+/g, " ").trim(), check: (x.check ?? "").trim(), basis: "delegated" });
+          }
+          request.completion.conditions = conditions;
+        }
       } else request.completion = null;
       request.autoRule = r.autoRule === true;
       if (r.after !== undefined && (!Array.isArray(r.after) || r.after.length > 20 || !r.after.every((x) => typeof x === "string" && ID.test(x)))) return e("after must be a list of card ids");
@@ -203,9 +230,9 @@ export function validateRequest(raw: unknown, nonce: string): { request: Request
         if (!ID.test(id)) return e("id is not a card id");
         request.id = id;
       }
-    } else if (op === "handoff") {
+    } else if (op === "transfer") {
       // F95: one card (with its subtree) or `self`, every open card the caller opened, to another orchestrator card.
-      if (r.self === true) { if (r.id !== undefined) return e("handoff takes a card id or self, not both"); request.self = true; }
+      if (r.self === true) { if (r.id !== undefined) return e("transfer takes a card id or self, not both"); request.self = true; }
       else if (r.self !== undefined) return e("self must be true");
       else { request.id = str("id", 6, true)!; if (!ID.test(request.id)) return e("id is not a card id"); }
       request.to = str("to", 6, true)!;
@@ -315,10 +342,15 @@ export interface RightsContext {
   claimGraceMs?: number;
 }
 
-// ---- F95: claim, claim-tree, request-takeover and handoff (docs/agents/README.md) ----
+// ---- F95: claim, claim-tree, request-takeover and transfer (docs/agents/README.md) ----
 
-/** One change of a card's controller, kept on the card (last 10) and in .entomatical/transfers.jsonl. */
-export interface Transfer { op: "takeover" | "handoff"; via: "claim" | "claim-tree" | "request" | "handoff" | "operator" | "adopt"; id: string; from: string | null; to: string; by: string; reason?: string; approvedBy?: string; at: string }
+/**
+ * One change of a card's controller, kept on the card (last 10) and in .entomatical/transfers.jsonl. Records written before
+ * 27 November 2026 say "handoff" where newer ones say "transfer" (op and via); both read the same (isTransferOp).
+ */
+export interface Transfer { op: "takeover" | "transfer" | "handoff"; via: "claim" | "claim-tree" | "request" | "transfer" | "handoff" | "operator" | "adopt"; id: string; from: string | null; to: string; by: string; reason?: string; approvedBy?: string; at: string }
+/** A record of a card given to another orchestrator (board.js transfer, or handoff before 27 November 2026), not taken over. */
+export const isTransferOp = (op: string | undefined) => op === "transfer" || op === "handoff";
 export const CLAIM_GRACE_MS = 30 * 60_000;
 /** An automatically claimed card stays with its claimer this long, so two orphan collectors cannot pass it back and forth. */
 export const CLAIM_HOLD_MS = 60 * 60_000;
@@ -419,7 +451,7 @@ export function claimTree(by: Task, root: Task, tasks: Task[], ctx: RightsContex
   const moved = [...new Set([...tops, ...tops.flatMap((t) => runCards(t.id, tasks))].map((t) => t.id))];
   return { tops, moved, live: live.map((t) => t.id), waiting: cards.filter((t) => blocked.has(t.id) && !live.includes(t)).map((t) => t.id) };
 }
-/** handoff self: every open card the caller opened. */
+/** transfer self: every open card the caller opened. */
 export const heldBy = (by: Task, tasks: Task[]) => tasks.filter((t) => t.openedBy === by.id && t.status !== "done" && !t.cancelled);
 
 /** The ownership refusal (F95 item 6): who controls the card, how it stands, and the verb that would work, ids filled in. */
@@ -478,10 +510,10 @@ export function governedRefusal(req: Request, by: Task, target: Task | undefined
     }
     case "council": return by.governed ? (by.governed.council ? undefined : `council: governed run ${root.id} has no council (the user chooses one when he approves the run)`) : `council: only the root of governed run ${root.id} convenes and reconciles its council; members review read-only`;
     case "integrate": return !target ? "integrate needs the card id of a child you opened" : (target.openedBy ?? target.parentId) !== by.id ? `integrate: only the card that opened ${target.id} (${target.openedBy ?? target.parentId ?? "none"}) integrates it into its branch` : undefined;
-    case "done": return target && !target.submission ? `done: card ${target.id} has no validated submission (board.js submit); a governed card is accepted against its handoff` : undefined;
+    case "done": return target && !target.submission ? `done: card ${target.id} has no validated submission (board.js submit); a governed card is accepted against its submission` : undefined;
     case "finish": return targetEffectRefusal(by, tasks, req.id ? "finish <id>" : "finish self");
     case "plan": return req.caps || req.policy ? `plan: governed run ${root.id} keeps the limits and permissions the user approved; a request cannot change them` : undefined;
-    case "adopt": case "claim": case "claim-tree": case "handoff": case "request-takeover":
+    case "adopt": case "claim": case "claim-tree": case "transfer": case "handoff": case "request-takeover":
       return `${req.op}: moving cards into or out of governed run ${root.id} is not supported (phase 3)`;
   }
   return undefined;
@@ -515,8 +547,8 @@ export function refusal(req: Request, tasks: Task[], ctx: RightsContext): string
   }
   const gov = req.op === "turn-done" ? undefined : governedRootOf(by, tasks);
   if (gov) { const why = governedRefusal(req, by, target, gov, tasks); if (why) return why; }
-  else if (target && ["adopt", "claim", "claim-tree", "handoff", "request-takeover"].includes(req.op) && governedRootOf(target, tasks)) return `${req.op}: card ${target.id} belongs to governed run ${governedRootOf(target, tasks)!.id}; moving cards into or out of a governed run is not supported (phase 3)`;
-  else if (req.op === "submit") return "submit: only a card of a governed run submits a handoff";
+  else if (target && ["adopt", "claim", "claim-tree", "transfer", "handoff", "request-takeover"].includes(req.op) && governedRootOf(target, tasks)) return `${req.op}: card ${target.id} belongs to governed run ${governedRootOf(target, tasks)!.id}; moving cards into or out of a governed run is not supported (phase 3)`;
+  else if (req.op === "submit") return "submit: only a card of a governed run makes a submission";
   else if (req.op === "council") return "council: only a governed run has a council";
   else if (req.op === "integrate") {
     if (!target || target.openedBy !== by.id) return "integrate needs a child you opened";
@@ -526,7 +558,6 @@ export function refusal(req: Request, tasks: Task[], ctx: RightsContext): string
     if (target.takenOver || target.controller || target.cancelled || target.discarded) return "Integration needs a child still controlled by this run.";
     if (target.status === "done" && target.integrated?.into === by.id) return undefined;
     if (target.stepHold) return target.stepHold;
-    if (target.dependsOn?.some(id => !tasks.some(t => t.id === id && t.status === "done" && !t.cancelled && !t.discarded))) return "A dependency is still outstanding.";
   } else if (req.op === "add" && (req.profile || req.assignment || req.delegate)) return "add: --profile, --assignment-file and --delegate-file need a governed run (the user approves one); nothing was made, so nothing runs on Provider defaults by mistake";
   // Ordinary integration also closes the child, so it must satisfy every completion rule below.
   switch (!gov && req.op === "integrate" ? "done" : req.op) {
@@ -598,6 +629,8 @@ export function refusal(req: Request, tasks: Task[], ctx: RightsContext): string
       if (target!.cancelled || target!.launchError || !(ctx.everReady ? ctx.everReady(target!) : target!.sessionId)) return "Never started successfully; use cancel, not done";
       if (target!.status !== "review" || ctx.live?.(target!)) return "Not ready for completion";
       if (target!.interrupted) return "Interrupted work is not complete";
+      if ((req.op === "integrate" || needsParentIntegration(target!)) && target!.dependsOn?.some(id =>
+        !tasks.some(t => t.id === id && t.status === "done" && finished(t)))) return "A dependency is still outstanding.";
       if (target!.judging || target!.scribe?.active) return "The standing role is still working on an assignment";
       if (target!.judge && target!.judged !== "pass") return "A passing judge verdict is required";
       if (target!.completion?.commands.length && target!.checks?.status !== "complete") return "Acceptance checks have not passed";
@@ -621,15 +654,15 @@ export function refusal(req: Request, tasks: Task[], ctx: RightsContext): string
       if (asked) return asked.by === by.id ? `request-takeover: you already asked at ${hhmm(Date.parse(asked.at))}; the user's answer comes as a message` : `Card ${target!.id} already has a takeover request from ${asked.by}; wait for the user's answer`;
       return undefined;
     }
-    case "handoff": {
+    case "transfer": case "handoff": {
       const to = tasks.find((t) => t.id === req.to);
       if (!to) return `No card ${req.to}`;
-      if (to.id === by.id) return "handoff: that card is you";
-      if (!to.orchestrator) return `handoff: card ${to.id} is not an orchestrator, so it cannot hold cards`;
-      if (to.status === "done" || to.cancelled) return `handoff: card ${to.id} is ${to.cancelled ? "cancelled" : "done"}; hand it to a coordinator that still works`;
+      if (to.id === by.id) return "transfer: that card is you";
+      if (!to.orchestrator) return `transfer: card ${to.id} is not an orchestrator, so it cannot hold cards`;
+      if (to.status === "done" || to.cancelled) return `transfer: card ${to.id} is ${to.cancelled ? "cancelled" : "done"}; give it to a coordinator that still works`;
       const cards = req.self ? heldBy(by, tasks).filter((t) => t.id !== to.id) : [target!];
-      if (!cards.length) return "handoff: you hold no open cards";
-      for (const c of cards) if (c.id === to.id || runCards(c.id, tasks).some((t) => t.id === to.id)) return `handoff: card ${to.id} is under ${c.id}; that would create a cycle`;
+      if (!cards.length) return "transfer: you hold no open cards";
+      for (const c of cards) if (c.id === to.id || runCards(c.id, tasks).some((t) => t.id === to.id)) return `transfer: card ${to.id} is under ${c.id}; that would create a cycle`;
       return undefined;
     }
     case "adopt": {
@@ -801,11 +834,22 @@ export const masterPrompt = (brief: string, prompt: string) =>
   `You are an orchestrator card on the Entomatical. The brief below says what you may do and how; your card id is in $ENTOMATICAL_TASK.\n\n${brief.trim()}\n\n---\n\nYour task:\n\n${prompt}`;
 
 /**
- * F117: the message to a card the user made an orchestrator after it was added (Make orchestrator). Its session never had the brief, so
- * it gets it now, inline as masterPrompt gives it. Nothing is approved by the change itself.
+ * F132: what an orchestrator in the Claude Code panel is told: after its first message when it starts there (Board.startInPanel),
+ * with Resume in the panel, and when the user allows delegation on a card that is in the panel. The board cannot type its notices
+ * there, so the session runs the board's stream of them under Claude Code's Monitor tool, where every printed line wakes it
+ * (measured on card f69592, 27 November 2026). The path is absolute and quoted, as cardTerminalTurnNote's is. A Monitor lasts 30
+ * minutes at most.
  */
-export const assignedPrompt = (brief: string, id: string) =>
-  `the user enabled delegation for this card (${id}). Nothing is approved yet: write your plan, run board.js plan and end your turn, and the user approves it on the card. Your task stays what it was. A panel session can collect its queued messages with board.js receive.\n\n${brief.trim()}`;
+export const panelListenNote = (cli: string) =>
+  `You run in the Claude Code panel, where the board cannot type to you. Before you end a turn, start \`node "${cli}" listen\` with the Monitor tool (timeout_ms 1800000), unless one is running. Each event it prints is a notice from the board, such as "Child settled: …", "Child needs input: …", a message or the plan's approval, and it wakes you. When the Monitor expires, start it again.`;
+
+/**
+ * F117: the message to a card the user made an orchestrator after it was added (Make orchestrator). Its session never had the brief, so
+ * it gets it now, inline as masterPrompt gives it. Nothing is approved by the change itself. A card in the panel is also told how
+ * to hear its notices (panelListenNote).
+ */
+export const assignedPrompt = (brief: string, id: string, panelNote?: string) =>
+  `the user enabled delegation for this card (${id}). Nothing is approved yet: write your plan, run board.js plan and end your turn, and the user approves it on the card. Your task stays what it was. ${panelNote ?? "A panel session can collect its queued messages with board.js receive."}\n\n${brief.trim()}`;
 
 /** The pressure watcher's prompt before docs/orchestrator/WATCHER.md was wired (F73); still sent when that brief cannot be read. */
 export const watcherFallback = (ids: string[]) =>
@@ -842,9 +886,11 @@ export function planSummary(markdown: string, perCard = 2): { steps: number; poi
   let section: string[] = [], inSection = false, found = false;
   for (const l of lines) {
     if (/^#{1,6}\s/.test(l)) {
-      // A later matching heading (## Steps under # Plan) starts over; the first other heading after items ends the section.
+      // Once the section has items, the next heading ends it, even one naming steps, plans or cards: a "## Cards" record table after
+      // "## Steps" used to start the section over and leave zero steps (card 1a3337, 26 November 2026).
+      if (found && section.some(item)) break;
+      // Before any item, a matching heading starts over: "# Plan" then "## Steps" counts only under "## Steps".
       if (/^#{1,6}\s.*(steps?|plan|cards?)\b/i.test(l)) { section = []; inSection = true; found = true; }
-      else if (found && section.some(item)) break;
       else inSection = false;
       continue;
     }
@@ -993,7 +1039,7 @@ export const GOVERNED_PROTOCOL = 3;
 export const PROVIDER_DEFAULTS = "provider-defaults";
 /** What capabilities.json says about governed runs (Board.publishCapabilities). */
 export const GOVERNED_CAPABILITY = { protocol: GOVERNED_PROTOCOL, ops: ["add --profile --assignment-file --delegate-file", "submit", "overview --since", "integrate <child>", "readiness <id>", "council convene|reconcile|retry|show"],
-  targetEffects: "only the user's Finish on the root, after the readiness check (phase 4); push is a separate choice in that Finish; children integrate into their opener's branch (integrate, or the user's Merge)", unsupported: ["watchers", "adopt", "claim", "claim-tree", "handoff", "request-takeover", "finish self", "battle", "plan-file runs"] };
+  targetEffects: "only the user's Finish on the root, after the readiness check (phase 4); push is a separate choice in that Finish; children integrate into their opener's branch (integrate, or the user's Merge)", unsupported: ["watchers", "adopt", "claim", "claim-tree", "transfer", "request-takeover", "finish self", "battle", "plan-file runs"] };
 export interface GovernedLimits { active: number; directChildren: number; depth: number }
 /** What a card may delegate: exact profile refs (`<scoped id>@<revision>` or provider-defaults), the default for an unnamed child, and edges left below it. */
 export interface Delegation { allowed: string[]; defaultChild?: string; depth: number }
@@ -1019,7 +1065,7 @@ export interface Governance {
 }
 /** A bounded assignment: what the child owns and must return. */
 export interface Assignment { key: string; outcome: string; owns?: string[]; acceptance?: string[]; evidence?: string[]; returns?: string }
-/** A validated handoff: the exact revision, the files git says changed, and the board's check status beside what the child claimed. */
+/** A validated submission: the exact revision, the files git says changed, and the board's check status beside what the child claimed. */
 export interface Submission { head: string; base: string; claimedBase?: string; summary: string; files: string[]; claimedFiles?: string[]; checksClaimed?: string[]; checks: string; limitations?: string; decisions?: string[]; covers?: string[]; at: string }
 
 export const profileRef = (sel: ProfileSelection | undefined): string | undefined =>

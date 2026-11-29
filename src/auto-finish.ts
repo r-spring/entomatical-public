@@ -8,7 +8,7 @@ import * as vscode from "vscode";
 import * as fs from "fs";
 import * as path from "path";
 import { leftoverFiles, type Board, type Task } from "./board";
-import { AUTO_ROUNDS, FINISH_REVIEW_STEPS, REVIEW_WAITS, findingsText, runConditions, runDeclarations, wholeRunEvidence, worktreeSnapshot, type DoneReview } from "./done-review";
+import { AUTO_ROUNDS, FINISH_REVIEW_STEPS, REVIEW_WAITS, findingsText, runReviewScope, wholeRunEvidence, worktreeSnapshot, type DoneReview } from "./done-review";
 import { assertTaskCheckout, checkedOut, commitStaged, fallbackMessage, mergeInProgress, stageAll, vaultStatus, type FinishPlan } from "./finish";
 import { discardWorktree, git, mergeTask } from "./git";
 import { recordDecision } from "./helper-receipt";
@@ -67,7 +67,7 @@ type Outcome = "finished" | "sent-back" | "asked" | "stopped";
  * A call while one runs for the same master is remembered, and runs (with all its own checks) once that one leaves or asks.
  */
 export async function autoFinish(board: Board, master: Task, deps: AutoFinishDeps, reviewed?: DoneReview): Promise<Outcome> {
-  if (master.finishAsked?.reviewInterrupted && !reviewed) return "stopped";
+  if (master.battle || (master.finishAsked?.reviewInterrupted && !reviewed)) return "stopped";
   if (board.completing.has(master.id)) { pending.set(master.id, reviewed); return "stopped"; }
   const result = await finishOnce(board, master, deps, reviewed);
   if (!pending.has(master.id)) return result;
@@ -99,9 +99,12 @@ async function finishOnce(board: Board, master: Task, deps: AutoFinishDeps, revi
   };
   // The orchestrator gets it; this request ends there, and it calls finish self again when done.
   const sendBack = async (prompt: string, counter: "autoRounds" | "mergeRetries", patch: Partial<Task> = {}) => {
-    if (!master.headless && !master.takenOver && !master.controller && !master.orchestrator?.session && board.terminal(master))
-      await board.send(master, prompt, true, "automatic-submit");
-    else await board.followUpHeadless(master, prompt);
+    const forget = board.recordBoardPrompt(master, prompt);
+    try {
+      if (!master.headless && !master.takenOver && !master.controller && !master.orchestrator?.session && board.terminal(master))
+        await board.send(master, prompt, true, "automatic-submit");
+      else await board.followUpHeadless(master, prompt);
+    } catch (error) { forget(); throw error; }
     board.update(master, { [counter]: (master[counter] ?? 0) + 1, finishAsked: undefined, selfFinish: undefined, ...patch });
     return "sent-back" as const;
   };
@@ -174,9 +177,8 @@ async function finishOnce(board: Board, master: Task, deps: AutoFinishDeps, revi
     const previous = master.doneReview;
     const childRules = () => runCards(master.id, board.tasks).map(t => ({ id: t.id, prompt: t.prompt, doneWhen: t.completion?.doneWhen }));
     const coversRun = (review: DoneReview) => {
-      const conditions = runConditions(master.completion?.doneWhen, childRules());
-      const followUps = board.prompts(master, Infinity).slice(1).map(e => e.text);
-      return review.wholeRunEvidence === wholeRunEvidence(master.prompt, followUps, conditions, review.findings);
+      const scope = runReviewScope(board, master, childRules());
+      return review.wholeRunEvidence === wholeRunEvidence(scope.prompt, scope.followUps, scope.conditions, review.findings, scope.approvalLines);
     };
     let review = reviewed;
     for (let pass = 0; ; pass++) {
@@ -185,7 +187,7 @@ async function finishOnce(board: Board, master: Task, deps: AutoFinishDeps, revi
         step(FINISH_REVIEW_STEPS[pass ? 1 : 0]);
         // For a reviewer returning just numbered findings, bind them to the declarations at dispatch.
         // A validated result carries its own declarations from the input it actually read.
-        const declarations = runDeclarations(master.completion?.doneWhen, childRules());
+        const { declarations } = runReviewScope(board, master, childRules());
         review = await deps.review(master, { auto: true });
         if (review.verdict === "not-done" && !review.declarations) review = { ...review, declarations };
         if (busy()) return leave(); // it started while the reviewer read: neither a prompt nor a push now
@@ -225,7 +227,10 @@ async function finishOnce(board: Board, master: Task, deps: AutoFinishDeps, revi
     // candidate's own copy. Only a run the worker recorded as passed lets the push go on; a failed command, one ended from outside,
     // one stopped at its limit or a receipt that says anything else throws, and Finish then keeps the worktree for the next try.
     const beforePush = async (cwd: string) => {
-      if (!commands.length) return;
+      if (!commands.length) {
+        if (!coversRun(review)) throw new Error(UNCOVERED);
+        return;
+      }
       const job = path.join(board.dir, "checks", master.id, String(Date.now()), "job.json");
       saveJson(job, { commands, cwd, phase: "delivery", at: new Date().toISOString(), limitsMs: checkLimitsMs(commands, readCatalogue(board.repo)) });
       await runChecks(job); // records a failure in its receipt instead of throwing
@@ -233,6 +238,7 @@ async function finishOnce(board: Board, master: Task, deps: AutoFinishDeps, revi
       if (r.status !== "complete" || r.checksPassed !== true) throw new Error((r.error || "The acceptance checks did not pass.").replace(/^Error: /, ""));
       // The full suite's limit is 33 minutes now. Work that started meanwhile may have changed what the checks passed on.
       if (busy()) throw new Error("It started working while its acceptance checks ran, so nothing was pushed. Its next finish runs them again.");
+      if (!coversRun(review)) throw new Error(UNCOVERED);
     };
     let plan: FinishPlan | undefined;
     if (busy()) return leave();
@@ -249,7 +255,14 @@ async function finishOnce(board: Board, master: Task, deps: AutoFinishDeps, revi
       for (const t of run) {
         const why = await board.unmergedWork(t, ref) || await childCheckoutProblem(t);
         if (why) { left.push(`"${t.title}" (${t.id}): ${why}. Its column, worktree ${t.worktree ?? "(none)"}, branch ${t.branch ?? "(none)"} and temporary files are kept.`); continue; }
-        if (t.worktree && t.branch) { await discardWorktree(board.repo, t.worktree, t.branch, !!t.legacySpeechId); cleaned.push(`The worktree and branch ${t.branch} of "${t.title}".`); }
+        if (t.worktree && t.branch) {
+          // A folder still in use keeps this card's worktree; the rest of the run is still cleaned up.
+          try { await board.freeFolder(t); } catch (e) { left.push(`"${t.title}" (${t.id}): ${e instanceof Error ? e.message : String(e)} Its worktree was kept.`); continue; }
+          const changed = await board.unmergedWork(t, ref) || await childCheckoutProblem(t);
+          if (changed) { left.push(`"${t.title}" (${t.id}): ${changed}. Its worktree was kept.`); continue; }
+          await discardWorktree(board.repo, t.worktree, t.branch, !!t.legacySpeechId);
+          cleaned.push(`The worktree and branch ${t.branch} of "${t.title}".`);
+        }
         removeTemp(board, t.id);
         board.update(t, { status: "done", ...(t.worktree && t.branch ? { worktree: undefined, branch: undefined } : {}) });
       }

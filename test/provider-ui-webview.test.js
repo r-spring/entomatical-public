@@ -29,7 +29,9 @@ test("external providers use their own task choices and expose a follow-up on an
     const pick = (name) => `(() => { const a = document.querySelector('[aria-label="Account for new task"]'); a.value = ${JSON.stringify(name)}; a.dispatchEvent(new Event('change')); })()`;
     const menus = () => page.evaluate(`['Model for new task', 'Effort for new task', 'Permission mode for new task'].map(label => [...document.querySelector('select[aria-label="' + label + '"]').options].map(o => [o.value, o.textContent]))`);
     const tick = (on) => page.evaluate(`(() => { const o = document.getElementById('orchestrator'); o.checked = ${on}; o.dispatchEvent(new Event('change')); return true; })()`);
-    const flags = () => page.evaluate(`Object.fromEntries(['autoTitle', 'autoRule', 'orchestrator', 'planFirst'].map(id => [id, document.getElementById(id).disabled]))`);
+    // Title's ▾ too: never greyed on a Grok or Antigravity account since 28 November 2026 (card 59eb1b, all four providers).
+    const flags = () => page.evaluate(`Object.fromEntries([...["autoTitle", "orchestrator", "planFirst"].map(id => [id, document.getElementById(id).disabled]),
+      ["autoTitle▾", document.getElementById("autoTitle").closest(".split").querySelector(".split-arrow").disabled]])`);
     // The account picker groups all four providers.
     assert.deepEqual(await page.evaluate(`[...document.querySelectorAll('[aria-label="Account for new task"] optgroup')].map(g => g.label)`), ["Claude", "Grok", "Antigravity"]);
     // A Grok account with a catalog: its advertised models and efforts, the two ACP permission modes, and every toggle but Plan first.
@@ -39,11 +41,11 @@ test("external providers use their own task choices and expose a follow-up on an
       [["", "Default model"], ["fake-model-a", "Fake A"], ["fake-model-b", "Fake B"]],
       [["", "Default effort"], ["fake-effort-a", "Fake effort A"]],
       [["ask", "Ask permissions"], ["bypass", "Bypass permissions"]]]);
-    assert.deepEqual(await flags(), { autoTitle: false, autoRule: false, orchestrator: false, planFirst: true });
+    assert.deepEqual(await flags(), { autoTitle: false, orchestrator: false, planFirst: true, "autoTitle▾": false });
     // An Antigravity account that has advertised nothing yet says so, and still offers the toggles.
     await page.evaluate(pick("Antigravity · Shared"));
     assert.deepEqual((await menus()).slice(0, 2), [[["", "Default model (none seen yet)"]], [["", "Default effort (none seen yet)"]]]);
-    assert.deepEqual(await flags(), { autoTitle: false, autoRule: false, orchestrator: false, planFirst: true });
+    assert.deepEqual(await flags(), { autoTitle: false, orchestrator: false, planFirst: true, "autoTitle▾": false });
     // Ask is offered only where the agent advertised a mode that asks first, and the tooltip names it; with none, Ask is not offered.
     const permissionTitle = () => page.evaluate(`document.querySelector('select[aria-label="Permission mode for new task"]').title`);
     await page.evaluate(`window.__host(${JSON.stringify({ ...state, acpCatalogs: { "Grok · work": { ...state.acpCatalogs["Grok · work"], ask: null },
@@ -84,7 +86,7 @@ test("external providers use their own task choices and expose a follow-up on an
     assert.equal(h.line, "Uses the agent's default model · Grok · work");
     assert.doesNotMatch(h.line, /Claude IDE default|require a Claude or Codex/);
     const tips = await page.evaluate(`[...document.querySelectorAll('label')].map((l) => l.title).filter((t) => /named from its prompt|writes the task's goal/.test(t))`);
-    assert.equal(tips.length, 2);
+    assert.equal(tips.length, 1, "the title toggle's; the Done When toggle is gone");
     for (const tip of tips) { assert.match(tip, /the agent's default model on the task's own/); assert.doesNotMatch(tip, /Claude IDE default account for a (Codex, )?Grok/); }
     await page.evaluate(`window.__host(${JSON.stringify(state)}); true`);
     await page.evaluate(pick("Grok · work"));
@@ -131,6 +133,20 @@ test("external providers use their own task choices and expose a follow-up on an
       a.value = 'Claude'; a.dispatchEvent(new Event('change')); a.value = 'Antigravity · Shared'; a.dispatchEvent(new Event('change'));
       return [...document.querySelector('select[aria-label="Model for new task"]').options].map(o => o.value); })()`);
     assert.deepEqual(noCarbon, ["opus", "argon"]);
+    // A Grok account in its own terminal (Allow delegation unticked): Default, then every id `grok models` lists for the profile
+    // (state.grokModels, the user, 28 November 2026); Grok keeps its own effort; Add task sends the picked id.
+    await page.evaluate(`window.__host(${JSON.stringify({ ...state, grokModels: { "Grok · work": ["grok-4.7", "grok-4.6"] } })}); true`);
+    await tick(false);
+    const grok = await page.evaluate(`(() => { ${pick("Claude")}; ${pick("Grok · work")};
+      const read = (label) => [...document.querySelector('select[aria-label="' + label + '"]').options].map(o => [o.value, o.textContent]);
+      const before = [read('Model for new task'), read('Effort for new task')];
+      const m = document.querySelector('select[aria-label="Model for new task"]'); m.value = 'grok-4.6'; m.dispatchEvent(new Event('change'));
+      const box = document.querySelector('textarea[data-draft-target="new"]'); box.value = 'Check the Grok form'; box.dispatchEvent(new Event('input'));
+      window.__posted.length = 0;
+      [...document.querySelectorAll('button')].find(b => b.textContent === 'Add task').click();
+      return { before, created: window.__posted.find(x => x.type === 'create') }; })()`);
+    assert.deepEqual(grok.before, [[["", "Default model"], ["grok-4.7", "grok-4.7"], ["grok-4.6", "grok-4.6"]], [["", "Default effort"]]]);
+    assert.deepEqual([grok.created.account, grok.created.model, grok.created.mayOpen], ["Grok · work", "grok-4.6", false]);
     await page.evaluate(`window.__host(${JSON.stringify(state)}); true`);
     const optionMessage = await page.evaluate(`(() => { window.__posted.length = 0; const s = document.querySelector('select[aria-label="Agent model"]'); s.value = 'other'; s.dispatchEvent(new Event('change')); return window.__posted.at(-1); })()`);
     assert.deepEqual(optionMessage, { type: "setAcpOption", id: "abc123", optionId: "model", value: "other" });

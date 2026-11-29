@@ -62,6 +62,7 @@ function host(f, options = {}) {
   };
   const vscode = {
     ExtensionMode: modes, Uri: { file: uri }, StatusBarAlignment: { Left: 1 }, RelativePattern: class {},
+    extensions: { all: [], getExtension: () => undefined, onDidChange: () => disposable },
     commands: { registerCommand: (id) => { registered.add(id); return disposable; }, executeCommand: (...args) => effects.push(["command", ...args]) },
     workspace: {
       workspaceFile: uri(f.workspace), workspaceFolders: [{ uri: uri(f.repo) }], getConfiguration: () => conf,

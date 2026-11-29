@@ -7,7 +7,9 @@
 !wrapper/entomatical-rec.exe
 !wrapper/entomatical-claude.js
 # Ship runtime role briefs explicitly; broad negations also let internal repair reports through.
-!workflows/**
+# workflows/: the check catalogue and its guide only; archive/ holds internal plans.
+!workflows/checks.json
+!workflows/README.md
 !docs/orchestrator/BRIEF.md
 !docs/orchestrator/REVIEWER.md
 !docs/orchestrator/WATCHER.md
@@ -28,6 +30,9 @@
 !docs/ledger.md
 !tools/ledger.js
 !tools/board.js
+!tools/prune-codex-helpers.py
+!tools/finish-linux-helpers.py
+!tools/folder-holders.ps1
 !tools/codex-panel-bridge.cjs
 !tools/codex-panel-patch.cjs
 !docs/refinement-prompt.md

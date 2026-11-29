@@ -27,9 +27,9 @@ export function validateSpeech(options: SpeechOptions) {
     }
     if (options.provider === "parakeet") {
       if (!/^parakeet-cli(?:\.exe)?$/i.test(path.basename(options.executable!))) throw new Error("Parakeet requires parakeet-cli, not a Whisper executable. Choose the Parakeet folder.");
-      if (!hasParakeetHeader(options.modelPath!)) throw new Error("Choose a supported Parakeet TDT GGML model from the Parakeet dropdown.");
+      if (!hasParakeetHeader(options.modelPath!)) throw new Error("Choose a supported Parakeet TDT GGML model in Speech settings.");
       validateParakeetControls(options);
-    } else if (!hasWhisperHeader(options.modelPath!)) throw new Error("The selected file is not a supported Whisper model. Parakeet and VAD models need different engines. Choose a Whisper model in the dropdown.");
+    } else if (!hasWhisperHeader(options.modelPath!)) throw new Error("The selected file is not a supported Whisper model. Parakeet and VAD models need different engines. Choose a Whisper model in Speech settings.");
   } else if (!Object.hasOwn(PROVIDERS, options.provider)) throw new Error("Choose a supported speech provider in Speech Settings.");
   else if (!options.apiKey?.trim()) throw new Error("Set a Speech API Key for the selected provider before recording.");
   if (options.language && !/^(auto|[a-z]{2,3}(?:-[a-zA-Z]{2,4})?)$/.test(options.language)) throw new Error("Use a language code such as en, or auto.");
@@ -199,7 +199,7 @@ export function streamLines(state: { pending: string }, chunk: string): string[]
 
 export function whisperExitMessage(code: number | null, diagnostic: string): string {
   if (/failed to load model|failed to initialize whisper|invalid model data|unknown tensor/i.test(diagnostic))
-    return "Whisper could not load the selected model. Choose a compatible Whisper model in the dropdown (Parakeet and VAD models are not supported by this engine).";
+    return "Whisper could not load the selected model. Choose a compatible Whisper model in Speech settings (Parakeet and VAD models are not supported by this engine).";
   if (/failed to open.*(?:audio|capture)|could not open.*(?:audio|capture)|no (?:audio|capture) devices/i.test(diagnostic))
     return "Whisper could not open the microphone. Check the default input device and microphone permissions.";
   return `Live Whisper exited unexpectedly (exit ${code ?? "unknown"}). Check the model and Whisper installation; microphone permission may also be required.`;

@@ -1,6 +1,6 @@
 # Entomatical user guide
 
-This guide covers Entomatical 0.8.25. Availability and native verification vary by provider, editor and operating system. Start with the [README](https://github.com/r-spring/entomatical-public#readme) for prerequisites and VSIX installation.
+This guide covers Entomatical 0.8.29. Availability and native verification vary by provider, editor and operating system. Start with the [README](https://github.com/r-spring/entomatical-public#readme) for prerequisites and VSIX installation.
 
 ## Set up the workspace
 
@@ -14,10 +14,10 @@ Install the provider's CLI and complete its sign-in before starting work. It mus
 
 | Provider | Session setup | Limits |
 |---|---|---|
-| Claude Code | Use `claude`. Panel mode also needs its editor extension and **Entomatical: Open Tasks in Claude Code Panel**. **Entomatical: Use Terminal Instead** switches back. | Panel mode configures Entomatical's process wrapper. CLI/editor upgrades can change this integration. |
+| Claude Code | Use `claude`. Where its editor extension is installed, tasks open in its panel: the first Start turns panel mode on and says which setting it changed. **Entomatical: Use Terminal Instead** switches back; **Entomatical: Open Tasks in Claude Code Panel** turns it on again. | Panel mode configures Entomatical's process wrapper. CLI/editor upgrades can change this integration. |
 | Codex | Use a separately installed `codex`. Sign in through **Entomatical: Add Codex Account** or the CLI. Editor mode also needs the Codex extension; `entomatical.codexStart: "terminal"` selects terminal mode. | One local Codex account. Hook and repository-trust approvals may be needed. |
-| Grok | Use its CLI and signed-in profile; the board's Grok connection controls start browser login. | Ordinary tasks use a card terminal and the agent's default model/effort. Unattended runs use the agent protocol and advertised choices. |
-| Antigravity | Use `agy` and **+ Connect Antigravity** for its Google sign-in. | Shared local sign-in; ordinary tasks use a card terminal, unattended runs the agent protocol. Choices depend on CLI discovery. |
+| Grok | Use its CLI and signed-in profile; the board's Grok connection controls start browser login. | Ordinary tasks use a card terminal and the agent's default model/effort. Unattended runs use the agent protocol and advertised choices. There is no official Grok extension: `entomatical.grokExtension` can name the folder of one, and tasks then open its view with the prompt on the clipboard; the board cannot type there or see a turn end. |
+| Antigravity | Use `agy` and **+ Connect Antigravity** for its Google sign-in. | Shared local sign-in. Where the Antigravity extension is installed, ordinary tasks open a conversation in its panel, in the task's worktree, on the model and mode picked in that panel; **Card terminal** on the form, **Start terminal** on the card or `entomatical.antigravityStart: "terminal"` keeps the card terminal. Unattended runs use the agent protocol. Choices depend on CLI discovery. The panel integration uses the extension's commands and its local server, which an extension update can change. |
 
 Grok and Antigravity terminals clear inherited API credentials to use their selected local sign-in. Initial prompts travel as process arguments, visible to local processes with permission to inspect them. Card-terminal output is held in memory and can be lost after reload or a new terminal start.
 
@@ -41,6 +41,8 @@ Identity, models, effort and rate limits come from the CLI's app-server protocol
 
 In **editor** mode, Ask and Auto open the interactive Codex terminal so you can answer approval requests. Ask starts read-only and Auto starts with workspace-write. Bypass starts with full access and approval set to never. Judge and research cards always start with a read-only sandbox. For Bypass, the permission-aware panel bridge opens the editor before the turn. With an older or absent bridge, the turn runs in the background and the editor opens afterward. **Terminal** mode runs interactively in the worktree, with follow-up, Stop and Resume.
 
+When a Codex editor card reaches Review, use **Focus** to bring its conversation forward. The card stays in Review. **Resume**, beside it, sends `Resume.` to start another turn.
+
 When resuming an older editor conversation, the board reapplies the selected permissions in a terminal on the same thread if it cannot confirm the editor started that thread with the required sandbox and approval policy. An ordinary older card without a permission selection can still reopen in the editor. An unrecognized saved permission blocks Start and Resume until corrected.
 
 **Entomatical: Enable Immediate Codex Panel** is an optional private, reversible patch for a specific checked Codex extension build. It refuses unknown versions or changed files; **Entomatical: Restore Original Codex Panel** restores its original. Updates may remove the patch. Recorded exercise used an isolated Linux host with a simulated model, not general Windows acceptance. Ordinary use does not require it.
@@ -53,7 +55,7 @@ New cards auto-start unless `entomatical.autoStart` is off. Positive `entomatica
 
 Start creates or reuses `.entomatical/wt/<id>` on `task/<id>`. Subtasks branch from their parent. Worktrees separate working copies; they do not restrict tools, accounts or access beyond the session's permission settings. Found external sessions need not have board-created worktrees.
 
-**Card terminal** embeds a resizable terminal; Grok and Antigravity ordinary tasks always use it. Claude can also use its panel or a normal terminal. **Open** brings the session into view. Terminal follow-ups support multiline text and **Ctrl+Enter**, but are refused during Needs input; answer that request in the session. In an editor panel, type there.
+**Card terminal** embeds a resizable terminal; Grok and Antigravity ordinary tasks always use it. Claude can also use its panel or a normal terminal. **Focus** brings the session into view. Terminal follow-ups support multiline text and **Ctrl+Enter**, but are refused during Needs input; answer that request in the session. In an editor panel, type there.
 
 **Plan first** is Claude-only for an ordinary card's first turn. It restores the selected permission mode after that turn or plan approval. It is unavailable for other providers and does not replace orchestrator approval. Ticked, the form shows the **Planning prompt** the card is sent (`docs/orchestrator/PLANNER.md` with your task last): after you approve the plan, the card writes it as a plan file in `workflows/`, so **Run a plan…** lists it.
 
@@ -63,15 +65,22 @@ The automatic-title checkbox currently reads **Haiku title**. A typed title wins
 
 **Rename** and **Generate title with Haiku** use provider-specific naming paths. Claude terminal sessions can use `/rename` while idle; a session in another window must be renamed there. Saved-title readback does not guarantee immediate live-tab synchronization; reopening a Claude tab may be needed.
 
-**Refine draft** proposes a goal and milestones, with up to three clarification questions when needed. It runs in a separate editor tab; **Show progress** returns there. Apply, keep the draft or restore the original. The helper model is shown separately from task settings. Refinement does not start the task, times out after ten minutes, and can be cancelled. Drafts/proposals survive a webview reload; interrupted calls require retry.
+**Refine draft** proposes a goal and milestones, with up to three clarification questions when needed, and a Done when for the task (see Completion rules). It runs in a separate editor tab; **Show progress** returns there. Apply, keep the draft or restore the original. The helper model is shown separately from task settings. Refinement does not start the task, times out after ten minutes, and can be cancelled. Drafts/proposals survive a webview reload; interrupted calls require retry.
 
-**Improve prompt** prepares an execution prompt on the selected account's refinement helper. Apply and Restore refuse to overwrite intervening edits; contradictions are reported without applying anything. It uses quota, does not start work, and has no established guarantee of improving results.
-
-**Entomatical: Review Prompt (Experimental)** compares two Codex rewrites with a third helper's review. Output is read-only, never applied automatically. It needs a signed-in Codex account, uses quota and may take many minutes.
+**Improve prompt** prepares an execution prompt on the selected account's refinement helper, with a Done when that keeps any conditions already applied. Apply and Restore refuse to overwrite intervening edits; contradictions are reported without applying anything. It uses quota, does not start work, and has no established guarantee of improving results.
 
 ### Completion rules
 
-**Done When: Fable** optionally generates the task's goal and “Done when” sentences before adding the card (Fable at high effort; a Codex task uses the Claude IDE default account, and a Grok or Antigravity task its own agent's default model). The card shows “Done when: …” and who wrote it. Ordinary cards get no check commands; with **Orchestrator** ticked it also writes commands that check the run's work when it reaches Review. Generation failure warns and allows a task without a rule; cancelling restores the draft.
+A task's Done when is written with its prompt, by **Refine draft** or **Improve prompt**. The new-task form has no separate Done When button (removed on 28 November 2026), and **Add task** calls no model for one.
+
+- **Propose.** A Refine or Improve result lists the Done when it proposes under its text: the goal and numbered conditions, each with its evidence and either a suggested check from `workflows/checks.json` or “Evidence still to collect”. When a Done when is already applied to the draft, the proposal keeps its conditions and says which are new.
+- **Apply.** **Apply** (or **Apply Done when** when the draft was already clear) pins the text and its Done when together under the prompt box. The pair survives a reload. **Restore original** brings back the pair applied before; **Remove Done when** drops it and leaves the draft.
+- **Add task.** The card gets the applied Done when as its one completion record, and the session's first prompt ends with the same conditions. If you edit the draft after Apply, Add task and Battle Royale are held (“Not sent.”) until you refine or improve again, or remove the Done when.
+- **Raw Add task.** A prompt no helper shaped is added as written. The card has no Done when until you write one with **Edit** on the card.
+- **On the card.** Each condition shows **Pass**, **Fail**, **Stale** or **Needs evidence** and where that came from: its check's last run (with **Log**), the last Review, or your own **Confirm** or **Attach**. **Edit** changes the conditions; results of a changed condition turn Stale. A proposal in a follow-up box is shown only and never changes the card.
+- **Delegated work.** An orchestrator's child whose conditions name checks is integrated only when each of those is Pass on its current clean commit. A card that depends on it starts after that checked commit is merged into the parent's worktree. Your own confirmation does not release this gate.
+
+Cards made before this change keep their Done when, the line naming who wrote it, and their checks; Review reads them as before. An orchestrator can still ask for a written rule for a child (`board.js add --autoRule`, Fable at high effort) or pass one in a rule file.
 
 An orchestrator's checks run in the worktree at Review, with running/passed/failed states, **Retry checks** and logs under `.entomatical/checks/<id>`. Generated commands judged to change files or reach the network are dropped with a warning. This is not a general sandbox for sessions or workflow commands. Passing checks do not prove task acceptance by themselves.
 
@@ -87,6 +96,8 @@ An orchestrator's checks run in the worktree at Review, with running/passed/fail
 An orchestrator that runs `board.js finish self` is reviewed the same way at its Stop, and on Done the board finishes the run by itself (“Finishing: …” on the card, then **Open report**). The verdict is a model's judgement, not proof the work is right.
 
 ## Status, review and integration
+
+For a whole-run review, the board also lists requirements from your original request and subsequent human instructions. A missing deliverable keeps the run open. If you withdraw a requirement, use the exact waiver shown in the review question. Finish checks the current scope again before delivery.
 
 | State or hint | Meaning |
 |---|---|
@@ -120,19 +131,31 @@ Inspect the worktree's actual diff and untracked files first.
 |---|---|
 | Mark done / Reopen | Change status without committing, merging or pushing. |
 | Merge | Integrate the committed branch into the repository's current branch, then remove its worktree/branch. Refuses live sessions, running checks, uncommitted task work or tracked destination changes. Does not push. Parent commits may be included with a subtask. |
-| Finish | Confirm a concrete plan that can close an idle session, commit remaining files, integrate upstream, **push**, update the local branch, notify related sessions and remove the worktree. Without upstream, integration is local. Refuses work in progress. |
+| Finish | Confirm a concrete plan that can close the session, commit remaining files, integrate upstream, **push**, update the local branch, notify related sessions and remove the worktree. Without upstream, integration is local. If the card's own work is still running (its session mid-turn, a subagent, a Codex first turn, its acceptance checks), the plan's first step names it, and Finish stops it only after you confirm; its notice afterwards says the work was stopped and that what it had written was committed as it was. It refuses work it cannot stop (a turn in Codex's editor, or a provider panel the board cannot drive): stop it there first. It never stops another card: while other cards of the card's run are still running it refuses, and you stop them or wait. |
 | Discard worktree | Remove worktree/branch and discard unmerged work after confirmation. |
 | Delete task | Remove the card, optionally discarding the worktree too. |
 
 Finish can invoke Claude for commit messages or conflict resolution, even for another provider's task; those calls require Claude access and use quota. A later failure reports the step and earlier actions, keeping the worktree where applicable. Earlier commits/pushes are not automatically undone. Finish/Merge can also write to linked context below.
 
+On Windows, Finish ends every process that still has the card's worktree folder open, then confirms it has gone before it removes the folder. That includes a process using the folder as its working folder, one with a file inside it open, and one running a program stored there. It does this right after closing the session (before commit and merge) and again just before the folder is removed. Discard, Merge and a run's cleanup do the same, but only when no session the board knows uses the folder, this card's or another card's. Only Finish ends another card's session, or one no card holds, that runs in the folder, once the card's own session has closed. Each process ended is listed in the card's timeline ("Ended 2 processes that still had its folder open: node.exe (process 12), …").
+
+Finish never ends the VS Code window the board runs in, an app with a visible window (File Explorer, an editor) or a part of one, Codex's shared server (unless the folder is its working folder), or a git command of the board's own (a git the board itself runs there, left to end by itself). If one of those still has the folder open, Finish keeps the worktree whole and names it: "…because the folder is still open in explorer.exe (process 12: an app with a window, which Finish does not end). Close it. Then press Finish again: it only retries the cleanup." If nothing it can end is found (the system's and other users' programs cannot be read), it says so and asks you to wait a moment before pressing **Finish** again.
+
+On Linux, Finish does not end these processes. It still refuses while a process has its working folder inside the worktree. On Linux, and for a Codex running in WSL, Finish still closes a Codex card's verified local MCP helpers as before, which needs Python 3 with `psutil`; if another session uses the folder or helper ownership is unclear, it keeps the folder and records the reason.
+
 ## Larger jobs
+
+In **Battle Royale**, each contestant starts from the same Git commit. Their work stays on their branches through turns and Review. Open **Finish** on the contestant you want and confirm the selection. After that result lands, the other contestants cannot deliver into the same contest.
+
+For a dynamic delegation plan, expand **Submitted plan** to read the text you are approving. If you change a limit, choose **Preview limits**, review the updated values, then **Approve**. A changed or missing plan file requires the planning card to submit it again.
 
 Use one card for a bounded job. **Run a plan…** executes known steps in `workflows/<name>.plan.json` or private `.entomatical/workflows/<name>.plan.json`; starter plans live in `workflows/`. Variables and per-item steps are supported. Choose a plan to open its setup. **Setup** contains variables, worker defaults and optional review roles; **Steps** shows each step and its exceptions; **Dependencies** and **Presets** hold the optional editors. The run status and **Review effective run settings** stay available as you switch sections; **Run plan** creates a plan card and its step cards only when validation succeeds. The dependency editor supports drag or move buttons and explicit dependency changes; **Save dependency edits as new plan** saves those edits separately. Personal settings presets contain execution choices, not task text or variables. Cancel returns to your ordinary task draft. A changed source must be selected again. A version 2 plan (governed assignments, typed inputs) does not use the setup: it asks for each input, then shows a preview with dependencies, checks, roles and the effective manifest, and **Run** there is the approval.
 
 Ready steps may wait for capacity. Check-based review can automatically integrate passing steps into the plan branch; model review adds a reviewer. Final Finish remains separate. When a run finishes, its plan file normally moves to `archive/` in its folder (committed on main for `workflows/`), so the list shows only plans not yet run. A plan with variables stays available for reuse, a version 2 plan stays where it is (another run is refused unless it is marked `reusable`), and a changed source file is not archived by that run. A plan chosen outside the workflow folders stays where it is.
 
 An **Orchestrator** plans and divides work as results arrive. Approve its root plan, scope and caps before workers open. Limits cover open/total cards, depth and follow-ups; budgets depend on available measurements. Automatic watchers require explicit approval opt-in, consume slots/model calls and are not enabled by older approvals. Optional judge, scribe and research roles have scoped duties. A judge verdict does not mark work Done. Board child cards and provider-native subagents are distinct.
+
+An orchestrator on a Claude account opens in a terminal on its card unless you pick **Panel** beside **Allow delegation**, or beside **Resume** on its card. In a terminal the board types the card's notices: a child settled, a message, the plan's approval. The board cannot type into the Claude Code panel, so there the session runs `board.js listen` under Claude Code's Monitor tool, and each notice wakes it. A Monitor lasts 30 minutes at most; the session starts it again. While nothing listens the card shows **notices waiting**, and the session can read them with `board.js receive`.
 
 Some unattended paths default to **Bypass permissions**. Scope instructions do not create a technical sandbox. Run policy `noSync` exports `ENTOMATICAL_NO_SYNC=1` for cooperating external hooks; it does not block networking, suppress hooks that ignore it, or disable linked Asana/Obsidian writebacks.
 
@@ -150,7 +173,13 @@ Linking after a conversation started does not retroactively send its context. A 
 
 ## Optional speech
 
-Speech is separate from coding-provider access. Select Local Whisper, Local Parakeet, OpenAI, Groq or Deepgram in Dictation or **Entomatical: Speech Settings**. Enable editor microphone access. Linux needs `arecord` from `alsa-utils`; Windows uses the packaged recorder. Local engines/models are separately installed.
+Speech is separate from coding-provider access. Speech settings are in VS Code's Settings under Entomatical → Speech: open them with the gear in the board's title bar, or **Entomatical: Speech Settings**. Select Local Whisper, Local Parakeet, OpenAI, Groq or Deepgram as the provider; the links in the settings' descriptions choose the folder and model or set the API key. A **Mic** click while speech is not set up opens these settings and says what is missing. Enable editor microphone access. Linux needs `arecord` from `alsa-utils`; Windows uses the packaged recorder. Local engines/models are separately installed.
+
+### Dictate into a terminal
+
+Focus a running VS Code terminal and press **F8**, or run **Entomatical: Dictate into Terminal**. F8 again stops recording and inserts any final transcript. The transcript goes to the terminal selected when recording began, even if focus moves. Entomatical inserts it as pasted text without pressing Enter. Review it before submitting it to a shell or coding agent. Closing that terminal cancels dictation and discards late text.
+
+This uses the same saved speech provider, model, API key and microphone as board dictation. The status bar shows recording/transcription progress; **Entomatical: Cancel Dictation** cancels it. F8 is bound while a VS Code terminal has focus; it is not a shortcut inside the board's embedded card terminal. If `terminal.integrated.sendKeybindingsToShell` is on, turn it off to use the shortcut. Entomatical adds its command to the global `terminal.integrated.commandsToSkipShell` setting so the shortcut stays in the editor. Live microphone acceptance for this shortcut remains pending on Windows and Linux.
 
 ### Dictate into a terminal
 
@@ -179,15 +208,15 @@ Refresh records when Entomatical received the CLI reply. Claude Code 2.1.331 can
 Codex reports its own windows. Grok/Antigravity local token totals are not provider plan limits; measurements report gaps, and Antigravity needs SQLite in the editor's Node runtime. Windows verification remains incomplete.
 
 **Session details** separates available input/cache/output measurements from context fullness. Codex counts reasoning inside output and does not report cache writes. Worker model/effort appears only when recorded. The Claude ledger's **Efficiency summary** reports calls per prompt, mean/last context and token share after the first completed turn, not quality. Unsupported/unread ledgers show **No ledger data yet**. The local ledger CLI, `node ~/.entomatical/ledger/ledger.js`, supports `summary <session>` and `compare --since <date>`; use your home-directory equivalent on Windows.
-
-**Model efficiency** summarizes retained, non-discarded Done cards by their dominant measured model. Removed cards are not counted. Different tasks, missing measurements and review outcomes limit comparison; this is not a provider benchmark.
-
 | Setting | Purpose |
 |---|---|
+| (all) | The gear in the board's title bar opens them in VS Code's Settings. |
 | `entomatical.autoStart`, `entomatical.maxRunning` | Automatic starts and capacity. |
 | `entomatical.notifications` | Session notifications. |
 | `entomatical.quietStartup` | Restore board/session focus, close secondary sidebar and turn off Codex open-on-startup; on by default. |
 | `entomatical.codexStart`, `entomatical.codexPath` | Codex mode and CLI override. |
+| `entomatical.antigravityStart` | Antigravity tasks in the Antigravity extension's panel (default, while it is installed) or in a card terminal. |
+| `entomatical.grokExtension` | The folder of an extension Grok tasks open in; empty (default) keeps the card terminal. Not on the board. |
 | `entomatical.contextSource`, `entomatical.asana.project`, `entomatical.obsidian.folder` | Context selection/locations; existing links remain. |
 | `entomatical.speech.*` | Provider, paths, models, language, silence and Parakeet controls. |
 | `entomatical.orchestrator.enabled`, `entomatical.orchestrator.caps` | Enable coordination and set enforced limits/optional measured budgets. |

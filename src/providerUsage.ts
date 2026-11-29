@@ -94,7 +94,8 @@ function readGrokUsage(file: string) {
   return parsed;
 }
 
-export function grokMeasurement(home: string, cwd: string | undefined, running: boolean): Measurement {
+/** `since`: the card's creation; a session last updated a minute or more before it is another's (Antigravity's rule). */
+export function grokMeasurement(home: string, cwd: string | undefined, running: boolean, since = 0): Measurement {
   const m: Measurement = { tokens: zero(), complete: false, source: "unknown", models: {}, gaps: [], diagnostics: [] };
   if (!cwd) { m.gaps.push("This card has no worktree yet, so its Grok sessions cannot be found."); return m; }
   const models: Record<string, Tokens> = Object.create(null);
@@ -103,6 +104,7 @@ export function grokMeasurement(home: string, cwd: string | undefined, running: 
     let u: ReturnType<typeof grokUsageFile>;
     try { u = readGrokUsage(file); } catch { m.gaps.push(`Grok's usage file could not be read: ${file}`); continue; }
     if (!u) { m.gaps.push(`Grok's usage file could not be parsed: ${file}`); continue; }
+    if (u.at !== undefined && u.at < since - 60_000) continue;
     if (u.incomplete) m.gaps.push(`Grok usage has missing or invalid model or session counters (inputTokens, outputTokens): ${file}`);
     if (!Object.keys(u.models).length) continue;
     for (const [model, t] of Object.entries(u.models)) { add((models[model] ??= zero()), t); add(m.tokens, t); }

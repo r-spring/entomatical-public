@@ -30,6 +30,13 @@ export interface LiveSession {
   statusUpdatedAt?: number;
   /** When the CLI's process started, as its session file records it (see processStart). With the pid it names one process. */
   procStart?: string;
+  /**
+   * What the session file says the session is: "interactive" (a terminal or a panel) or "bg", a background session, which is a
+   * separate CLI hosted by Claude Code's daemon and held by no window (F41).
+   */
+  kind?: string;
+  /** A background session's id in the CLI's own commands (`claude stop <id>`): the first 8 characters of its session id. */
+  jobId?: string;
 }
 
 export const DEFAULT_DIR = path.join(os.homedir(), ".claude");
@@ -116,13 +123,17 @@ const saveStatuses = () => {
 export const forgetAuthStatus = (configDir: string) => { if (lastStatus().delete(configDir)) saveStatuses(); };
 
 /** ~/.claude plus every folder in ~/.claude-accounts. */
-export function accountFolders(): string[] {
+const listAccountFolders = perPass((): string[] => {
   try {
     // "<folder>.lock" is the CLI's lock while it refreshes a login, not an account; running the CLI in it leaves it behind.
     return ["", ...fs.readdirSync(ACCOUNTS_ROOT, { withFileTypes: true }).filter((d) => d.isDirectory() && !d.name.endsWith(".lock")).map((d) => path.join(ACCOUNTS_ROOT, d.name))];
   } catch {
     return [""]; // no ~/.claude-accounts yet
   }
+});
+/** One listing per read pass (readPass): a redraw looks each card's transcript up through it. */
+export function accountFolders(): string[] {
+  return listAccountFolders("").slice();
 }
 
 /**
@@ -205,6 +216,33 @@ export function writeFileAtomic(filePath: string, data: string, durable = false)
     fs.rmSync(tmp, { force: true });
     throw err;
   }
+}
+
+let pass: Map<object, Map<string, { value: unknown }>> | undefined;
+/**
+ * Runs `work` as one read pass: inside it every perPass reader answers each key once. A pass started inside a pass joins it. The board's
+ * redraw and tick ask the same files about every card several times on the extension host's one thread; in the host's profiles of
+ * 25 November 2026 (181 cards) those repeats were about a third of each freeze.
+ */
+export function readPass<T>(work: () => T): T {
+  if (pass) return work();
+  pass = new Map();
+  try { return work(); } finally { pass = undefined; }
+}
+/**
+ * `read`, answered once per key inside a read pass and every time outside one. A read that throws is asked again. Only for what other
+ * processes write (transcripts, rollouts, folder listings): code that writes a file and reads it back in the same pass must not use it.
+ */
+export function perPass<T>(read: (key: string) => T): (key: string) => T {
+  const reader = {};
+  return (key) => {
+    if (!pass) return read(key);
+    let seen = pass.get(reader);
+    if (!seen) pass.set(reader, seen = new Map());
+    let hit = seen.get(key) as { value: T } | undefined;
+    if (!hit) seen.set(key, hit = { value: read(key) });
+    return hit.value;
+  };
 }
 
 /** writeFileAtomic plus fsync of the file and (not on Windows, which cannot open a folder) its folder: the record survives a power cut. */
@@ -457,6 +495,8 @@ export function liveSessions(repo: string): LiveSession[] {
           ? [{ pid: s.pid, sessionId: s.sessionId, cwd: s.cwd, status: s.status, configDir: dir, account, name: sessionName(s), address: typeof s.name === "string" && s.name ? s.name : undefined,
             ...(typeof s.nameSource === "string" ? { nameSource: s.nameSource } : {}),
             ...(typeof s.statusUpdatedAt === "number" ? { statusUpdatedAt: s.statusUpdatedAt } : {}),
+            ...(typeof s.kind === "string" ? { kind: s.kind } : {}),
+            ...(typeof s.jobId === "string" && /^[a-zA-Z0-9-]{1,80}$/.test(s.jobId) ? { jobId: s.jobId } : {}),
             ...(typeof s.procStart === "string" && /^\d+$/.test(s.procStart) ? { procStart: s.procStart } : {}) }]
           : [];
       } catch {
@@ -584,6 +624,41 @@ export function carryTranscript(transcript: string, dest: string): string[] {
   };
   if (folder !== transcript) walk(folder);
   return made;
+}
+
+/**
+ * The model a saved Claude conversation last ran on: `message.model` of its last assistant message, as the CLI wrote it (a full id,
+ * "claude-haiku-5-5"). The CLI's own notices ("<synthetic>") and a subagent's lines name no model the conversation ran on. Read
+ * backwards from the end of the file, at most 4 MB of it. Undefined when none is found or the file cannot be read.
+ */
+export function lastModel(file: string): string | undefined {
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(file, "r");
+    const size = fs.fstatSync(fd).size, step = 256 * 1024;
+    let tail = Buffer.alloc(0); // from the piece read last: the start of a line whose beginning is not read yet
+    for (let end = size; end > 0 && size - end < 4 * 1024 * 1024; ) {
+      const start = Math.max(0, end - step), piece = Buffer.alloc(end - start);
+      fs.readSync(fd, piece, 0, piece.length, start);
+      tail = Buffer.concat([piece, tail]);
+      end = start;
+      const cut = start ? tail.indexOf(10) + 1 : 0; // before the first line break the line is cut, unless the file starts here
+      if (start && !cut) continue;
+      const lines = tail.subarray(cut).toString("utf8").split("\n");
+      for (let i = lines.length - 1; i >= 0; i--) {
+        if (!lines[i].includes('"assistant"') || !lines[i].includes('"model"')) continue;
+        try {
+          const entry = JSON.parse(lines[i]);
+          const model = entry.type === "assistant" && !entry.isSidechain ? entry.message?.model : undefined;
+          if (typeof model === "string" && model && !model.startsWith("<")) return model;
+        } catch { /* a line still being written */ }
+      }
+      tail = tail.subarray(0, cut);
+    }
+  } catch { /* no file, or unreadable: unknown */ } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+  }
+  return undefined;
 }
 
 /** One prompt the user sent and, once the turn answered it, the assistant's final text (first 600 characters). */
@@ -722,15 +797,10 @@ export function readSubagent(file: string): Subagent | undefined {
   return agent;
 }
 
-/**
- * The subagents a session spawned, from <transcript folder>\<session id>\subagents\agent-*.jsonl and their
- * .meta.json. Same CLI layout caveat as the transcripts themselves.
- */
-export function subagents(transcript: string): Subagent[] {
-  const dir = path.join(transcript.replace(/\.jsonl$/, ""), "subagents");
-  let files: string[];
+/** The agent-*.jsonl files under a session's subagents folder, relative to it; undefined when it cannot be listed. One listing per read pass. */
+const subagentFiles = perPass((dir: string): string[] | undefined => {
   try {
-    files = [];
+    const files: string[] = [];
     const visit = (root: string) => {
       for (const e of fs.readdirSync(root, { withFileTypes: true })) {
         if (e.isSymbolicLink()) continue;
@@ -740,9 +810,20 @@ export function subagents(transcript: string): Subagent[] {
       }
     };
     visit(dir);
+    return files;
   } catch {
-    return [];
+    return undefined;
   }
+});
+
+/**
+ * The subagents a session spawned, from <transcript folder>\<session id>\subagents\agent-*.jsonl and their
+ * .meta.json. Same CLI layout caveat as the transcripts themselves.
+ */
+export function subagents(transcript: string): Subagent[] {
+  const dir = path.join(transcript.replace(/\.jsonl$/, ""), "subagents");
+  const files = subagentFiles(dir);
+  if (!files) return [];
   return files.flatMap((f) => {
     const agent = readSubagent(path.join(dir, f));
     return agent ? [agent] : [];

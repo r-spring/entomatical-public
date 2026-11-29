@@ -32,13 +32,13 @@ test("webview: a failed acceptance check shows What failed and Fix it, which pos
     await page.evaluate(`window.__host(${JSON.stringify({ tasks: [task, running, gone], live: [], own: [], accounts: ["acct"] })}); true`);
     const card = (id) => page.evaluate(`(() => { const c = document.querySelector('[data-task="${id}"] .completion'); return c && {
       buttons: [...c.querySelectorAll("button")].map((b) => b.textContent), title: [...c.children].find((n) => /^Acceptance checks running|^This task/.test(n.textContent))?.title }; })()`);
-    assert.deepEqual(await cdp.waitFor(() => card("c2"), "the running card"), { buttons: ["Retry checks"], title: "Logs: /x/run2" });
-    assert.deepEqual(await card("c3"), { buttons: ["Retry checks"], title: "" });
+    assert.deepEqual(await cdp.waitFor(() => card("c2"), "the running card"), { buttons: ["Edit", "Retry checks"], title: "Logs: /x/run2" });
+    assert.deepEqual(await card("c3"), { buttons: ["Edit", "Retry checks"], title: "" });
     const seen = await cdp.waitFor(() => page.evaluate(`(() => { const c = document.querySelector('[data-task="c1"] .completion'); return c && {
       error: [...c.querySelectorAll(".error")].find((n) => n.textContent.startsWith("Acceptance"))?.textContent, summary: c.querySelector(".check-failure summary")?.textContent,
       pre: [...c.querySelectorAll(".check-failure pre")].map((p) => p.textContent), buttons: [...c.querySelectorAll("button")].map((b) => b.textContent) }; })()`), "the card's completion section");
     assert.deepEqual(seen, { error: "Acceptance check 1 failed: npm test exited with 1.", summary: "What failed",
-      pre: ["not ok 2 - subtracts", "line 1\nnot ok 2 - subtracts"], buttons: ["Fix it", "Retry checks"] });
+      pre: ["not ok 2 - subtracts", "line 1\nnot ok 2 - subtracts"], buttons: ["Edit", "Fix it", "Retry checks"] });
     await page.evaluate(`[...document.querySelectorAll(".completion button")].find((b) => b.textContent === "Fix it").click(); true`);
     assert.deepEqual(await page.evaluate(`window.__posted.filter((m) => m.type === "checksFix")`), [{ type: "checksFix", id: "c1" }]);
     assert.deepEqual(await page.evaluate(`[...document.querySelectorAll("[data-task]")].filter((c) => /Done-when condition|condition (not )?met|judging against/.test(c.textContent)).map((c) => c.dataset.task)`), [],

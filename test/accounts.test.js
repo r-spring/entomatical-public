@@ -59,7 +59,9 @@ const cp = require("node:child_process");
 const childProcess = { ...cp, execFile: (file, args, options, done) => { if (args.join(" ") === "auth logout") logouts.push(options.env.CLAUDE_CONFIG_DIR ?? ""); done(null, "", ""); } };
 const load = Module._load;
 Module._load = function (name, ...rest) {
-  return name === "child_process" ? childProcess : name === "vscode" ? vscode : name === "os" ? { ...os, homedir: () => fixture } : name === "./sessions" ? sessions : name === "./codex" ? codex : name === "./usage" ? {
+  return name === "child_process" ? childProcess : name === "vscode" ? vscode : name === "os" ? { ...os, homedir: () => fixture } : name === "./sessions" ? sessions : name === "./codex" ? codex
+    : name === "./claude-models" ? { discoverClaudeModels: async () => [] } // never the real CLI: the scan would start it to list its models
+    : name === "./usage" ? {
     queryUsage: (dir, signal) => { usageCalls.push(dir); return usageQuery(dir, signal); },
   } : load.call(this, name, ...rest);
 };

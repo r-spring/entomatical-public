@@ -49,7 +49,7 @@ function hostFixture(board, sidebar = {}, settings = {}) { // sidebar: the sideb
   view.resolveWebviewView(Object.assign(sidebar, { webview: webview(), onDidDispose: (cb) => disposers.push(cb) })); // the same object: a test changes its visible
   /** The board's editor tab beside the sidebar: its posts go to `into`. */
   const tab = (into) => view.deserializeWebviewPanel({ webview: webview(into), onDidDispose: (cb) => disposers.push(cb) });
-  return { receive: (m) => receive(m), posted, errors, warnings, window: vscode.window, tab, dispose: () => disposers.forEach((d) => d()) }; // dispose stops the 15-second re-post timer
+  return { view, receive: (m) => receive(m), posted, errors, warnings, window: vscode.window, tab, dispose: () => disposers.forEach((d) => d()) }; // dispose stops the 15-second re-post timer
 }
 
 function board() {
@@ -123,9 +123,10 @@ test("UI-H04: board allocations bind Create, Plan first and each surviving Battl
   t.after(() => fs.rmSync(b.dir, { recursive: true, force: true }));
   const taskFile = path.join(b.dir, "tasks.json"), receiptFile = path.join(b.dir, "provenance.jsonl");
   const receipts = () => fs.readFileSync(receiptFile, "utf8").trim().split("\n").map(JSON.parse);
-  const recordedAtSetup = [];
+  const recordedAtSetup = [], battleStarts = [], battleBase = "a".repeat(40);
   Object.assign(b, { tasks: [], repo: b.dir, briefPath: path.join(b.dir, "BRIEF.md"), accountList: () => [{ name: "fixture" }],
     mustOwn() {}, capsOf: () => ({}), add: methods.add, resolveAccount: (name) => b.accountList().find((a) => a.name === name),
+    async battleStart(parentId) { battleStarts.push(parentId); return battleBase; },
     profileProblem(task) {
       recordedAtSetup.push(receipts().at(-1).task);
       if (task.title.endsWith("Claude 3")) throw new Error("fixture setup interrupted");
@@ -150,9 +151,11 @@ test("UI-H04: board allocations bind Create, Plan first and each surviving Battl
   await f.receive({ ...create, type: "battle", orchestrator: true });
   assert.deepEqual(f.errors, []);
   assert.equal(f.warnings.length, 2);
-  assert.match(f.warnings[0], /made no Claude 2 card.*Unknown model/);
+  assert.match(f.warnings[0], /runs without Claude 2 \(Unknown model/);
   assert.match(f.warnings[1], /was added but setup did not finish.*fixture setup interrupted/);
   assert.equal(b.tasks.length, 5);
+  assert.deepEqual(battleStarts, [""]);
+  assert.deepEqual(b.tasks.slice(3).map((card) => card.battleBase), [battleBase, battleBase]);
   assert.deepEqual(recordedAtSetup, b.tasks.map((card) => card.id));
   for (const card of b.tasks.slice(3)) assert.match(card.prompt, /Fixture orchestrator brief[\s\S]+Battle Royale/i);
   const lines = receipts();
@@ -589,6 +592,21 @@ test("a board change builds the board's message once and sends it to the sidebar
   assert.equal(inTab.length, 1);
   assert.equal(f.posted[0], inTab[0], "the same message");
   assert.deepEqual(f.posted[0].tasks.map((t) => t.id), ["root", "sub", "other"]);
+});
+
+test("a card's Follow-up opens in the webview whose context menu was used, even while the tab is the active editor", async () => {
+  const f = hostFixture(board()), inTab = [];
+  const closeTab = [];
+  test.after(() => { f.dispose(); closeTab.forEach((cb) => cb()); }); // closing the tab stops its 15-second re-post timer, or the file never exits
+  await f.view.deserializeWebviewPanel({ active: true, webview: { cspSource: "test", asWebviewUri: (u) => u.fsPath, postMessage: (m) => (inTab.push(m), Promise.resolve(true)), onDidReceiveMessage() {} }, onDidDispose: (cb) => closeTab.push(cb) });
+  const actions = (list) => list.filter((m) => m.cardAction).map((m) => m.cardAction);
+  f.view.cardAction("followUp", "root", "entomatical.board");
+  assert.deepEqual(actions(f.posted), [{ type: "followUp", id: "root" }], "sent to the sidebar it came from");
+  assert.deepEqual(actions(inTab), []);
+  f.view.cardAction("subtask", "root", "entomatical.boardTab");
+  assert.deepEqual(actions(inTab), [{ type: "subtask", id: "root" }]);
+  f.view.cardAction("followUp", "root"); // no source: the active tab, as before
+  assert.equal(actions(inTab).length, 2);
 });
 
 // 11 November 2026: the board's build reads transcripts on the extension host's thread; each board change built it again, and the

@@ -31,13 +31,13 @@ test("leftovers on Windows: two boards' worktree and temp paths in any case and 
     proc(301, 300, "node server.js", 31), // started after its parent: its child
     proc(302, 300, "conhost.exe 0x4", 29), // started before 300: an older process that had 300's pid as parent, not its child
     proc(303, 301, "git status", 32), // a grandchild
-    proc(400, 1, 'node "D:\\work\\other repo\\.entomatical\\tmp\\t-1\\run.js"', 40),
-    proc(401, 1, "node C:\\USERS\\USER\\DEV\\ENTOMATICAL\\.ENTOMATICAL\\WT\\XYZ\\a.js", 41), // case does not matter on Windows
-    proc(500, 1, "node C:\\Users\\user\\Dev\\Entomatical2\\.entomatical\\wt\\abc\\a.js", 50), // another repo whose name starts the same
+    proc(400, 1, 'node "D:\\work\\other repo\\.entomatical\\tmp\\def456\\run.js"', 40),
+    proc(401, 1, "node C:\\USERS\\USER\\DEV\\ENTOMATICAL\\.ENTOMATICAL\\WT\\ABC789\\a.js", 41), // case does not matter on Windows
+    proc(500, 1, "node C:\\Users\\user\\Dev\\Entomatical2\\.entomatical\\wt\\abc123\\a.js", 50), // another repo whose name starts the same
     proc(501, 1, 'node "C:\\Users\\user\\Dev\\Entomatical\\.entomatical\\wt-old\\a.js"', 51), // a look-alike folder
     proc(502, 1, 'git worktree list "C:\\Users\\user\\Dev\\Entomatical\\.entomatical\\wt"', 52), // the folder itself, nothing under it
-    proc(503, 1, "node E:\\Users\\user\\Dev\\Entomatical\\.entomatical\\wt\\abc\\a.js", 53), // the same path on another drive
-    proc(4, 0, "C:\\Users\\user\\Dev\\Entomatical\\.entomatical\\wt\\abc", 1), // a system pid, whatever its line says
+    proc(503, 1, "node E:\\Users\\user\\Dev\\Entomatical\\.entomatical\\wt\\abc123\\a.js", 53), // the same path on another drive
+    proc(4, 0, "C:\\Users\\user\\Dev\\Entomatical\\.entomatical\\wt\\abc123", 1), // a system pid, whatever its line says
   ];
   assert.deepEqual(leftovers(procs, roots, [200], "win32"), [300, 301, 303, 400, 401]);
   // A protected pid's ancestors are found from the list itself: protecting the host shields the main process too.
@@ -49,17 +49,21 @@ test("leftovers on Windows: two boards' worktree and temp paths in any case and 
 });
 
 test("leftovers on Linux: exact case, a path only where a path can start, children by parent pid, the host's own parent never", () => {
-  const roots = ["/home/rob/Entomatical", "/srv/b"];
+  const roots = ["/home/user/Entomatical", "/srv/b"];
   const procs = [
-    proc(1, 0, "/sbin/init /home/rob/Entomatical/.entomatical/wt/abc/x"),
-    proc(40, 1, "/usr/share/codium/codium /home/rob/Entomatical/.entomatical/wt/abc"), // the host's parent: protected
+    proc(1, 0, "/sbin/init /home/user/Entomatical/.entomatical/wt/abc123/x"),
+    proc(40, 1, "/usr/share/codium/codium /home/user/Entomatical/.entomatical/wt/abc123"), // the host's parent: protected
     proc(50, 40, "/usr/share/codium/codium --type=utility"), // the extension host
-    proc(60, 1, "/usr/bin/node /home/rob/Entomatical/.entomatical/wt/abc/tools/x.js"),
+    proc(60, 1, "/usr/bin/node /home/user/Entomatical/.entomatical/wt/abc123/tools/x.js"),
     proc(61, 60, "sh -c sleep 100"),
-    proc(70, 1, "make --directory=/srv/b/.entomatical/tmp/t-9"),
-    proc(80, 1, "/usr/bin/node /mnt/backup/home/rob/Entomatical/.entomatical/wt/abc/x.js"), // a copy elsewhere
-    proc(81, 1, "/usr/bin/node /home/rob/entomatical/.entomatical/wt/abc/x.js"), // another case is another folder on Linux
+    proc(70, 1, "make --directory=/srv/b/.entomatical/tmp/fed987"),
+    proc(80, 1, "/usr/bin/node /mnt/backup/home/user/Entomatical/.entomatical/wt/abc123/x.js"), // a copy elsewhere
+    proc(81, 1, "/usr/bin/node /home/user/entomatical/.entomatical/wt/abc123/x.js"), // another case is another folder on Linux
     proc(82, 1, "cat /srv/b/.entomatical/tmpfile"),
+    // Not a card's folder: the scratchpad of a session outside any card (CLAUDE.md rule 11), and a browser's own temp folder.
+    proc(83, 1, "bash -c ls > /home/user/Entomatical/.entomatical/tmp/claude/s/log"),
+    proc(84, 1, "/opt/chrome --user-data-dir=/home/user/Entomatical/.entomatical/tmp/com.google.Chrome.03VW84"),
+    proc(85, 1, "/usr/bin/node /home/user/Entomatical/.entomatical/wt/abc1234/x.js"), // seven hex digits: no card id
   ];
   assert.deepEqual(leftovers(procs, roots, [50], "linux"), [60, 61, 70]);
 });
@@ -160,8 +164,8 @@ test("stopArena: Stop run, then each card still live, its checks and its review 
 
 test("sweepArena ends what leftovers chose under the cleared boards, retries their merged folders, and collects a failed listing", async () => {
   const one = standIn({ repo: path.join(os.tmpdir(), "repo-one") }), two = standIn({ repo: path.join(os.tmpdir(), "repo-two") });
-  const listed = [proc(10, 1, `node "${path.join(one.repo, ".entomatical", "wt", "x", "a.js")}"`), proc(11, 10, "child"),
-    proc(12, 1, `node "${path.join(two.repo, ".entomatical", "tmp", "t-1", "b.js")}"`), proc(13, 1, `node "${path.join(os.tmpdir(), "repo-three", ".entomatical", "wt", "y")}"`)];
+  const listed = [proc(10, 1, `node "${path.join(one.repo, ".entomatical", "wt", "aaa111", "a.js")}"`), proc(11, 10, "child"),
+    proc(12, 1, `node "${path.join(two.repo, ".entomatical", "tmp", "bbb222", "b.js")}"`), proc(13, 1, `node "${path.join(os.tmpdir(), "repo-three", ".entomatical", "wt", "ccc333")}"`)];
   const ended = [];
   const r = await sweepArena([one, two], [process.pid], async () => listed, async (pids) => { ended.push(...pids); return { ended: pids.length, failures: ["process 12: Access is denied."] }; });
   assert.deepEqual(ended, [10, 11, 12]);

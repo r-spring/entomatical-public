@@ -5,7 +5,7 @@
 //
 // It lists the archive's entries, checks that everything the extension loads at run time is inside (compiled code, the shared
 // panel wrapper, the hooks, the board command, the webview, the orchestrator role briefs under docs/orchestrator/, every file
-// under workflows/ including the check catalogue and workflow prompts), that each of those is byte-identical to its source
+// workflows/checks.json and workflows/README.md, not the internal plans in workflows/archive/), that each of those is byte-identical to its source
 // file, that a Windows package carries both native .exe files and a Linux package none, and that nothing private or generated
 // slipped in (unselected dependencies, src, tests, evidence, .entomatical data, source maps, logs, transcripts, credentials).
 // The repository's TypeScript compiler supplies the reference JS. Exit 1 on any problem.
@@ -32,11 +32,12 @@ const RELEASE_WRAPPERS = {
 };
 const PANEL_WRAPPER = "wrapper/entomatical-claude.js";
 /** Source files (or folders, recursive) that must be in every package, byte for byte. */
-const MIRRORED_DIRS = ["workflows", "media", "hook", "licenses", "docs/agents"];
-const MIRRORED = [...MIRRORED_DIRS, "docs/orchestrator/BRIEF.md", "docs/orchestrator/REVIEWER.md", "docs/orchestrator/WATCHER.md",
-  "docs/orchestrator/PLANNER.md", "docs/orchestrator/PLANNER-CODEX.md", PANEL_WRAPPER, "tools/board.js", "tools/ledger.js", "tools/codex-panel-bridge.cjs", "tools/codex-panel-patch.cjs",
-  "THIRD_PARTY_NOTICES.md", "LICENSE", "CHANGELOG.md", "CONTRIBUTING.md", "SECURITY.md", "docs/ledger.md", "docs/refinement-prompt.md", "docs/parakeet-cli.md", "docs/user-guide.md", "docs/development.md"];
-const RUNTIME_PREFIXES = [...MIRRORED_DIRS, "docs/orchestrator", "tools", "out", "wrapper", "node_modules"].map((dir) => `extension/${dir}/`);
+const MIRRORED_DIRS = ["media", "hook", "licenses", "docs/agents"];
+const MIRRORED = [...MIRRORED_DIRS, "workflows/checks.json", "workflows/README.md", "docs/orchestrator/BRIEF.md", "docs/orchestrator/REVIEWER.md", "docs/orchestrator/WATCHER.md",
+  "docs/orchestrator/PLANNER.md", "docs/orchestrator/PLANNER-CODEX.md", PANEL_WRAPPER, "tools/board.js", "tools/prune-codex-helpers.py", "tools/finish-linux-helpers.py", "tools/folder-holders.ps1", "tools/ledger.js", "tools/codex-panel-bridge.cjs", "tools/codex-panel-patch.cjs",
+  "THIRD_PARTY_NOTICES.md", "LICENSE", "CHANGELOG.md", "CONTRIBUTING.md", "SECURITY.md", "docs/ledger.md", "docs/refinement-prompt.md", "docs/parakeet-cli.md", "docs/user-guide.md", "docs/getting-started.md", "docs/development.md"];
+// workflows stays a runtime prefix, so a packaged archive plan shows as unexpected.
+const RUNTIME_PREFIXES = [...MIRRORED_DIRS, "workflows", "docs/orchestrator", "tools", "out", "wrapper", "node_modules"].map((dir) => `extension/${dir}/`);
 /** Always required, even when a checkout is missing a source entry point. */
 const REQUIRED = ["extension.vsixmanifest", "[Content_Types].xml", "extension/package.json", "extension/README.md", "extension/out/extension.js", "extension/out/plan-setup.js"];
 /** Only the PTY runtime, the headless screen (card screen/type, src/cardTerminal.ts) and the browser terminal files may come from node_modules. */

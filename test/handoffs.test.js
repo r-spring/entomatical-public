@@ -4,7 +4,8 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const { listHandoffs, handoffDir, handoffPrompt, detectHandoff } = require("../out/handoffs");
+const { execFileSync } = require("node:child_process");
+const { listHandoffs, handoffDir, handoffPrompt, detectHandoff, handoffOfPrompt, archiveHandoffFile, writeHandoffPrompt } = require("../out/handoffs");
 const cdp = require("./compile-webview-cdp");
 
 test("A0 handoffPrompt: a marker line with the forward-slash path, a newline, then the doc's text unchanged", () => {
@@ -32,6 +33,91 @@ test("A1 listHandoffs: the .md files in docs/handoffs/, newest first, without RE
     assert.deepEqual(listed.map((h) => h.name), ["newer.md", "older.md"]);
     assert.equal(listed[0].file, path.join(dir, "newer.md"), "the absolute path");
   } finally { fs.rmSync(repo, { recursive: true, force: true }); }
+});
+
+test("A1b listHandoffs (F129): newest by the date the name starts with, then by file time; an undated name counts its file time's day", () => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "ab-handoffs-dated-"));
+  try {
+    const dir = handoffDir(repo);
+    fs.mkdirSync(dir, { recursive: true });
+    const day = (s) => new Date(`${s}T12:00:00`).getTime() / 1000; // local noon, so the local day is the one named
+    const files = { // name: file time
+      "2026-11-27-new.md": day("2026-11-20"), // git re-dated it to an older time: the name wins
+      "2026-11-23-old.md": day("2026-11-26"), // re-dated newer by a sweep: still listed by its name's date
+      "2026-11-25-b.md": day("2026-11-25") + 60, "2026-11-25-a.md": day("2026-11-25"), // same date: the newer file time first
+      "2026-11-25-same.md": day("2026-11-25"), // same date and time: by name
+      "notes.md": day("2026-11-24"), // undated: its file time's day
+      "zz-undated.md": day("2026-11-28"), // undated and newest of all
+    };
+    for (const [name, t] of Object.entries(files)) { fs.writeFileSync(path.join(dir, name), `${name}\n`); fs.utimesSync(path.join(dir, name), t, t); }
+    assert.deepEqual(listHandoffs(dir).map((h) => h.name),
+      ["zz-undated.md", "2026-11-27-new.md", "2026-11-25-b.md", "2026-11-25-a.md", "2026-11-25-same.md", "notes.md", "2026-11-23-old.md"]);
+  } finally { fs.rmSync(repo, { recursive: true, force: true }); }
+});
+
+test("A6 handoffOfPrompt (F129): the marker line Load handoff writes, or the last Full handoff line a refined prompt ends with", () => {
+  const p = "c:/Users/me/Dev Stuff/docs/handoffs/2026-11-27-next.md";
+  assert.equal(handoffOfPrompt(`\n${handoffPrompt(p, "# Handoff: next\n\nDone when (added by Entomatical)\nGoal: x")}`), p, "a marker prompt, with the board's Done when after it");
+  const refined = `Goal: ship it.\n\nNext steps: 1. Re-check.\n\nFull handoff: ${p}\r\n\nDone when (added by Entomatical)\nGoal: ship it.`;
+  assert.equal(handoffOfPrompt(refined), p, "a refined prompt: the Full handoff line, even with Done when appended");
+  assert.equal(handoffOfPrompt(`Full handoff: /a/docs/handoffs/old.md\nmore\nFull handoff: ${p}`), p, "the last such line");
+  assert.equal(handoffOfPrompt("Fix the flaky test.\nIt ends with `Full handoff: <path>` in prose."), undefined, "a line that only mentions it");
+  assert.equal(handoffOfPrompt(`Please read:\n${handoffPrompt(p, "x")}`), undefined, "a marker after other text");
+  assert.equal(handoffOfPrompt(""), undefined);
+});
+
+test("A7 archiveHandoffFile (F129): a doc directly in docs/handoffs moves to archive/ with a dated line and is committed on main; anything else is left alone", () => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "ab-handoff-archive-"));
+  const sh = (...args) => execFileSync("git", args, { cwd: repo, encoding: "utf8" }).trim();
+  try {
+    sh("init", "-q", "-b", "main"); sh("config", "user.email", "t@t"); sh("config", "user.name", "t"); sh("config", "core.autocrlf", "false");
+    const dir = handoffDir(repo), file = path.join(dir, "2026-11-27-next.md");
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(file, "# Handoff: next\n\n2026-11-27 · status: not started\n\n## Goal\nShip it.\n");
+    fs.writeFileSync(path.join(dir, "README.md"), "# Handoff docs\n");
+    sh("add", "."); sh("commit", "-qm", "init");
+    const card = { id: "ac713e", title: "Finish  the\nworkflow" }, now = new Date(2026, 10, 27, 15, 4, 5);
+    // A marker path names the doc with forward slashes (and on Windows a lower-case drive letter).
+    const marker = handoffOfPrompt(handoffPrompt(process.platform === "win32" ? file.replace(/^[A-Z]:/, (d) => d.toLowerCase()) : file, "# Handoff: next\n"));
+    const r = archiveHandoffFile(repo, marker, card, now);
+    assert.equal(r.to, "docs/handoffs/archive/2026-11-27-next.md");
+    assert.match(r.committed, /^[0-9a-f]{7,}$/);
+    assert.equal(fs.existsSync(file), false, "moved out of the folder Load handoff lists");
+    assert.equal(fs.readFileSync(path.join(dir, "archive", "2026-11-27-next.md"), "utf8"),
+      "# Handoff: next\n\n**Archived 27 November 2026 by Entomatical: card ac713e (Finish the workflow), started from this handoff, is Done.**\n\n2026-11-27 · status: not started\n\n## Goal\nShip it.\n");
+    assert.deepEqual(listHandoffs(dir), [], "Load handoff no longer lists it");
+    assert.equal(sh("status", "--porcelain"), "", "the move is committed");
+    assert.match(sh("log", "-1", "--format=%s"), /^Archive handoff docs\/handoffs\/2026-11-27-next\.md \(card ac713e\)$/);
+    assert.deepEqual(sh("show", "--name-only", "--no-renames", "--format=", "HEAD").split("\n").sort(), ["docs/handoffs/2026-11-27-next.md", "docs/handoffs/archive/2026-11-27-next.md"], "only the old and new paths");
+    // Already moved (by hand, or by another card started from the same doc): nothing happens.
+    const head = sh("rev-parse", "HEAD");
+    assert.equal(archiveHandoffFile(repo, file, card, now), undefined);
+    // Outside the folder: in archive/, in a sub-folder, elsewhere in the repo, README.md, a relative path.
+    for (const p of [path.join(dir, "archive", "2026-11-27-next.md"), path.join(repo, "docs", "plans", "x.md"), path.join(dir, "README.md"), "docs/handoffs/2026-11-27-next.md"]) {
+      if (p.endsWith("x.md")) { fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, "x\n"); }
+      assert.equal(archiveHandoffFile(repo, p, card, now), undefined, p);
+    }
+    assert.equal(sh("rev-parse", "HEAD"), head, "nothing was committed for them");
+    assert.ok(fs.existsSync(path.join(dir, "README.md")) && fs.existsSync(path.join(repo, "docs", "plans", "x.md")), "nothing was moved");
+    // A name taken in archive/ gets a stamp; an untracked doc (CRLF, no title) is committed under its new path only.
+    fs.writeFileSync(file, "Goal: again.\r\nShip.\r\n");
+    const again = archiveHandoffFile(repo, file, card, now);
+    assert.equal(again.to, `docs/handoffs/archive/2026-11-27-next-${now.toISOString().replace(/[-:]/g, "").replace("T", "-").slice(0, 15)}.md`);
+    assert.match(again.committed, /^[0-9a-f]{7,}$/);
+    assert.equal(fs.readFileSync(path.join(repo, again.to), "utf8"), "**Archived 27 November 2026 by Entomatical: card ac713e (Finish the workflow), started from this handoff, is Done.**\r\n\r\nGoal: again.\r\nShip.\r\n");
+    // Not on main: moved and left uncommitted, with why.
+    sh("checkout", "-q", "-b", "side");
+    fs.writeFileSync(path.join(dir, "2026-11-28-side.md"), "# Side\n");
+    const side = archiveHandoffFile(repo, path.join(dir, "2026-11-28-side.md"), card, now);
+    assert.deepEqual([side.to, side.committed, side.skipped], ["docs/handoffs/archive/2026-11-28-side.md", undefined, "the main checkout is on side, not main"]);
+  } finally { fs.rmSync(repo, { recursive: true, force: true }); }
+});
+
+test("A8 writeHandoffPrompt (F129): Write handoff's follow-up names the guide and the main checkout's folder, with forward slashes", () => {
+  const text = writeHandoffPrompt("C:\\Users\\me\\.entomatical\\HANDOFF-GUIDE.md", "C:\\Users\\me\\Dev Stuff\\repo\\docs\\handoffs", new Date(2026, 10, 27));
+  assert.match(text, /Follow the guide at C:\/Users\/me\/\.entomatical\/HANDOFF-GUIDE\.md: /);
+  assert.match(text, /Save it as C:\/Users\/me\/Dev Stuff\/repo\/docs\/handoffs\/2026-11-27-<short-kebab-name>\.md: that folder is in the main checkout/);
+  assert.match(text, /Do not start the work it describes\./);
 });
 
 test("A2 webview: the prompt row holds Run a plan… and Load handoff, no title box, and insertPrompt fills the prompt without starting a task", { timeout: 60_000 }, async (t) => {

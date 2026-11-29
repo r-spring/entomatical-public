@@ -105,21 +105,139 @@ test("an explicit terminal start replaces the previous failure before the provid
 
 test("an agent-created worker integrates through its opener and returns the same acceptance receipt on retry", async () => {
   const { repo, board } = fixture();
+  fs.mkdirSync(path.join(repo, "workflows"));
+  fs.writeFileSync(path.join(repo, "workflows", "checks.json"), JSON.stringify({ correction: { run: "git grep -q -e '^corrected$' -- a.txt" } }));
+  board.checks.onResult = () => {};
   const root = await master(board, { approved: { at: "now", hash: "approved" } });
   const by = { by: root.id, session: root.sessionId };
-  const added = await request(board, { ...by, op: "add", title: "Worker", prompt: "Deliver the correction." });
+  const doneWhen = "a.txt reads corrected. Evidence comes from the correction check.";
+  const added = await request(board, { ...by, op: "add", title: "Worker", prompt: "Deliver the correction.",
+    completion: { commands: ["correction"], doneWhen } });
   assert.equal(added.started, true, JSON.stringify(added));
   const child = board.get(added.id);
+  assert.ok(board.promptFor(child).includes(`Done when: ${doneWhen}`));
+  assert.ok(board.promptFor(root).includes("board.js integrate <child>"));
+  const following = await request(board, { ...by, op: "add", title: "Follow-up", prompt: "Use the corrected file.", after: [child.id] });
+  assert.equal(following.launchState, "waiting", JSON.stringify(following));
+  const next = board.get(following.id);
   event(board, child.id, { hook_event_name: "SessionStart", session_id: child.sessionId });
   fs.writeFileSync(path.join(child.worktree, "a.txt"), "corrected\n");
   sh(child.worktree, "commit", "-qam", "worker result");
+  const waitForCheck = async () => {
+    for (let i = 0; i < 100 && child.checks?.status === "running"; i++) { await sleep(100); board.checks.sync(); }
+    assert.equal(child.checks?.status, "complete", JSON.stringify(child.checks));
+    assert.equal(child.checks.clean, true);
+  };
   settle(board, child);
+  await waitForCheck();
+  assert.match((await request(board, { ...by, op: "done", id: child.id })).error, /has not landed.*integrate/);
+  assert.equal(child.status, "review");
+  assert.equal((await board.dispatchHeld(next)).state, "waiting");
+  assert.equal(next.worktree, undefined, "even a passed check does not release the dependent before integration");
+
+  sh(child.worktree, "commit", "--allow-empty", "-qm", "new revision after checks");
+  const head = sh(child.worktree, "rev-parse", "HEAD");
+  assert.match((await request(board, { ...by, op: "integrate", id: child.id })).error, /checked revision/);
+  board.checks.start(child);
+  await waitForCheck();
   const accepted = await request(board, { ...by, op: "integrate", id: child.id });
   assert.equal(accepted.ok, true, JSON.stringify(accepted));
-  assert.equal(accepted.integrated.head, sh(child.worktree, "rev-parse", "HEAD"));
+  assert.equal(accepted.integrated.head, head);
   assert.equal(sh(root.worktree, "show", "HEAD:a.txt"), "corrected");
   assert.equal(sh(repo, "show", "HEAD:a.txt"), "one");
   assert.deepEqual((await request(board, { ...by, op: "integrate", id: child.id })).integrated, accepted.integrated);
+  assert.equal((await board.dispatchHeld(next)).state, "started");
+  assert.ok(next.sessionId, next.launchError ?? "dependent started after integration");
+  assert.equal(sh(next.worktree, "show", "HEAD:a.txt"), "corrected");
+});
+
+// Plan "Redesign Done when", step 3: a delegated worker whose Done when names a catalogue check per condition. Failed, stale and
+// missing evidence each refuse integration, the user's confirmation does not release it, and the dependent starts only from the parent's
+// worktree after the passing commit is integrated there.
+test("Done when evidence: failed, stale or missing evidence for a required condition cannot integrate; the dependent starts from the integrated parent", async () => {
+  const { repo, board } = fixture();
+  fs.mkdirSync(path.join(repo, "workflows"));
+  fs.writeFileSync(path.join(repo, "workflows", "checks.json"), JSON.stringify({ correction: { run: "git grep -q -e '^corrected$' -- a.txt" }, second: { run: "git grep -q -e '^two$' -- b.txt" } }));
+  board.checks.onResult = () => {};
+  const root = await master(board, { approved: { at: "now", hash: "approved" } });
+  const by = { by: root.id, session: root.sessionId };
+  const unknown = await request(board, { ...by, op: "add", title: "Bad", prompt: "x", completion: { commands: [], conditions: [{ text: "Something", check: "nope" }] } });
+  assert.match(unknown.error, /Check not in workflows\/checks\.json: nope/);
+  const added = await request(board, { ...by, op: "add", title: "Worker", prompt: "Deliver the correction.",
+    completion: { commands: [], conditions: [{ text: "a.txt reads corrected", check: "correction", evidence: "The correction check passes." }] } });
+  assert.equal(added.started, true, JSON.stringify(added));
+  const child = board.get(added.id);
+  assert.deepEqual(child.completion.commands, ["git grep -q -e '^corrected$' -- a.txt"], "the named check runs with the card's checks");
+  assert.equal(child.completion.doneWhen, "1. a.txt reads corrected");
+  assert.ok(board.promptFor(child).includes("Done when: 1. a.txt reads corrected"));
+  const following = await request(board, { ...by, op: "add", title: "Follow-up", prompt: "Use the corrected file.", after: [child.id] });
+  const next = board.get(following.id);
+  assert.equal(following.launchState, "waiting");
+  event(board, child.id, { hook_event_name: "SessionStart", session_id: child.sessionId });
+  const waitForCheck = async (status) => {
+    for (let i = 0; i < 100 && child.checks?.status === "running"; i++) { await sleep(100); board.checks.sync(); }
+    assert.equal(child.checks?.status, status, JSON.stringify(child.checks));
+  };
+  const integrate = () => request(board, { ...by, op: "integrate", id: child.id });
+  const evidence = async () => { await board.refreshWork(); return board.evidenceOf(child); }; // the drawing reads HEAD on the tick
+  const states = async () => (await evidence()).map((e) => e.state);
+  const stillWaits = async () => { assert.equal((await board.dispatchHeld(next)).state, "waiting"); assert.equal(next.worktree, undefined); };
+
+  // 1. Failed: the check exits non-zero on the worker's commit.
+  fs.writeFileSync(path.join(child.worktree, "a.txt"), "wrong\n");
+  sh(child.worktree, "commit", "-qam", "wrong result");
+  settle(board, child);
+  await waitForCheck("error");
+  assert.deepEqual((await evidence()).map((e) => [e.state, e.by, e.log]), [["fail", "check correction (git grep -q -e '^corrected$' -- a.txt)", 0]]);
+  assert.ok(fs.existsSync(path.join(child.checks.run, "check-0.log")), "Log opens this file");
+  assert.ok((await integrate()).error, "a failed check never integrates");
+  await stillWaits();
+
+  // 2. Passing, then stale: a new commit after the check.
+  fs.writeFileSync(path.join(child.worktree, "a.txt"), "corrected\n");
+  sh(child.worktree, "commit", "-qam", "worker result");
+  board.checks.start(child);
+  await waitForCheck("complete");
+  assert.deepEqual(await states(), ["pass"]);
+  sh(child.worktree, "commit", "--allow-empty", "-qm", "after the checks");
+  assert.match((await integrate()).error, /Done when evidence is not current: 1\. a\.txt reads corrected: Stale \(Check correction passed on \w+, which no longer applies/);
+  await stillWaits();
+  board.checks.start(child);
+  await waitForCheck("complete");
+
+  // 3. Stale criteria: the user edits the condition after its check passed. The receipt itself still matches the revision.
+  board.editDoneWhen(child, "1. a.txt reads corrected, in full [check: correction]");
+  assert.deepEqual(await states(), ["stale"]);
+  assert.match((await integrate()).error, /Stale \(The condition changed after check correction ran/);
+  await stillWaits();
+  board.editDoneWhen(child, "1. a.txt reads corrected [check: correction]");
+  assert.deepEqual(await states(), ["pass"], "the unchanged condition keeps its result");
+
+  // 4. Missing: a new required condition whose check is not in the last run. the user's own confirmation does not release it.
+  board.editDoneWhen(child, "1. a.txt reads corrected [check: correction]\n2. b.txt reads two [check: second]");
+  assert.deepEqual(child.completion.commands, ["git grep -q -e '^corrected$' -- a.txt", "git grep -q -e '^two$' -- b.txt"]);
+  assert.deepEqual(await states(), ["pass", "needs-evidence"]);
+  await board.confirmCondition(child, "b.txt reads two", "I looked at it");
+  assert.deepEqual((await evidence()).map((e) => [e.state, e.by]), [["pass", "check correction (git grep -q -e '^corrected$' -- a.txt)"], ["confirmed", "the user"]]);
+  assert.match((await integrate()).error, /2\. b\.txt reads two: Needs evidence \(The last check run did not include check second/);
+  await stillWaits();
+
+  // 5. Every required check passes on the clean checked commit: integration, then the dependent starts from the parent's result.
+  fs.writeFileSync(path.join(child.worktree, "b.txt"), "two\n");
+  sh(child.worktree, "add", "b.txt"); sh(child.worktree, "commit", "-qm", "second result");
+  const head = sh(child.worktree, "rev-parse", "HEAD");
+  board.checks.start(child);
+  await waitForCheck("complete");
+  assert.deepEqual(await states(), ["pass", "pass"]);
+  const accepted = await integrate();
+  assert.equal(accepted.ok, true, JSON.stringify(accepted));
+  assert.equal(accepted.integrated.head, head, "the exact checked commit");
+  const parentHead = sh(root.worktree, "rev-parse", "HEAD");
+  assert.equal(sh(root.worktree, "show", "HEAD:b.txt"), "two");
+  assert.equal(sh(repo, "show", "HEAD:a.txt"), "one", "nothing reached main");
+  assert.equal((await board.dispatchHeld(next)).state, "started");
+  assert.equal(sh(next.worktree, "rev-parse", "HEAD"), parentHead, "the dependent starts from the integrated parent revision");
+  assert.equal(sh(next.worktree, "show", "HEAD:a.txt"), "corrected");
 });
 
 test("a Grok worker is preflighted and opened like any other runtime (run 0db6d1); its start goes through the ACP path", async () => {
@@ -242,17 +360,18 @@ test("plan: the master goes to Needs input with the steps counted; Approve recor
   // under a loaded full run (seen 14 November 2026: 13 !== 12 below).
   const mine = () => terminals.filter((t) => t.options.name === `En ${m.id}`).length;
   const opened = mine();
-  await board.approvePlan(m);
-  assert.deepEqual([m.status, m.approved.hash.length, mine()], ["running", 12, opened + 1]);
+  await board.approvePlan(m, { preview: m.plan.preview });
+  assert.deepEqual([m.status, m.approved.hash.length, mine()], ["running", 64, opened + 1]);
   assert.match(fs.readFileSync(path.join(board.dir, "launch", `${m.id}.followup.txt`), "utf8"), /\n\nPlan approved by the user at \d\d:\d\d\. Open your first cards now/);
   // Approve while the master's hidden run is still ending: the approval waits, and goes once the terminal has closed (seen live, 4 Nov 2026).
+  await sleep(0); // the first approval's notice finishes acknowledging its dispatch
   settle(board, m);
-  board.update(m, { approved: undefined, plan: { at: "x", steps: 1, points: 2 }, status: "needs-input" });
-  await board.followUpHeadless({ ...m }, "noop").catch(() => undefined); // not the card: just a live terminal under its name
+  await board.followUpHeadless(m, "Prepare an updated plan.");
+  assert.equal((await request(board, { op: "plan", by: m.id, session: m.sessionId })).ok, true);
   const live = terminals.at(-1);
   const count = mine();
   board.update(m, { status: "needs-input" });
-  await board.approvePlan(m);
+  await board.approvePlan(m, { preview: m.plan.preview });
   assert.deepEqual([m.status, mine()], ["review", count], "nothing started while a run is still ending");
   live.exit(0);
   board.tick();
@@ -721,6 +840,37 @@ test("takeover and rebind: a taken-over master keeps its own session; rebind mov
   assert.match(statusLines(board).filter((l) => l.id === a.id).at(-1).line, new RegExp(`^${a.id}  review`));
 });
 
+test("plan approval binds the submitted bytes and the limits and policy shown in that preview", async () => {
+  const { board } = fixture();
+  const m = await master(board);
+  settle(board, m);
+  const file = board.planFile(m);
+  const submit = (policy) => request(board, { op: "plan", by: m.id, session: m.sessionId, ...(policy ? { policy } : {}) });
+  const approve = (preview) => board.approvePlan(m, { preview });
+  board.update(m, { plan: { at: "older display", steps: 1, points: 2 } });
+  await assert.rejects(approve(undefined), /missing or stale/);
+  fs.writeFileSync(file, "## Steps\n- Do A\n");
+  assert.equal((await submit()).ok, true);
+  const first = m.plan;
+  assert.equal(first.text, "## Steps\n- Do A\n");
+  fs.writeFileSync(file, "## Steps\n- Do B\n");
+  let governed = false;
+  await assert.rejects(board.approvePlan(m, { preview: first.preview, govern: () => { governed = true; } }), /changed after submission/);
+  assert.equal(governed, false, "stale approval cannot configure governance");
+  fs.unlinkSync(file);
+  await assert.rejects(approve(first.preview), /could not be read/);
+  assert.equal(m.approved, undefined);
+  fs.writeFileSync(file, first.text);
+  const policy = { allow: ["Read fixtures"], deny: ["External sync"], noSync: true };
+  assert.equal((await submit(policy)).ok, true);
+  await assert.rejects(approve(first.preview), /missing or stale/);
+  const previous = m.plan;
+  board.previewPlanLimits(m, previous.preview, { open: 2 });
+  await assert.rejects(approve(previous.preview), /missing or stale/);
+  await approve(m.plan.preview);
+  assert.deepEqual([m.approved.hash, m.orchestrator.caps.open, m.runPolicy], [first.digest, 2, policy]);
+});
+
 test("phase-appropriate checks: a master's acceptance checks do not run at its plan stop nor while its run has open cards; they run at the Review after its cards are Done", async () => {
   const { board } = fixture();
   const started = [];
@@ -732,7 +882,7 @@ test("phase-appropriate checks: a master's acceptance checks do not run at its p
   settle(board, m);
   assert.deepEqual([m.status, started], ["needs-input", []]);
   assert.equal(board.statusOf(m).checks, "pending");
-  await board.approvePlan(m); // back in Review for a moment, then Running with the approval: no checks for that Review either
+  await board.approvePlan(m, { preview: m.plan.preview }); // back in Review for a moment, then Running with the approval: no checks for that Review either
   assert.deepEqual([m.status, started], ["running", []]);
   const a = board.get((await request(board, { op: "add", by: m.id, session: m.sessionId, title: "A", prompt: "a" })).id);
   settle(board, m);
@@ -762,6 +912,53 @@ test("disabled orchestration refuses requests and failed runner preflight alloca
   assert.match(result.error, /runner missing/);
   assert.equal(board.tasks.length, before);
   assert.equal(m.orchestrator.opened, 0);
+});
+
+test("a taken-over plan still declares ready from its own session; the board's own plan moves still stop", async () => {
+  const { board } = fixture();
+  const m = await master(board, { approved: { at: "x", hash: "h" } });
+  board.update(m, { status: "running", planRun: { file: "workflows/x.plan.json", review: "model" }, takenOver: true });
+  const child = board.add("step", "p", "acct", m.id, undefined, undefined, undefined, { openedBy: m.id });
+  board.update(child, { status: "done" });
+  assert.equal(board["planCanProceed"](m), false, "planDelivered and step merges wait while the plan is held");
+  assert.equal(board["planCanProceed"](m, true), true);
+  const r = await request(board, { op: "ready", by: m.id, session: m.sessionId });
+  assert.doesNotMatch(String(r.error ?? ""), /paused or its board owner changed/);
+  assert.equal(r.ok, true);
+});
+
+test("Hand Back (F136): a taken-over master holds its notices; handed back, its open terminal is closed, it is hidden again and gets them once; with nothing waiting no turn starts; a turn under way and an external controller refuse", async () => {
+  const { board } = fixture();
+  const m = await master(board, { approved: { at: "x", hash: "h" } });
+  settle(board, m);
+  const a = board.get((await request(board, { op: "add", by: m.id, session: m.sessionId, title: "A", prompt: "a" })).id);
+  event(board, a.id, { hook_event_name: "SessionStart", session_id: a.sessionId }); event(board, a.id, { hook_event_name: "UserPromptSubmit", prompt: "p" }); board.syncStatus(a.id);
+  board.update(m, { headless: undefined, takenOver: true }); // the user pressed Resume on the master...
+  // ...and its session sits idle in that terminal (the board finds a taken-over card's terminal by its name, which the stand-in lacks)
+  const mine = Object.assign(vscode.window.createTerminal({ name: `En ${m.id}` }), { name: `En ${m.id}` });
+  const hidden = () => terminals.filter((t) => t.options.name === `En ${m.id}` && t !== mine).length;
+  const reaches = async (n) => { for (let i = 0; i < 60 && hidden() < n; i++) await sleep(50); await sleep(100); return hidden(); };
+  const opened = hidden();
+  settle(board, a);
+  await sleep(100);
+  assert.equal(hidden(), opened, "nothing is sent to a card the user holds");
+  assert.equal(board.canHandBack(m), true);
+  board.update(m, { status: "running" });
+  await assert.rejects(board.handBack(m), /Its turn is still going/);
+  board.update(m, { status: "review", controller: { sessionId: "chat-2", mode: "external", at: "now" } });
+  assert.equal(board.canHandBack(m), false);
+  await assert.rejects(board.handBack(m), /An external session controls this card/);
+  assert.deepEqual([m.takenOver, mine.exitStatus], [true, undefined], "a refusal changes nothing");
+  board.update(m, { controller: undefined });
+  await board.handBack(m);
+  assert.deepEqual([m.takenOver, m.headless, mine.exitStatus?.code], [undefined, true, 0], "its terminal is closed and the card is hidden again");
+  assert.equal(await reaches(opened + 1), opened + 1, "one hidden run resumes the master with what waited");
+  assert.match(fs.readFileSync(path.join(board.dir, "launch", `${m.id}.followup.txt`), "utf8"), new RegExp(`\\n\\nChild settled: ${a.id}  review`));
+  settle(board, m);
+  board.update(m, { headless: undefined, takenOver: true });
+  await board.handBack(m);
+  await sleep(300);
+  assert.deepEqual([m.takenOver, m.headless, hidden()], [undefined, true, opened + 1], "handing back with nothing waiting starts no turn");
 });
 
 test("ready announces completion only after the root's final turn reaches Review", async () => {
@@ -967,7 +1164,7 @@ test("adoption informs the former owner and rejects its stale attempt to reclaim
   const worker = board.add("worker", "work", "acct", coordinator.id, undefined, undefined, undefined, { openedBy: coordinator.id });
   assert.equal((await request(board, { op: "adopt", by: m.id, session: m.sessionId, id: worker.id })).ok, true);
   assert.equal(worker.openedBy, m.id);
-  assert.match(board.receiveMessages(coordinator.id).join("\n"), /Ownership handoff:.*Do not resume, mark Done or reclaim/s);
+  assert.match(board.receiveMessages(coordinator.id).join("\n"), /Ownership transfer:.*Do not resume, mark Done or reclaim/s);
   board.update(coordinator, { sessionId: "coordinator-session" });
   const reclaim = await request(board, { op: "adopt", by: coordinator.id, session: coordinator.sessionId, id: worker.id });
   assert.match(reclaim.error, /assigned to ancestor/);
@@ -1014,7 +1211,7 @@ test("external controller rebind is explicit and plan stops cannot run final acc
   await request(board, { op: "plan", by: m.id, session: "new-controller" });
   board.update(m, { status: "running" }); settle(board, m);
   assert.equal(checks.length, 0);
-  await board.approvePlan(m);
+  await board.approvePlan(m, { preview: m.plan.preview });
   assert.equal((await request(board, { op: "ready", by: m.id, session: "new-controller" })).ok, true);
   assert.deepEqual(checks, [m.id]);
 });
@@ -1490,6 +1687,19 @@ test("a saved judge assignment recovers its missing notice exactly once after re
   assert.equal(terminals.filter((t) => t.options.name === `En ${judgeId}` && !t.exitStatus).length, 1);
 });
 
+test("a board prompt rollback from a disposed owner leaves the successor's record alone", async () => {
+  const { repo, board } = fixture();
+  const root = await master(board);
+  settle(board, root);
+  const rollback = board.recordBoardPrompt(root, "Reply with the check results.");
+  const saved = [...root.boardPrompts];
+  board.dispose();
+  const next = new Board(repo, path.join(repo, "hook.js"), undefined, false); boards.push(next);
+  next.tick();
+  assert.doesNotThrow(rollback);
+  assert.deepEqual(next.get(root.id).boardPrompts, saved);
+});
+
 test("subsequent judge and scribe assignments recover after reload without duplicate deliveries", async () => {
   for (const roleName of ["judge", "scribe"]) {
     const { repo, board } = fixture();
@@ -1905,6 +2115,7 @@ test("F120: a file written after the board's last check is neither committed nor
 // merge plus board.js done close it, and the run reports finished.
 test("a finished child is detected: its master is told it settled in Review, done closes it, and the run reports finished", async () => {
   const { board, runEvents } = fixture();
+  board.deliverEveryTurns = () => 0;
   const m = await master(board, { approved: { at: "x", hash: "h" } });
   settle(board, m);
   const c = board.get((await request(board, { op: "add", by: m.id, session: m.sessionId, title: "Child", prompt: "c" })).id);
@@ -1916,8 +2127,12 @@ test("a finished child is detected: its master is told it settled in Review, don
   for (let i = 0; i < 60 && !fs.existsSync(notice); i++) await sleep(50);
   assert.match(fs.readFileSync(notice, "utf8"), new RegExp(`Child settled: ${c.id}  review`), "the master is told the child finished");
   settle(board, m);
-  assert.equal((await request(board, { op: "done", by: m.id, session: m.sessionId, id: c.id })).ok, true);
+  const closed = await request(board, { op: "done", by: m.id, session: m.sessionId, id: c.id });
+  assert.equal(closed.integrated?.into, m.id, JSON.stringify(closed));
   assert.equal(c.status, "done");
+  for (let i = 0; i < 100 && (c.worktree || board.delivering.has(m.id)); i++) await sleep(50);
+  assert.equal(c.worktree, undefined);
+  assert.equal(board.delivering.has(m.id), false);
   board.update(m, { deliveryReady: true, status: "review" });
   board.publishStatus();
   assert.ok(runEvents.some((e) => e.kind === "finished" && e.master.id === m.id), "every child Done: the run reports finished");
@@ -2002,9 +2217,10 @@ test("a governed run in a vault repo: the user's Finish reads no remote and push
     const m = board.add("Project", "Ship it.", "acct", undefined, "haiku", "low", undefined, { orchestrator: { caps: { ...o.DEFAULT_CAPS }, opened: 0 }, headless: true });
     await board.startHeadless(m);
     event(board, m.id, { hook_event_name: "SessionStart", session_id: m.sessionId });
-    board.update(m, { plan: { steps: 2, points: 1, caps: { ...o.DEFAULT_CAPS } } });
+    fs.writeFileSync(board.planFile(m), "## Steps\n- Implement output\n");
+    assert.equal((await request(board, { op: "plan", by: m.id, session: m.sessionId })).ok, true);
     board.govern(m, { limits: { active: 5, directChildren: 4, depth: 2 }, allowed: ["provider-defaults"], defaultChild: "provider-defaults" }, (id) => P.pin({ workspace: ws }, id));
-    await board.approvePlan(m);
+    await board.approvePlan(m, { preview: m.plan.preview });
     await board.ensureWorktree(m);
     fs.writeFileSync(path.join(m.worktree, `${m.id}.txt`), "the run's work\n"); sh(m.worktree, "add", "."); sh(m.worktree, "commit", "-qm", `run ${m.id}`);
     board["pendingNotices"].delete(m.id); settle(board, m); board.tick();
@@ -2061,7 +2277,7 @@ test("a governed run in a vault repo: the user's Finish reads no remote and push
   running = false; // it ended
   let held = true;
   board.worktreeHeld = () => held;
-  await assert.rejects(finish(c.m, { upload: true }), /^Error: Work is on main at \w{12}; only cleanup is left: its worktree .* was kept whole, because something the board has no record of still has the folder open, often a tool the session started \(for a Codex editor session, that window's Codex helpers\)\. Close it\. Then press Finish again: it only retries the cleanup\.$/s);
+  await assert.rejects(finish(c.m, { upload: true }), /^Error: Work is on main at \w{12}; only cleanup is left: its worktree .* was kept whole, because something the board has no record of still has the folder open, and Finish found no process of yours to end for it \(.*\)\. Wait a moment\. Then press Finish again: it only retries the cleanup\.$/s);
   const ops = () => board.operations.list().filter((x) => x.kind === "target" && x.card === c.m.id);
   assert.deepEqual([sh(repo, "rev-parse", "main"), c.m.status === "done", c.m.merged, c.m.cleanupPending, c.m.cleanup.sha, c.m.cleanup.into, c.m.cleanup.holders.map((h) => h.owner), fs.existsSync(path.join(c.m.worktree, ".git")), sh(repo, "rev-parse", c.m.branch)],
     [c.candidate, false, true, true, c.candidate, "main", ["unknown"], true, c.candidate]);
@@ -2223,4 +2439,276 @@ test("F120: acceptance: of two cards of one run, finish <id> closes the one whos
   line("orchestrator's close, the card has landed", a, wasA, "closed");
   // The other card of the run is as it was through both.
   assert.deepEqual([kept(b), sh(repo, "rev-parse", b.branch), fs.existsSync(path.join(wasB.worktree, `${b.id}.txt`))], [["review", true, true], tipB, true]);
+});
+
+// ---- F132: an orchestrator in the Claude Code panel (the user, 27 November 2026) ----
+// The board cannot type into the panel, so the card's session runs `board.js listen` under Claude Code's Monitor tool and the board
+// leaves each notice as a file that listener prints. These tests run the real listener of tools/board.js against the board's folder,
+// beside a card in a terminal that is sent the same notices.
+const boardCli = require("../tools/board.js");
+const { paste } = require("../out/board.js");
+const until = async (ok, what, ms = 5000) => { for (const end = Date.now() + ms; Date.now() < end; await sleep(20)) if (ok()) return; assert.fail(`timed out waiting for ${what}`); };
+/** An orchestrator the user added on a Claude account, idle in Review with a session: in its card terminal, or in the panel. */
+function idleOrchestrator(board, title, inPanel) {
+  const t = board.add(title, "p", "acct", undefined, undefined, undefined, undefined,
+    { permission: "bypass", approved: { at: "x", hash: "h" }, orchestrator: { caps: { ...o.DEFAULT_CAPS }, opened: 0, ...(inPanel ? { panel: true } : {}) } });
+  board.update(t, { status: "review", sessionId: `session-${t.id}` });
+  return t;
+}
+const noticesDir = (board, task) => path.join(board.dir, "notices", task.id);
+const noticeFiles = (board, task) => { try { return fs.readdirSync(noticesDir(board, task)).filter((f) => f !== "listening.json"); } catch { return []; } };
+const markOf = (board, task) => { try { return JSON.parse(fs.readFileSync(path.join(noticesDir(board, task), "listening.json"), "utf8")); } catch { return {}; } };
+const setMark = (board, task, at) => fs.writeFileSync(path.join(noticesDir(board, task), "listening.json"), JSON.stringify({ session: task.sessionId, pid: process.pid, at }));
+/** The card's `board.js listen`, as its session runs it under Monitor: what it has printed, and how to end it. Resolves once it listens. */
+async function listener(board, task, session = task.sessionId) {
+  const printed = [];
+  let ended = false;
+  const since = Date.now();
+  const done = boardCli.listen(board.repo, { ENTOMATICAL_TASK: task.id, ENTOMATICAL_RUNTIME: "claude", CLAUDE_CODE_SESSION_ID: session }, (s) => { printed.push(s); }, () => sleep(5), () => ended);
+  await until(() => { const m = markOf(board, task); return m.session === session && m.at >= since; }, "the listener's mark");
+  return { printed, end: async () => { ended = true; return done; } };
+}
+const deliveredTo = (board, ...cards) => until(() => cards.every((c) => !board.delivering.has(c.id)), "the deliveries to end");
+const settleLine = (id, last, status = "review") => `${id}  ${status.padEnd(11)} just now  checks:none  asks:no  quiet:0  [headless]  "Card ${id}"  last: "${last}"`;
+
+test("F132: Panel on Add task gives a Claude orchestrator no card terminal; Resume's choice moves it between the panel and its card terminal", () => {
+  const { board } = fixture();
+  board.accountList = () => [{ name: "acct", configDir: path.join(home, "acct") }, { name: "Codex · someone", configDir: "", provider: "codex" }];
+  board.codexModelIds = () => [];
+  const step = (orchestrator = {}, extra = {}) => ({ permission: "bypass", orchestrator: { caps: { ...o.DEFAULT_CAPS }, opened: 0, ...orchestrator }, ...extra });
+  const add = (account, s) => board.add("Orchestrate", "brief and task", account, undefined, undefined, undefined, undefined, s);
+  // Terminal, the default: as before F132.
+  const term = add("acct", step());
+  assert.deepEqual([term.cardTerminal, term.headless, term.orchestrator.panel, board.orchestratorInPanel(term), board.panelChoice(term), board.routeOf(term).mode], [true, undefined, undefined, false, true, "in-card"]);
+  // Panel: no card terminal, and Start and Resume take it to the panel.
+  const panel = add("acct", step({ panel: true }));
+  assert.deepEqual([panel.cardTerminal, panel.headless, panel.orchestrator.panel, board.orchestratorInPanel(panel), board.panelChoice(panel)], [undefined, undefined, true, true, true]);
+  // Where there is no panel the choice is dropped: a Codex orchestrator, and one a run opens.
+  const codex = add("Codex · someone", step({ panel: true }));
+  assert.deepEqual([codex.provider, codex.cardTerminal, codex.orchestrator.panel, board.orchestratorInPanel(codex), board.panelChoice(codex)], ["codex", true, undefined, false, false]);
+  const sub = add("acct", step({ panel: true }, { headless: true, openedBy: term.id, watchedBy: term.id }));
+  assert.deepEqual([sub.headless, sub.cardTerminal, sub.orchestrator.panel, board.orchestratorInPanel(sub), board.panelChoice(sub)], [true, undefined, undefined, false, false]);
+  assert.throws(() => board.setOrchestratorPanel(sub, true), /Only an orchestrator you added on a Claude account/);
+  // Resume's choice: to the panel and back. Choosing where the card already is changes nothing.
+  const before = JSON.stringify(term);
+  board.setOrchestratorPanel(term, false);
+  assert.equal(JSON.stringify(term), before);
+  board.setOrchestratorPanel(term, true);
+  assert.deepEqual([term.cardTerminal, term.orchestrator.panel, board.orchestratorInPanel(term), term.orchestrator.caps.open], [undefined, true, true, o.DEFAULT_CAPS.open]);
+  board.setOrchestratorPanel(term, false);
+  assert.deepEqual([term.cardTerminal, "panel" in term.orchestrator, board.orchestratorInPanel(term), board.routeOf(term).mode], [true, false, false, "in-card"]);
+  // A session still open is not moved under it: in its terminal, or live in the panel (the conversation would run twice).
+  board.terminals.set(term.id, { sendText() {}, dispose() {} });
+  assert.throws(() => board.setOrchestratorPanel(term, true), /still open in its terminal/);
+  assert.equal(term.cardTerminal, true);
+  board.update(panel, { sessionId: "live-in-the-panel" });
+  board.external.set("live-in-the-panel", { pid: 4242, sessionId: "live-in-the-panel", status: "idle" });
+  assert.throws(() => board.setOrchestratorPanel(panel, false), /still open\. Close its Claude tab, then Resume\./);
+  assert.deepEqual([panel.cardTerminal, panel.orchestrator.panel], [undefined, true]);
+  board.external.delete("live-in-the-panel");
+});
+
+test("F132: a panel orchestrator's listener prints exactly what a terminal orchestrator has typed: the same notices, in the same order, each once", async () => {
+  const { board } = fixture();
+  board.followUpHeadless = async () => { throw new Error("neither card is headless"); };
+  const term = idleOrchestrator(board, "In a terminal", false), panel = idleOrchestrator(board, "In the panel", true);
+  const typed = [];
+  board.terminals.set(term.id, { sendText: (text) => typed.push(text), dispose() {} });
+  const heard = await listener(board, panel);
+  // The same notices are queued for both cards under the same keys, and both are asked to deliver at the same moments.
+  const both = [term, panel];
+  const queue = (key, text) => { for (const c of both) board.queueNotice(c.id, key, text); };
+  const ask = async () => { for (const c of both) board.deliverNotices(c.id); await deliveredTo(board, ...both); };
+  const reach = (n) => until(() => typed.length === n && heard.printed.length === n, `${n} notices each (typed ${typed.length}, printed ${heard.printed.length})`);
+  const quiet = async (n, why) => { await sleep(300); assert.deepEqual([typed.length, heard.printed.length, noticeFiles(board, panel)], [n, n, []], why); };
+  // 1. One child settles.
+  queue("aaaaaa", settleLine("aaaaaa", "done"));
+  await ask(); await reach(1);
+  // 2. Both cards are working: two children settle, one of them twice, a message comes and a child asks. It waits for the turn to
+  // end and goes as one notice, the direct ones first.
+  for (const c of both) board.update(c, { status: "running" });
+  queue("bbbbbb", settleLine("bbbbbb", "first"));
+  queue("cccccc", settleLine("cccccc", "merged", "done"));
+  queue("bbbbbb", settleLine("bbbbbb", "second"));
+  queue("message:n1", "Message from card dddddd (Card dddddd):\nTwo lines\nof text.");
+  queue("eeeeee", `Child needs input: ${settleLine("eeeeee", "Which file?", "needs-input")}`);
+  await ask(); await quiet(1, "nothing reaches a card that is working");
+  for (const c of both) board.update(c, { status: "review" });
+  await ask(); await reach(2);
+  // 3. The plan's approval and a budget notice.
+  queue("plan", o.APPROVED_NOTICE("13:34"));
+  queue("budget", "Budget: 80 % of the run's points are used.");
+  await ask(); await reach(3);
+  // 4. A paused run holds its notices; Resume run releases them.
+  for (const c of both) board.pauseRun(c);
+  queue("ffffff", settleLine("ffffff", "held"));
+  await ask(); await quiet(3, "held while the run is paused");
+  for (const c of both) board.resumeRun(c);
+  await reach(4);
+  await ask(); await quiet(4, "nothing comes a second time");
+  await heard.end();
+  const texts = [
+    `Child settled: ${settleLine("aaaaaa", "done")}`,
+    `Message from card dddddd (Card dddddd):\nTwo lines\nof text.\n\nChild needs input: ${settleLine("eeeeee", "Which file?", "needs-input")}\n\nChildren settled:\n- ${settleLine("bbbbbb", "second")}\n- ${settleLine("cccccc", "merged", "done")}`,
+    `${o.APPROVED_NOTICE("13:34")}\n\nBudget: 80 % of the run's points are used.`,
+    `Child settled: ${settleLine("ffffff", "held")}`,
+  ];
+  assert.deepEqual(typed, texts.map(paste), "the terminal path is what it was: each notice typed as one paste");
+  assert.deepEqual(heard.printed, texts.map((t) => `${t}\n`), "the panel path: the same texts, in the same order, each once");
+  assert.deepEqual([board.receiveMessages(term.id), board.receiveMessages(panel.id), noticeFiles(board, panel)], [[], [], []], "nothing is left for either card");
+});
+
+test("F132: a child's settle reaches a panel orchestrator through its listener, as the board's own notice", async () => {
+  const { board } = fixture();
+  const m = idleOrchestrator(board, "In the panel", true);
+  const heard = await listener(board, m);
+  const child = board.get((await request(board, { op: "add", by: m.id, session: m.sessionId, title: "Child", prompt: "c" })).id);
+  event(board, child.id, { hook_event_name: "SessionStart", session_id: child.sessionId }); event(board, child.id, { hook_event_name: "UserPromptSubmit", prompt: "p" }); board.syncStatus(child.id);
+  assert.equal(child.status, "running");
+  settle(board, child);
+  board.publishStatus();
+  await until(() => heard.printed.length === 1, "the settle notice");
+  await heard.end();
+  assert.match(heard.printed[0], new RegExp(`^Child settled: ${child.id}  review .*"Child"  last: "done"\\n$`));
+  assert.deepEqual([heard.printed.length, board.receiveMessages(m.id), noticeFiles(board, m)], [1, [], []]);
+});
+
+test("F132: without its own listener a panel orchestrator's notices wait as before, and a notice a gone listener never printed is not lost", async () => {
+  const { board } = fixture();
+  board.followUpHeadless = async () => { throw new Error("the card is not headless"); };
+  const panel = idleOrchestrator(board, "In the panel", true);
+  const waiting = () => board.statusOf(panel).chips.find((c) => c.startsWith("notices waiting")) ?? null;
+  const ask = async () => { board.deliverNotices(panel.id); await deliveredTo(board, panel); };
+  // No listener: the notice waits in the card's inbox and the card says so, as before F132.
+  board.queueNotice(panel.id, "aaaaaa", settleLine("aaaaaa", "one"));
+  await ask();
+  assert.deepEqual([noticeFiles(board, panel), waiting()], [[], "notices waiting 1"]);
+  // Another session's listener is not this card's: nothing is handed to it.
+  const stranger = await listener(board, panel, "some-other-session");
+  await ask(); await sleep(200);
+  await stranger.end();
+  assert.deepEqual([stranger.printed, noticeFiles(board, panel), waiting()], [[], [], "notices waiting 1"]);
+  // Its own listener: the waiting notice is printed, once.
+  const own = await listener(board, panel);
+  await ask();
+  await until(() => own.printed.length === 1, "the waiting notice");
+  assert.deepEqual([own.printed, waiting()], [[`Child settled: ${settleLine("aaaaaa", "one")}\n`], null]);
+  // Its Monitor expires: the listener is gone while its mark still counts. The next notice is left for it, and nobody prints it.
+  await own.end();
+  board.queueNotice(panel.id, "bbbbbb", settleLine("bbbbbb", "two"));
+  await ask();
+  assert.deepEqual([noticeFiles(board, panel).length, waiting()], [1, null]);
+  // The mark is old: the board's tick takes the notice back, and the card shows it waiting again.
+  setMark(board, panel, Date.now() - 60_000);
+  board.tick();
+  assert.deepEqual([noticeFiles(board, panel), waiting()], [[], "notices waiting 1"]);
+  // A later settle joins it. The next listener prints one notice: the old one whole and first, then the new line.
+  board.queueNotice(panel.id, "cccccc", settleLine("cccccc", "three"));
+  const next = await listener(board, panel);
+  await ask();
+  await until(() => next.printed.length === 1, "the notice taken back and the new one");
+  assert.deepEqual(next.printed, [`Child settled: ${settleLine("bbbbbb", "two")}\n\nChild settled: ${settleLine("cccccc", "three")}\n`]);
+  await next.end();
+  // A listener killed after it took a notice and before it printed it leaves the file under its other name. With no listener,
+  // board.js receive returns it.
+  const strand = async (id, last) => {
+    setMark(board, panel, Date.now());
+    board.queueNotice(panel.id, id, settleLine(id, last));
+    await ask();
+    const [file] = noticeFiles(board, panel);
+    assert.match(file, /^\d{15}-\d{4}\.txt$/);
+    fs.renameSync(path.join(noticesDir(board, panel), file), path.join(noticesDir(board, panel), `${file}.printing`));
+  };
+  await strand("dddddd", "four");
+  setMark(board, panel, Date.now() - 60_000);
+  assert.deepEqual((await request(board, { op: "receive", by: panel.id, session: panel.sessionId })).messages, [`Child settled: ${settleLine("dddddd", "four")}`]);
+  assert.deepEqual([noticeFiles(board, panel), board.receiveMessages(panel.id)], [[], []]);
+  // With a new listener started in time, that one prints it.
+  await strand("eeeeee", "five");
+  const again = await listener(board, panel);
+  await until(() => again.printed.length === 1, "the notice the killed listener held");
+  await sleep(200);
+  await again.end();
+  assert.deepEqual([again.printed, noticeFiles(board, panel), board.receiveMessages(panel.id)], [[`Child settled: ${settleLine("eeeeee", "five")}\n`], [], []]);
+  // A deleted card leaves no folder behind.
+  board.remove(panel);
+  assert.equal(fs.existsSync(noticesDir(board, panel)), false);
+});
+
+/** `node tools/board.js listen` as its own process, as Monitor runs it: its output so far, and its exit code once it has ended. */
+function listenerProcess(repo, task) {
+  const { spawn } = require("node:child_process");
+  const env = { ...process.env, ENTOMATICAL_REPO: repo, ENTOMATICAL_TASK: task.id, ENTOMATICAL_RUNTIME: "claude", CLAUDE_CODE_SESSION_ID: task.sessionId };
+  const p = spawn(process.execPath, [path.join(__dirname, "..", "tools", "board.js"), "listen"], { cwd: repo, env, windowsHide: true });
+  p.out = "";
+  p.stdout.on("data", (d) => { p.out += d; });
+  p.exited = new Promise((r) => p.on("exit", r));
+  return p;
+}
+
+test("F132: board.js listen as its own process prints a notice of several lines whole and deletes its file; a newer listener takes the card over and the older one ends", async () => {
+  const { repo, board } = fixture();
+  const panel = idleOrchestrator(board, "In the panel", true);
+  const first = listenerProcess(repo, panel);
+  let second;
+  try {
+    await until(() => markOf(board, panel).pid === first.pid, "the listener process's mark", 15_000);
+    assert.equal(markOf(board, panel).session, panel.sessionId, "it marks the session it runs in, which the board checks");
+    board.queueNotice(panel.id, "message:n1", "Message from card dddddd (Card dddddd):\nTwo lines\n\nand a third.");
+    board.queueNotice(panel.id, "aaaaaa", settleLine("aaaaaa", "from a process"));
+    board.deliverNotices(panel.id);
+    const whole = `Message from card dddddd (Card dddddd):\nTwo lines\n\nand a third.\n\nChild settled: ${settleLine("aaaaaa", "from a process")}\n`;
+    await until(() => first.out.length >= whole.length, "the printed notice", 15_000);
+    assert.equal(first.out, whole);
+    await until(() => !noticeFiles(board, panel).length, "the printed file to be deleted");
+    // A second listener (the session started Monitor again): it is the card's now. The first sees the newer mark and ends.
+    second = listenerProcess(repo, panel);
+    assert.equal(await first.exited, 0, "the older listener ends by itself");
+    await until(() => markOf(board, panel).pid === second.pid, "the newer listener's mark", 15_000);
+    board.queueNotice(panel.id, "bbbbbb", settleLine("bbbbbb", "after the hand-over"));
+    board.deliverNotices(panel.id);
+    await until(() => second.out.includes("\n"), "the notice from the newer listener", 15_000);
+    assert.deepEqual([second.out, first.out], [`Child settled: ${settleLine("bbbbbb", "after the hand-over")}\n`, whole], "printed once, by the newer one");
+  } finally { for (const p of [first, second]) if (p) { p.kill(); await p.exited; } }
+});
+
+test("F132: a listener nobody reads any more does not swallow a notice: its write fails, the file stays, and the notice goes back to the card's inbox", async () => {
+  const { repo, board } = fixture();
+  const panel = idleOrchestrator(board, "In the panel", true);
+  const orphan = listenerProcess(repo, panel);
+  try {
+    await until(() => markOf(board, panel).pid === orphan.pid, "the listener process's mark", 15_000);
+    orphan.stdout.destroy(); // its Monitor has gone without ending it: the pipe it prints into is closed
+    board.queueNotice(panel.id, "aaaaaa", settleLine("aaaaaa", "nobody reads this"));
+    board.deliverNotices(panel.id);
+    assert.notEqual(await orphan.exited, 0, "it ends, and says the write failed");
+    assert.deepEqual(noticeFiles(board, panel).map((f) => f.replace(/^\d{15}-\d{4}/, "<stamp>")), ["<stamp>.txt"], "the notice is still there, under the name the next listener prints");
+    // No listener comes: once the mark is old the board takes the notice back, and board.js receive returns it.
+    setMark(board, panel, Date.now() - 60_000);
+    assert.deepEqual(board.receiveMessages(panel.id), [`Child settled: ${settleLine("aaaaaa", "nobody reads this")}`]);
+    assert.deepEqual(noticeFiles(board, panel), []);
+  } finally { orphan.kill(); await orphan.exited; }
+});
+
+test("F132: an orchestrator that starts in the panel is told with its first message how to hear its notices; its saved prompt is the same as a terminal one's", async () => {
+  const { board } = fixture();
+  const m = board.add("Run one", o.masterPrompt("# Brief", "Do the run."), "acct", undefined, "haiku", "low", undefined, { permission: "bypass", orchestrator: { caps: { ...o.DEFAULT_CAPS }, opened: 0, panel: true } });
+  assert.equal(m.prompt, o.masterPrompt("# Brief", "Do the run."));
+  const exec = vscode.commands.executeCommand;
+  let first;
+  // A stand-in for the panel wrapper: it claims pending.txt, reads the first-prompt file it names, and its session reports in.
+  vscode.commands.executeCommand = async (...args) => {
+    if (args[0] !== "claude-vscode.editor.open") return exec(...args);
+    const pending = path.join(board.dir, "launch", "pending.txt");
+    const lines = fs.readFileSync(pending, "utf8").split(/\r?\n/);
+    fs.rmSync(pending);
+    first = fs.readFileSync(lines[3], "utf8");
+    event(board, m.id, { hook_event_name: "SessionStart", session_id: `s-${m.id}` });
+  };
+  try { await board.startInPanel(m); } finally { vscode.commands.executeCommand = exec; }
+  assert.deepEqual([m.sessionId, m.panel, m.cardTerminal], [`s-${m.id}`, true, undefined]);
+  const note = o.panelListenNote(board.boardCli);
+  assert.ok(first.endsWith(`\n\n${note}`), first.slice(-400));
+  assert.ok(first.includes("Your task:\n\nDo the run."));
+  assert.equal(first.split(note).length, 2, "the note is there once");
 });

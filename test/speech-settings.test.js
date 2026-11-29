@@ -33,7 +33,7 @@ test('legacy local settings migrate without overwriting user selections',async()
 });
 test("speech settings commands filter on the installed extension ID", async () => {
   const speech = load();
-  speech.registerSpeechSettings({ subscriptions: [], secrets: {}, extension: { id: "bottobot.entomatical" } });
+  speech.registerSpeechSettings({ subscriptions: [], secrets: {}, extension: { id: "alternate.entomatical" } });
   await speech.commands.get("entomatical.parakeetSettings")();
-  assert.deepEqual(speech.executed, [["workbench.action.openSettings", "@ext:bottobot.entomatical parakeet"]]);
+  assert.deepEqual(speech.executed, [["workbench.action.openSettings", "@ext:alternate.entomatical parakeet"]]);
 });

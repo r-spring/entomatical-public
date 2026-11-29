@@ -8,7 +8,7 @@ function fixture(provider = 'parakeet', options = {}) {
   const terminal = { sent: [], sendText(...args) { this.sent.push(args); } };
   const other = { sent: [], sendText(...args) { this.sent.push(args); } };
   let stops = 0, cancels = 0;
-  const recordings = [], closeListeners = new Set(), commands = new Map();
+  const recordings = [], closeListeners = new Set(), commands = new Map(), executed = [], warnings = [];
   const engine = (selection, handlers) => {
     let finish;
     const closed = new Promise(resolve => { finish = resolve; });
@@ -19,10 +19,11 @@ function fixture(provider = 'parakeet', options = {}) {
     return key === 'commandsToSkipShell' ? this.skipped : fallback;
   }, async update(key, value, scope) { updates.push({ key, value, scope }); this.skipped = value; } };
   const vscode = {
-    commands: { registerCommand: (id, fn) => { commands.set(id, fn); return { dispose: () => commands.delete(id) }; } },
+    commands: { registerCommand: (id, fn) => { commands.set(id, fn); return { dispose: () => commands.delete(id) }; }, executeCommand: async id => { executed.push(id); } },
     Uri: { joinPath: (base, ...parts) => ({ path: [base.path, ...parts].join('/') }) },
     window: { activeTerminal: terminal, terminals: [terminal, other], createStatusBarItem: () => status,
-      onDidCloseTerminal: fn => { closeListeners.add(fn); return { dispose: () => closeListeners.delete(fn) }; }, showErrorMessage: assert.fail },
+      onDidCloseTerminal: fn => { closeListeners.add(fn); return { dispose: () => closeListeners.delete(fn) }; }, showErrorMessage: assert.fail,
+      showWarningMessage: message => { warnings.push(message); } },
     workspace: { getConfiguration: () => config, onDidChangeConfiguration: () => ({ dispose() {} }) },
     ConfigurationTarget: { Global: 1 }, StatusBarAlignment: { Left: 1 },
   };
@@ -30,7 +31,8 @@ function fixture(provider = 'parakeet', options = {}) {
   extension.filename = filename;
   extension.require = name => name === 'vscode' ? vscode
     : name === './voice' ? { dictate: engine, dictateStream: engine }
-    : name === './speech-settings' ? { migrateSpeechSettings() {}, registerSpeechSettings() {}, speechOptions: options.selection || (async () => ({ provider })) }
+    : name === './speech-settings' ? { migrateSpeechSettings() {}, registerSpeechSettings() {}, speechOptions: options.selection || (async () => ({ provider })),
+      speechSetupProblem: options.setupProblem || (async () => undefined) }
     : name === './workspace' ? { unmovedDataFolder() {} }
     : name === './board' ? { paste: text => `\x1b[200~${text}\x1b[201~\r` }
     : name === './cardTerminal' ? { BOARD_CSP: () => '' }
@@ -57,7 +59,7 @@ function fixture(provider = 'parakeet', options = {}) {
       return closing;
     } };
   }
-  return { ...speech, activateSpeech, attach, recordings, calls, updates, status, terminal, other, vscode, config, finish: () => recordings.at(-1).finish(),
+  return { ...speech, activateSpeech, attach, recordings, calls, updates, status, terminal, other, vscode, config, executed, warnings, finish: () => recordings.at(-1).finish(),
     close: (target = terminal) => closeListeners.forEach(fn => fn(target)), get events() { return recordings.at(-1).events; },
     get stops() { return stops; }, get cancels() { return cancels; } };
 }
@@ -219,6 +221,25 @@ test('missing terminal or invalid speech settings fails before recording', async
   await assert.rejects(broken.dictateTerminal(), /Choose a Parakeet model/);
   assert.deepEqual(broken.calls, []); assert.equal(broken.status.disposed, true);
 });
+
+// 26 November 2026: the board's Mic with speech not set up opens Speech settings, not only an error. A click while recording still stops it.
+for (const kind of ['sidebar', 'editor']) {
+  test(`a ${kind} Mic whose speech is not set up opens Speech settings, says what is missing, and records nothing`, async t => {
+    let problem = 'Choose the Whisper folder, or a cloud provider.';
+    const f = fixture('local', { setupProblem: async () => problem }), board = f.attach(kind);
+    t.after(board.close);
+    await board.toggle();
+    assert.deepEqual([f.calls, f.executed, f.warnings], [[], ['entomatical.speechSettings'], ['Entomatical: speech is not set up. Choose the Whisper folder, or a cloud provider.']]);
+    assert.deepEqual(board.messages.filter(m => 'dictating' in m), []);
+    problem = undefined;
+    const running = board.toggle();
+    await new Promise(setImmediate);
+    problem = 'Changed meanwhile.';
+    await board.toggle(); await running;
+    assert.deepEqual([f.calls, f.stops, f.executed.length], [['local'], 1, 1]);
+    assert.deepEqual(board.messages.filter(m => 'dictated' in m), [{ dictated: 'hello' }]);
+  });
+}
 
 test('F8 stays in VS Code while focused in a terminal and preserves other skip-shell commands', async () => {
   const f = fixture();

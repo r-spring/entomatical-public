@@ -1,6 +1,6 @@
 # Entomatical quick start
 
-This walkthrough installs Entomatical 0.8.25, runs one small coding task in its own Git worktree, and brings the result back into your project.
+This walkthrough installs Entomatical 0.8.29, runs one small coding task in its own Git worktree, and brings the result back into your project.
 
 ## Before you start
 
@@ -17,28 +17,28 @@ Entomatical uses the account you set up with the provider and that account's bil
 
 ## Download and install
 
-Download **entomatical-0.8.25-windows-x64.vsix** or **entomatical-0.8.25-linux-x64.vsix** for your machine. The **SHA256SUMS** file lists the checksums for both downloads. [Release page](https://github.com/r-spring/entomatical-public/releases/tag/v0.8.25)
+Download **entomatical-0.8.29-win32-x64.vsix** or **entomatical-0.8.29-linux-x64.vsix** for your machine. The **SHA256SUMS** file lists the checksums for both downloads. [Release page](https://github.com/r-spring/entomatical-public/releases/tag/v0.8.29)
 
 Compare the hash with the corresponding line in **SHA256SUMS**. On Windows:
 
 ```powershell
-Get-FileHash -Algorithm SHA256 -LiteralPath .\entomatical-0.8.25-windows-x64.vsix
+Get-FileHash -Algorithm SHA256 -LiteralPath .\entomatical-0.8.29-win32-x64.vsix
 ```
 
 On Linux:
 
 ```sh
-grep 'entomatical-0.8.25-linux-x64.vsix$' SHA256SUMS | sha256sum -c -
+grep 'entomatical-0.8.29-linux-x64.vsix$' SHA256SUMS | sha256sum -c -
 ```
 
 Open the Command Palette, run **Extensions: Install from VSIX…**, select the download, and reload if prompted. For terminal installation, use the command for your editor:
 
 ```powershell
-code --install-extension .\entomatical-0.8.25-windows-x64.vsix
+code --install-extension .\entomatical-0.8.29-win32-x64.vsix
 ```
 
 ```sh
-codium --install-extension ./entomatical-0.8.25-linux-x64.vsix
+codium --install-extension ./entomatical-0.8.29-linux-x64.vsix
 ```
 
 For VS Code on Linux, use `code` in place of `codium`. Check **Extensions** in your active profile for **Entomatical**. [VSIX installation guide](https://code.visualstudio.com/docs/configure/extensions/extension-marketplace#_install-from-a-vsix)

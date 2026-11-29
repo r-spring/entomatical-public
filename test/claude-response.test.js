@@ -113,6 +113,19 @@ test("the shared Claude parser supports Fable, Sonnet refinement and Haiku namin
   }
 });
 
+// A helper picked by an exact id the claude binary lists (28 November 2026) is pinned to that very id.
+test("a helper on an exact Claude id accepts only that id's answer; a release date is ignored", () => {
+  const older = "claude-opus-4-8", on = (model) => [assistant(model), result({ modelUsage: { [model]: { ...modelUsage } } })];
+  assert.equal(parseClaudeResponse(on(older), older, older).model, older);
+  assert.equal(parseClaudeResponse(result({ modelUsage: { [older]: { ...modelUsage } } }), older, older).model, older, "sole usage model");
+  assert.throws(() => parseClaudeResponse(on(primary), older, older), /Claude answered with claude-opus-5-5; this call is pinned to claude-opus-4-8\./);
+  assert.throws(() => parseClaudeResponse(on("claude-sonnet-4-6"), older, older), /not the requested opus model/);
+  const dated = "claude-haiku-4-5-20251001";
+  assert.equal(parseClaudeResponse(on(dated), dated, dated).model, dated);
+  assert.equal(parseClaudeResponse(on("claude-haiku-4-5"), dated, dated).model, "claude-haiku-4-5", "the undated spelling is the same model");
+  assert.throws(() => parseClaudeResponse(on("claude-haiku-5-5"), dated, dated), /pinned to claude-haiku-4-5-20251001/);
+});
+
 test("saved successful text calls recover without starting provider processes", () => {
   const fs=require('node:fs'),os=require('node:os'),path=require('node:path');
   const {execFileSync}=require('node:child_process');

@@ -36,7 +36,8 @@ const sumTokens = (u) => {
 function summarise(dir) {
   if (!fs.existsSync(path.join(dir, "text.schema.json"))) {
     const sub = fs.readdirSync(dir).map((d) => path.join(dir, d)).filter((d) => fs.statSync(d).isDirectory());
-    // A Review prompt run: one folder per model (src/prompt-review.ts). Summarised from Astra's review, or marked unfinished without it.
+    // A Review prompt run: one folder per model (Review prompt was removed on 26 November 2026; its old folders stay readable here).
+    // Summarised from Astra's review, or marked unfinished without it.
     const names = sub.map((d) => path.basename(d));
     if (names.some((n) => ["terra", "sol", "astra"].includes(n))) {
       const astra = path.join(dir, "astra");

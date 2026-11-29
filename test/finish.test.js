@@ -24,7 +24,7 @@ Module._load = function (request, ...rest) { return request === "vscode" ? vscod
 const { Board } = require("../out/board.js");
 const f = require("../out/finish.js");
 const { autoFinish, AUTO_ROUNDS } = require("../out/auto-finish.js");
-const { reviewInput, validReview, runConditions, worktreeSnapshot } = require("../out/done-review.js");
+const { reviewInput, validReview, reviewConditions, runConditions, worktreeSnapshot } = require("../out/done-review.js");
 
 const sh = (cwd, ...args) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
 const made = [], boards = [];
@@ -85,7 +85,222 @@ const yes = async () => true;
 /** Fast limits and stand-ins, so no model is called: the commit message is fixed, and a conflict "resolution" is scripted. */
 const quick = { closeMs: 2000, pollMs: 20, resolveMs: 5000 };
 const noModel = { message: async () => "Commit by Finish", resolve: async () => { throw new Error("no conflict expected"); } };
+// A Codex in WSL has its helpers on the Linux side, where the scan for what has the folder open (holders.ts) cannot see them: those
+// are still released by the thread's own record (26 November 2026). A native Codex's helpers are ended as any other process is.
+test("Finish waits for a WSL Codex's helpers before probing or removing the worktree, including a cleanup-only retry", async () => {
+  const fx = fixture(), { board, task } = boardFor(fx, { sessionId: "fixture-thread" });
+  board.update(task, { provider: "codex" });
+  const codex = require("../out/codex"), original = codex.pruneCodexHelpers, wsl = codex.codexWsl;
+  const events = [];
+  board.worktreeHeld = () => { events.push("probe"); return false; };
+  try {
+    codex.codexWsl = () => undefined;
+    codex.pruneCodexHelpers = async () => { events.push("native prune"); };
+    // Windows uses its native handle scan. Linux also checks the thread's record for untagged editor transports.
+    const native = process.platform !== "win32";
+    assert.equal(await board.freeFolder(task), native);
+    assert.deepEqual(events, native ? ["native prune"] : []);
+    events.length = 0;
+    codex.codexWsl = () => ({ distro: "fixture" });
+    codex.pruneCodexHelpers = async (repo, dir, thread) => {
+      assert.deepEqual([repo, dir, thread], [fx.repo, fx.worktree, "fixture-thread"]);
+      events.push("prune");
+      throw new Error("Helper ownership is ambiguous.");
+    };
+    await assert.rejects(run(board, task), /Helper ownership is ambiguous/);
+    assert.deepEqual(events, ["prune"]);
+    assert.ok(task.cleanupPending && fs.existsSync(fx.worktree));
+    const landed = sh(fx.origin, "rev-parse", "main");
+    codex.pruneCodexHelpers = async () => {
+      await new Promise(resolve => setImmediate(resolve));
+      assert.ok(fs.existsSync(fx.worktree));
+      events.push("exited");
+    };
+    await run(board, task);
+    assert.deepEqual(events, ["prune", "exited", "probe"]);
+    assert.equal(task.status, "done");
+    assert.equal(fs.existsSync(fx.worktree), false);
+    assert.equal(sh(fx.origin, "rev-parse", "main"), landed);
+  } finally { codex.pruneCodexHelpers = original; codex.codexWsl = wsl; }
+});
 const run = (board, task, opts = {}) => board.complete(task, opts.confirm ?? yes, opts.step ?? (() => undefined), opts.closeTab, quick, { ...noModel, ...opts.helpers });
+
+for (const upstream of [false, true]) {
+  for (const scenario of ["stable", "committed during checks", "dirty before checks", "dirty during checks", "committed after checks"]) {
+    test(`Finish delivers only the checked commit ${upstream ? "through a bare remote" : "locally"}: ${scenario}`, async () => {
+      const fx = fixture({ upstream }), { board, task } = boardFor(fx);
+      const base = sh(fx.repo, "rev-parse", "main"), candidate = sh(fx.worktree, "rev-parse", "HEAD");
+      const writeLater = () => fs.writeFileSync(path.join(fx.worktree, "unchecked.txt"), "keep me\n");
+      const commitLater = () => {
+        writeLater();
+        sh(fx.worktree, "add", "unchecked.txt");
+        sh(fx.worktree, "commit", "-qm", "unchecked");
+      };
+      let checked;
+      const beforePush = async (cwd) => {
+        assert.equal(sh(cwd, "status", "--porcelain"), "");
+        checked = sh(cwd, "rev-parse", "HEAD");
+        if (scenario === "committed during checks") commitLater();
+        if (scenario === "dirty during checks") writeLater();
+      };
+      const step = (text) => {
+        if (scenario === "dirty before checks" && text === "Running the acceptance checks") writeLater();
+        if (scenario === "committed after checks" && text === (upstream ? "Pushing to origin/main" : "Merging into main")) commitLater();
+      };
+      const finishing = run(board, task, { helpers: { beforePush }, step });
+      const checksRefused = scenario.endsWith("during checks") || scenario === "dirty before checks";
+      if (checksRefused) await assert.rejects(finishing, /(?:before|during) the acceptance checks/);
+      else if (scenario === "committed after checks") await assert.rejects(finishing, /its worktree is at .*which is not in the target/);
+      else await finishing;
+      assert.equal(checked, scenario === "dirty before checks" ? undefined : candidate);
+      assert.equal(task.status, scenario === "stable" ? "done" : "review");
+      assert.equal(fs.existsSync(fx.worktree), scenario !== "stable");
+      if (checksRefused) assert.equal(sh(fx.repo, "rev-parse", "main"), base);
+      else assert.equal(sh(fx.repo, "rev-parse", "main^{tree}"), sh(fx.repo, "rev-parse", `${candidate}^{tree}`));
+      if (!upstream && !checksRefused) assert.equal(sh(fx.repo, "rev-parse", "main^2"), candidate);
+      if (upstream) assert.equal(sh(fx.origin, "rev-parse", "main"), checksRefused ? base : candidate);
+      if (scenario === "committed after checks") assert.equal(task.cleanup.sha, candidate);
+    });
+  }
+}
+
+test("Finish updates the local checkout from its checked commit if the bare remote advances again after push", async () => {
+  const fx = fixture(), { board, task } = boardFor(fx);
+  const candidate = sh(fx.worktree, "rev-parse", "HEAD");
+  const beforePush = async (cwd) => assert.equal(sh(cwd, "rev-parse", "HEAD"), candidate);
+  await run(board, task, { helpers: { beforePush }, step: (text) => {
+    if (text === "Updating main") pushFromOther(fx, "later.txt", "not the Finish candidate\n");
+  } });
+  assert.equal(sh(fx.origin, "show", "main:later.txt"), "not the Finish candidate");
+  assert.equal(sh(fx.repo, "rev-parse", "main"), candidate);
+  assert.equal(fs.existsSync(path.join(fx.repo, "later.txt")), false);
+});
+
+test("Finish requires new checks if the local target advances beyond the checked candidate", async () => {
+  const fx = fixture({ upstream: false }), { board, task } = boardFor(fx);
+  const candidate = sh(fx.worktree, "rev-parse", "HEAD");
+  let advanced;
+  await assert.rejects(run(board, task, { helpers: { beforePush: async (cwd) => {
+    assert.equal(sh(cwd, "rev-parse", "HEAD"), candidate);
+    fs.writeFileSync(path.join(fx.repo, "independent.txt"), "written after integration\n");
+    sh(fx.repo, "add", "independent.txt");
+    sh(fx.repo, "commit", "-qm", "Concurrent local change");
+    advanced = sh(fx.repo, "rev-parse", "main");
+  } } }), /main advanced independently after acceptance checks/);
+  assert.equal(sh(fx.repo, "rev-parse", "main"), advanced);
+  assert.equal(sh(fx.worktree, "rev-parse", "HEAD"), candidate);
+  await run(board, task, { helpers: { beforePush: async (cwd) => {
+    sh(cwd, "merge-base", "--is-ancestor", advanced, "HEAD");
+    sh(cwd, "merge-base", "--is-ancestor", candidate, "HEAD");
+    assert.equal(sh(cwd, "show", "HEAD:independent.txt"), "written after integration");
+  } } });
+  assert.equal(sh(fx.repo, "show", "main:a.txt"), "one\ntwo");
+  assert.equal(sh(fx.repo, "show", "main:independent.txt"), "written after integration");
+});
+
+test("Finish preserves a local target advance that already contains the checked candidate", async () => {
+  const fx = fixture({ upstream: false }), { board, task } = boardFor(fx);
+  const candidate = sh(fx.worktree, "rev-parse", "HEAD");
+  let advanced;
+  await run(board, task, { helpers: { beforePush: async () => {
+    sh(fx.repo, "merge", "--ff-only", candidate);
+    sh(fx.repo, "commit", "-q", "--allow-empty", "-m", "Independent work");
+    advanced = sh(fx.repo, "rev-parse", "main");
+  } } });
+  assert.equal(sh(fx.repo, "rev-parse", "main"), advanced);
+  assert.equal(task.status, "done");
+});
+
+for (const mode of ["veto", "stage"]) {
+  test(`Finish keeps the checked tree when a local pre-merge-commit hook tries to ${mode}`, async () => {
+    const fx = fixture({ upstream: false }), { board, task } = boardFor(fx);
+    const base = sh(fx.repo, "rev-parse", "main"), expected = sh(fx.worktree, "rev-parse", "HEAD^{tree}");
+    const hooks = path.join(fx.repo, "custom-hooks");
+    fs.mkdirSync(hooks);
+    sh(fx.repo, "config", "core.hooksPath", hooks);
+    fs.appendFileSync(path.join(fx.repo, ".git", "info", "exclude"), "\ncustom-hooks/\n");
+    const preMerge = path.join(hooks, "pre-merge-commit");
+    fs.writeFileSync(preMerge, mode === "veto" ? "#!/bin/sh\necho 'Fixture refused merge' >&2\nexit 1\n"
+      : "#!/bin/sh\necho unchecked > hook.txt\ngit add hook.txt\n", { mode: 0o755 });
+    const checked = { beforePush: async () => {} };
+    await assert.rejects(run(board, task, { helpers: checked }), mode === "veto" ? /Fixture refused merge/ : /staged merge differs from the checked candidate/);
+    assert.equal(sh(fx.repo, "rev-parse", "main"), base);
+    fs.unlinkSync(preMerge);
+    const messageHook = path.join(hooks, "commit-msg");
+    fs.writeFileSync(messageHook, "#!/bin/sh\necho 'Verified local merge' > \"$1\"\n", { mode: 0o755 });
+    await run(board, task, { helpers: checked });
+    assert.equal(sh(fx.repo, "rev-parse", "main^{tree}"), expected);
+    assert.equal(sh(fx.repo, "log", "-1", "--format=%s"), "Verified local merge");
+  });
+}
+
+for (const conflict of [false, true]) {
+  test(`Battle contestants keep one start and only a confirmed winner lands (${conflict ? "conflicting" : "disjoint"} changes)`, async () => {
+    const fx = fixture({ upstream: false }), { board, task: ordinary } = boardFor(fx);
+    board.deliverEveryTurns = () => 1;
+    const start = await board.battleStart("");
+    const battle = "12345678";
+    const contestant = () => board.add("Contestant", "Implement the task", undefined, undefined, undefined, undefined, undefined, { battle, battleBase: start });
+    const first = contestant(), second = contestant();
+    await board.ensureWorktree(first);
+    const firstFile = conflict ? "a.txt" : "first.txt";
+    fs.writeFileSync(path.join(first.worktree, firstFile), "first result\n");
+    sh(first.worktree, "add", firstFile);
+    sh(first.worktree, "commit", "-qm", "First result");
+    board.deliveryTrigger(first, "turn");
+    await board.deliveries;
+    assert.equal(sh(fx.repo, "rev-parse", "main"), start);
+    assert.equal(first.turns, 1);
+
+    // A separate ordinary card still delivers, while the queued contestant keeps the original start.
+    fs.writeFileSync(path.join(ordinary.worktree, "ordinary.txt"), "ordinary result\n");
+    // Keep the ordinary card's existing fixture change out of the contest's conflicting file.
+    sh(ordinary.worktree, "checkout", start, "--", "a.txt");
+    board.deliveryTrigger(ordinary, "turn");
+    await board.deliveries;
+    assert.equal(sh(fx.repo, "show", "main:ordinary.txt"), "ordinary result");
+    const ordinaryResult = sh(fx.repo, "rev-parse", "main");
+    await board.ensureWorktree(second);
+    assert.equal(sh(second.worktree, "rev-parse", "HEAD"), start);
+    const secondFile = conflict ? firstFile : "second.txt";
+    fs.writeFileSync(path.join(second.worktree, secondFile), "second result\n");
+    sh(second.worktree, "add", secondFile);
+    sh(second.worktree, "commit", "-qm", "Second result");
+    board.deliveryTrigger(second, "review");
+    await board.deliveries;
+    assert.equal(sh(fx.repo, "rev-parse", "main"), ordinaryResult);
+    assert.equal(second.delivery, undefined);
+
+    await assert.rejects(board.completeHeld(first, yes), /own Finish button/);
+    assert.equal(await autoFinish(board, first, {}), "stopped");
+    await assert.rejects(board.finish(first, "merge"), /with Finish/);
+    let answer, dialog;
+    const opened = new Promise((resolve) => { dialog = resolve; });
+    const pending = run(board, first, { confirm: async () => { dialog(); return new Promise((resolve) => { answer = resolve; }); } });
+    await opened;
+    await assert.rejects(run(board, second), /being finished/);
+    answer(false);
+    assert.equal(await pending, false);
+    assert.equal(first.battleWinner, undefined);
+    assert.equal(second.battleWinner, undefined);
+    assert.equal(sh(fx.repo, "rev-parse", "main"), ordinaryResult);
+    await assert.rejects(run(board, first, { helpers: { beforePush: async () => { throw new Error("check failed"); } } }), /check failed/);
+    assert.equal(second.battleWinner, undefined);
+
+    await run(board, second);
+    assert.equal(sh(fx.repo, "show", `main:${secondFile}`), "second result");
+    assert.equal(sh(fx.repo, "show", "main:ordinary.txt"), "ordinary result");
+    if (!conflict) assert.equal(fs.existsSync(path.join(fx.repo, firstFile)), false);
+    assert.equal(first.battleWinner, second.id);
+    board.remove(second);
+    board.dispose();
+    const reloaded = new Board(fx.repo, path.join(fx.repo, "hook.js"));
+    boards.push(reloaded);
+    await assert.rejects(run(reloaded, reloaded.get(first.id)), /was already selected/);
+    assert.equal(sh(first.worktree, "show", `HEAD:${firstFile}`), "first result");
+  });
+}
+
 /** Another clone pushes a change of `file` to origin. */
 function pushFromOther(fx, file, text) {
   const other = path.join(fx.root, `other-${made.length}-${Math.random().toString(36).slice(2, 6)}`);
@@ -636,37 +851,55 @@ test("no remote: Finish merges into local main with a merge commit; uncommitted 
   assert.equal(fs.readFileSync(path.join(fy.repo, "a.txt"), "utf8"), "one\nlocal\n");
 });
 
-// the user, 7 November 2026: "the finish button shouldn't end a session that's busy ... It shouldn't just instantly kill their jobs."
-// Work under way is refused before any dialog, and nothing is stopped or changed; once it has ended, Finish goes ahead.
-test("a working session is refused before the dialog and keeps working; once its turn ends, Finish lands what it left", async () => {
+/** Finish's note after it stopped the card's own work and landed (28 November 2026). */
+const stoppedNote = (what) => `Stopped its work under way (${what}) before finishing; what it had written by then was committed and merged as it was.`;
+// the user, 28 November 2026: "stop it and finish" (reversing his 7 November rule that Finish never stops work under way). His own
+// Finish names the card's own work in its dialog, stops nothing before it is confirmed, then stops it, waits for it to end and lands.
+test("the user's Finish on a working session: the dialog names the work and Cancel stops nothing; confirmed, it is stopped, waited for, what it left lands, and the card is Done", async () => {
   const fx = fixture({ dirty: true });
   const a = boardFor(fx, { live: true, sessionId: "s1" });
   a.board.update(a.task, { status: "running" });
-  let asked = false;
-  await assert.rejects(run(a.board, a.task, { confirm: async () => (asked = true) }),
-    /^Error: Finish stopped while checking the task: "Finish me" is still working \(its session is working\)\. Finish does not stop work: wait for it to end, or press Stop first, then Finish again\. Nothing was changed\. The worktree was kept\.$/);
-  assert.equal(asked, false); // no dialog
-  assert.ok(a.board.terminal(a.task)); // still open
-  assert.equal(a.task.status, "running");
-  assert.equal(sh(fx.origin, "log", "--oneline", "main").includes("task change"), false);
-  a.board.update(a.task, { status: "review" }); // the turn ended
+  // The session writes one more file as it is stopped and ends a moment later: Finish waits for it, then commits that file too.
+  let open = true, stops = 0;
+  const late = path.join(fx.worktree, "late.txt");
+  a.board.terminal = (t) => (t.id === a.task.id && open ? { dispose() { stops++; fs.writeFileSync(late, "written as it stopped\n"); setTimeout(() => { open = false; }, 100); } } : undefined);
   let state;
+  assert.equal(await run(a.board, a.task, { confirm: async (plan, related, s) => { state = s; return false; } }), false);
+  assert.deepEqual([state.open, state.asking, state.stops], [true, false, ["its session is working"]]);
+  assert.deepEqual([stops, open, a.task.status, fs.existsSync(late), fs.existsSync(fx.worktree)], [0, true, "running", false, true], "cancelled: nothing was stopped");
   const steps = [];
-  assert.deepEqual(await run(a.board, a.task, { step: (s) => steps.push(s), confirm: async (plan, related, s) => { state = s; return true; } }), []);
-  assert.deepEqual([state.open, state.asking], [true, false]);
-  assert.equal(steps[1], "Closing the session");
-  assert.equal(a.board.terminal(a.task), undefined);
+  assert.deepEqual(await run(a.board, a.task, { step: (s) => steps.push(s), confirm: async (plan, related, s) => { state = s; return true; } }), [stoppedNote("its session is working")]);
+  assert.deepEqual(state.stops, ["its session is working"]);
+  assert.deepEqual([stops, open], [1, false]);
+  assert.deepEqual(steps.slice(0, 3), ["Checking the task", "Closing the session", "Committing the work"]);
   assert.equal(sh(fx.origin, "show", "main:b.txt"), "new");
-  assert.deepEqual([a.task.status, a.task.merged, fs.existsSync(fx.worktree)], ["done", true, false]);
+  assert.equal(sh(fx.origin, "show", "main:late.txt"), "written as it stopped");
+  assert.deepEqual([a.task.status, a.task.interrupted, a.task.merged, fs.existsSync(fx.worktree)], ["done", undefined, true, false]);
 });
 
-test("a session that starts working while the dialog is open is not stopped: Finish refuses after the dialog too", async () => {
+test("the user's Finish: a working session that does not end keeps the timeout error, which says its work was stopped", async () => {
   const fx = fixture();
   const a = boardFor(fx, { live: true, sessionId: "s1" });
-  await assert.rejects(run(a.board, a.task, { confirm: async () => { a.board.update(a.task, { status: "running" }); return true; } }),
-    /closing the session: It started working while the dialog was open \(its session is working\)\. Nothing was stopped: press Finish again once it is done\. Nothing was changed\./);
-  assert.ok(a.board.terminal(a.task));
+  a.board.update(a.task, { status: "running" });
+  let stops = 0;
+  a.board.terminal = (t) => (t.id === a.task.id ? { dispose() { stops++; } } : undefined); // never ends
+  await assert.rejects(run(a.board, a.task),
+    /^Error: Finish stopped while closing the session: Its session is still running after 2 seconds\. Close its tab, then press Finish again\. Already done: Stopped its work under way \(its session is working\)\. The worktree was kept\.$/);
+  assert.equal(stops, 1);
   assert.deepEqual([a.task.status, fs.existsSync(fx.worktree)], ["running", true]);
+  assert.equal(sh(fx.origin, "log", "--oneline", "main").includes("task change"), false);
+});
+
+test("the user's Finish: a session that starts working while the dialog is open is stopped after it, and the card lands", async () => {
+  const fx = fixture();
+  const a = boardFor(fx, { live: true, sessionId: "s1" });
+  let state;
+  // Not refused (that would only cost the user a second press), but said: a turn cut short is never merged silently.
+  assert.deepEqual(await run(a.board, a.task, { confirm: async (plan, related, s) => { state = s; a.board.update(a.task, { status: "running" }); return true; } }), [stoppedNote("its session is working")]);
+  assert.deepEqual(state.stops, [], "idle when the dialog was shown");
+  assert.equal(a.board.terminal(a.task), undefined);
+  assert.deepEqual([a.task.status, a.task.interrupted, fs.existsSync(fx.worktree)], ["done", undefined, false]);
+  assert.match(sh(fx.origin, "log", "--oneline", "main"), /task change/);
 });
 
 test("a session waiting on a prompt is no work under way: the dialog says the prompt goes unanswered, and Finish closes it", async () => {
@@ -675,21 +908,104 @@ test("a session waiting on a prompt is no work under way: the dialog says the pr
   a.board.update(a.task, { status: "needs-input" });
   let state;
   await run(a.board, a.task, { confirm: async (plan, related, s) => { state = s; return true; } });
-  assert.deepEqual([state.open, state.asking], [true, true]);
+  assert.deepEqual([state.open, state.asking, state.stops], [true, true, []]);
   assert.equal(a.board.terminal(a.task), undefined);
   assert.deepEqual([a.task.status, fs.existsSync(fx.worktree)], ["done", false]);
 });
 
-test("running acceptance checks refuse Finish; nothing is stopped and the run keeps its result", async () => {
+test("the user's Finish stops the card's running acceptance checks after the dialog, not before, and lands", async () => {
   const fx = fixture();
   const { board, task } = boardFor(fx);
-  const checks = { status: "running", run: path.join(board.dir, "checks", task.id, "1") };
-  board.recordChecks(task, checks);
-  await assert.rejects(run(board, task), /is still working \(its acceptance checks are running\)/);
-  assert.deepEqual([task.checks?.status, task.status, fs.existsSync(fx.worktree)], ["running", "review", true]);
+  board.recordChecks(task, { status: "running", run: path.join(board.dir, "checks", task.id, "1") });
+  const worker = checkWorker(board, task, 5); // it takes five looks to end once stopped: Finish waits for it
+  let state;
+  assert.equal(await run(board, task, { confirm: async (plan, related, s) => { state = s; return false; } }), false);
+  assert.deepEqual([state.open, state.stops, worker.stops, task.checks?.status], [false, ["its acceptance checks are running"], 0, "running"], "cancelled: nothing was stopped");
+  let mergedWhileAlive;
+  assert.deepEqual(await run(board, task, { step: (s) => { if (/^Merging/.test(s)) mergedWhileAlive = worker.alive; } }), [stoppedNote("its acceptance checks are running")]);
+  assert.deepEqual([worker.stops, worker.polls > 5, worker.alive, mergedWhileAlive], [1, true, false, false], "stopped once, waited for, then merged");
+  assert.deepEqual([task.checks, task.status, task.interrupted, task.merged, fs.existsSync(fx.worktree)], [undefined, "done", undefined, true, false]);
 });
 
-test("a master whose run still has live cards refuses Finish; the run is not stopped or paused", async () => {
+test("the user's Finish: acceptance checks that do not end once stopped keep the worktree, and the error says they were stopped", async () => {
+  const fx = fixture();
+  const { board, task } = boardFor(fx);
+  board.recordChecks(task, { status: "running", run: path.join(board.dir, "checks", task.id, "1") });
+  const worker = checkWorker(board, task, Infinity);
+  await assert.rejects(run(board, task),
+    /^Error: Finish stopped while closing the session: Its acceptance checks were stopped and have not ended after 2 seconds\. End them, then press Finish again\. Already done: Stopped its work under way \(its acceptance checks are running\)\. The worktree was kept\.$/);
+  assert.deepEqual([worker.stops, task.checks.status, task.status, fs.existsSync(fx.worktree)], [1, "running", "review", true]);
+  assert.equal(sh(fx.origin, "log", "--oneline", "main").includes("task change"), false);
+});
+
+test("the user's Finish refuses work it cannot stop, before its dialog: a turn in Codex's editor, and a provider panel the board does not drive", async () => {
+  const fx = fixture();
+  const a = boardFor(fx, { sessionId: "th1" });
+  a.board.update(a.task, { provider: "codex", codexEditor: true, status: "running" });
+  const editor = a.board.codexEditorStatus.bind(a.board);
+  a.board.codexEditorStatus = (t) => (t.id === a.task.id ? "running" : editor(t));
+  let asked = false;
+  await assert.rejects(run(a.board, a.task, { confirm: async () => (asked = true) }),
+    /^Error: Finish stopped while checking the task: This task is still working in Codex's editor\. Stop it there first, then press Finish again\. Nothing was changed\. The worktree was kept\.$/);
+  assert.deepEqual([asked, a.task.status, fs.existsSync(fx.worktree)], [false, "running", true]);
+  const fy = fixture();
+  const b = boardFor(fy);
+  const handed = { extension: "fixture.panel", name: "the Fixture panel", drives: false, start: async () => undefined, open: async () => undefined };
+  b.board.providerPanel = () => handed;
+  b.board.update(b.task, { provider: "antigravity", providerPanel: { extension: "fixture.panel", name: "the Fixture panel", conversation: "c1", drives: false }, status: "running" });
+  await assert.rejects(run(b.board, b.task, { confirm: async () => (asked = true) }),
+    /^Error: Finish stopped while checking the task: This task is still working in the Fixture panel, which the board cannot stop\. Stop it in the panel first, then press Finish again\. Nothing was changed\. The worktree was kept\.$/);
+  assert.deepEqual([asked, b.task.status, fs.existsSync(fy.worktree)], [false, "running", true]);
+  assert.equal(sh(fx.origin, "log", "--oneline", "main").includes("task change") || sh(fy.origin, "log", "--oneline", "main").includes("task change"), false);
+});
+
+test("the user's Finish on a provider panel the board drives: the turn is stopped there, its end waited for, then the card lands", async () => {
+  const fx = fixture();
+  const { board, task } = boardFor(fx);
+  let running = true, endedAt = 0, mergedAt = 0;
+  const stops = [];
+  const driven = { extension: "fixture.panel", name: "the Fixture panel", drives: true, start: async () => "c1", open: async () => undefined,
+    stop: async (c) => { stops.push(c); setTimeout(() => { running = false; endedAt = Date.now(); }, 150); },
+    conversations: async () => new Map([["c1", { running, folders: [] }]]) };
+  board.providerPanel = () => driven;
+  board.update(task, { provider: "antigravity", providerPanel: { extension: "fixture.panel", name: "the Fixture panel", conversation: "c1", drives: true }, status: "running" });
+  let state;
+  assert.deepEqual(await run(board, task, { confirm: async (p, r, s) => { state = s; return true; }, step: (s) => { if (/^Merging/.test(s)) mergedAt = Date.now(); } }), [stoppedNote("its session is working")]);
+  assert.deepEqual(state.stops, ["its session is working"]);
+  assert.deepEqual(stops, ["c1"]);
+  assert.ok(endedAt && mergedAt >= endedAt, "merged only after the panel reported the turn's end");
+  assert.deepEqual([task.status, task.interrupted, task.merged, fs.existsSync(fx.worktree)], ["done", undefined, true, false]);
+});
+
+test("the user's Finish on a driven provider panel whose turn does not end: the error names the panel and nothing lands", async () => {
+  const fx = fixture();
+  const { board, task } = boardFor(fx);
+  const driven = { extension: "fixture.panel", name: "the Fixture panel", drives: true, start: async () => "c1", open: async () => undefined,
+    stop: async () => undefined, conversations: async () => new Map([["c1", { running: true, folders: [] }]]) };
+  board.providerPanel = () => driven;
+  board.update(task, { provider: "antigravity", providerPanel: { extension: "fixture.panel", name: "the Fixture panel", conversation: "c1", drives: true }, status: "running" });
+  await assert.rejects(run(board, task),
+    /^Error: Finish stopped while closing the session: Its turn in the Fixture panel is still running after 2 seconds\. Stop it in the panel, then press Finish again\. Already done: Stopped its work under way \(its session is working\)\. The worktree was kept\.$/);
+  assert.deepEqual([task.status, fs.existsSync(fx.worktree), sh(fx.origin, "log", "--oneline", "main").includes("task change")], ["running", true, false]);
+});
+
+test("the user's Finish on a Claude panel session mid-turn: its tab is closed, the CLI that stays is ended by the fallback, then the card lands", async () => {
+  const fx = fixture({ dirty: true });
+  const q = boardFor(fx, { sessionId: "s1" });
+  const own = simulated(q.board);
+  own.set(4103, "100");
+  let listed = true, ended = 0, closed = 0;
+  sessionList(q.board, () => (listed ? [{ pid: 4103, sessionId: "s1", cwd: fx.worktree, configDir: "", procStart: "100" }] : []));
+  q.board.killSession = () => { ended++; listed = false; own.delete(4103); return true; };
+  q.board.update(q.task, { status: "running" });
+  let state;
+  assert.deepEqual(await run(q.board, q.task, { closeTab: async () => { closed++; }, confirm: async (p, r, s) => { state = s; return true; } }), [stoppedNote("its session is working")]);
+  assert.deepEqual([state.open, state.stops, closed, ended], [true, ["its session is working"], 1, 1]);
+  assert.equal(sh(fx.origin, "show", "main:b.txt"), "new");
+  assert.deepEqual([q.task.status, q.task.interrupted, q.task.merged, fs.existsSync(fx.worktree)], ["done", undefined, true, false]);
+});
+
+test("the user's Finish still refuses a master whose run has live cards, and says it stops only the card's own work; nothing is stopped or paused", async () => {
   const fx = fixture();
   const { board, task } = boardFor(fx);
   const child = board.add("Child", "work");
@@ -697,9 +1013,40 @@ test("a master whose run still has live cards refuses Finish; the run is not sto
   let open = true;
   const terminal = board.terminal;
   board.terminal = (t) => (t.id === child.id && open ? { dispose() { open = false; } } : terminal(t));
-  await assert.rejects(run(board, task), /is still working \(1 card of its run is still running\)/);
+  let asked = false;
+  await assert.rejects(run(board, task, { confirm: async () => (asked = true) }),
+    /^Error: Finish stopped while checking the task: "Finish me" is still working \(1 card of its run is still running\)\. Finish stops this card's own work, but not other cards of its run: stop them or wait for them to end, then Finish again\. Nothing was changed\. The worktree was kept\.$/);
+  assert.equal(asked, false);
   assert.equal(open, true);
   assert.deepEqual([task.paused, task.status, child.status], [undefined, "review", "running"]);
+  // A live card of its run that starts while the dialog is open: refused after it too, with nothing stopped.
+  board.update(child, { status: "review" });
+  open = false;
+  await assert.rejects(run(board, task, { confirm: async () => { open = true; board.update(child, { status: "running" }); return true; } }),
+    /closing the session: It started working while the dialog was open \(1 card of its run is still running\)\. Nothing was stopped: Finish stops this card's own work, but not other cards of its run/);
+  assert.deepEqual([open, child.status, task.status, fs.existsSync(fx.worktree)], [true, "running", "review", true]);
+});
+
+test("board.js finish <id> (F120) and an automatic finish still refuse a card whose own work is under way, and stop nothing", async () => {
+  const fx = fixture();
+  sh(fx.worktree, "push", "-q", "origin", "HEAD:main"); // landed: busy is its only reason
+  const a = boardFor(fx, { live: true, sessionId: "s1" });
+  a.board.update(a.task, { status: "running" });
+  const r = await a.board.finishLanded(a.task, { by: "root" });
+  assert.equal(r.error, `finish: nothing was changed: it is still working (its session is working). Finish on card ${a.task.id} is the user's.`);
+  assert.deepEqual([!!a.board.terminal(a.task), a.task.status, fs.existsSync(fx.worktree)], [true, "running", true]);
+  // autoFinish's own Finish (completeHeld, no stopsWork): refused with the 7 November words.
+  await assert.rejects(a.board.completeHeld(a.task, yes, () => undefined, undefined, quick, noModel),
+    /is still working \(its session is working\)\. Finish does not stop work: wait for it to end, or press Stop first, then Finish again\./);
+  assert.deepEqual([!!a.board.terminal(a.task), a.task.status, fs.existsSync(fx.worktree)], [true, "running", true]);
+  // autoFinish itself leaves a working master alone.
+  const fy = fixture({ kids: 1 });
+  const { board, master } = runFor(fy);
+  let open = true;
+  board.terminal = (t) => (t.id === master.id && open ? { dispose() { open = false; } } : undefined);
+  board.update(master, { status: "running" });
+  assert.equal(await autoFinish(board, master, deps([])), "stopped");
+  assert.deepEqual([open, master.status, fs.existsSync(fy.worktree)], [true, "running", true]);
 });
 
 test("work already merged (the session pushed it itself): Finish skips merge and push, updates local main, deletes the worktree", async () => {
@@ -816,35 +1163,66 @@ test("branch and folder both gone: Finish just moves the card to Done, not marke
 
 // 12 November 2026 (docs/plans/2026-11-12-finish-worktree-tool-lock.md): Codex's MCP helpers kept a merged card's worktree as their
 // cwd, so Windows would not delete the folder. Linux deletes a folder that is a process's cwd, so the lock itself is Windows only.
-test("a tool process holding the worktree folder (Windows): Finish lands the work, says only the folder is left and marks cleanup pending; Finish again once it ends only deletes the folder", { skip: process.platform !== "win32" && "a process's cwd does not lock a folder on Linux" }, async () => {
+// Until 28 November 2026 Finish landed the work, kept the folder and asked the user to close whatever had it open. Since then
+// (the user: "find every process that is locked in on that folder and kill it and confirm that it's killed") Finish ends them itself.
+test("helper processes holding the worktree folder (Windows): Finish ends each one, confirms it is gone, then removes the folder and the card is Done", { skip: process.platform !== "win32" && "a process's cwd does not lock a folder on Linux" }, async () => {
   const fx = fixture();
   const { board, task } = boardFor(fx, { sessionId: "s1" });
-  const { spawn } = require("node:child_process");
-  const holder = spawn(process.execPath, ["-e", "setInterval(() => {}, 1e6)"], { cwd: fx.worktree, stdio: "ignore" });
-  await new Promise((r) => holder.once("spawn", r));
+  const { spawn } = require("node:child_process"), { once } = require("node:events");
+  // Two helpers, as a session leaves them: one has the folder as its working folder, the other has a file in it open.
+  fs.writeFileSync(path.join(fx.repo, ".git", "info", "exclude"), "helper.log\n");
+  const speak = "process.stdout.write('up'); setInterval(() => {}, 1e6)";
+  const helpers = [spawn(process.execPath, ["-e", speak], { cwd: fx.worktree, stdio: ["ignore", "pipe", "ignore"] }),
+    spawn(process.execPath, ["-e", `require("fs").openSync(${JSON.stringify(path.join(fx.worktree, "helper.log"))}, "w"); ${speak}`], { cwd: fx.root, stdio: ["ignore", "pipe", "ignore"] })];
+  const bystander = spawn(process.execPath, ["-e", speak], { cwd: fx.root, stdio: ["ignore", "pipe", "ignore"] }); // runs beside the folder, not in it
+  const exits = helpers.map((h) => once(h, "exit"));
   try {
-    const before = sh(fx.origin, "rev-parse", "main");
-    await assert.rejects(run(board, task), (e) => {
-      assert.match(e.message, /^Work merged and pushed to origin\/main; its worktree .*t1 was kept whole, because something the board has no record of still has the folder open, often a tool the session started \(for a Codex editor session, that window's Codex helpers\)\. Close it\. Then press Finish again: it only retries the cleanup\./s);
-      assert.doesNotMatch(e.message, /nothing was merged|worktree was kept/);
-      return true;
-    });
-    const landed = sh(fx.origin, "rev-parse", "main");
-    assert.notEqual(landed, before);
-    assert.match(sh(fx.origin, "log", "--oneline", "-1", "main"), /task change/);
-    assert.deepEqual([task.merged, task.cleanupPending, task.status === "done"], [true, true, false]);
-    // M-02 (19 November 2026): the folder is asked about before git touches it, so the worktree is whole, not emptied and deregistered.
-    assert.ok(fs.existsSync(path.join(fx.worktree, ".git")) && fs.existsSync(path.join(fx.worktree, "a.txt")) && sh(fx.repo, "branch", "--list", fx.branch) !== "");
-    assert.deepEqual([task.cleanup.sha, task.cleanup.into, task.cleanup.holders.map((h) => h.owner)], [landed, "origin/main", ["unknown"]]);
-    await assert.rejects(board.resume(task), /This task is already merged; its folder only waits to be deleted\. Press Finish to delete it, or start a new card\./);
-    holder.kill();
-    await new Promise((r) => holder.once("exit", r));
-    const head = sh(fx.repo, "rev-parse", "HEAD");
-    assert.deepEqual(await run(board, task), [`Its work was already in origin/main (${landed.slice(0, 7)}); only its worktree was left, and it was deleted.`]);
-    assert.deepEqual([task.status, task.merged, task.cleanupPending, task.worktree], ["done", true, undefined, undefined]);
+    await Promise.all([...helpers, bystander].map((h) => once(h.stdout, "data"))); // each has its folder, or its file, once it has spoken
+    assert.equal(board.worktreeHeld(fx.worktree), true); // the folder is locked: Windows would refuse to delete it
+    await assert.rejects(fs.promises.rm(fx.worktree, { recursive: true }), /EBUSY|EPERM|ENOTEMPTY/);
+    const before = sh(fx.origin, "rev-parse", "main"), ended = [], scan = board.scanHolders;
+    board.scanHolders = async (folder, end = [], force) => { ended.push(...end.map((h) => h.pid)); return scan(folder, end, force); };
+    assert.deepEqual(await run(board, task), []);
+    await Promise.all(exits); // each helper has ended
+    assert.deepEqual([...new Set(ended)].sort(), helpers.map((h) => h.pid).sort()); // those two, and nothing else
+    assert.deepEqual([helpers.map((h) => h.exitCode !== null || h.signalCode !== null), bystander.exitCode], [[true, true], null]);
+    assert.deepEqual([task.status, task.merged, task.cleanupPending, task.cleanup, task.worktree], ["done", true, undefined, undefined, undefined]);
     assert.equal(fs.existsSync(fx.worktree), false);
-    assert.deepEqual([sh(fx.origin, "rev-parse", "main"), sh(fx.repo, "rev-parse", "HEAD")], [landed, head]); // no new commit or push
-  } finally { holder.kill(); }
+    assert.notEqual(sh(fx.origin, "rev-parse", "main"), before);
+    assert.match(sh(fx.origin, "log", "--oneline", "-1", "main"), /task change/);
+    assert.equal(sh(fx.repo, "branch", "--list", fx.branch), "");
+  } finally { for (const h of [...helpers, bystander]) h.kill(); }
+});
+
+// What Finish never ends is named, so the message says what to close: the folder is kept, and nothing is ended for it.
+test("a holder Finish does not end (an app with a window): the work lands, the folder is kept, and the message names the app", async () => {
+  const fx = fixture(), { board, task } = boardFor(fx, { sessionId: "s1" });
+  const app = { pid: 4242, parent: 4000, name: "explorer.exe", image: "C:\\Windows\\explorer.exe", parentImage: "", command: "explorer.exe", created: "1", window: true, runs: false, paths: ["docs"] };
+  const asked = [];
+  let open = true;
+  board.scanHolders = async (folder, end = []) => { asked.push([folder, end.map((h) => h.pid)]); return { holders: open ? [app] : [], ancestors: [], ended: [], failed: [], unreadable: 0 }; };
+  board.worktreeHeld = () => open;
+  await assert.rejects(finishIn(board, task, [], { limits: brief }),
+    /^Error: Work merged and pushed to origin\/main; its worktree .*t1 was kept whole, because the folder is still open in explorer\.exe \(process 4242: an app with a window, which Finish does not end\)\. Close it\. Then press Finish again: it only retries the cleanup\./s);
+  assert.ok(asked.length >= 2 && asked.every(([folder, end]) => folder === fx.worktree && !end.length)); // read, and nothing ended
+  assert.deepEqual([task.merged, task.cleanupPending, task.cleanup.holders, fs.existsSync(path.join(fx.worktree, "a.txt"))],
+    [true, true, [{ what: "explorer.exe (process 4242)", owner: "unknown", state: "open" }], true]);
+  open = false; // the user closed its window
+  const landed = task.cleanup.sha; // read before the retry, which clears task.cleanup
+  assert.deepEqual(await finishIn(board, task, [], { limits: brief }), [cleanedUp(landed)]);
+  assert.deepEqual([task.status, fs.existsSync(fx.worktree)], ["done", false]);
+});
+
+// A process that would not end is named with Windows's reason; one more round is not tried for it.
+test("a holder that will not end: Finish says which process and why, and keeps the folder", async () => {
+  const fx = fixture(), { board, task } = boardFor(fx, { sessionId: "s1" });
+  const stuck = { pid: 5151, parent: 1, name: "node.exe", image: "C:\\node.exe", parentImage: "", command: "node server.js", created: "9", window: false, runs: false, paths: ["."] };
+  const rounds = [];
+  board.scanHolders = async (_folder, end = []) => { rounds.push(end.map((h) => `${h.pid}:${h.created}`)); return { holders: [stuck], ancestors: [], ended: [], failed: end.length ? [{ pid: 5151, why: "Access is denied" }] : [], unreadable: 0 }; };
+  board.worktreeHeld = () => true;
+  await assert.rejects(finishIn(board, task, [], { limits: brief }), /was kept whole, because the folder is still open in node\.exe \(process 5151: it would not end: Access is denied\)\. Close it\. Then press Finish again/s);
+  assert.deepEqual(rounds.slice(0, 3), [[], ["5151:9"], []]); // read, asked to end once (with its start time), then only read again
+  assert.equal(rounds.filter((r) => r.length).length >= 1 && rounds.every((r) => r.length <= 1), true);
 });
 
 test("Finish retains the recovery ref through failed folder removal and releases it on cleanup retry", async (t) => {
@@ -1976,6 +2354,60 @@ test("BUG-14: this repository's full-suite checks give Finish room for the slowe
   }
 });
 
+test("auto-finish expires a saved Done after a human addition and ignores its own follow-up", async () => {
+  const fx = fixture(), { board, master } = runFor(fx);
+  const old = { ...verdict(fx, "done"), snapshot: await worktreeSnapshot(master.worktree) };
+  const before = sh(fx.origin, "rev-parse", "main");
+  const events = board.events(master.id);
+  const submit = prompt => events.push({ t: Date.now(), hook_event_name: "UserPromptSubmit", session_id: master.sessionId, prompt });
+  submit(master.prompt);
+  const repair = "Reopen the first card to gather evidence.";
+  board.recordBoardPrompt(master, repair);
+  submit(`${board["runContext"](master)}\n\n${repair}`);
+  submit(`${board["runContext"](master)}\n\nAlso deliver b.txt.`);
+  let deliveries = 0;
+  board.completeHeld = async () => { deliveries++; };
+  const affirm = await autoFinish(board, master, deps([async () => {
+    const input = await reviewInput(board, master);
+    assert.deepEqual(input.followUps, ["Also deliver b.txt."]);
+    assert.deepEqual(reviewConditions(input), ["a.txt exists.", "Also deliver b.txt."]);
+    return old; // a stale reviewer cannot re-issue the earlier one-finding Done.
+  }]), old);
+  assert.equal(affirm, "asked");
+  assert.match(master.selfFinish.step, /lacks verified evidence/);
+  assert.deepEqual([deliveries, sh(fx.origin, "rev-parse", "main")], [0, before]);
+});
+
+test("whole-run review uses the raw draft and records developer scope additions from answers", async () => {
+  const fx = fixture(), { board, master } = runFor(fx);
+  const contents = "Deliver a.txt.\n\nDone when (added by Entomatical)\nGoal: Read the quoted heading.\n\nDeliver b.txt.";
+  const question = "What language should the output use?";
+  board.update(master, {
+    prompt: `You are an orchestrator card on the Entomatical. The brief below says what you may do and how;\n\nDelegate and call board.js finish.\n\n---\n\nYour task:\n\n${contents}`,
+    reviewPromptText: contents,
+    doneReview: { ...verdict(fx, "unsure"), questions: [{ question, suggested: "The output must be English." }] }
+  });
+  const skipped = await reviewInput(board, master, `${question}\nThe output must be English.`);
+  assert.ok(reviewConditions(skipped).includes("Deliver b.txt."));
+  assert.ok(!reviewConditions(skipped).some(condition => /Delegate|English/.test(condition)));
+  const answered = await reviewInput(board, master, `${question}\nThe output must be German.`);
+  assert.ok(reviewConditions(answered).includes("The output must be German."));
+  assert.deepEqual((await reviewInput(board, master)).followUps, ["The output must be German."]);
+});
+
+test("auto-finish rechecks human scope at delivery even without configured checks", async () => {
+  const fx = fixture(), { board, master } = runFor(fx);
+  let deliveries = 0;
+  board.completeHeld = async (_task, _confirm, _step, _close, _limits, helpers) => {
+    board.recordDeveloperFollowUp(master, "Also deliver b.txt.");
+    await helpers.beforePush(master.worktree);
+    deliveries++;
+  };
+  assert.equal(await autoFinish(board, master, deps([verdict(fx, "done")])), "stopped");
+  assert.equal(deliveries, 0);
+  assert.match(master.selfFinish.error, /lacks verified evidence/);
+});
+
 test("auto-finish holds a missing required file when its sole producer was cancelled", async () => {
   const fx = fixture({ kids: 1 });
   const { board, master, children: [producer] } = runFor(fx);
@@ -2088,6 +2520,12 @@ test("auto-finish accepts the developer's explicit waiver for the named output o
   master.doneReview.questions[0].suggested = "";
   const approved = await reviewInput(board, master, question + "\n" + waiver);
   const manual = { ...claimed, ...validReview(claimed, approved), snapshot: await worktreeSnapshot(master.worktree) };
+  const oldConditions = runConditions(master.completion.doneWhen, approved.children);
+  const oldDigest = require("node:crypto").createHash("sha256").update(JSON.stringify(["review-2026-11-23.4", master.prompt, [], oldConditions, manual.findings])).digest("hex");
+  board.update(master, { reviewScope: undefined, doneReview: { ...manual, wholeRunEvidence: "wrong-old-digest" } });
+  assert.deepEqual((await reviewInput(board, master)).approvalLines, [], "an unverifiable legacy verdict cannot grant a waiver");
+  board.update(master, { doneReview: { ...manual, wholeRunEvidence: oldDigest } });
+  assert.deepEqual((await reviewInput(board, master)).approvalLines, [waiver], "a validated saved waiver survives the upgrade");
   // A later tree edit requires fresh file evidence. A verified waiver for the same named condition survives that review.
   fs.writeFileSync(path.join(master.worktree, "extra.txt"), "a later edit\n");
   const d = deps([async () => {
@@ -2281,6 +2719,50 @@ test("auto-finish: a manual Done whose snapshot no longer matches the worktree t
   assert.equal(await autoFinish(board, master, d, manual), "finished");
   assert.deepEqual(d.calls, [{ auto: true }]);
   assert.match(sh(fx.origin, "log", "--oneline", "main"), /after the review/);
+});
+
+test("updateLocal preserves matching untracked originals and refuses different copies", async () => {
+  const fx = fixture({ upstream: false, existingFile: "unrelated.txt" });
+  const local = name => path.join(fx.repo, name);
+  const first = "audit index.md", second = "repair plan.md";
+  for (const name of [first, second]) fs.writeFileSync(path.join(fx.worktree, name), name + "\n");
+  sh(fx.worktree, "add", first, second); sh(fx.worktree, "commit", "-qm", "plans");
+  fs.writeFileSync(local("unrelated.txt"), "work in progress\n");
+  fs.writeFileSync(local(first), first + "\r\n");
+  fs.writeFileSync(local(second), "owner edits\n");
+  const head = sh(fx.repo, "rev-parse", "HEAD"), notes = [];
+  const finish = () => f.updateLocal(fx.repo, fx.branch, { target: "main" }, notes);
+  await assert.rejects(finish(), /repair plan\.md/);
+  assert.equal(sh(fx.repo, "rev-parse", "HEAD"), head);
+  assert.equal(fs.readFileSync(local(first), "utf8"), first + "\r\n");
+  assert.equal(fs.readFileSync(local(second), "utf8"), "owner edits\n");
+  assert.deepEqual(fs.readdirSync(local(".git")).filter(x => x.startsWith("entomatical-finish-")), []);
+
+  fs.writeFileSync(local(second), second + "\n");
+  const hook = local(".git/hooks/pre-merge-commit");
+  fs.writeFileSync(hook, "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+  await assert.rejects(finish(), /Original untracked files are preserved/);
+  const backups = fs.readdirSync(local(".git")).filter(x => x.startsWith("entomatical-finish-"));
+  assert.equal(backups.length, 1);
+  const recovery = path.join(local(".git"), backups[0]);
+  assert.equal(sh(fx.repo, "rev-parse", "HEAD"), head);
+  assert.equal(fs.readFileSync(local(first), "utf8"), first + "\r\n");
+  assert.equal(fs.readFileSync(local(second), "utf8"), second + "\n");
+  assert.equal(sh(fx.repo, "ls-files", "--", first, second), "");
+  fs.unlinkSync(hook);
+  fs.writeFileSync(local(first), "edited after restoration\n");
+  assert.equal(fs.readFileSync(path.join(recovery, first), "utf8"), first + "\r\n");
+  fs.writeFileSync(local(first), first + "\r\n");
+
+  await finish();
+  sh(fx.repo, "merge-base", "--is-ancestor", fx.branch, "HEAD");
+  assert.equal(sh(fx.repo, "log", "-1", "--format=%s"), `Merge branch '${fx.branch}'`);
+  const saved = /^Matching untracked originals preserved in (.+)\.$/.exec(notes[0])[1];
+  assert.equal(fs.readFileSync(path.join(saved, first), "utf8"), first + "\r\n");
+  assert.equal(fs.readFileSync(path.join(saved, second), "utf8"), second + "\n");
+  assert.equal(fs.readFileSync(local("unrelated.txt"), "utf8"), "work in progress\n");
+  assert.equal(sh(fx.repo, "status", "--porcelain", "--", first, second), "");
+  assert.match(await finish(), /already has it/);
 });
 
 test("updateLocal leaves the owner's own merge in progress alone: it throws and their resolved files stay", async () => {
@@ -2723,6 +3205,21 @@ test("vault: only a repo the user listed has one, bound to an installed helper o
   const script = path.join(fx.root, process.platform === "win32" ? "helper.ps1" : "helper.sh");
   fs.writeFileSync(script, "exit 0\n", { mode: 0o644 });
   assert.match(f.vaultHelperMissing({ command: script }), process.platform === "win32" ? /is not a program Windows can start \(\.exe, \.com, \.cmd or \.bat\)$/ : /is not executable$/);
+  if (process.platform !== "win32") {
+    // A script whose "#!" interpreter cannot run: VS Code would report exit 1, the same as a refusal (F125). Only its first line is read.
+    const shebang = (name, first) => { const p = path.join(fx.root, name); fs.writeFileSync(p, `${first}\nexit 0\n`, { mode: 0o755 }); return p; };
+    // The kernel ends the interpreter's path at a space, so these name paths without one (the scratch folder has one).
+    const noInterp = shebang("no-interp.sh", "#!/no-such-dir-f125/sh");
+    assert.equal(f.vaultHelperMissing({ command: noInterp }), `its helper ${noInterp} could not be started (its first line names the interpreter /no-such-dir-f125/sh, which is not installed)`);
+    assert.match(f.vaultHelperMissing({ command: shebang("plain.sh", "#!/etc/hosts -e") }), /could not be started \(its first line names the interpreter \/etc\/hosts, which is not executable\)$/);
+    assert.match(f.vaultHelperMissing({ command: shebang("env.sh", "#!/usr/bin/env -S no-such-program-f125 --flag") }), /could not be started \(its first line runs no-such-program-f125 through \/usr\/bin\/env, and no-such-program-f125 is not on this window's PATH\)$/);
+    assert.equal(f.vaultHelperMissing({ command: shebang("good.sh", "#!/bin/sh") }), undefined);
+    assert.equal(f.vaultHelperMissing({ command: shebang("good-env.sh", "#!/usr/bin/env sh") }), undefined);
+    // An env option that takes a value is not taken for the program: this one runs sh.
+    assert.equal(f.vaultHelperMissing({ command: shebang("env-u.sh", "#!/usr/bin/env -S -u FOO sh") }), undefined);
+    // Saved on Windows: the kernel looks for "/bin/sh\r".
+    assert.match(f.vaultHelperMissing({ command: shebang("crlf.sh", "#!/bin/sh\r") }), /could not be started \(its first line ends in a Windows line ending, which the system reads as part of the interpreter's name\)$/);
+  }
   // A setting that cannot be used stops Finish before it changes anything.
   const { board, task } = boardFor(fx);
   board.vaultOf = () => ({ [fx.repo]: { command: "vault-helper" } });
@@ -2750,7 +3247,7 @@ test("vault: Finish of a repo whose main still tracks a disabled origin merges l
   assert.deepEqual([shown.remote, shown.remoteBranch, shown.vault.name, shown.vault.command, shown.vault.args], [undefined, undefined, "test vault", process.execPath, [fx.script, "push"]]);
   assert.deepEqual(steps, ["Checking the task", "Closing the session", "Merging with main", "Merging into main", "Telling related sessions", "Deleting the worktree",
     "Uploading main to test vault: enter your PIN and touch the key when its terminal asks"]);
-  assert.ok(calls.some((c) => /^merge /.test(c)), "the trace is of this Finish");
+  assert.ok(calls.some((c) => /^(-c \S+ )*merge /.test(c)), "the trace is of this Finish");
   assert.deepEqual(calls.filter(remoteGit), [], "no fetch, push, ls-remote or transport was started by Entomatical");
   const merged = sh(fx.repo, "rev-parse", "main");
   assert.deepEqual([task.status, task.merged, fs.existsSync(fx.worktree), sh(fx.repo, "branch", "--list", fx.branch), fx.merges()], ["done", true, false, "", 1]);
@@ -2800,6 +3297,20 @@ test("vault: a helper that refuses after the merge leaves main merged with the u
   assert.deepEqual([done.state, done.sha, done.attempts, done.last.exitCode, fx.uploads(), fx.merges(), fx.inVault(), sh(fx.repo, "rev-parse", "main")], ["uploaded", merged, 2, 0, 2, 1, merged, merged]);
   assert.deepEqual(board.vaultWaiting(), []);
   vaultLine(t, "retry", fx, task);
+});
+
+test("vault: main moving while the helper runs is not recorded as uploaded: whether the vault has the approved commit is not known", async () => {
+  const fx = vaultFixture();
+  const { board, task } = vaultBoard(fx);
+  fx.mode("fail");
+  await run(board, task, { confirm: approve });
+  const merged = sh(fx.repo, "rev-parse", "main");
+  fx.mode("ok");
+  const helper = board.vaultRun;
+  board.vaultRun = async (...args) => { const r = await helper.apply(board, args); sh(fx.repo, "commit", "-q", "--allow-empty", "-m", "moved during the upload"); return r; };
+  const r = await board.uploadVault(task, { approve: true, confirm: async () => true });
+  assert.deepEqual([r.state, r.uncertain, r.sha, r.uploaded], ["pending", true, merged, undefined]);
+  assert.match(r.why, /^main moved while its helper ran, so whether test vault has \w{7} is not known$/);
 });
 
 test("vault: a helper stopped at its limit, or a terminal closed by hand, reports no result: merged locally, upload pending, and the next upload waits for the helper's check or for the user", async (t) => {
@@ -3070,7 +3581,7 @@ test("vault: an orchestrator that finishes by itself merges locally, has no appr
   infos.length = 0; opened.length = 0;
   const d = deps([verdict(fx, "done")]);
   const calls = await gitCalls(fx, async () => { assert.equal(await autoFinish(board, master, d), "finished"); });
-  assert.ok(calls.filter((c) => /^merge /.test(c)).length >= 2, `the trace is of this finish (the child's merge and main's): ${calls.length} git commands`);
+  assert.ok(calls.filter((c) => /^(-c \S+ )*merge /.test(c)).length >= 2, `the trace is of this finish (the child's merge and main's): ${calls.length} git commands`);
   assert.deepEqual(calls.filter(remoteGit), [], "no git command of the automatic finish talks to a remote");
   const merged = sh(fx.repo, "rev-parse", "main");
   assert.deepEqual([master.status, master.merged, fs.existsSync(fx.worktree), fx.uploads(), vaultTerminals.length - terminals, fx.inVault(), fx.merges()], ["done", true, false, 0, 0, "", 1]);
@@ -3094,7 +3605,7 @@ test("vault: a background delivery brings the work into main and starts no uploa
   const { board, task } = vaultBoard(fx);
   const terminals = vaultTerminals.length;
   const calls = await gitCalls(fx, () => deliverFirst(fx, board, task));
-  assert.ok(calls.some((c) => /^commit /.test(c)) && calls.some((c) => /^merge --ff-only /.test(c)), `the trace is of this delivery: ${calls.length} git commands`);
+  assert.ok(calls.some((c) => /^(-c \S+ )*commit /.test(c)) && calls.some((c) => /^(-c \S+ )*merge --ff-only /.test(c)), `the trace is of this delivery: ${calls.length} git commands`);
   assert.deepEqual(calls.filter(remoteGit), []);
   const delivered = sh(fx.repo, "rev-parse", "main");
   assert.deepEqual([task.vault, fx.uploads(), vaultTerminals.length - terminals, fx.inVault(), task.status, board.vaultWaiting()], [undefined, 0, 0, "", "review", []]);
@@ -3117,6 +3628,21 @@ function simulated(board) {
   board.processAlive = (pid) => procs.has(pid);
   board.processStart = async (pid) => procs.get(pid);
   return procs;
+}
+/**
+ * A stand-in acceptance-check worker for the card: running while the card's checks say so, until `polls` looks after it was
+ * stopped (Infinity: it never ends). Its stops and the looks at it are counted.
+ */
+function checkWorker(board, task, polls) {
+  const w = { stops: 0, polls: 0, alive: true };
+  board.checks.runningWorker = (t) => {
+    if (t.id !== task.id || t.checks?.status !== "running" || !w.alive) return undefined;
+    w.polls++;
+    if (w.stops && w.polls > polls) { w.alive = false; return undefined; }
+    return { run: t.checks.run, pid: 1 };
+  };
+  board.checks.stop = (t) => { if (t.id === task.id) { w.stops++; w.polls = 0; } };
+  return w;
 }
 /** The CLI's session list as a scan leaves it: what `list()` has now, without the files of sessions the board ended over 15 s ago (Board.scan). */
 const sessionList = (board, list) => Object.defineProperty(board, "external", { configurable: true, set() {},
@@ -3154,17 +3680,18 @@ const brief = { closeMs: 1000, pollMs: 20, resolveMs: 5000 };
 const finishIn = (board, task, steps, opts = {}) => board.complete(task, opts.confirm ?? yes, (s) => { steps.push(s); opts.step?.(s); }, opts.closeTab, opts.limits ?? quick, { ...noModel, ...opts.helpers });
 const cleanedUp = (sha, into = "origin/main") => `Its work was already in ${into} (${sha.slice(0, 7)}); only its worktree was left, and it was deleted.`;
 
-test("F60 normal Finish: Stop exits the session, but a separate helper retains the worktree and its open stdin", { skip: process.platform !== "linux" }, async t => {
+test("F60 normal Finish: releases a detached helper left by Stop before landing the work locally", { skip: process.platform !== "linux" }, async t => {
   const { once } = require("node:events"), { processStart } = require("../out/sessions.js");
   const fx = fixture({ upstream: false }), { board, task } = boardFor(fx, { sessionId: "s1" });
+  sh(fx.repo, "remote", "remove", "origin");
   const fifo = path.join(fx.root, "transport");
   execFileSync("mkfifo", [fifo]);
   const transport = fs.openSync(fifo, "r+");
-  // As in 655cf3, the transport outlives the session. Only this fixture writes the helper's exit message.
+  // The transport outlives the session. This helper has no board environment, even if the test runner is itself a card.
   const session = spawn(process.execPath, ["-e", `
     const child = require("node:child_process").spawn(process.execPath,
       ["-e", "process.stdin.once('data', () => process.exit(0)); setTimeout(() => process.exit(1), 30000).unref()"],
-      { detached: true, stdio: [4, 1, "ignore"] });
+      { detached: true, env: {}, stdio: [4, 1, "ignore"] });
     child.unref();
     process.send(child.pid);
     process.on("disconnect", () => process.exit(0));
@@ -3185,17 +3712,90 @@ test("F60 normal Finish: Stop exits the session, but a separate helper retains t
   await ended;
   assert.equal(await processStart(session.pid), undefined);
   assert.equal(fs.readlinkSync(`/proc/${helper}/cwd`), fs.realpathSync(fx.worktree));
-  const main = sh(fx.repo, "rev-parse", "main"), tip = sh(fx.worktree, "rev-parse", "HEAD");
-  const held = new RegExp(`process ${helper}.*working directory`, "i");
-  await assert.rejects(run(board, task), held);
   fs.writeFileSync(path.join(fx.worktree, "later.txt"), "keep\n");
-  await assert.rejects(run(board, task), held);
-  assert.deepEqual([await processStart(helper), sh(fx.repo, "rev-parse", "main"), sh(fx.worktree, "rev-parse", fx.branch),
-    sh(fx.worktree, "status", "--porcelain"), task.status, task.merged, task.cleanup], [helperStart, main, tip, "?? later.txt", "review", undefined, undefined]);
-  fs.writeSync(transport, "exit\n");
+  let exitedBeforeCommit = false;
+  assert.deepEqual(await run(board, task, { helpers: { async message() {
+    exitedBeforeCommit = !fs.existsSync(`/proc/${helper}/cwd`);
+    return "Commit by Finish";
+  } } }), []);
   await helperClosed;
+  assert.deepEqual([exitedBeforeCommit, task.status, fs.existsSync(fx.worktree), sh(fx.repo, "show", "main:later.txt")], [true, "done", false, "keep"]);
+});
+
+async function linuxProcess(t, cwd, env, setup = "") {
+  const { once } = require("node:events");
+  const child = spawn(process.execPath, ["-e", `${setup}\nprocess.send('ready'); setInterval(() => {}, 60000)`],
+    { cwd, env, stdio: ["ignore", "ignore", "ignore", "ipc"] });
+  const exited = once(child, "exit");
+  t.after(async () => { child.kill("SIGKILL"); await exited; });
+  await once(child, "message");
+  return { child, exited };
+}
+
+test("F60 normal Finish: ends a tagged Linux helper, keeps an unrelated holder, then pushes once and updates local main", { skip: process.platform !== "linux" }, async t => {
+  const fx = fixture({ dirty: true }), { board, task } = boardFor(fx);
+  pushFromOther(fx, "remote.txt", "upstream\n");
+  const local = sh(fx.repo, "rev-parse", "main"), remote = sh(fx.origin, "rev-parse", "main"), tip = sh(fx.repo, "rev-parse", fx.branch);
+  const sub = path.join(fx.worktree, "sub"), beside = fx.worktree + "-other";
+  fs.mkdirSync(sub); fs.mkdirSync(beside);
+  const env = { ENTOMATICAL_REPO: fx.repo, ENTOMATICAL_TASK: task.id };
+  const own = await linuxProcess(t, sub, env, `process.on('SIGTERM', () => require('fs').writeFileSync('last.txt', 'flushed'))`);
+  const unknown = await linuxProcess(t, fx.worktree, {}), sibling = await linuxProcess(t, beside, env);
+
+  await assert.rejects(run(board, task), new RegExp(`closing the session: Process ${unknown.child.pid} .*working directory.*Already done: Ended`, "i"));
+  assert.deepEqual(await own.exited, [null, "SIGKILL"]);
+  assert.deepEqual([sh(fx.repo, "rev-parse", "main"), sh(fx.origin, "rev-parse", "main"), sh(fx.repo, "rev-parse", fx.branch),
+    fs.readFileSync(path.join(sub, "last.txt"), "utf8"), task.status, unknown.child.signalCode, sibling.child.signalCode],
+  [local, remote, tip, "flushed", "review", null, null]);
+
+  unknown.child.kill(); await unknown.exited;
+  counted(fx);
+  const before = pushes(fx);
   assert.deepEqual(await run(board, task), []);
-  assert.deepEqual([task.status, fs.existsSync(fx.worktree), sh(fx.repo, "show", "main:later.txt")], ["done", false, "keep"]);
+  assert.deepEqual([pushes(fx) - before, sh(fx.repo, "rev-parse", "main"), sh(fx.repo, "show", "main:remote.txt"),
+    sh(fx.origin, "show", "main:sub/last.txt"), sh(fx.repo, "branch", "--list", fx.branch), fs.existsSync(fx.worktree), task.status, sibling.child.signalCode],
+  [1, sh(fx.origin, "rev-parse", "main"), "upstream", "flushed", "", false, "done", null]);
+});
+
+test("F60 normal Finish: releases a Codex thread helper and checks untagged MCP transports before Git", { skip: process.platform !== "linux" }, async t => {
+  const fx = fixture({ dirty: true }), { board, task } = boardFor(fx, { sessionId: "fixture-thread" });
+  board.update(task, { provider: "codex", codexEditorPolicy: { threadId: task.sessionId } });
+  const tagged = await linuxProcess(t, fx.worktree, { CODEX_THREAD_ID: task.sessionId }), mcp = await linuxProcess(t, fx.worktree, {});
+  const tip = sh(fx.repo, "rev-parse", "main");
+  let prunes = 0;
+  t.mock.method(require("../out/codex"), "pruneCodexHelpers", async (repo, dir, thread) => {
+    if (++prunes > 1) return; // the existing final check before worktree removal
+    assert.deepEqual([repo, dir, thread, sh(fx.repo, "rev-parse", "main"), sh(fx.origin, "rev-parse", "main")], [fx.repo, fx.worktree, task.sessionId, tip, tip]);
+    assert.equal(fs.existsSync(`/proc/${tagged.child.pid}/cwd`), false);
+    assert.deepEqual(await tagged.exited, [null, "SIGTERM"]);
+    mcp.child.kill(); await mcp.exited;
+  });
+  assert.deepEqual(await run(board, task), []);
+  assert.deepEqual([prunes, fs.existsSync(fx.worktree), task.status, sh(fx.origin, "show", "main:b.txt")], [2, false, "done", "new"]);
+});
+
+test("F60 normal Finish: Linux cleanup revalidates the PID start, card, thread and physical folder before signalling", { skip: process.platform !== "linux" }, async t => {
+  const { linuxCwdHolders, endLinuxHelpers } = require("../out/linux-holders");
+  const fx = fixture(), { task } = boardFor(fx), env = { ENTOMATICAL_TASK: task.id, ENTOMATICAL_REPO: fx.repo };
+  const mine = await linuxProcess(t, fx.worktree, env), peer = await linuxProcess(t, fx.worktree, { ...env, ENTOMATICAL_TASK: "other-card" });
+  const otherThread = await linuxProcess(t, fx.worktree, { ...env, CODEX_THREAD_ID: "other-thread" });
+  const snapshot = await linuxCwdHolders(fx.worktree), end = holders => endLinuxHelpers(fx.repo, fx.worktree, task.id, "my-thread", holders);
+  assert.equal(snapshot.length, 3);
+  assert.deepEqual(await end(snapshot.map(h => h.pid === mine.child.pid ? { ...h, started: "0" } : h)), []);
+  const moved = path.join(fx.root, "moved");
+  fs.renameSync(fx.worktree, moved); fs.symlinkSync(moved, fx.worktree);
+  await assert.rejects(end(snapshot), /folder changed/);
+  assert.deepEqual([mine, peer, otherThread].map(p => [p.child.signalCode, fs.readlinkSync(`/proc/${p.child.pid}/cwd`)]),
+    [[null, moved], [null, moved], [null, moved]]);
+});
+
+test("F60 normal Finish: a Linux helper that releases the folder on SIGTERM is spared escalation", { skip: process.platform !== "linux" }, async t => {
+  const fx = fixture(), { board, task } = boardFor(fx);
+  const helper = await linuxProcess(t, fx.worktree, { ENTOMATICAL_TASK: task.id, ENTOMATICAL_REPO: fx.repo },
+    `process.on('SIGTERM', () => process.chdir(${JSON.stringify(fx.root)}))`);
+  assert.deepEqual(await run(board, task), []);
+  assert.deepEqual([helper.child.signalCode, fs.readlinkSync(`/proc/${helper.child.pid}/cwd`), fs.existsSync(fx.worktree), task.status],
+    [null, fx.root, false, "done"]);
 });
 
 test("F60 normal Finish: closes its own idle terminal and ignores a similarly named sibling worktree", { skip: process.platform !== "linux" }, async t => {
@@ -3218,20 +3818,26 @@ test("F60 normal Finish: closes its own idle terminal and ignores a similarly na
     [1, 0, fs.realpathSync(sibling), "done", false]);
 });
 
-test("F60 normal Finish: cleanup-only and automatic Finish bypass the new cwd scan", { skip: process.platform !== "linux" }, async t => {
-  const fx = fixture(), { board, task } = boardFor(fx);
-  const late = path.join(fx.worktree, "late.txt");
-  await assert.rejects(run(board, task, { step(s) { if (s === "Telling related sessions") fs.writeFileSync(late, "keep"); } }), /only retries the cleanup/);
-  const landed = task.cleanup.sha, automatic = fixture({ kids: 1 }), { board: owner, master } = runFor(automatic);
+test("F60 normal Finish: a late Linux holder keeps the landed worktree and cleanup-only Finish releases its helper without pushing again", { skip: process.platform !== "linux" }, async t => {
+  const fx = counted(fixture()), { board, task } = boardFor(fx);
+  let late;
+  await assert.rejects(run(board, task, { helpers: { beforePush: async () => { late = await linuxProcess(t, fx.worktree, {}); } } }), /working directory.*only retries the cleanup/);
+  const landed = task.cleanup.sha;
+  assert.deepEqual([pushes(fx), task.cleanupPending, fs.existsSync(fx.worktree), late.child.signalCode], [1, true, true, null]);
+  late.child.kill(); await late.exited;
+  const tagged = await linuxProcess(t, fx.worktree, { ENTOMATICAL_TASK: task.id, ENTOMATICAL_REPO: fx.repo });
+  assert.deepEqual(await run(board, task), [cleanedUp(landed)]);
+  assert.deepEqual([await tagged.exited, pushes(fx), task.status, fs.existsSync(fx.worktree)], [[null, "SIGTERM"], 1, "done", false]);
+});
+
+test("F60 normal Finish: unattended automatic Finish does not acquire the interactive Linux cleanup", { skip: process.platform !== "linux" }, async t => {
+  const automatic = fixture({ kids: 1 }), { board: owner, master } = runFor(automatic);
   const read = fs.promises.readdir;
   let scans = 0;
   t.mock.method(fs.promises, "readdir", (dir, ...args) => {
     if (dir === "/proc") scans++;
     return read(dir, ...args);
   });
-  await assert.rejects(run(board, task), /late\.txt/);
-  fs.renameSync(late, path.join(fx.root, "saved"));
-  assert.deepEqual(await run(board, task), [cleanedUp(landed)]);
   assert.equal(await autoFinish(owner, master, deps([verdict(automatic, "done")])), "finished");
   assert.equal(scans, 0);
 });
@@ -3402,7 +4008,7 @@ test("M-02 unknown ownership: a session in the folder that no card holds, a proc
   let held = true;
   c.board.worktreeHeld = () => held;
   const third = [];
-  await assert.rejects(finishIn(c.board, c.task, third, { limits: brief }), /^Error: Work merged and pushed to origin\/main; its worktree .*t1 was kept whole, because something the board has no record of still has the folder open, often a tool the session started \(for a Codex editor session, that window's Codex helpers\)\. Close it\. Then press Finish again: it only retries the cleanup\./s);
+  await assert.rejects(finishIn(c.board, c.task, third, { limits: brief }), /^Error: Work merged and pushed to origin\/main; its worktree .*t1 was kept whole, because something the board has no record of still has the folder open, and Finish found no process of yours to end for it \(.*\)\. Wait a moment\. Then press Finish again: it only retries the cleanup\./s);
   const there3 = sh(fz.origin, "rev-parse", "main");
   keptWhole(fz, c.board, c.task, { sha: there3, why: /still has the folder open/ });
   assert.deepEqual(c.task.cleanup.holders, [{ what: "a process that has the folder open", owner: "unknown", state: "open" }]);
@@ -3510,25 +4116,28 @@ test("M-02 timeout: a writer of the card that does not end in time keeps the wor
   assert.deepEqual([logged.action, logged.stage], ["finish", "Deleting the worktree"]);
   const before = did(fx, steps);
   assert.deepEqual(before, { merges: 1, pushes: 1, uploads: 0 });
-  // While they run, Finish again is refused before its dialog, as for any card that is working.
-  await assert.rejects(finishIn(board, task, steps, { limits: brief }), /is still working \(its acceptance checks are running\)\. Finish does not stop work/);
-  assert.deepEqual([did(fx, steps), sh(fx.origin, "rev-parse", "main"), fs.existsSync(path.join(fx.worktree, ".git"))], [before, landed, true]);
-  task.checks = { status: "complete", run: "r1" };
-  assert.deepEqual(await finishIn(board, task, steps, { limits: brief }), [cleanedUp(landed)]);
-  assert.deepEqual([did(fx, steps), sh(fx.origin, "rev-parse", "main"), task.status, task.transcript, task.cleanup, fs.existsSync(fx.worktree)], [before, landed, "done", transcript, undefined, false]);
-  m02Line(t, "timeout", { worktree: "survived two Finishes; removed by the third, once the checks had ended", helper: "the card's acceptance checks, still running after the 1 s wait", owner: `card ${task.id}`, before: mpu(before), after: mpu(did(fx, steps)) });
+  // While they run, the user's Finish again stops them (28 November 2026: "stop it and finish") and only cleans up. Their stand-in
+  // worker ends only once it has been stopped, three looks later.
+  const worker = checkWorker(board, task, 3);
+  assert.deepEqual(await finishIn(board, task, steps, { limits: brief }), [`Stopped its work under way (its acceptance checks are running) before finishing.`, cleanedUp(landed)]);
+  assert.equal(worker.stops, 1);
+  assert.ok(worker.polls >= 3, `the wait looked ${worker.polls} times`);
+  assert.deepEqual([did(fx, steps), sh(fx.origin, "rev-parse", "main"), task.status, task.transcript, task.cleanup, task.checks, fs.existsSync(fx.worktree)], [before, landed, "done", transcript, undefined, undefined, false]);
+  m02Line(t, "timeout", { worktree: "survived one Finish; removed by the second, which stopped the checks", helper: "the card's acceptance checks, still running after the 1 s wait", owner: `card ${task.id}`, before: mpu(before), after: mpu(did(fx, steps)) });
 });
 
-test("M-02 approvals: a subagent waiting for an approval is work under way and refuses Finish; the session's own unanswered prompt is still the user's to close", async () => {
+test("M-02 approvals: a subagent waiting for an approval is work under way, which the user's Finish names and stops only once confirmed; the session's own unanswered prompt is still the user's to close", async () => {
   const fx = fixture();
   const a = boardFor(fx, { live: true, sessionId: "s1" });
   a.events.push({ t: 1, hook_event_name: "SessionStart", session_id: "s1" }, { t: 2, hook_event_name: "SubagentStart", agent_id: "ag1" },
     { t: 3, hook_event_name: "PermissionRequest", agent_id: "ag1", tool_name: "Bash" });
   a.board.update(a.task, { status: "needs-input" });
-  let asked = false;
-  await assert.rejects(run(a.board, a.task, { confirm: async () => (asked = true) }),
-    /^Error: Finish stopped while checking the task: "Finish me" is still working \(a subagent is waiting for an approval\)\. Finish does not stop work: wait for it to end, or press Stop first, then Finish again\. Nothing was changed\. The worktree was kept\.$/);
-  assert.deepEqual([asked, !!a.board.terminal(a.task), a.task.status, fs.existsSync(fx.worktree)], [false, true, "needs-input", true]);
+  let seen;
+  assert.equal(await run(a.board, a.task, { confirm: async (plan, related, s) => { seen = s; return false; } }), false);
+  assert.deepEqual(seen.stops, ["a subagent is waiting for an approval"]);
+  assert.deepEqual([!!a.board.terminal(a.task), a.task.status, fs.existsSync(fx.worktree)], [true, "needs-input", true], "cancelled: nothing was stopped");
+  // board.js finish <id> (F120) still refuses it.
+  assert.match((await a.board.finishLanded(a.task, { by: "root" })).error, /it is still working \(a subagent is waiting for an approval\)/);
   // It was answered and the subagent ended. Now the session itself asks for a permission: the prompt Finish's dialog names, and closes.
   a.events.push({ t: 4, hook_event_name: "PostToolUse", agent_id: "ag1", tool_name: "Bash" }, { t: 5, hook_event_name: "SubagentStop", agent_id: "ag1" },
     { t: 6, hook_event_name: "PermissionRequest", tool_name: "Edit" });
@@ -3540,10 +4149,12 @@ test("M-02 approvals: a subagent waiting for an approval is work under way and r
   const b = boardFor(fy, { live: true, sessionId: "s1" });
   b.events.push({ t: 1, hook_event_name: "SessionStart", session_id: "s1" }, { t: 2, hook_event_name: "PermissionRequest", agent_id: "ag1", tool_name: "Bash" });
   b.board.update(b.task, { status: "needs-input" });
-  await assert.rejects(run(b.board, b.task), /is still working \(a subagent is waiting for an approval\)/);
+  assert.equal(await run(b.board, b.task, { confirm: async (plan, related, s) => { seen = s; return false; } }), false);
+  assert.deepEqual(seen.stops, ["a subagent is waiting for an approval"]);
   b.events.push({ t: 3, hook_event_name: "Interrupt" });
   b.board.update(b.task, { status: "review" });
-  await run(b.board, b.task);
+  await run(b.board, b.task, { confirm: async (plan, related, s) => { seen = s; return true; } });
+  assert.deepEqual(seen.stops, [], "Esc ended what the subagent was asking");
   assert.deepEqual([b.task.status, fs.existsSync(fy.worktree)], ["done", false]);
 });
 
@@ -3886,4 +4497,125 @@ test("auto-finish: cleanup preserves a child's detached commit and a leftover fi
   const report = fs.readFileSync(master.selfFinish.report, "utf8");
   assert.match(report, /## Left behind\n\n- "Child 1".*detached HEAD/);
   assert.match(report, /- "Child 2".*keep\.txt/);
+});
+
+// F60 (the user, 28 November 2026, card 59eb1b): a Finish pick of a Codex, Grok or Antigravity account runs both helper calls there, the
+// conflict resolver only under that provider's own Bypass key and always in a new thread or session.
+// Fakes only: test/fake-codex-resolver.js and test/fake-acp-resolver.js (finish-resolvers.test.js tests the runners themselves).
+const CODEX_CARD_ACCOUNTS = (fx) => [{ name: "t@t", configDir: path.join(fx.root, "account") }, { name: "Codex · t@t", provider: "codex" }, { name: "grok-a", provider: "grok", configDir: path.join(fx.root, "grok") }];
+const readJsonl = (file) => (fs.existsSync(file) ? fs.readFileSync(file, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)) : []);
+test("F60: a Codex, Grok or Antigravity pick without that provider's own Bypass key stops Finish at the conflict and says why; nothing starts there", async () => {
+  const { spawn } = require("node:child_process"), { AcpSession } = require("../out/acp.js");
+  const accounts = (fx) => [...CODEX_CARD_ACCOUNTS(fx), { name: "agy", provider: "antigravity" }];
+  // The plain default, a stored Claude Bypass after an account change, and another provider's key: each refused.
+  for (const [pick, by] of [[{ account: "Codex · t@t" }, "Codex"], [{ account: "Codex · t@t", permission: "bypass" }, "Codex"],
+    [{ account: "grok-a", permission: "bypass-codex" }, "Grok"], [{ account: "agy", permission: "bypass" }, "Antigravity"]]) {
+    const fx = fixture();
+    pushFromOther(fx, "a.txt", "remote line\n");
+    const target = sh(fx.origin, "rev-parse", "main");
+    const { board, task } = boardFor(fx);
+    board.accountList = () => accounts(fx);
+    const started = [];
+    board.runCodex = (args, o) => { started.push("codex"); return spawn(process.execPath, [path.join(__dirname, "fake-codex-resolver.js"), ...args], { cwd: o.cwd, env: o.env }); };
+    board.runAcp = (provider, cwd, home, onUpdate, onPermission, env) => { started.push(provider); return new AcpSession(spawn(process.execPath, [path.join(__dirname, "fake-acp-resolver.js")], { cwd, env }), onUpdate, onPermission); };
+    await assert.rejects(run(board, task, { helpers: { resolve: undefined, pick } }), (e) => {
+      assert.match(e.message, new RegExp(`^Finish stopped while merging with origin/main: Finish did not resolve the conflict on ${pick.account}: nothing can keep ${by}'s agent from pushing there\\. Pick Bypass permissions for Finish on this account to let it resolve the conflict, or pick Claude\\..* The worktree was kept\\.$`, "s"));
+      return true;
+    }, JSON.stringify(pick));
+    assert.deepEqual(started, [], "no resolver was started");
+    assert.equal(sh(fx.origin, "rev-parse", "main"), target, "nothing was pushed");
+    assert.ok(fs.existsSync(fx.worktree));
+    assert.deepEqual(((e) => [e.provider, e.account, e.permission])(errorLog(board).at(-1)), [by.toLowerCase(), pick.account, "default"], "the run log names the account and the default");
+  }
+});
+
+test("F60: in one Finish on a Grok pick without Grok's Bypass, the commit message is written on that Grok account and the resolver refuses", async () => {
+  const worker = require("../out/worker.js"), was = worker.textJob, calls = [];
+  worker.textJob = async (...args) => { calls.push(args); return { value: { message: "Message on Grok" } }; };
+  try {
+    const fx = fixture({ dirty: true });
+    pushFromOther(fx, "a.txt", "remote line\n");
+    const { board, task } = boardFor(fx);
+    board.accountList = () => CODEX_CARD_ACCOUNTS(fx);
+    board.runAcp = () => { throw new Error("no resolver may start"); };
+    await assert.rejects(run(board, task, { helpers: { message: undefined, resolve: undefined, pick: { account: "grok-a" } } }),
+      /Finish did not resolve the conflict on grok-a: nothing can keep Grok's agent from pushing there\./);
+    assert.deepEqual(calls.map((c) => [c[1], c[7]]), [["", { acp: "grok" }]], "the message was asked of the Grok account");
+    assert.equal(sh(fx.worktree, "log", "-1", "--format=%s"), "Message on Grok");
+  } finally { worker.textJob = was; }
+});
+
+test("F60: with Codex's own Bypass key the resolver runs on Codex in a NEW thread, never the card's, danger-full-access", async () => {
+  const { spawn } = require("node:child_process");
+  for (const merges of [true, false]) {
+    const fx = fixture();
+    pushFromOther(fx, "a.txt", "remote line\n");
+    const target = sh(fx.origin, "rev-parse", "main");
+    const { board, task } = boardFor(fx, { sessionId: "card-thread" });
+    board.accountList = () => CODEX_CARD_ACCOUNTS(fx);
+    board.update(task, { account: "Codex · t@t", provider: "codex", model: "gpt-a" });
+    const log = path.join(fx.root, "codex.jsonl");
+    board.runCodex = (args, o) => spawn(process.execPath, [path.join(__dirname, "fake-codex-resolver.js"), ...args],
+      { cwd: o.cwd, env: { ...o.env, FAKE_RESOLVER_LOG: log, ...(merges ? { FAKE_RESOLVER_MERGE: "1" } : {}) } });
+    const finish = run(board, task, { helpers: { resolve: undefined, pick: { account: "Codex · t@t", permission: "bypass-codex" } } });
+    if (merges) {
+      await finish;
+      sh(fx.origin, "merge-base", "--is-ancestor", target, "main");
+      assert.equal(task.status, "done");
+    } else await assert.rejects(finish, /The headless Codex run did not merge it: Resolved the conflict\./);
+    const lines = readJsonl(log), turn = lines.find((l) => l.method === "turn/start");
+    assert.equal(lines.some((l) => l.method === "thread/resume"), false, "the card's thread is never continued");
+    assert.equal(turn.params.threadId, "fake-new-thread");
+    assert.equal(turn.params.model, "gpt-a", "the card's own model, in the new thread");
+    assert.deepEqual([turn.params.approvalPolicy, turn.params.sandboxPolicy], ["never", { type: "dangerFullAccess" }]);
+    assert.equal(task.sessionId, "card-thread", "the card keeps its own thread");
+    if (!merges) assert.equal(task.status, "review", "the card's status is as before Finish");
+    assert.ok(JSON.parse(fs.readFileSync(board.dismissedFile, "utf8")).includes("fake-new-thread"), "the new thread is dismissed, so no scan adds it as a card");
+    if (!merges) assert.deepEqual(((e) => [e.provider, e.account, e.model, e.permission])(errorLog(board).at(-1)), ["codex", "Codex · t@t", "gpt-a", "bypass"], "the run log names what ran");
+  }
+});
+
+test("F60: with Grok's own Bypass key the resolver runs on that Grok account in a NEW session, never the card's", async () => {
+  const { spawn } = require("node:child_process"), { AcpSession } = require("../out/acp.js");
+  const fx = fixture();
+  pushFromOther(fx, "a.txt", "remote line\n");
+  const { board, task } = boardFor(fx, { sessionId: "card-session" });
+  board.accountList = () => CODEX_CARD_ACCOUNTS(fx);
+  board.update(task, { account: "grok-a", provider: "grok" });
+  const log = path.join(fx.root, "acp.jsonl"), started = [];
+  board.runAcp = (provider, cwd, home, onUpdate, onPermission, env) => {
+    started.push([provider, home]);
+    return new AcpSession(spawn(process.execPath, [path.join(__dirname, "fake-acp-resolver.js")], { cwd, env: { ...env, FAKE_ACP_LOG: log, FAKE_ACP_MODES: "default,yolo" } }), onUpdate, onPermission);
+  };
+  await assert.rejects(run(board, task, { helpers: { resolve: undefined, pick: { account: "grok-a", permission: "bypass-grok" } } }), /The headless Grok run did not merge it: Done\./);
+  assert.deepEqual(started.slice(-1), [["grok", path.join(fx.root, "grok")]]);
+  const lines = readJsonl(log);
+  assert.equal(lines.some((l) => l.method === "session/resume" || l.method === "session/load"), false, "the card's session is never continued");
+  assert.deepEqual(lines.filter((l) => l.method === "session/set_config_option").map((l) => l.params.value).slice(-2), ["fake-model-a", "yolo"], "the most permissive advertised mode");
+  assert.equal(task.sessionId, "card-session");
+  assert.equal(task.status, "review", "the card's status is as before Finish");
+  assert.deepEqual(((e) => [e.provider, e.account, e.model, e.permission])(errorLog(board).at(-1)), ["grok", "grok-a", "fake-model-a", "bypass"]);
+});
+
+test("F60: with a Grok pick the commit message is asked of that Grok account; with no pick, of Claude's Haiku as before", async () => {
+  const worker = require("../out/worker.js"), was = worker.textJob, calls = [];
+  worker.textJob = async (...args) => { calls.push(args); return { value: { message: `Message ${calls.length}` } }; };
+  try {
+    for (const pick of [{ account: "grok-a" }, undefined]) {
+      const fx = fixture({ dirty: true });
+      const { board, task } = boardFor(fx);
+      board.accountList = () => CODEX_CARD_ACCOUNTS(fx);
+      await run(board, task, { helpers: { message: undefined, pick } });
+      assert.equal(sh(fx.origin, "log", "-1", "--format=%s", "main"), `Message ${calls.length}`);
+    }
+  } finally { worker.textJob = was; }
+  assert.deepEqual(calls.map((c) => [c[1], c[7]]), [["", { acp: "grok" }], ["haiku", undefined]]);
+  assert.equal(path.basename(calls[0][2]), "grok", "the Grok profile's folder");
+});
+
+test("releaseVerdict leaves the seconds out when nothing was waited", () => {
+  const open = { what: "its session (process 1)", owner: "t1", state: "open" }, unsure = { what: "its checks (process 2)", owner: "t1", state: "unknown" };
+  assert.equal(f.releaseVerdict([open], "t1", 0).refuse, "its session (process 1) had not ended. Nothing else was stopped: close it, or wait for it to end.");
+  assert.match(f.releaseVerdict([unsure], "t1", 0).refuse, /^Whether its checks \(process 2\) ended could not be told \(its process/);
+  assert.match(f.releaseVerdict([open, unsure], "t1", 2000).refuse, /had not ended after 2 seconds\. Whether .* could not be told either \(/);
 });

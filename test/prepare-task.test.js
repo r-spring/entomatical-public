@@ -1,4 +1,6 @@
-// Host side of Add task with the completion rule tickbox (src/extension.ts prepareRule); the title is test/extension-create.test.js's.
+// The rule writer an orchestrator's `board.js add --autoRule` children use (src/extension.ts prepareRule, board.ruleWriter), and Add task
+// without it: the form's Done When toggle was removed on 28 November 2026 (plan "Redesign Done when", step 4), so a create message that
+// still carries its fields adds the card as written. The title is test/extension-create.test.js's.
 // out/extension.js runs on VS Code stand-ins; the helpers are stand-ins too, so no model is called.
 const test = require("node:test");
 const assert = require("node:assert/strict");
@@ -54,21 +56,22 @@ function host(board, helpers, cancelled = false) {
     if (name === "./git") return require("../out/git.js"); // only reviewRule calls it, on a throwaway repo
     if (name === "./checks") return require("../out/checks.js"); // the check catalogue (F76) limits the rule's commands; this repo has none
     if (name === "./orchestrator") return require("../out/orchestrator.js");
-    if (name === "./efficiency") return require("../out/efficiency.js"); // pure: Model efficiency (F93) runs on every post
+    if (name === "./efficiency") return require("../out/efficiency.js"); // pure: each card's efficiency line (F77) is built on every post
     if (name === "./obsidian-board") return { obsidianSnapshot: () => undefined, contextSource: () => "asana" };
     if (name === "./models" || name === "./acp") return require(`../out/${name.slice(2)}.js`); // pure model names (fix 11); acp only runs agy when asked
     if (name === "./error-log") return require("../out/error-log.js"); // F103: the Review and Finish error log, in the board's folder
     if (name === "./cardTerminal") return require(path.join(path.dirname(filename), name));
     if (name === "./profiles") return require("../out/profiles.js"); // pure: capability profiles (phase 2)
     if (name === "./council") return require("../out/council.js"); // pure: saved councils (phase 5)
+    if (name === "./action-picks") return require("../out/action-picks.js"); // pure: the action picks (F102) and how they apply
     if (name.startsWith("./")) return {};
     return require(name);
   };
-  extension._compile(fs.readFileSync(filename, "utf8") + "\nmodule.exports.BoardView = BoardView;\nmodule.exports.reviewRule = reviewRule;\n", filename);
+  extension._compile(fs.readFileSync(filename, "utf8") + "\nmodule.exports.BoardView = BoardView;\nmodule.exports.reviewRule = reviewRule;\nmodule.exports.prepareRule = prepareRule;\n", filename);
   let receive;
   const webview = { cspSource: "test", asWebviewUri: (u) => u.fsPath, postMessage: (m) => { posted.push(m); return Promise.resolve(true); }, onDidReceiveMessage: (cb) => { receive = cb; } };
   new extension.exports.BoardView({ fsPath: "ext" }, board).resolveWebviewView({ webview, onDidDispose: (cb) => disposers.push(cb) });
-  return { receive: (m) => receive(m), posted, errors, infos, warnings, reports, clipboard, tabs: tabStub.tabs, dispose: () => disposers.forEach((d) => d()), reviewRule: extension.exports.reviewRule };
+  return { receive: (m) => receive(m), posted, errors, infos, warnings, reports, clipboard, tabs: tabStub.tabs, dispose: () => disposers.forEach((d) => d()), reviewRule: extension.exports.reviewRule, prepareRule: extension.exports.prepareRule };
 }
 const CODEX_MODELS = [{ model: "gpt-5.6-astra", efforts: ["medium"] }, { model: "gpt-6-astra", efforts: ["low", "medium", "high"] }];
 
@@ -85,7 +88,7 @@ function board() {
 const RULE = { goal: "The README reads cleanly.", doneWhen: "README.md is tidied and nothing else changed.", commands: ["Test-Path README.md"] };
 const create = { type: "create", title: "", prompt: "Tidy up the README a bit.", account: "work", parentId: "", model: "haiku", effort: "low" };
 
-test("Done when ticked: Fable writes the goal and done-when, with no commands, for an ordinary card", async () => {
+test("the rule writer: Fable writes the goal and done-when, with no commands when none are asked for", async () => {
   const calls = [], commandsArg = [];
   const writer = "claude-fable-5-1", effort = "high";
   const helpers = {
@@ -99,42 +102,48 @@ test("Done when ticked: Fable writes the goal and done-when, with no commands, f
   };
   const b = board(), f = host(b, helpers);
   test.after(f.dispose);
-  await f.receive({ ...create, autoTitle: true, autoRule: true });
+  const r = await f.prepareRule(b, create.prompt, "work", false);
   assert.deepEqual(f.errors, []);
   assert.deepEqual(calls, [["rule", create.prompt, "/acc/work", ["/acc/other"], "node --test"]]);
   assert.deepEqual(commandsArg, [false]);
   const doneWhen = RULE.doneWhen, goal = RULE.goal;
-  assert.deepEqual(b.added[0][6], { commands: [], doneWhen, goal, writer, effort, promptVersion: "done-when-2026-11-08" });
-  assert.equal(b.added[0][1], withRule(create.prompt, { goal, doneWhen, commands: [] }));
+  assert.deepEqual(r.completion, { commands: [], doneWhen, goal, writer, effort, promptVersion: "done-when-2026-11-08" });
+  assert.equal(r.prompt, withRule(create.prompt, { goal, doneWhen, commands: [] }));
+  assert.deepEqual(b.added, [], "the writer adds no card itself");
   assert.deepEqual(f.reports, ["Fable is writing the completion rule at high effort…"]);
   assert.equal(f.infos[0], "Entomatical: Fable 5.2 wrote when the task is done at high effort.");
   assert.deepEqual(f.warnings, []);
 });
 
-// The Done when drop-down (the user, 13 November 2026): the rule runs on the picked Claude model and effort, and the messages say which.
-test("Done when ticked with a picked model and effort: the rule is written on it; an unknown pick is Fable at high", async () => {
+// The Done When toggle and its drop-down (the user, 13 November 2026) are gone from the form: the fields an older board still sends are
+// read past. No model is called at Add task, the card gets the prompt as written and no completion record, and the writer stays Fable at high.
+test("Add task with the removed toggle's fields: no rule is written and the card is added as written; the writer runs on Fable at high", async () => {
   const seen = [];
   const helpers = { completionRule: async (dir, prompt, project, models, signal, onStep, commands) => {
     seen.push([models.model, models.effort]); return { rule: { ...RULE, commands: [] }, dropped: [], writer: "w", effort: models.effort, answered: [] }; } };
   const b = board(), f = host(b, helpers);
   test.after(f.dispose);
   await f.receive({ ...create, autoRule: true, ruleModel: "opus", ruleEffort: "max" });
-  await f.receive({ ...create, autoRule: true, ruleModel: "sonnet", ruleEffort: "huge" });
-  assert.deepEqual(f.errors, []);
-  assert.deepEqual(seen, [["opus", "max"], ["fable", "high"]]);
-  assert.deepEqual(f.infos.slice(0, 2), ["Entomatical: Opus 5.5 wrote when the task is done at max effort.", "Entomatical: Fable 5.2 wrote when the task is done at high effort."]);
+  await f.receive({ ...create, autoRule: true, orchestrator: true });
+  await f.receive({ ...create });
+  assert.deepEqual([f.errors, f.warnings, f.infos, seen], [[], [], [], []]);
+  assert.deepEqual(b.added.map((a) => [a[1].endsWith(create.prompt), a[6]]), [[true, undefined], [true, undefined], [true, undefined]]);
+  assert.equal(b.added[0][1], create.prompt);
+  await f.prepareRule(b, create.prompt, "work", false);
+  assert.deepEqual(seen, [["fable", "high"]]);
+  assert.deepEqual(f.infos, ["Entomatical: Fable 5.2 wrote when the task is done at high effort."]);
 });
 
-test("Done when ticked with Orchestrator: the writer still writes check commands", async () => {
+test("the rule writer for an orchestrator's child: it still writes check commands", async () => {
   const commandsArg = [];
   const helpers = { completionRule: async (dir, prompt, project, models, signal, onStep, commands) => {
     commandsArg.push(commands); return { rule: RULE, dropped: [], writer: "w", effort: "high", answered: [] }; } };
   const b = board(), f = host(b, helpers);
   test.after(f.dispose);
-  await f.receive({ ...create, autoRule: true, orchestrator: true });
+  const r = await f.prepareRule(b, create.prompt, "work", true);
   assert.deepEqual(f.errors, []);
   assert.deepEqual(commandsArg, [true]);
-  assert.deepEqual(b.added[0][6].commands, RULE.commands);
+  assert.deepEqual(r.completion.commands, RULE.commands);
 });
 
 test("new Fable-only completion rules do not run the legacy model comparison at Review", async () => {
@@ -147,26 +156,22 @@ test("new Fable-only completion rules do not run the legacy model comparison at 
   assert.deepEqual(task.completion, { ...RULE, writer: "claude-fable-5-1", effort: "high" });
 });
 
-test("unticked, the rule is not written; a rule that fails still adds the task", async () => {
+test("a rule that fails leaves the prompt as written, with a warning", async () => {
   const calls = [];
   const helpers = { completionRule: async () => { calls.push("rule"); throw new Error("Claude on ~/.claude stopped (exit 1): Error: not logged in"); } };
   const b = board(), f = host(b, helpers);
   test.after(f.dispose);
-  await f.receive({ ...create, autoRule: false });
-  await f.receive({ ...create, autoRule: true });
+  assert.deepEqual(await f.prepareRule(b, create.prompt, "work", true), { prompt: create.prompt, completion: undefined });
   assert.deepEqual(calls, ["rule"]);
-  assert.deepEqual(b.added.map((a) => [a[1], a[6]]), [[create.prompt, undefined], [create.prompt, undefined]]);
   assert.match(f.warnings[0], /^Entomatical: the task starts without a Done when\. Claude on ~\/\.claude stopped/);
 });
 
-test("Cancel adds no card and gives the text back to the form", async () => {
+test("Cancel stops the rule writer with an error and adds no card", async () => {
   const helpers = { completionRule: (...args) => new Promise((_, reject) => args[4].addEventListener("abort", () => reject(new Error("Text generation cancelled.")))) };
   const b = board(), f = host(b, helpers, true);
   test.after(f.dispose);
-  await f.receive({ ...create, autoRule: true });
+  await assert.rejects(f.prepareRule(b, create.prompt, "work", true), /Cancelled; the prompt is back in the form\./);
   assert.deepEqual(b.added, []);
-  assert.deepEqual(f.posted.find((m) => m.failed)?.failed, { ...create, autoRule: true });
-  assert.match(f.errors[0], /Cancelled; the prompt is back in the form\./);
 });
 
 
@@ -218,8 +223,9 @@ function reviewBoard(tasks) {
     get: (id) => b.tasks.find((t) => t.id === id), update: (t, patch) => Object.assign(t, patch),
     configDirOf: (t) => (t.provider ? "" : `/acc/${t.account}`), // as Board.configDirOf: a Codex card has no Claude folder
     metrics: { session: () => undefined }, send: (t, text) => sent.push([t.id, text]),
-    sendPrompt: Board.prototype.sendPrompt, terminal: (t) => (t.id === "term" ? {} : undefined), codexRuns: new Map(), external: new Map(), everReady: () => true, isOwner: () => true });
-  for (const k of ["prompts", "subagentsOf", "lastReply", "waitingToStart", "readinessOf", "doingOf", "timelineOf", "runSummaryOf", "efficiencyOf", "repeatingOf", "lastEventAt", "modelOf", "finalReply"]) b[k] = () => undefined;
+    sendPrompt: Board.prototype.sendPrompt, sendBoardPrompt: Board.prototype.sendBoardPrompt, recordBoardPrompt: Board.prototype.recordBoardPrompt,
+    prompts: () => [], terminal: (t) => (t.id === "term" ? {} : undefined), codexRuns: new Map(), external: new Map(), everReady: () => true, isOwner: () => true, ownsNow: () => true });
+  for (const k of ["subagentsOf", "lastReply", "waitingToStart", "readinessOf", "doingOf", "timelineOf", "runSummaryOf", "efficiencyOf", "repeatingOf", "lastEventAt", "modelOf", "finalReply"]) b[k] = () => undefined;
   test.after(() => fs.rmSync(b.dir, { recursive: true, force: true }));
   return b;
 }
@@ -300,10 +306,12 @@ test("Accept prompt sends the prompt through the Fix it route", async () => {
   // The board's own terminal gets it typed in.
   assert.deepEqual(b.sent, [["term", NOT_DONE.prompt]]);
   assert.equal(term.doneReview.sent, "sent");
+  assert.equal(term.boardPrompts.length, 1, "the board records its submitted prompt for subsequent review");
   assert.equal(term.finishAsked, undefined);
   // A Claude panel session cannot be typed into: the prompt goes on the clipboard, as Fix it's does.
   assert.deepEqual(f.clipboard, [NOT_DONE.prompt]);
   assert.equal(panel.doneReview.sent, "copied");
+  assert.deepEqual(panel.boardPrompts, [], "a copied prompt is not recorded as dispatched");
   assert.deepEqual(f.infos, [`Entomatical: the prompt for "${panel.title}" is on the clipboard. Paste it into its session.`]);
   for (const t of [term, panel]) assert.deepEqual(decisions(t.doneReview.receipt), ["accept"]);
   // Fix it's own toast keeps its words.

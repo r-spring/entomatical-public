@@ -1,5 +1,6 @@
-// Tokens per passed task in the ledger tools (plan f56b1d step 3): ledger.js compare --board and prompt-outcomes.js read a board
-// folder's tasks.json and measurements/<id>.json and print modelEfficiency's outcome fields.
+// Tokens per passed task in the ledger tools (plan f56b1d step 3): prompt-outcomes.js reads a board folder's tasks.json and
+// measurements/<id>.json and prints each prompt source's outcomes. ledger.js compare --board was removed with the board's Model
+// efficiency on 26 November 2026.
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -42,27 +43,14 @@ function board() {
   return { dir, tasks };
 }
 
-test("compare --board prints passed/attempts and tokens per passed task per model; discards count, unmeasured cards do not", () => {
-  const { dir } = board();
-  const r = run(LEDGER, "compare", "--board", dir);
-  assert.equal(r.status, 0, r.stderr);
-  const lines = r.stdout.trim().split(/\r?\n/);
-  assert.match(lines[0], /^provider\tmodel\tpassed\ttokens\/passed/);
-  // Opus: c1 passed, c2 discarded (failed, its 50k counts), c3 unverified with no file, c7 passed but unmeasured (source unknown):
-  // (100k + 50k) / 2 passes = 75k, 7.5k without cache reads; c6 is not Done.
-  assert.ok(lines.includes("claude\tclaude-opus-5-5\t2/4 passed\t75k\t7.5k\t0.5\ttoo few to compare"), r.stdout);
-  // Codex: no pass gives "-", never 0; c5's unreadable measurement is unmeasured, not an error.
-  assert.ok(lines.includes("codex\tgpt-6-astra\t0/2 passed\t-\t-\t0\ttoo few to compare"), r.stdout);
-  assert.equal(lines.length, 3);
-});
-
-test("compare --board fails with one line on a folder without tasks.json; compare without --board still needs --since", () => {
-  const r = run(LEDGER, "compare", "--board", tmp());
-  assert.equal(r.status, 1);
-  assert.match(r.stderr.trim(), /^no tasks\.json in .+$/);
-  const s = spawnSync(process.execPath, [LEDGER, "compare"], { encoding: "utf8", env: { ...process.env, ENTOMATICAL_LEDGER_DIR: tmp() } });
-  assert.equal(s.status, 1);
-  assert.match(s.stderr, /compare needs --since/);
+test("compare --board is gone with the board's Model efficiency (26 November 2026): compare still needs --since", () => {
+  const env = { ...process.env, ENTOMATICAL_LEDGER_DIR: tmp() };
+  for (const args of [["compare"], ["compare", "--board", board().dir]]) {
+    const s = spawnSync(process.execPath, [LEDGER, ...args], { encoding: "utf8", env });
+    assert.equal(s.status, 1, args.join(" "));
+    assert.match(s.stderr, /compare needs --since/, args.join(" "));
+  }
+  assert.doesNotMatch(spawnSync(process.execPath, [LEDGER], { encoding: "utf8", env }).stdout, /--board/);
 });
 
 test("prompt-outcomes --json gives each prompt-source group its outcomes and tokens per passed task", () => {
@@ -82,8 +70,8 @@ test("prompt-outcomes --json gives each prompt-source group its outcomes and tok
     ["c6", null, null], ["c4", "unverified", 4000]]);
   const table = run(OUTCOMES, "--board", dir);
   assert.equal(table.status, 0, table.stderr);
-  assert.match(table.stdout, /\| raw \| 4 \| 4 \|.*\| 1 \| 1 \| 1 \| 150k \|/);
-  assert.match(table.stdout, /\| improve, applied as is \|.*\| 0 \| 0 \| 1 \| - \|/);
+  assert.match(table.stdout, /\| raw \| 4 \| 4 \|.*\| 1 \| 1 \| 1 \| 2\/3 \| 150k \|/);
+  assert.match(table.stdout, /\| improve, applied as is \|.*\| 0 \| 0 \| 1 \| 0\/1 \| - \|/);
 });
 
 test("prompt-outcomes resolves an ID-less prefix only when unique and never substitutes for a missing ID", () => {

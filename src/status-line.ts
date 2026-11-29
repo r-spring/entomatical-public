@@ -124,7 +124,7 @@ export function statusRecord(task: Task, input: RecordInput): StatusRecord {
   if (task.headless) chips.push("headless");
   if (task.takenOver) chips.push("taken over");
   const moved = task.transfers?.at(-1); // F95: while the card stays where its last transfer put it
-  if (moved && moved.to === task.openedBy) chips.push(`${moved.op === "handoff" ? "handed to" : "taken over by"} ${moved.to}`);
+  if (moved && moved.to === task.openedBy) chips.push(`${moved.op === "takeover" ? "taken over by" : "handed to"} ${moved.to}`); // transfer, or handoff before 27 November 2026
   if (task.takeoverAsk) chips.push(`takeover asked by ${task.takeoverAsk.by}`);
   if (task.paused) chips.push("paused");
   if (task.deliveryReady) chips.push("delivery ready");

@@ -16,8 +16,8 @@ const readyRecord = { version: 1, status: "ready", outcome: { goal: "Explain the
 const unfinishedRecord = { ...readyRecord, status: "unfinished", conflicts: [{ earlier: "Keep the order.", later: "Sort alphabetically.", why: "Both govern order." }] };
 
 /** Loads out/extension.js with stand-ins and resolves the board webview; `compile` replaces ./compile's compileDraft. */
-function hostFixture({ compile, review = async () => { throw new Error("no review stand-in"); }, codex = { accounts: [], models: [] }, createRepo, completionRule }) {
-  const posted = [], calls = [], reviewCalls = [], disposers = [], infos = [], switched = [], warnings = [], starts = [];
+function hostFixture({ compile, codex = { accounts: [], models: [] }, createRepo, completionRule }) {
+  const posted = [], calls = [], disposers = [], infos = [], switched = [], warnings = [], starts = [];
   const tabs = require("./helper-tab-stub").helperTabStub(), profiles = require("../out/profiles.js");
   const liveAccounts = [...accountList];
   const forbid = () => { throw new Error("This test must not open a window, launch a process, or create or send a task."); };
@@ -36,8 +36,7 @@ function hostFixture({ compile, review = async () => { throw new Error("no revie
     if (name === "vscode") return vscode;
     if (name === "child_process") return { execFile: forbid, execFileSync: forbid, spawn: forbid };
     if (name === "./compile") return { ...require("../out/compile"), compileDraft: async (...args) => { calls.push(args); return compile(...args); } };
-    if (name === "./prompt-review") return { reviewImprovements: async (...args) => { reviewCalls.push(args); return review(...args); } };
-    if (name === "./refine-context") return { refinementContext: (...a) => `context of ${a[0]} with ${a.length} args` };
+    if (name === "./refine-context") return { ...require("../out/refine-context"), refinementContext: (...a) => `context of ${a[0]} with ${a.length} args` };
     if (name === "./helper-tab") return tabs.module;
     if (name === "./jobs") return { projectInventory: () => undefined, projectContext: () => "fixture project" };
     if (name === "./prompt-lint") return require("../out/prompt-lint");
@@ -53,6 +52,7 @@ function hostFixture({ compile, review = async () => { throw new Error("no revie
     if (name === "./profiles") return profiles;
     if (name === "./queue" && createRepo) return require("../out/queue.js");
     if (name === "./models") return require("../out/models.js"); // pure: helper names with their version (F123)
+    if (name === "./action-picks") return require("../out/action-picks.js"); // pure: the action picks (F102) and how they apply
     if (name.startsWith("./")) return {};
     return require(name);
   };
@@ -76,7 +76,7 @@ function hostFixture({ compile, review = async () => { throw new Error("no revie
   let receive;
   const webview = { cspSource: "test", asWebviewUri: (u) => u.fsPath, postMessage: (m) => { posted.push(m); return Promise.resolve(true); }, onDidReceiveMessage: (cb) => { receive = cb; } };
   new extension.exports.BoardView({ fsPath: "ext" }, board).resolveWebviewView({ webview, onDidDispose: (cb) => disposers.push(cb) });
-  return { receive: (m) => receive(m), handle: (m) => extension.exports.handle(board, m), posted, calls, reviewCalls, infos, switched, warnings, tasks, starts, liveAccounts, dir, tabs: tabs.tabs, dispose: () => disposers.forEach((d) => d()) };
+  return { receive: (m) => receive(m), handle: (m) => extension.exports.handle(board, m), posted, calls, infos, switched, warnings, tasks, starts, liveAccounts, dir, tabs: tabs.tabs, dispose: () => disposers.forEach((d) => d()) };
 }
 const request = { type: "compile", requestId: "req-1", account: "selected-account", model: "opus", effort: "low", deep: false, draft: "Explain the test.", answers: "Q1\nUse the fixture." };
 const fakeResult = (record) => ({ record, rendered: record.status === "ready" ? { format: "prose", text: "Explain the test. Deliver: the test." } : undefined,
@@ -172,29 +172,6 @@ test("host: a Codex account improves on the newest Astra at its highest effort o
   } finally { f.dispose(); }
 });
 
-test("host: Review prompt runs the review on the Codex account and posts it to the webview only; without Codex it says why", async () => {
-  const result = { attempts: [{ label: "Terra", model: "gpt-6.1-terra", effort: "max", status: "ready", format: "prose", prompt: "Explain it." }],
-    review: { overview: "Terra kept the goal.", attempts: [], comparison: "", takeaways: [], model: "gpt-6-astra", effort: "ultra", elapsedMs: 5 } };
-  const none = hostFixture({ compile: async () => fakeResult(readyRecord) });
-  try {
-    await none.receive({ type: "reviewPrompt", requestId: "rev-0", draft: "Explain the test.", answers: "" });
-    assert.deepEqual([none.reviewCalls.length, none.posted.at(-1).compilation.error], [0, "Review prompt needs a signed-in Codex account."]);
-  } finally { none.dispose(); }
-  const f = hostFixture({ compile: async () => fakeResult(readyRecord), codex: CODEX, review: async (dir, draft, answers, codex, signal, onStage) => { onStage("Astra is reviewing their attempts…"); return result; } });
-  try {
-    await f.receive({ type: "reviewPrompt", requestId: "rev-1", id: "task-9", draft: request.draft, answers: request.answers, account: "selected-account", model: "opus", effort: "low" });
-    const [dir, draft, answers, codex, signal] = f.reviewCalls[0];
-    assert.ok(dir.startsWith(path.join(f.dir, "helpers") + path.sep), dir);
-    assert.deepEqual([draft, answers, codex], [request.draft, request.answers, { path: "codex-cli", models: CODEX.models }]);
-    // task-9 is not on this board, so the reader is the new task the form's account and model would start.
-    assert.deepEqual([f.reviewCalls[0][6].context, f.reviewCalls[0][6].executor.slice(0, 40)], ["context of /repo with 1 args", "A new Claude Code session (opus) working"]);
-    assert.ok(signal instanceof AbortSignal);
-    assert.equal(f.calls.length, 0, "the selected Claude model is not used");
-    assert.deepEqual(f.posted, [{ compilationStage: { requestId: "rev-1", target: "task-9", stage: "Astra is reviewing their attempts…" } },
-      { compilation: { requestId: "rev-1", target: "task-9", original: request.draft, ...result } }]);
-  } finally { f.dispose(); }
-});
-
 test("host: an unfinished record is posted with its conflicts and no rendered prompt", async () => {
   const f = hostFixture({ compile: async () => fakeResult(unfinishedRecord) });
   try {
@@ -277,7 +254,7 @@ async function captureCompileRouting() {
     if (name === "./accounts") return { accountRows: () => [], activeConfigDir: () => "", onAccountsChanged: () => ({ dispose() {} }) };
     if (name === "./codex") return { codexAccounts: () => [], codexModels: () => [], codexBinary: () => "codex", codexTextPath: () => "codex", setCodexBinary() {}, placeCodexHook() {} };
     if (name === "./compile" || name === "./text-actions" || name === "./sessions" || name === "./jobs" || name === "./prompt-lint") return require(path.join(path.dirname(filename), name));
-    if (name === "./refine-context") return { refinementContext: () => "" };
+    if (name === "./refine-context") return { ...require(path.join(path.dirname(filename), name)), refinementContext: () => "" };
     if (name === "./helper-tab") return require(process.argv[4]).helperTabStub().module;
     if (name === "./obsidian-board") return { obsidianSnapshot: () => undefined, contextSource: () => "asana" };
     if (name === "./cardTerminal") return require(path.join(path.dirname(filename), name));
@@ -305,7 +282,7 @@ async function captureCompileRouting() {
       assert.equal(m.compilation.status, "ready");
       assert.equal(m.compilation.model, "claude-fable-5-5");
       assert.ok(m.compilation.rendered.text.includes("Keep the fixture small."), m.compilation.rendered.text);
-      assert.equal(m.compilation.promptVersion, "compile-2026-11-25-c4");
+      assert.equal(m.compilation.promptVersion, "compile-2026-11-29-c5");
       assert.ok(!fs.existsSync(calls[i].cwd), "the neutral folder is removed once the process exits");
     }
     assert.equal(helperDirs.filter((d) => fs.existsSync(path.join(d, "compile-receipt.json"))).length, 2, "one receipt per compile, in its helper folder");
@@ -356,32 +333,32 @@ test("webview: prompt controls, saved selections and compile scenarios in headle
   }
 });
 
-test("UI-B01: Create rechecks its parent, account and pinned profile after the rule writer returns", async (t) => {
+// No model writes a Done when at Add task any more (the Done When toggle was removed, plan "Redesign Done when" step 4), so nothing
+// is awaited between the message and the card: the context is checked once, as it is when the message arrives.
+test("UI-B01: Create checks its parent, account and pinned profile before any card is added, and calls no rule writer", async (t) => {
   const { saveRevision, PROFILE_FILE } = require("../out/profiles");
   for (const changed of ["none", "parent", "account", "profile revision", "profile removed", "legacy request"]) {
     await t.test(changed, async (sub) => {
       const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "ab-create-context-"));
-      const started = Promise.withResolvers(), rule = Promise.withResolvers();
-      const f = hostFixture({ createRepo: scratch, completionRule: async () => { started.resolve(); return rule.promise; } });
+      let rules = 0;
+      const f = hostFixture({ createRepo: scratch, completionRule: async () => { rules++; throw new Error("no rule writer runs at Add task"); } });
       try {
         const file = path.join(scratch, "workflows", PROFILE_FILE), variants = { codex: { items: [] } };
         const { ref, revision } = saveRevision(file, "workspace", { name: "Strict fixture", variants });
         const parentId = f.tasks[0].id, account = f.liveAccounts[1].name;
         const create = { type: "create", title: "Fixture child", prompt: "Use the prepared context.", parentId, account, profile: ref, autoRule: true,
           ...(changed === "legacy request" ? {} : { createId: "fixture-request", profileRevision: revision }) };
-        const creating = f.handle(create);
-        await Promise.race([started.promise, creating.then(() => assert.fail("Create must wait for the rule"))]);
         if (changed === "parent") f.tasks.shift();
         if (changed === "account") f.liveAccounts.pop();
         if (changed === "profile revision" || changed === "legacy request") saveRevision(file, "workspace", { name: "New fixture revision", variants }, ref);
         if (changed === "profile removed") fs.unlinkSync(file);
-        rule.resolve({ rule: { commands: [], doneWhen: "Fixture is complete.", goal: "Fixture goal." }, answered: [], dropped: [] });
+        const creating = f.handle(create); // the removed toggle's field, still sent: read past
         if (changed === "none" || changed === "legacy request") {
           await creating;
           const task = f.tasks.at(-1);
           assert.deepEqual([f.tasks.length, task.parentId, task.account, task.profile.snapshot.revision, task.status],
             [2, parentId, account, changed === "none" ? revision : revision + 1, "queued"]);
-          assert.equal(task.completion?.doneWhen, "Fixture is complete.");
+          assert.equal(task.completion, undefined, "a raw Add task has no completion record");
         } else {
           const field = changed.split(" ")[0];
           const count = f.tasks.length;
@@ -389,6 +366,7 @@ test("UI-B01: Create rechecks its parent, account and pinned profile after the r
           assert.equal(f.tasks.length, count, "the refusal makes zero Add calls");
         }
         assert.deepEqual(f.starts, [], "the strict profile or the refusal makes zero Start calls");
+        assert.equal(rules, 0, "no rule writer call");
       } finally { f.dispose(); removeScratch(sub, scratch); }
     });
   }
@@ -435,7 +413,175 @@ test("UI-B01: a reloaded card draft keeps its parent, second account and held pr
   } finally { f?.dispose(); page?.close(); if (edge) await edge.kill(); removeScratch(t, scratch); }
 });
 
-test("host: Improve prompt and Review prompt each open their own tab and stream into it; the board gets the same messages", async () => {
+// Plan "Redesign Done when", step 2: the real media/board.js with injected helper results. Apply pins the prompt and its Done when as one
+// pair; the pair survives a reload and a refused Add task; Restore puts the earlier pair back; an outdated proposal and an edited draft
+// are refused; Add task sends only the reference the host binds.
+test("webview: Done when is pinned by Apply, kept across reload and a refused Add task, restored, refused when outdated, and sent as a reference", { timeout: 120_000 }, async (t) => {
+  if (!cdp.edgePath()) { t.skip("Microsoft Edge, Chrome or Chromium is not available on this machine; the Done when webview scenario was not run."); return; }
+  const url = require("node:url").pathToFileURL(path.resolve(__dirname, "compile-webview-harness.html")).href;
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "ab-done-webview-"));
+  let edge, page;
+  try {
+    try { edge = await cdp.launchEdge(url, scratch); } catch (e) { t.skip(`Edge could not be launched: ${e.message}`); return; }
+    const connect = async () => {
+      const target = await cdp.waitFor(async () => (await cdp.listTargets(edge.port)).find((x) => x.type === "page" && x.url.toLowerCase() === url.toLowerCase()), "the harness page");
+      page?.close();
+      page = await cdp.Cdp.connect(target.webSocketDebuggerUrl);
+      await cdp.waitFor(() => page.evaluate("window.__ready === true"), "board.js to finish loading in the harness");
+      await page.send("Runtime.enable");
+      await page.evaluate(cdp.HELPERS);
+    };
+    await connect();
+    const ev = (expr) => page.evaluate(expr);
+    const host = (data) => ev(`window.__host(${JSON.stringify(data)}); true`);
+    const posted = (type) => ev(`window.__posted.filter((m) => m.type === ${JSON.stringify(type)})`);
+    const pin = () => ev("__h.state().donePin ?? null");
+    const text = () => ev(`document.querySelector(".refinement").innerText`);
+    const addTask = () => ev(`[...document.querySelectorAll("button")].find((b) => b.textContent === "Add task").click(); true`);
+    const D = "Fix Retry checks on Windows", R = "Fix the Retry checks button on Windows so a retry starts a new check run.", X = "Explain the test. Deliver: the test.";
+    const cond = (text, evidence, check, basis) => ({ text, evidence, check, basis, proof: check ? "check" : "collect", note: "" });
+    const refineDone = { version: "v", goal: "Retry checks works on Windows.", checks: ["build"], refusedChecks: [], restored: [],
+      conditions: [cond("On Windows, Retry checks starts a new check run", "The new run folder.", "", "stated"), cond("The extension compiles", "npm run build exits 0.", "build", "proposed")] };
+    const improveDone = { ...refineDone, conditions: [...refineDone.conditions.map((c) => ({ ...c, basis: "accepted" })), cond("A failed retry says why on the card", "The card's error line.", "", "proposed")] };
+
+    // An already clear draft: Refine leaves the text and proposes a Done when. Apply Done when pins it with the draft as it is, the
+    // pin outlives the result's view, and Restore or Remove unpins it.
+    const clearDone = { ...refineDone, conditions: refineDone.conditions.slice(0, 1) };
+    const unchanged = (requestId) => ({ refinement: { requestId, target: "new", original: D, kind: "unchanged", revision: "", questions: [], assumptions: [], lint: [], model: "claude-fable-5-2", effort: "max", done: clearDone, doneBindable: true } });
+    await ev(`__h.setBox(${JSON.stringify(D)}); __h.click("Refine draft")`);
+    const first = (await posted("refine")).at(-1);
+    await host(unchanged(first.requestId));
+    await ev(`__h.click("Apply Done when")`);
+    assert.deepEqual([await ev("__h.value()"), (await pin()).text, (await pin()).conditions.length], [D, D, 1]);
+    await ev(`__h.click("Restore original")`);
+    assert.deepEqual([await ev("__h.value()"), await pin()], [D, null], "Restore unpins it; the draft was never changed");
+    await ev(`__h.click("Apply Done when"); __h.click("Keep applied draft")`);
+    assert.equal((await pin()).requestId, first.requestId, "the pair stays after its result is put away");
+    assert.ok((await ev("__h.buttons()")).includes("Remove Done when") && !(await ev("__h.buttons()")).includes("Restore original"));
+    // Refine's own outdated Apply: asked for with that Done when applied, answered after it was removed.
+    await ev(`__h.click("Refine draft")`);
+    const second = (await posted("refine")).at(-1);
+    assert.deepEqual(second.acceptedDone, { goal: clearDone.goal, conditions: [{ text: clearDone.conditions[0].text, evidence: clearDone.conditions[0].evidence, check: "" }] });
+    await ev(`__h.click("Remove Done when")`);
+    await host({ refinement: { ...unchanged(second.requestId).refinement, kind: "revision", revision: R } });
+    await ev(`__h.click("Apply proposal")`);
+    assert.deepEqual([await ev("__h.value()"), await pin()], [D, null]);
+    assert.ok((await ev("__h.alerts()")).some((a) => a.startsWith("The Done when applied to this draft changed after this proposal was requested, so it is outdated.")));
+    await ev(`__h.click("Dismiss")`);
+
+    // Refine: the proposal is previewed with its Done when; nothing is pinned until Apply.
+    await ev(`__h.setBox(${JSON.stringify(D)}); __h.click("Refine draft")`);
+    const refine = (await posted("refine")).at(-1);
+    assert.equal(refine.acceptedDone, undefined, "no Done when is applied yet, so none is sent");
+    await host({ refinement: { requestId: refine.requestId, target: "new", original: D, kind: "revision", revision: R, questions: [], assumptions: [], lint: [], model: "claude-fable-5-2", effort: "max", done: refineDone, doneBindable: true } });
+    assert.match(await text(), /Done when, proposed with this text[\s\S]*Goal: Retry checks works on Windows\.[\s\S]*On Windows, Retry checks starts a new check run[\s\S]*Evidence: The new run folder\. · Evidence still to collect · from your request[\s\S]*Suggested check: build \(not run\)/);
+    assert.equal(await pin(), null);
+    await ev(`__h.click("Apply proposal")`);
+    assert.equal(await ev("__h.value()"), R);
+    const refinePin = await pin();
+    assert.deepEqual([refinePin.requestId, refinePin.kind, refinePin.text, refinePin.goal, refinePin.conditions.map((c) => c.text)], [refine.requestId, "refine", R, refineDone.goal, refineDone.conditions.map((c) => c.text)], "the prompt and its criteria are pinned together");
+    assert.deepEqual((await posted("helperDecision")).at(-1), { type: "helperDecision", requestId: refine.requestId, action: "apply" });
+    assert.ok((await ev("__h.statuses()")).includes("Done when applied with this draft (Refine draft). Add task saves it on the card and sends it to the session."));
+    assert.deepEqual(await ev("__h.alerts()"), []);
+
+    // Reload: the pair is still there, with Restore and Remove.
+    await page.send("Page.reload"); await new Promise((r) => setTimeout(r, 500)); await connect();
+    assert.deepEqual([await ev("__h.value()"), (await pin()).requestId], [R, refine.requestId], "the applied pair survives a reload");
+    for (const b of ["Restore original", "Remove Done when"]) assert.ok((await ev("__h.buttons()")).includes(b), b);
+
+    // Improve after Refine: the applied criteria go with the request, and the proposal says what is kept and what is new.
+    await ev(`__h.click("Improve prompt")`);
+    const improve = await ev("__h.lastCompile()");
+    assert.deepEqual(improve.acceptedDone, { goal: refineDone.goal, conditions: refineDone.conditions.map(({ text, evidence, check }) => ({ text, evidence, check })) });
+    const permission = await ev(`document.querySelector('select[aria-label="Permission mode for new task"]')?.value ?? ""`);
+    const compilation = { requestId: improve.requestId, target: "new", original: R, status: "ready", record: readyRecord, rendered: { format: "prose", text: X }, conflicts: [], model: "claude-fable-5-2", effort: "max", promptVersion: "p",
+      controls: { account: "acct", model: "opus", effort: "high", permission }, bindable: true, done: improveDone, doneBindable: true };
+    await host({ compilation });
+    assert.ok((await ev("__h.muted()")).includes("Changes from the Done when you applied: 2 kept, 1 new (A failed retry says why on the card)."), (await ev("__h.muted()")).join(" | "));
+    assert.match(await text(), /kept from the Done when you applied[\s\S]*new, proposed by the helper/);
+
+    // An outdated proposal: the applied Done when changed after Improve was requested, so its Apply is refused and nothing moves.
+    await ev(`__h.click("Remove Done when")`);
+    assert.deepEqual([(await posted("helperDecision")).at(-1).action, await pin()], ["unpin", null]);
+    await ev(`__h.click("Apply improved prompt")`);
+    assert.deepEqual([await ev("__h.value()"), await pin()], [R, null], "the stale Apply changed neither the draft nor the pin");
+    assert.ok((await ev("__h.alerts()")).some((a) => a.startsWith("The Done when applied to this draft changed after this proposal was requested, so it is outdated.")));
+    // Restore and apply Refine's pair again: Improve's proposal is current once more.
+    await ev(`__h.click("Restore original")`);
+    assert.deepEqual([await ev("__h.value()"), await pin()], [D, null]);
+    await ev(`__h.click("Apply proposal")`);
+    assert.equal((await pin()).requestId, refine.requestId);
+    await ev(`__h.click("Apply improved prompt")`);
+    assert.deepEqual([await ev("__h.value()"), (await pin()).requestId, (await pin()).kind, (await pin()).conditions.length], [X, improve.requestId, "improve", 3]);
+
+    // Restore: Refine's text and Refine's Done when come back together.
+    await ev(`[...document.querySelectorAll(".compilation button")].find((b) => b.textContent === "Restore original").click(); true`);
+    assert.deepEqual([await ev("__h.value()"), (await pin()).requestId], [R, refine.requestId], "Restore puts the earlier pair back");
+    await ev(`__h.click("Apply improved prompt")`);
+
+    // An edited draft: the form asks for a refreshed proposal and holds Add task back.
+    await ev(`__h.setBox(${JSON.stringify(X + " Also on Linux.")})`);
+    assert.ok((await ev("__h.alerts()")).some((a) => a.startsWith("Your draft changed after this Done when was applied. Refine or improve the draft again for a refreshed Done when")));
+    await addTask();
+    assert.deepEqual(await posted("create"), [], "Add task is not sent with outdated criteria");
+    assert.ok((await ev("__h.alerts()")).some((a) => a.startsWith("Not sent. Your draft changed after this Done when was applied.")));
+    await ev(`__h.setBox(${JSON.stringify(X)})`);
+    assert.ok(!(await ev("__h.alerts()")).some((a) => a.includes("Done when")), "the applied text again: no alert");
+
+    // Add task: the message carries a reference to the pair, never the criteria; the form empties.
+    await addTask();
+    const create = (await posted("create")).at(-1);
+    assert.deepEqual([create.prompt, create.done], [X, { requestId: improve.requestId, kind: "improve" }]);
+    assert.deepEqual(create.helpers.at(-1), { requestId: improve.requestId, kind: "improve", edited: false });
+    assert.deepEqual([await ev("__h.value()"), await pin()], ["", null]);
+    // The host refuses the create: the prompt and its Done when come back together.
+    await host({ failed: create });
+    assert.deepEqual([await ev("__h.value()"), (await pin()).requestId], [X, improve.requestId], "a refused Add task gives the pair back");
+    assert.ok((await ev("__h.buttons()")).includes("Remove Done when"));
+
+    // A card's follow-up box: the proposal's Done when is shown only. Its request carries no applied criteria, and its Apply pins nothing.
+    await host({ tasks: [{ id: "t1", title: "Card", status: "review", prompt: "p", account: "acct", createdAt: "" }], live: [], own: ["t1"], accounts: ["acct"] });
+    await host({ cardAction: { type: "followUp", id: "t1" } });
+    const inCard = (expr) => ev(`(() => { const box = document.querySelector('textarea[data-draft-target="t1"]'), section = document.querySelector('[data-refine-target="t1"]'); ${expr} })()`);
+    await inCard(`box.value = "Also Linux"; box.dispatchEvent(new Event("input", { bubbles: true })); return true;`);
+    await inCard(`[...section.querySelectorAll("button")].find((b) => b.textContent === "Refine draft").click(); return true;`);
+    const follow = (await posted("refine")).at(-1);
+    assert.deepEqual([follow.id, follow.draft, follow.acceptedDone], ["t1", "Also Linux", undefined]);
+    await host({ refinement: { requestId: follow.requestId, target: "t1", original: "Also Linux", kind: "revision", revision: "Also cover Linux.", questions: [], assumptions: [], lint: [], model: "claude-fable-5-2", effort: "max", done: refineDone, doneBindable: true } });
+    assert.ok((await inCard("return section.innerText;")).includes("Shown only: sending a follow-up does not change the card's Done when."));
+    await inCard(`[...section.querySelectorAll("button")].find((b) => b.textContent === "Apply proposal").click(); return true;`);
+    assert.deepEqual([await inCard("return box.value;"), (await pin()).requestId], ["Also cover Linux.", improve.requestId], "the follow-up text is applied; the new-task box's pair is untouched and the card gets none");
+
+    await ev(`__h.click("Improve prompt")`);
+    const again = await ev("__h.lastCompile()");
+    assert.equal(again.acceptedDoneRequestId, improve.requestId);
+    await host({ compilation: { ...compilation, requestId: again.requestId, original: X, rendered: { format: "prose", text: "A second improvement." } } });
+    await ev(`__h.click("Apply improved prompt")`);
+    assert.equal((await pin()).requestId, again.requestId);
+    await ev(`[...document.querySelectorAll(".compilation button")].find((b) => b.textContent === "Restore original").click(); true`);
+    assert.deepEqual([await ev("__h.value()"), (await pin()).requestId], [X, improve.requestId], "a repeated Improve restores the previous text and its pin together");
+
+    const oldPin = { ...await pin(), conditions: Array.from({ length: 11 }, (_, i) => cond(i ? `Legacy condition ${i}` : "a".repeat(501), "", "", "stated")) };
+    await ev(`vscode.setState({ ...vscode.getState(), donePin: ${JSON.stringify(oldPin)} }); true`);
+    await page.send("Page.reload"); await new Promise((r) => setTimeout(r, 500)); await connect();
+    await ev(`__h.click("Improve prompt")`);
+    const oldRequest = await ev("__h.lastCompile()");
+    assert.equal(oldRequest.acceptedDoneRequestId, oldPin.requestId);
+    assert.equal(oldRequest.acceptedDone.conditions.length, 11, "carry all saved conditions to the host");
+    await host({ compilation: { requestId: oldRequest.requestId, target: "new", error: "The applied Done when has 11 conditions. Helpers can carry up to 10." } });
+    assert.ok((await ev("__h.alerts()")).some((a) => a.includes("The applied Done when has 11 conditions")));
+    assert.deepEqual(await pin(), oldPin);
+    await addTask();
+    assert.equal((await posted("create")).at(-1).done.requestId, oldPin.requestId);
+    assert.ok(!page.events.some((event) => event.method === "Runtime.exceptionThrown"));
+  } finally {
+    page?.close();
+    if (edge) await edge.kill();
+    removeScratch(t, scratch);
+  }
+});
+
+test("host: Improve prompt opens its own tab and streams into it; the board gets the same messages", async () => {
   const f = hostFixture({ compile: async (...args) => { args[10].prompt("PACKET"); args[10].line("thinking…", "thinking"); return fakeResult(readyRecord); } });
   try {
     await f.receive({ ...request, requestId: "tab-1" });
@@ -447,18 +593,6 @@ test("host: Improve prompt and Review prompt each open their own tab and stream 
     assert.equal(tab.events.at(-1)[1].text, "Explain the test. Deliver: the test.");
     assert.equal(f.posted.at(-1).compilation.rendered.text, "Explain the test. Deliver: the test.");
   } finally { f.dispose(); }
-  const result = { attempts: [{ label: "Terra", model: "gpt-6.1-terra", effort: "max", status: "ready", prompt: "Explain it." }],
-    review: { overview: "Terra kept the goal.", attempts: [], comparison: "", takeaways: [], model: "gpt-6-astra", effort: "ultra", elapsedMs: 5 } };
-  const r = hostFixture({ compile: async () => fakeResult(readyRecord), codex: CODEX, review: async (dir, draft, answers, codex, signal, onStage, extra, output) => {
-    onStage("Terra and Sol are improving the prompt…"); output("Terra (gpt-6.1-terra)")("T thinks", "thinking"); return result; } });
-  try {
-    await r.receive({ type: "reviewPrompt", requestId: "tab-2", id: "task-7", draft: request.draft, answers: "", account: "selected-account", model: "opus", effort: "low" });
-    const tab = r.tabs[0];
-    assert.deepEqual([tab.key, tab.run.title], ["1:task-7:review", "Review: Fix the login test"]);
-    assert.deepEqual(tab.events.slice(0, 2), [["stage", "Terra and Sol are improving the prompt…"], ["output", "Terra (gpt-6.1-terra)", "thinking", "T thinks"]]);
-    assert.deepEqual(tab.events.at(-1), ["finish", { text: "Terra kept the goal.", notes: ["Terra (gpt-6.1-terra · max effort): finished"] }, "gpt-6-astra"]);
-    assert.deepEqual(r.posted.at(-1), { compilation: { requestId: "tab-2", target: "task-7", original: request.draft, ...result } });
-  } finally { r.dispose(); }
 });
 
 test("webview: the helper tab page in headless Edge: full and batched posts, a quiet live region, Cancel, the result", { timeout: 60_000 }, async (t) => {

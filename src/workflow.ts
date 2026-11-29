@@ -6,7 +6,8 @@ import * as crypto from "crypto";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
-import { readJson, saveJson } from "./jobs";
+import { readJson, saveJson, withLock } from "./jobs";
+import { perPass } from "./sessions";
 
 /** The step's outcome, separate from its card's conversation status: Review, a gone session or Mark done never make it accepted. */
 export type Outcome = "pending" | "accepted" | "held" | "blocked" | "deferred" | "not-applicable" | "failed" | "cancelled" | "unknown";
@@ -81,6 +82,8 @@ export const scopeHash = (s: Scope) => crypto.createHash("sha256").update(JSON.s
 const safe = (s: string) => s.replace(/[^A-Za-z0-9._-]/g, "_");
 export const bootTime = () => Date.now() - os.uptime() * 1000;
 
+/** Counts this process's attempt and claim writes: a write starts a fresh key in WorkflowStore.listed. */
+let written = 0;
 export class WorkflowStore {
   constructor(readonly dir: string) {}
   private file(kind: string, id: string) { return path.join(this.dir, kind, `${safe(id)}.json`); }
@@ -91,9 +94,18 @@ export class WorkflowStore {
     // The runner's active-phase mutex is metadata beside attempt records, not an attempt snapshot.
     return fs.readdirSync(dir).filter((f) => f.endsWith(".json") && !(kind === "attempts" && f.endsWith(".active-phase.json"))).flatMap((f) => { try { return [readJson<T>(path.join(dir, f))]; } catch { return []; } });
   }
+  /**
+   * Attempt and claim records, read once per read pass (sessions.ts readPass): a redraw asks readiness of every workflow card, and attempt
+   * files are never deleted. The key carries `written`, so this process's own saveAttempt, claim and release are seen in the same pass.
+   */
+  private readonly listed = perPass((key: string): unknown[] => {
+    if (!key.endsWith(" claims")) return this.list("attempts");
+    const dir = path.join(this.dir, "claims");
+    return fs.existsSync(dir) ? fs.readdirSync(dir).flatMap((r) => this.list<Claim>(path.join("claims", r))) : [];
+  });
   attempt(id: string) { return this.read<Attempt>("attempts", id); }
-  saveAttempt(a: Attempt) { saveJson(this.file("attempts", a.id), a); }
-  attempts() { return this.list<Attempt>("attempts"); }
+  saveAttempt(a: Attempt) { written++; saveJson(this.file("attempts", a.id), a); }
+  attempts() { return this.listed(`${written} attempts`) as Attempt[]; }
   receipt(id: string) { return this.read<RunReceipt>("receipts", id); }
   saveReceipt(r: RunReceipt) { saveJson(this.file("receipts", r.attempt), r); }
   approval(scope: Scope) { return this.read<Approval>("approvals", scopeHash(scope)); }
@@ -104,14 +116,11 @@ export class WorkflowStore {
     return !!a && a.expires > now && Math.abs(a.bootTime - boot) < 120_000;
   }
   admit(name: string, ttlMs: number, now = Date.now(), boot = bootTime()) { saveJson(this.file("admission", name), { name, at: now, expires: now + ttlMs, bootTime: boot } satisfies Admission); }
-  claims(): Claim[] {
-    const dir = path.join(this.dir, "claims");
-    if (!fs.existsSync(dir)) return [];
-    return fs.readdirSync(dir).flatMap((r) => this.list<Claim>(path.join("claims", r)));
-  }
+  claims(): Claim[] { return this.listed(`${written} claims`) as Claim[]; }
   /** Takes one free slot of a compatible resource. Exclusive file creation makes it atomic across windows. */
   claim(resource: string, slots: number, attempt: Attempt): boolean {
     if (!resourceOk(resource) || resourceProblem([], this)) return false;
+    written++;
     const dir = path.join(this.dir, "claims", safe(resource));
     fs.mkdirSync(dir, { recursive: true });
     for (let slot = 0; slot < slots; slot++) {
@@ -130,7 +139,9 @@ export class WorkflowStore {
   }
   /** Releases the attempt's claims (all, or one resource's). */
   release(attempt: string, resource?: string) {
-    for (const c of this.claims()) if (c.attempt === attempt && (!resource || c.resource === resource)) fs.rmSync(path.join(this.dir, "claims", safe(c.resource), `${c.slot}.json`), { force: true });
+    const claims = this.claims();
+    written++;
+    for (const c of claims) if (c.attempt === attempt && (!resource || c.resource === resource)) fs.rmSync(path.join(this.dir, "claims", safe(c.resource), `${c.slot}.json`), { force: true });
   }
 }
 
@@ -258,56 +269,32 @@ export function admit(task: StepTask, store: WorkflowStore, ctx: Context, window
   const s = task.workflow!;
   const a: Attempt = { id: crypto.randomBytes(4).toString("hex"), task: task.id, title: task.title, state: "launching", startedAt: new Date().toISOString(),
     resources: s.resources, scope: s.scope, scopeHash: s.scope && scopeHash(s.scope), admission: s.admission?.slice(), refs: s.refs, window, owner: ctx.owner, boardRoot: ctx.boardRoot };
-  for (const r of s.resources) if (!store.claim(r, capacity(r, ctx.localBudget), a)) { store.release(a.id); return undefined; }
-  if (s.scope) { const ap = store.approval(s.scope)!; ap.used.push(a.id); saveJson(path.join(store.dir, "approvals", `${ap.scopeHash}.json`), ap); }
-  store.saveAttempt(a);
+  // Any throw after the first claim (a claim, the touch, the attempt record) gives every claim back: no record would ever release them.
+  try {
+    for (const r of s.resources) if (!store.claim(r, capacity(r, ctx.localBudget), a)) { store.release(a.id); return undefined; }
+    if (s.scope) {
+      // Another window can spend a touch of the same approval since readiness looked: it is read, checked and written under one lock.
+      const file = path.join(store.dir, "approvals", `${scopeHash(s.scope)}.json`), scope = s.scope;
+      const spent = withLock(file, () => { const ap = store.approval(scope); if (!ap || ap.used.length >= ap.touches) return false; ap.used.push(a.id); saveJson(file, ap); return true; });
+      if (!spent) { store.release(a.id); return undefined; }
+    }
+    store.saveAttempt(a);
+  } catch (e) { store.release(a.id); throw e; }
   s.attempt = a.id; s.outcome = "pending"; s.receipt = undefined;
   return a;
 }
 
-export interface DispatchResult { launched: string[]; skipped: { id: string; text: string }[] }
 /**
- * Examines eligible steps in priority order and launches those whose whole requirement is available, continuing past the rest.
- * preparation: steps without a scope, within the local budget. authorized: steps whose scope is approved.
+ * Releases claims nothing can settle any more: their attempt record was never written (a minute after the claim, so an admit in flight in
+ * another window keeps its own), or this board's task is gone, so no Record result will come. `legacy`: this board also owns attempts
+ * recorded before boardRoot was (the main checkout's board).
  */
-export async function dispatch(tasks: StepTask[], store: WorkflowStore, ctx: Context, mode: "preparation" | "authorized",
-  launch: (task: StepTask, attempt: Attempt) => Promise<void> | void, save: () => void = () => {}, window = process.pid): Promise<DispatchResult> {
-  const out: DispatchResult = { launched: [], skipped: [] };
-  const steps = tasks.filter((t) => t.workflow && (mode === "preparation" ? !t.workflow.scope : !!t.workflow.scope))
-    .sort((x, y) => (x.workflow!.priority ?? 100) - (y.workflow!.priority ?? 100) || x.createdAt.localeCompare(y.createdAt));
-  const pending: Promise<{ id: string; text?: string }>[] = [];
-  try {
-    for (const t of steps) {
-      const r = readiness(t, tasks, store, ctx);
-      if (r.state !== "ready") { pending.push(Promise.resolve({ id: t.id, text: r.text })); continue; }
-      const a = admit(t, store, ctx, window);
-      if (!a) { pending.push(Promise.resolve({ id: t.id, text: "Slot taken by another window" })); continue; }
-      save();
-      // Claims stay ordered; a provider's slow startup must not delay another independent launch.
-      pending.push((async () => {
-        try { await launch(t, a); return { id: t.id }; }
-        catch (e) {
-          fail(t, store, e instanceof Error ? e.message : String(e)); save();
-          return { id: t.id, text: `Launch failed: ${e instanceof Error ? e.message : String(e)}` };
-        }
-      })());
-    }
-  } finally {
-    // Also settle existing launches if a later admission fails; collect in decision order, not completion order.
-    for (const r of await Promise.all(pending)) {
-      if (r.text !== undefined) out.skipped.push({ id: r.id, text: r.text }); else out.launched.push(r.id);
-    }
+export function releaseStranded(store: WorkflowStore, boardRoot: string, onBoard: (task: string) => boolean, legacy: boolean, now = Date.now()) {
+  for (const c of store.claims()) {
+    if (!fs.existsSync(path.join(store.dir, "attempts", `${safe(c.attempt)}.json`))) { if (now - Date.parse(c.at) > 60_000) store.release(c.attempt); continue; }
+    const a = store.attempt(c.attempt);
+    if (a && (a.boardRoot ? path.resolve(a.boardRoot) === boardRoot : legacy) && !onBoard(a.task)) store.release(c.attempt);
   }
-  return out;
-}
-
-/** The attempt ended with a known failure (a failed login, expired access, locked staging, ambiguous ownership): no retry; its claims stay until closed. */
-export function fail(task: StepTask, store: WorkflowStore, reason: string) {
-  const a = task.workflow?.attempt ? store.attempt(task.workflow.attempt) : undefined;
-  if (!a) return;
-  Object.assign(a, { state: "ended", endedAt: new Date().toISOString(), outcome: "failed", reason }); store.saveAttempt(a);
-  task.workflow!.outcome = "failed";
-  store.release(a.id, "local");
 }
 
 /** The session came up (running) or its conversation ended (ended); a gone session is unknown. Local budget frees at the end; the rest waits for Record result. */
@@ -357,46 +344,4 @@ export function close(task: StepTask, store: WorkflowStore, outcome: RunReceipt[
   store.release(a.id);
   s.outcome = outcome; s.receipt = outcome === "accepted" ? a.id : undefined;
   return r;
-}
-
-export interface Lane { resource: string; capacity: number; holders: { title: string; attempt: string; window: number; at: string }[]; queued: string[]; release: string[] }
-/** The lane view: who holds each resource, who waits for it, and what releases it. */
-export function lanes(tasks: StepTask[], store: WorkflowStore, ctx: Context): Lane[] {
-  const claims = store.claims();
-  const names = [...new Set([...RESOURCES, ...claims.map((c) => c.resource), ...tasks.flatMap((t) => t.workflow?.resources ?? [])])];
-  return names.map((resource) => {
-    const held = claims.filter((c) => c.resource === resource);
-    const holders = held.map((c) => ({ title: tasks.find((t) => t.id === c.task)?.title ?? c.task, attempt: c.attempt, window: c.window, at: c.at }));
-    const queued = tasks.filter((t) => t.workflow?.resources.includes(resource) && !held.some((c) => c.task === t.id) && readiness(t, tasks, store, ctx).state !== "closed").map((t) => t.title);
-    const release = holders.map((h) => `Record result of ${h.title} (attempt ${h.attempt})`);
-    return { resource, capacity: capacity(resource, ctx.localBudget), holders, queued, release };
-  });
-}
-
-/** A plan file: steps keyed for their dependsOn, created under the project card without launching any. */
-export interface PlanStep { key: string; title: string; prompt: string; dependsOn?: string[]; workflow: Omit<Step, "outcome" | "attempt" | "receipt"> }
-export interface Plan { project?: string; steps: PlanStep[] }
-/** Problems with a plan, or none. */
-export function validatePlan(plan: Plan): string[] {
-  const errors: string[] = [];
-  if (!Array.isArray(plan?.steps) || !plan.steps.length) return ["A plan needs a steps array."];
-  const keys = new Set<string>();
-  for (const s of plan.steps) {
-    if (!s.key || keys.has(s.key)) errors.push(`Step key ${s.key ?? "(none)"} is missing or repeated.`); keys.add(s.key);
-    if (!s.title || !s.prompt) errors.push(`Step ${s.key} needs a title and a prompt.`);
-    if (!Array.isArray(s.workflow?.resources)) errors.push(`Step ${s.key} needs workflow.resources.`);
-    for (const r of s.workflow?.resources ?? []) if (!resourceOk(r)) errors.push(`Step ${s.key}: unknown resource ${r}.`);
-    if (s.workflow?.scope && !(s.workflow.scope.operations?.length && s.workflow.scope.toolVersion)) errors.push(`Step ${s.key}: a scope names its operations and tool version.`);
-  }
-  for (const s of plan.steps) for (const d of s.dependsOn ?? []) if (!keys.has(d)) errors.push(`Step ${s.key} depends on unknown step ${d}.`);
-  const seen = new Map<string, number>(); // 1 visiting, 2 done
-  const visit = (k: string, trail: string[]): void => {
-    if (seen.get(k) === 2) return;
-    if (seen.get(k) === 1) { errors.push(`Dependency cycle: ${[...trail, k].join(" → ")}.`); return; }
-    seen.set(k, 1);
-    for (const d of plan.steps.find((s) => s.key === k)?.dependsOn ?? []) visit(d, [...trail, k]);
-    seen.set(k, 2);
-  };
-  for (const s of plan.steps) visit(s.key, []);
-  return errors;
 }

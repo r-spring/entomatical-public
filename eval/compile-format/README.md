@@ -111,11 +111,16 @@ a result names the exact rubric it was graded with; it last changed on 4 Novembe
 "while that module is a stub" sentence no longer applies, because `src/compile-check.ts` is a real check (see "What
 the dry run does not show").
 
-- `replay.js` with `prompt-prep.json`: replays four authored drafts through the current prompts at the
-  maximum policy. `--dry-run` (the default) calls no model; a case whose input was not stored is refused.
-- `compare.js` with `comparison.json`: eight M9 cases with rough drafts and accepted answers; each is prepared four ways (original,
-  Refine, Improve, Refine then Improve) and run by both executors (Fable/max through Claude Code, the newest Astra at its highest effort
-  through `codex exec`), graded with this rubric against the authored record. Without `--live` it only prints the plan; `--live` spends
-  usage (40 executor runs on the development cases, 64 with `--include-held-out`, plus the preparations). No live acceptance is claimed for this distribution; the account and budget are the user's to choose.
+- `replay.js` uses the current production helper with a receipt's draft, answers, executor, context and saved Done input. Use `--provider`, `--model` and `--effort` to select a live route. A dry run makes no provider calls. A legacy receipt that records only the names of a required catalogue is reported as unavailable for exact replay.
+- `compare.js` pairs the raw draft, Refine, Improve, and Refine followed by Improve on identical fixture commits. Every executor gets its own preparation with its receiving session, project context, check catalogue and accepted Done criteria. Accepted answers reach all arms. The fixture's independent rubric grades the output. A manual grading item stays unknown until independently inspected. A recorded permission violation stays visible even if the provider fails or uses a different model.
+- To compare two helper efforts on one executor, run the following from the repository root. The executor ID selects an entry in the manifest. The explicit model replaces the entry's model. Each group in the printed summary includes its resolved executor and helper routes, so a result grouped under `astra` can identify a Sol override. A raw-only trial needs only its executor provider. Add `--live` to dispatch, and select another case with `--case`. Add `--include-held-out` to use a held-out case.
+
+  ```sh
+  node eval/compile-format/compare.js --case d09-package-scripts --executor astra \
+    --model gpt-6.2-sol --effort medium --helper-provider codex --helper-model gpt-6.2-sol \
+    --helper-efforts medium,high --repeat 1 --seed 29 --dry-run
+  ```
+
+  One case with these settings has seven executor runs. The raw draft is shared as a baseline across the two helper efforts. Increase `--repeat` for independent preparations in reproducible randomized order. The report records the requested and resolved routes, case and rubric hashes, helper prompt versions, per-attempt usage coverage, execution grades, end-to-end median and p90 latency. Missing usage leaves the total unknown. Each completed arm is saved under a fresh output directory. Trial measurements and the routing decision from 29 November are in the internal workflow review.
 - The question counter was repaired (mid-line questions are candidates; a candidate reads `needs-review` until judged in
   `annotations.json`), and "repairs" became tool errors and additional edits (`rubric.md`).

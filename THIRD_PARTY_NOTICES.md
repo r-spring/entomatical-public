@@ -4,7 +4,7 @@ Entomatical adapts three small pieces of code from other projects. Each place in
 
 | Used in | What | Source | Commit | License |
 |---|---|---|---|---|
-| `src/board.ts` (`paste`) | Bracketed-paste wrapper for sending multi-line text into the Claude TUI | [cline/kanban](https://github.com/cline/kanban) `src/terminal/agent-session-adapters.ts` | `abd4912c` | Apache-2.0, `licenses/kanban-LICENSE.txt` |
+| `src/board.ts` (`paste`) | Bracketed-paste wrapper for sending multi-line text into the Claude TUI (modified: ESC is removed from the text) | [cline/kanban](https://github.com/cline/kanban) `src/terminal/agent-session-adapters.ts` | `abd4912c` | Apache-2.0, `licenses/kanban-LICENSE.txt` |
 | `src/sessions.ts` (`writeFileAtomic`) | Write-temp-then-rename file write. Modified: trimmed to the core, rename retries added | [vishalguptax/claude-code-manager](https://github.com/vishalguptax/claude-code-manager) `src/core/atomicWrite.ts` | `0e2d85f3` | Apache-2.0, `licenses/claude-code-manager-LICENSE.txt` |
 | `src/extension.ts` (webview HTML) | Nonce-based Content Security Policy pattern | [salam/claudine](https://github.com/salam/claudine) `src/providers/KanbanViewProvider.ts`, Copyright (c) 2025 Claudine Contributors | `c6cbb01d` | MIT, `licenses/claudine-LICENSE.txt` |
 

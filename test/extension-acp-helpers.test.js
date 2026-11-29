@@ -51,7 +51,7 @@ function fixture() {
     "./accounts": { accountRows: () => [], activeConfigDir: () => CLAUDE.configDir, onAccountsChanged: () => disposable },
     "./codex": { codexAccounts: () => [], codexBinary: () => "/fake/codex", codexTextPath: () => "/fake/codex", codexModels: () => [] },
     "./sessions": { DEFAULT_DIR: path.join(root, ".claude"), otherAccountDirs: (dir) => [`other-than:${dir}`] },
-    "./refine-context": { refinementContext: () => "" },
+    "./refine-context": { ...require("../out/refine-context"), refinementContext: () => "" },
     "./jobs": { projectInventory: () => undefined, projectContext: () => ({}) },
     "./checks": { limitToCatalogue: (commands) => ({ kept: commands, refused: [] }), readCatalogue: () => undefined },
     "./prompt-lint": require("../out/prompt-lint"),
@@ -70,6 +70,7 @@ function fixture() {
     if (name === "./cardTerminal") return require(path.join(path.dirname(filename), name));
     if (name === "./profiles") return require("../out/profiles.js"); // pure: capability profiles (phase 2)
     if (name === "./models") return require("../out/models.js"); // pure: helper names with their version (F123)
+    if (name === "./action-picks") return require("../out/action-picks.js"); // pure: the Title pick (F102)
     if (name.startsWith("./")) return {};
     return require(name);
   };

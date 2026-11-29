@@ -97,6 +97,28 @@ test("UTC is retained without a system command; unreadable system rules retain t
   assert.equal(failed.localTime(Date.parse(winter)), "23:30:00");
 });
 
+test("a time already formatted for the same instant, options and clock is not formatted again", (t) => {
+  // A redraw of 181 cards asked for about 3,600 timeline times, each building a locale formatter: 9 % of the extension host's freezes
+  // in its profiles of 25 November 2026.
+  const { formatHostDate } = require("../media/usage.js");
+  let formatted = 0;
+  const real = Date.prototype.toLocaleTimeString;
+  t.mock.method(Date.prototype, "toLocaleTimeString", function (...args) { formatted++; return real.apply(this, args); });
+  const at = Date.parse("2031-05-06T17:08:09Z"), options = { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false };
+  const west = { hostTimezone: "America/Vancouver", hostTimeOffsets: [[0, -7 * 3600]] };
+  const east = { hostTimezone: "Asia/Kathmandu", hostTimeOffsets: [[0, 5 * 3600 + 45 * 60]] };
+  assert.equal(formatHostDate(at, west, "toLocaleTimeString", options), "10:08:09");
+  assert.equal(formatHostDate(at, west, "toLocaleTimeString", options), "10:08:09");
+  assert.equal(formatted, 1);
+  assert.equal(formatHostDate(at, east, "toLocaleTimeString", options), "22:53:09"); // another clock
+  assert.equal(formatHostDate(at, { hostTimezone: "UTC" }, "toLocaleTimeString", options), "17:08:09"); // a zone with no offsets
+  assert.equal(formatHostDate(at + 1000, west, "toLocaleTimeString", options), "10:08:10"); // another instant
+  assert.equal(formatHostDate(at, west, "toLocaleTimeString", { hour: "2-digit", minute: "2-digit", hour12: false }), "10:08"); // other options
+  assert.equal(formatted, 5);
+  for (const clock of [west, east, { hostTimezone: "UTC" }]) formatHostDate(at, clock, "toLocaleTimeString", options);
+  assert.equal(formatted, 5);
+});
+
 test("a fractional-hour transition applies at its UTC instant across midnight", () => {
   const kathmandu = 'TZ="Asia/Kathmandu"\n-\t-\t+0530\n1986-01-01\t00:15\t+0545';
   const { clock } = fixture("linux", "UTC", kathmandu, "Asia/Kathmandu");

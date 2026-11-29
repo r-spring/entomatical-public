@@ -6,7 +6,7 @@
 //   node eval/compile-format/replay.js --manifest ... --provider codex --codex <path to codex>
 //
 // --dry-run (the default when no --provider is given) calls no model: it reports what would be sent, from which stored input.
-// A live run uses the maximum policy (Claude Fable at max effort, or the newest Astra at ultra), spends usage, and writes only under
+// --model and --effort select the live route. With neither the comparison manifest's default route is used. A live run writes under
 // eval/compile-format/out/replay/<run id>/. Stored receipts are read, hashed before and after, and never changed. A case whose input
 // was not stored is refused, never guessed. Held-out cases are skipped unless --include-held-out is given.
 "use strict";
@@ -20,12 +20,12 @@ const usage = (message) => Object.assign(new Error(message), { exitCode: 2 });
 function args(argv) {
   const get = (k) => { const i = argv.indexOf(k); return i >= 0 ? argv[i + 1] : undefined; };
   return { manifest: get("--manifest") || path.join(__dirname, "prompt-prep.json"), provider: get("--provider"), configDir: get("--config-dir") || "",
-    codex: get("--codex"), only: get("--case"), heldOut: argv.includes("--include-held-out"), dryRun: argv.includes("--dry-run") || !get("--provider") };
+    codex: get("--codex"), model: get("--model"), effort: get("--effort"), only: get("--case"), heldOut: argv.includes("--include-held-out"), dryRun: argv.includes("--dry-run") || !get("--provider") };
 }
 
 /** The exact stored input of a case, or why there is none. Reads only. */
 function storedInput(c, roots, manifestDir) {
-  if (c.draft !== undefined) return { draft: c.draft, answers: c.answers || "", executor: "", context: "", source: "authored" };
+  if (c.draft !== undefined) return { draft: c.draft, answers: c.answers || "", executor: c.executor ?? "", context: c.context ?? "", done: c.done ?? {}, source: "authored" };
   if (!roots[c.root]) return { refused: `helpers root ${c.root} not found in the manifest` };
   const root = path.resolve(manifestDir, roots[c.root]);
   if (!fs.existsSync(root)) return { refused: `helpers root ${c.root} not found at ${root}` };
@@ -37,7 +37,9 @@ function storedInput(c, roots, manifestDir) {
     if (!fs.existsSync(file)) continue;
     const r = lib.readJson(file);
     if (typeof r.draft !== "string") return { refused: `${name} in ${folder} has no draft` };
-    return { draft: r.draft, answers: r.answers || "", executor: r.executor || "", context: r.context || "", source: path.join(dir, name),
+    if (r.mode === "handoff") return { refused: `${name} stores a handoff path but no immutable copy of the handoff file` };
+    if (r.doneVersion && !r.doneInput) return { refused: `${name} lacks the original Done catalogue material. An exact replay is unavailable.` };
+    return { draft: r.draft, answers: r.answers || "", executor: r.executor || "", context: r.context || "", done: r.doneInput, source: path.join(dir, name),
       sourceHash: lib.sha256(fs.readFileSync(file, "utf8")), storedPromptVersion: r.promptVersion || null };
   }
   return { refused: `${folder} stored no input (output-only): replay refused` };
@@ -53,34 +55,38 @@ async function main(argv) {
   const compile = lib.requireOut("compile"), text = lib.requireOut("text-actions");
   const runId = new Date().toISOString().replace(/[:.]/g, "-");
   const outDir = path.join(lib.OUT, "replay", runId);
-  const policy = a.provider === "codex" ? { model: "gpt-6-astra", effort: "ultra" } : { model: "fable", effort: "max" };
+  const route = { provider: a.provider ?? "claude", model: a.model ?? (a.provider === "codex" ? "newest-astra" : "fable"),
+    effort: a.effort ?? (a.provider === "codex" ? "highest" : "max") };
+  for (const key of ["--model", "--effort"]) if (argv.includes(key) && (!argv[argv.indexOf(key) + 1] || argv[argv.indexOf(key) + 1].startsWith("--"))) throw usage(`${key} needs a value`);
+  const resolved = a.dryRun ? { routes: [route] } : await lib.trialRoutes([route], a.codex, a.configDir);
+  const policy = resolved.routes[0];
   const rows = [];
   for (const c of cases) {
     const input = storedInput(c, manifest.roots, manifestDir);
     if (input.refused) { rows.push({ case: c.id, kind: c.kind, status: "refused", reason: input.refused }); continue; }
-    const packet = c.kind === "improve" ? compile.compilePrompt(input.draft, input.answers, { executor: input.executor || undefined, context: input.context || undefined })
-      : text.refinePrompt(input.draft, input.answers, input.context, input.executor);
+    const extra = { executor: input.executor || undefined, context: input.context || undefined, done: input.done };
+    const packet = c.kind === "improve" ? compile.compilePrompt(input.draft, input.answers, extra)
+      : text.refinePrompt(input.draft, input.answers, input.context, input.executor, input.done);
     const row = { case: c.id, kind: c.kind, split: c.split, source: input.source, storedPromptVersion: input.storedPromptVersion ?? null,
       currentPromptVersion: c.kind === "improve" ? compile.COMPILE_PROMPT_VERSION : text.REFINE_PROMPT_VERSION, draftChars: input.draft.length, packetChars: packet.length };
     if (a.dryRun) { rows.push({ ...row, status: "dry-run" }); continue; }
-    const dir = path.join(outDir, c.id), signal = new AbortController().signal, started = Date.now();
+    const dir = path.join(outDir, c.id), signal = AbortSignal.timeout(600_000), started = Date.now();
     try {
-      const codexPath = a.provider === "codex" ? a.codex : undefined;
-      if (a.provider === "codex" && !codexPath) throw new Error("--codex <path> is needed for a Codex replay");
+      const codexPath = resolved.codexPath;
       if (c.kind === "improve") {
-        const r = await compile.compileDraft(dir, input.draft, input.answers, a.configDir, policy.model, policy.effort, signal, [], codexPath, { executor: input.executor || undefined, context: input.context || undefined });
+        const r = await compile.compileDraft(dir, input.draft, input.answers, a.configDir, policy.model, policy.effort, signal, [], codexPath, extra);
         Object.assign(row, { status: "done", outcome: r.record.status, format: r.rendered?.format ?? null, renderedChars: r.rendered?.text.length ?? 0, tally: r.tally,
           quarantined: r.quarantined.length, dropped: r.dropped, oversize: r.oversize ?? null, model: r.model, usage: r.usage });
       } else {
-        const r = await text.generateText(dir, "refine", input.draft, a.configDir, policy.model, input.answers, signal, policy.effort, codexPath, [], input.context, undefined, input.executor);
+        const r = await text.generateText(dir, "refine", input.draft, a.configDir, policy.model, input.answers, signal, policy.effort, codexPath, [], input.context, undefined, input.executor, undefined, input.done);
         Object.assign(row, { status: "done", outcome: r.value.kind, revisionChars: r.value.revision.length, questions: r.value.questions.length, model: r.model, usage: r.usage });
       }
-    } catch (e) { Object.assign(row, { status: "failed", error: e instanceof Error ? e.message : String(e) }); }
+    } catch (e) { Object.assign(row, { status: signal.aborted ? "timeout" : "failed", error: e instanceof Error ? e.message : String(e) }); }
     row.elapsedMs = Date.now() - started;
     if (input.sourceHash && lib.sha256(fs.readFileSync(input.source, "utf8")) !== input.sourceHash) row.sourceChanged = true; // must never happen
     rows.push(row);
   }
-  const report = { runId, dryRun: a.dryRun, provider: a.provider || null, policy: a.dryRun ? null : policy, rows };
+  const report = { runId, dryRun: a.dryRun, provider: a.provider || null, requested: route, policy: a.dryRun ? null : policy, rows };
   if (!a.dryRun) lib.saveJson(path.join(outDir, "replay.json"), report);
   console.log(JSON.stringify(report, null, 2));
   return rows.some((r) => r.sourceChanged) ? 2 : 0;

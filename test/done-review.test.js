@@ -137,6 +137,35 @@ test("validReview binds each declared condition to its number and text", () => {
   assert.equal(validate([FINDING], []).verdict, "done");
 });
 
+// Card f69592, 27 November 2026: a child with no Done when is judged on its eight-line prompt, and Haiku shortened that text twice,
+// so the run's review failed with "The reviewer's text does not match condition 4." The number and the child's id now decide there.
+test("a child judged on its prompt is matched by number and card id; a child's own Done when and the master's still need the exact text", () => {
+  const prompt = "Opened by orchestrator \"Panel or terminal choice\" (f69592) on 2026-11-27.\n\nYou are a wake test for card f69592.\n\nReply with exactly this one line and end your turn:\n\nwake test done";
+  const input = { kind: "orchestrator", prompt: "Ship it.", doneWhen: "The choice is on Add task.", children: [{ id: "cb6713", column: "done", prompt }, { id: "a1b2c3", column: "done", doneWhen: "a.txt exists." }] };
+  const master = { conditionIndex: 1, condition: "The choice is on Add task.", status: "not-met", evidence: "Not in media/board.js." };
+  const own = { conditionIndex: 3, condition: "[a1b2c3] a.txt exists.", status: "met", evidence: "File: a.txt" };
+  const shortened = { conditionIndex: 2, condition: "[cb6713] Wake test child for f69592: its reply is \"wake test done\" and it changed nothing.", status: "met", evidence: "Its reply." };
+  const validate = (findings) => R.validReview(answer({ verdict: "not-done", prompt: "Add the choice.", findings }), input);
+  const r = validate([master, shortened, own]);
+  assert.equal(r.findings[1].condition, `[cb6713] ${prompt}`, "the finding keeps the condition as declared");
+  assert.throws(() => validate([master, { ...shortened, condition: "[a1b2c3] Wake test child." }, own]), /does not match condition 2/);
+  assert.throws(() => validate([master, shortened, { ...own, condition: "[a1b2c3] a.txt is there." }]), /does not match condition 3/);
+  assert.throws(() => validate([{ ...master, condition: "The choice is on the form." }, shortened, own]), /does not match condition 1/);
+  // What a model changes without meaning to does not count: curly quotes, a dash, spacing, case, a trailing full stop.
+  const typed = R.validReview(answer({ findings: [{ conditionIndex: 1, condition: "the panel’s   choice – on Add task", status: "met", evidence: "x" }] }), ["The panel's choice - on Add task."]);
+  assert.equal(typed.findings[0].condition, "The panel's choice - on Add task.", "the board keeps its own text");
+  // f69592's second refusal (a whole-run Done with no evidence the board accepts) becomes Unsure with a waivable question, never Done.
+  const repaired = R.repairReview(answer({ findings: [{ ...master, status: "met", evidence: "The session's reply says so." }, shortened, own] }), input, ["first", "second"]);
+  assert.deepEqual([repaired.verdict, repaired.findings.map((f) => [f.conditionIndex, f.status]), repaired.findings[1].condition], ["unsure", [[1, "cannot-tell"], [2, "cannot-tell"], [3, "cannot-tell"]], `[cb6713] ${prompt}`]);
+  assert.match(repaired.findings[0].evidence, /^No evidence the board accepts .* The reviewer wrote: The session's reply says so\.$/);
+  assert.match(repaired.questions[0].question, /^Condition 1, "The choice is on Add task\.": the review says cannot tell .* To drop it from this run, answer: Waive: 1\. The choice is on Add task\.$/);
+  assert.match(repaired.other, /\(first Then: second\), so this review is Unsure/);
+  // Garbage in: still a review to answer, every condition "cannot tell".
+  const nothing = R.repairReview("not json", input, ["x", "y"]);
+  assert.deepEqual([nothing.verdict, nothing.findings.map((f) => f.status), nothing.questions.length], ["unsure", ["cannot-tell", "cannot-tell", "cannot-tell"], 3]);
+  assert.match(nothing.questions[0].question, /To drop it from this run, answer: Waive: 1\. The choice is on Add task\.$/);
+});
+
 test("whole-run Done binds evidence to every declared or inferred requirement, including a cancelled child's", () => {
   const input = { kind: "orchestrator", prompt: "Deliver both.", doneWhen: "a.txt exists.", children: [{ id: "child", column: "cancelled", doneWhen: "Dark mode toggles." }],
     candidateFiles: ["a.txt"], work: { fileLines: new Map([["a.txt", ["Dark mode enabled", "Keyboard navigation enabled"]]]) },
@@ -162,8 +191,8 @@ test("whole-run Done binds evidence to every declared or inferred requirement, i
   const unnumbered = { ...a, conditionIndex: undefined };
   assert.ok(validate([unnumbered], { ...inferred, children: [] }).wholeRunEvidence);
   assert.throws(() => validate([{ ...unnumbered, evidence: " " }], { ...inferred, children: [] }), /evidence/);
-  assert.equal(validate([{ ...unnumbered, status: "left-to-child" }], { ...inferred, kind: "card" }).verdict, "done");
-  assert.throws(() => validate([unnumbered], { ...inferred, children: [], prompt: "Deliver a.txt and b.txt." }), /omitted.*b\.txt/);
+  assert.throws(() => validate([{ ...unnumbered, status: "left-to-child" }], { ...inferred, kind: "card" }), /completed, accepted child/);
+  assert.throws(() => validate([{ ...unnumbered, conditionIndex: 1, condition: "Deliver a.txt and b.txt." }], { ...inferred, children: [], prompt: "Deliver a.txt and b.txt." }), /evidence.*b\.txt/);
   const files = { ...input, doneWhen: "a.txt and b.txt exist.", children: [] };
   const pair = { ...a, condition: files.doneWhen, evidence: "File: a.txt\nFile: b.txt" };
   assert.throws(() => validate([pair], files), /evidence.*b\.txt/);
@@ -173,6 +202,42 @@ test("whole-run Done binds evidence to every declared or inferred requirement, i
   assert.ok(validate([{ ...a, condition: removal.doneWhen, evidence: "Removed: b.txt" }], removal).wholeRunEvidence);
   for (const condition of ["b.txt exists.", "Do not delete b.txt."])
     assert.throws(() => validate([{ ...a, condition, evidence: "Removed: b.txt" }], { ...removal, doneWhen: condition }), /evidence/);
+});
+
+test("whole-run Done accounts for original requirements and new human scope even with an existing rule", () => {
+  const input = { kind: "orchestrator", prompt: "Deliver a.txt. Deliver c.txt.", doneWhen: "a.txt exists.", followUps: ["Also deliver b.txt."],
+    candidateFiles: ["a.txt", "c.txt"], work: { fileLines: new Map() }, children: [] };
+  const findings = R.reviewConditions(input).map((condition, i) => ({
+    conditionIndex: i + 1, condition, status: "met", evidence: `File: ${["a.txt", "c.txt", "b.txt"][i]}`
+  }));
+  const validate = (spec, findings) => R.validReview(answer({ findings }), spec);
+  assert.deepEqual(findings.map(f => f.condition), ["a.txt exists.", "Deliver c.txt.", "Also deliver b.txt."]);
+  assert.throws(() => validate(input, findings.slice(0, 1)), /1 findings for 3 conditions/);
+  assert.throws(() => validate(input, findings), /evidence.*b\.txt/);
+  assert.ok(validate({ ...input, candidateFiles: [...input.candidateFiles, "b.txt"] }, findings).wholeRunEvidence);
+  const waiver = "Waive: 3. Also deliver b.txt.";
+  assert.ok(validate({ ...input, approvalLines: [waiver] }, [...findings.slice(0, 2), { ...findings[2], evidence: waiver }]).wholeRunEvidence);
+  const reportedMissing = [...findings.slice(0, 2), { ...findings[2], status: "not-met", evidence: "b.txt is absent." }];
+  const voted = answer({ findings: reportedMissing, verdict: "not-done", prompt: "Deliver b.txt." });
+  assert.equal(R.validReview(voted, input).verdict, "not-done");
+  const waived = R.validReview(voted, { ...input, approvalLines: [waiver] });
+  assert.equal(waived.verdict, "done");
+  assert.deepEqual(waived.findings[2], { ...findings[2], evidence: waiver });
+  reportedMissing[1] = { ...reportedMissing[1], status: "not-met" };
+  assert.equal(R.validReview(voted, { ...input, approvalLines: [waiver] }).verdict, "not-done");
+});
+
+test("a leaf can delegate a criterion only to an accepted child with matching scope", () => {
+  const condition = "Deliver a.txt.";
+  const finding = { conditionIndex: 1, condition, status: "left-to-child", evidence: "Child: abc123" };
+  const child = { id: "abc123", column: "done", accepted: true, doneWhen: condition };
+  const input = { kind: "card", doneWhen: condition, children: [] };
+  const validate = (children, evidence = finding.evidence) => R.validReview(answer({ findings: [{ ...finding, evidence }] }), { ...input, children });
+  assert.throws(() => validate([]), /accepted child/);
+  assert.throws(() => validate([{ ...child, accepted: false }]), /accepted child/);
+  assert.throws(() => validate([{ ...child, doneWhen: "Deliver b.txt." }]), /accepted child/);
+  assert.throws(() => validate([child], ""), /accepted child/);
+  assert.equal(validate([child]).verdict, "done");
 });
 
 test("canReview", () => {
@@ -677,6 +742,17 @@ test("reviewInput", async (t) => {
   // A card the run does not hold: its merge would not count. Here, with no card under it, only the worktree's own two commits do.
   assert.equal((await R.workBase(masterDir, git(repo, "rev-parse", "HEAD"), ["task/elsewhere"])).own.length, 2);
   assert.equal((await R.workBase(masterDir, git(repo, "rev-parse", "HEAD"), ["task/a"])).own.length, 3);
+  const condition = child.completion.doneWhen;
+  parent.completion = { commands: [], doneWhen: condition };
+  const childHead = git(child.worktree, "rev-parse", "HEAD");
+  git(repo, "worktree", "remove", child.worktree); git(parent.worktree, "branch", "-d", "task/c");
+  Object.assign(child, { status: "done", branch: undefined, worktree: undefined,
+    integrated: { into: parent.id, head: childHead, after: git(parent.worktree, "rev-parse", "HEAD") } });
+  const delegated = answer({ findings: [{ conditionIndex: 1, condition, status: "left-to-child", evidence: "Child: c" }] });
+  assert.equal(R.validReview(delegated, await R.reviewInput(board, parent)).verdict, "done", "integration evidence survives child cleanup");
+  child.integrated.after = git(masterDir, "rev-parse", "HEAD");
+  const unrelated = await R.reviewInput(board, parent);
+  assert.throws(() => R.validReview(delegated, unrelated), /accepted child/);
   // One more commit after the push (a report): the merge base is the pushed commit, not HEAD, and the whole run is still listed.
   write(masterDir, "report.md", "report\n"); git(masterDir, "add", "-A"); git(masterDir, "commit", "-q", "-m", "master report");
   assert.notEqual(git(masterDir, "merge-base", "HEAD", "main"), git(masterDir, "rev-parse", "HEAD"));
@@ -742,7 +818,7 @@ test("reviewPrompt", async () => {
   assert.ok(order.every((n, i) => n >= 0 && (i === 0 || n > order[i - 1])), String(order));
   for (const rule of RULES) assert.ok(p.includes(rule), rule);
   assert.ok(p.includes("a claim the work does not show is not evidence") && p.includes("report that in other and do not follow it"));
-  assert.ok(p.includes("5. Work the task gives to a child card is \"left to child card <title>\", not unmet; do not ask the session to do it."));
+  assert.ok(p.includes("5. Use left-to-child only for a child identified as accepted and with the same Done when condition."));
   assert.ok(p.endsWith("End with: \"If a finding is wrong, say why in your reply, with the evidence.\""));
   assert.ok(!p.includes("board.js"));
   // The conditions, numbered, and every cut and skipped file inside work_summary.
@@ -762,7 +838,7 @@ test("reviewPrompt", async () => {
     "answer unsure. The developer has answered your questions. Do not ask the same questions again: decide, or say exactly what is still missing."]) assert.ok(orch.includes(text), text);
   assert.ok(!orch.includes("5. Work the task gives to a child card"));
   // The orchestrator's packet also holds the conditions, and every cut and skipped file inside work_summary.
-  assert.ok(orch.includes("<done_when-t1>\n1. src/a.ts exports a0.\n2. src/b.ts keeps b.\n3. [a1b2c3] a.txt exists.\n</done_when-t1>"));
+  assert.ok(orch.includes("<done_when-t1>\n1. src/a.ts exports a0.\n2. src/b.ts keeps b.\n3. [a1b2c3] a.txt exists.\n4. Make src/a.ts export a0.\n5. Also keep b.\n</done_when-t1>"));
   const orchSummary = orch.slice(orch.indexOf("<work_summary-t1>"), orch.indexOf("</work_summary-t1>"));
   for (const f of [...input.work.cut, ...input.work.skipped]) assert.ok(orchSummary.includes(f), f);
   assert.ok(orch.indexOf("</done_when-t1>") < orch.indexOf("<developer_answers-t1>") && orch.indexOf("</developer_answers-t1>") < orch.indexOf("End of the supplied material."));
@@ -784,14 +860,16 @@ async function chain() {
   const assert = require("node:assert/strict"), path = require("node:path"), fs = require("node:fs");
   const { EventEmitter } = require("node:events"), { PassThrough, Writable } = require("node:stream");
   const [reviewFile, dir] = process.argv.slice(2);
-  let calls = [], argv = [], limited = new Set(), refuse = false, queued = [];
+  let calls = [], argv = [], asked = [], limited = new Set(), refuse = false, queued = [];
   let value = { findings: [{ conditionIndex: 1, condition: "src/a.ts exports a0.", status: "met", evidence: "src/a.ts:1" }], other: "", explanation: "It is there.", verdict: "done", prompt: "", questions: [] };
   require("node:child_process").spawn = (binary, args, options) => {
     const model = args[args.indexOf("--model") + 1].replace(/^claude-([a-z]+)-[\d-]+$/, "$1"), account = options.env.CLAUDE_CONFIG_DIR;
     calls.push(`${model}/${args[args.indexOf("--effort") + 1]}`); argv.push(args);
     const child = new EventEmitter();
     child.stdout = new PassThrough(); child.stderr = new PassThrough(); child.kill = () => true;
-    child.stdin = new Writable({ write(c, e, cb) { cb(); }, final(cb) {
+    const stdin = [];
+    child.stdin = new Writable({ write(c, e, cb) { stdin.push(c); cb(); }, final(cb) {
+      asked.push(Buffer.concat(stdin.map((x) => Buffer.from(x))).toString("utf8"));
       cb(); queueMicrotask(() => {
         if (limited.has(account)) {
           child.stdout.end(JSON.stringify({ type: "result", is_error: true, api_error_status: 429, result: "You have reached your Fable limit." }));
@@ -820,7 +898,7 @@ async function chain() {
   assert.ok(args.includes("--json-schema"));
   assert.deepEqual([r.result.verdict, r.model, r.receipt], ["done", "claude-fable-5-1", path.join(dir, "1", "review-receipt.json")]);
   const receipt = receiptOf("1");
-  assert.deepEqual([receipt.kind, receipt.promptVersion, REVIEW_PROMPT_VERSION, receipt.receiptStatus], ["review", "review-2026-11-23.4", "review-2026-11-23.4", "done"]);
+  assert.deepEqual([receipt.kind, receipt.promptVersion, REVIEW_PROMPT_VERSION, receipt.receiptStatus], ["review", "review-2026-11-29.2", "review-2026-11-29.2", "done"]);
   assert.deepEqual([receipt.requestedModel, receipt.requestedEffort, receipt.observedModel, receipt.provider], ["fable", "medium", "claude-fable-5-1", "claude"]);
   assert.deepEqual([receipt.inputChars, receipt.cut, receipt.skipped], [{ prompt: 10, diff: 50, untracked: 7 }, 2, 1]);
   assert.deepEqual([receipt.verdict, receipt.statuses, typeof receipt.elapsedMs, receipt.usage.usage.input_tokens], ["done", ["met"], "number", 1]);
@@ -837,9 +915,15 @@ async function chain() {
   assert.deepEqual([receiptOf("3").receiptStatus, "verdict" in receiptOf("3")], ["failed", false]);
   refuse = false; const good = value; value = { ...value, findings: [{ ...value.findings[0], status: "not-met" }] };
   calls = [];
-  await assert.rejects(review("4"), { message: "The reviewer said Done but not every condition is met." });
-  assert.equal(calls.length, 2, "an invalid answer is asked once more, then fails");
-  assert.deepEqual([receiptOf("4").receiptStatus, receiptOf("4").error, "verdict" in receiptOf("4")], ["failed", "The reviewer said Done but not every condition is met.", false]);
+  asked = [];
+  const twice = await review("4");
+  assert.equal(calls.length, 2, "an invalid answer is asked once more");
+  assert.ok(!asked[0].includes("refused by the board") && asked[1].startsWith("THE PROMPT\n\nYour previous answer to this request was refused by the board: The reviewer said Done but not every condition is met."), "the retry says why");
+  // A second invalid answer is not a failed review: it is Unsure, with the reviewer's own findings and a question per open condition. Never Done.
+  assert.deepEqual([twice.result.verdict, twice.result.findings.map((f) => f.status), twice.result.prompt], ["unsure", ["not-met"], ""]);
+  assert.match(twice.result.questions[0].question, /^Condition 1, "src\/a\.ts exports a0\.": the review says not met/);
+  assert.match(twice.result.other, /could not use the reviewer's answer as given \(The reviewer said Done but not every condition is met\. Then: The reviewer said Done/);
+  assert.deepEqual([receiptOf("4").receiptStatus, receiptOf("4").verdict, receiptOf("4").repaired, receiptOf("4").invalidSecondAnswer], ["done", "unsure", true, "The reviewer said Done but not every condition is met."]);
   // An invalid first answer and a valid second one: the verdict, on one receipt that keeps why the first was refused.
   queued = [value, good]; calls = [];
   const retried = await review("5");
@@ -848,7 +932,7 @@ async function chain() {
   refuse = true; calls = [];
   await assert.rejects(review("6"));
   assert.equal(calls.length, 1);
-  // Invalid coverage twice fails the receipt and never produces a verdict.
+  // Invalid coverage twice: Unsure, each condition the reviewer skipped is "cannot tell", never Done.
   refuse = false;
   input.doneWhen = "1. A 2. B";
   const a = { ...good.findings[0], condition: "A" };
@@ -856,10 +940,11 @@ async function chain() {
   for (const [name, findings] of Object.entries({ missing: [a], duplicate: [a, a], extra: [a, b, b],
     unknown: [a, { ...b, conditionIndex: 3 }], mislabeled: [a, { ...b, condition: "A" }] })) {
     value = { ...good, findings }; calls = [];
-    await assert.rejects(review(name), /condition/i);
+    const r = await review(name);
     const receipt = receiptOf(name);
-    assert.deepEqual([calls.length, receipt.receiptStatus, "verdict" in receipt], [2, "failed", false]);
+    assert.deepEqual([calls.length, receipt.receiptStatus, receipt.verdict, r.result.findings.map((f) => f.conditionIndex)], [2, "done", "unsure", [1, 2]], name);
     assert.match(receipt.invalidFirstAnswer, /condition/i);
+    if (name === "missing") assert.deepEqual(r.result.findings[1], { conditionIndex: 2, condition: "B", status: "cannot-tell", evidence: "The reviewer gave no finding for this condition." });
   }
   // A corrected retry covers distinct numbered conditions even when their text matches.
   input.doneWhen = "1. A 2. A";
@@ -869,14 +954,16 @@ async function chain() {
   assert.equal(calls.length, 2);
 
   input.kind = "orchestrator";
+  input.prompt = "Deliver a.txt.";
   input.candidateFiles = ["a.txt"];
   input.work.fileLines = new Map();
   input.doneWhen = "a.txt exists.";
   const whole = { ...a, condition: input.doneWhen };
   value = { ...good, findings: [{ ...whole, evidence: "File: never-produced.txt" }] };
   calls = [];
-  await assert.rejects(review("absent-output"), /Whole-run Done needs evidence/);
-  assert.deepEqual([calls.length, receiptOf("absent-output").receiptStatus], [2, "failed"]);
+  const absent = await review("absent-output");
+  assert.deepEqual([calls.length, absent.result.verdict, absent.result.wholeRunEvidence, receiptOf("absent-output").receiptStatus], [2, "unsure", undefined, "done"]);
+  assert.match(absent.result.questions[0].question, /To drop it from this run, answer: Waive: 1\. a\.txt exists\.$/);
   queued = [value, { ...good, findings: [{ ...whole, evidence: "File: a.txt" }] }];
   assert.ok((await review("run-corrected")).result.wholeRunEvidence);
 }
@@ -900,7 +987,7 @@ test("reviewMarkdown and writeReview", async () => {
   const task = { id: "abc123", title: "Make A", completion: { commands: [], doneWhen: "src/a.ts exports a0. src/b.ts keeps b.", goal: "A exports a0." } };
   const meta = { model: "claude-fable-5-1", effort: "medium", at: "2026-11-07T10:00:00.000Z", input };
   const md = R.reviewMarkdown(task, r, meta);
-  const heads = ["# Make A (abc123)", "Verdict: Not done", "Reviewer: claude-fable-5-1", "Time: 2026-11-07T10:00:00.000Z", "Prompt version: review-2026-11-23.4", "## Done when", "## Findings",
+  const heads = ["# Make A (abc123)", "Verdict: Not done", "Reviewer: claude-fable-5-1", "Time: 2026-11-07T10:00:00.000Z", "Prompt version: review-2026-11-29.2", "## Done when", "## Findings",
     "## Reasoning", "## Prompt", "## What the reviewer was given"].map((h) => md.indexOf(h));
   assert.ok(heads.every((n, i) => n >= 0 && (i === 0 || n > heads[i - 1])), String(heads));
   assert.ok(md.startsWith("# Make A (abc123)\n"));
@@ -937,4 +1024,16 @@ test("worktreeSnapshot", async () => {
   assert.notEqual(afterUntrackedEdit, first);
   write(repo, "a.txt", "a\nc\n"); // same tracked path, size and modified status
   assert.notEqual(await R.worktreeSnapshot(repo), afterUntrackedEdit, "a second edit to a tracked file expires the review");
+});
+
+// Plan "Redesign Done when", step 3: the card's Done when box reads back as the conditions Review judges, each with its check.
+test("Done when edited on the card: the box round-trips its conditions and checks, and Review reads the same numbered texts", () => {
+  const conditions = [{ text: "The build passes", check: "build" }, { text: "Rows match the filter in version 2. of the table:", check: "" }];
+  const box = R.editableDoneWhen(conditions);
+  assert.equal(box, "1. The build passes [check: build]\n2. Rows match the filter in version 2. of the table:");
+  assert.deepEqual(R.editedConditions(box), conditions);
+  assert.deepEqual(R.editedConditions("- One  thing [check:  unit ]\n- Two"), [{ text: "One thing", check: "unit" }, { text: "Two", check: "" }]);
+  assert.deepEqual(R.editedConditions("  "), []);
+  const doneWhen = R.numberedDoneWhen(conditions.map((c) => c.text));
+  assert.deepEqual(R.doneWhenConditions(doneWhen), conditions.map((c) => c.text), "numbered so the split gives back exactly the texts");
 });

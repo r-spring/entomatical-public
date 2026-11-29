@@ -69,7 +69,7 @@ Historical-work evaluation is planned for a future development cycle alongside t
 
 ## Handoff mode (14 November 2026, plan 70d079 step 4)
 
-Refine draft turns a handoff doc into a task prompt for a new session instead of repairing it. The instruction is taken verbatim from `docs/research/handoff-prompts-2026-11-12.md` section 5; prompt version `refine-handoff-2026-11-25` (`refine-handoff-2026-11-14` until 25 November 2026, when the open-tasks wording was removed) (`HANDOFF_REFINE_PROMPT_VERSION` in `src/text-actions.ts`). Each refine receipt records `mode` (`draft` or `handoff`), the matching `promptVersion`, and in handoff mode `handoffPath`.
+Refine draft turns a handoff doc into a task prompt for a new session. The base instruction comes from section 5 of `docs/research/handoff-prompts-2026-11-12.md`. Each Refine receipt records `mode` (`draft` or `handoff`), the matching `promptVersion`, and, for handoffs, `handoffPath`. The current handoff prompt version is `refine-handoff-2026-11-29`.
 
 **When it is used.** The host decides before the helper runs (`detectHandoff` in `src/handoffs.ts`):
 - the draft's first non-blank line is `<!-- handoff: <path> -->`, the line Load handoff writes; the rest of the box is the handoff, as edited; or
@@ -140,12 +140,20 @@ latest clarification answers into a task record, from which Entomatical renders 
 copied Anthropic recipe or a benchmark-validated optimizer. The record, renderer and controls have automated tests;
 improved task completion or token efficiency has not been established, and no live run was made in this session.
 
-Version string: `COMPILE_PROMPT_VERSION = "compile-2026-11-25-c4"` (`src/compile.ts`; before it, `compile-2026-11-04-c3` until 25 November 2026, `compile-2026-11-04-c2` from 4 November, `compile-2026-11-03-c1` from 3 November and `compile-2026-10-26-b1` until 3 November 2026). It is written into every compile receipt so
-later results are attributable to the right candidate.
+Compile receipts use `compile-2026-11-29-c5`. Refine receipts use
+`refine-2026-11-29` or `refine-handoff-2026-11-29`. Both record the shared
+`done-proposal-2026-11-29` version when requesting a Done when. That block
+describes the accepted criteria carried from the draft or card, up to five new
+conditions and ten total. Each condition's text, evidence and note may contain
+up to 500 characters, each check name up to 80, and the goal up to 1,000. Improve
+includes stated success criteria from its task record in that total. If the
+combined list exceeds a limit, the draft and any applied criteria stay in place.
 
 ### Exact application prompt
 
-The complete application-authored prompt sent on stdin, copied verbatim from `COMPILE_INSTRUCTION` in `src/compile.ts` (prompt version `compile-2026-11-25-c4` since 25 November 2026 (c4: project context no longer mentions open tasks; c3: requirement numbers only in covers): each obligation once, checks as distinguishing evidence, beneficiary only when it changes the work, no restating of sources as facts, `project` provenance, and ids numbered by Entomatical; `test/compile-render.test.js` checks this block equals the code).
+The base compile instruction below is copied verbatim from `COMPILE_INSTRUCTION`
+in `src/compile.ts`. The board adds the Done when block when it requests a proposal.
+`test/compile-render.test.js` checks the base instruction against the code.
 `[draft]` is the current task-box text and `[answers]` the clarification answers of the latest refinement round on that
 target (left out once that round's revision was applied); `compilePrompt` sends `None` when there are no answers. Since 3 November 2026
 `[executor]` is the host's description of who reads the prompt (`executorLine` in `src/extension.ts`: the new task's Claude Code or Codex

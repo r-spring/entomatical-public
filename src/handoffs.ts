@@ -1,10 +1,20 @@
 // Load handoff (F101): the handoff docs in <main checkout>/docs/handoffs/, newest first. Pure (no VS Code) so node tests can call it.
+// F129: a handoff archives itself when the card started from it is Done, and Write handoff asks a card's session to write one.
 import * as fs from "fs";
 import * as path from "path";
+import { git, noCommit } from "./plan";
 
 export interface Handoff { name: string; file: string; mtimeMs: number }
 
-/** The *.md files directly in `dir`, newest first; README.md is the folder's own note and is left out. A missing folder lists nothing. */
+const localDay = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+/** The day a doc is listed under: the yyyy-mm-dd its file name starts with (what the writer meant), else the local day of its file time. */
+const dayOf = (h: Handoff) => /^(\d{4}-\d{2}-\d{2})/.exec(h.name)?.[1] ?? localDay(new Date(h.mtimeMs));
+
+/**
+ * The *.md files directly in `dir`, newest first; README.md is the folder's own note and is left out. A missing folder lists nothing.
+ * Newest by the date in the file name, then by file time, then by name: git re-dates every file it rewrites, so file time alone put an
+ * old doc first after a sweep (review 2026-11-27, gap 3).
+ */
 export function listHandoffs(dir: string): Handoff[] {
   let names: string[];
   try { names = fs.readdirSync(dir); } catch { return []; }
@@ -14,7 +24,7 @@ export function listHandoffs(dir: string): Handoff[] {
     const file = path.join(dir, name);
     try { const st = fs.statSync(file); if (st.isFile()) out.push({ name, file, mtimeMs: st.mtimeMs }); } catch { /* removed meanwhile */ }
   }
-  return out.sort((a, b) => b.mtimeMs - a.mtimeMs || a.name.localeCompare(b.name));
+  return out.sort((a, b) => dayOf(b).localeCompare(dayOf(a)) || b.mtimeMs - a.mtimeMs || a.name.localeCompare(b.name));
 }
 
 /** What Load handoff puts in the prompt box: a marker line naming the doc (absolute path, forward slashes), a newline, then the doc's text unchanged.
@@ -53,4 +63,73 @@ export function detectHandoff(draft: string, read: (file: string) => string = (f
   try { if (!fs.statSync(file).isFile()) return undefined; text = read(file); } catch { return undefined; }
   const draftText = handoffPrompt(file, text);
   return { path: file.replace(/\\/g, "/"), name: path.basename(file), text, draft: draftText };
+}
+
+/**
+ * The handoff doc a card was started from (F129), as its prompt names it: the marker line Load handoff writes, as the first non-blank
+ * line (nothing strips it when the prompt is sent), or else the last line `Full handoff: <path>`, which a handoff-mode Refine ends with
+ * (text-actions.ts validHandoffRefinement; the board may append its Done when after it). Undefined for any other prompt.
+ */
+export function handoffOfPrompt(prompt: string): string | undefined {
+  const first = /^\s*(\S[^\n]*)/.exec(prompt)?.[1].trim();
+  const marker = first ? MARKER.exec(first) : null;
+  if (marker) return marker[1];
+  return [...prompt.matchAll(/^[^\S\n]*Full handoff:[^\S\n]*(\S[^\n]*?)\s*$/gm)].at(-1)?.[1];
+}
+
+const stampOf = (d: Date) => d.toISOString().replace(/[-:]/g, "").replace("T", "-").slice(0, 15);
+const longDay = (d: Date) => d.toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric" });
+
+/**
+ * F129 (review 2026-11-27, gap 1): the card started from a handoff is Done, so the doc leaves Load handoff. Only a file directly in
+ * `<repo>/docs/handoffs/` moves, to `archive/` there (a taken name gets `-YYYYMMDD-HHMMSS`), with one dated line under its title; the
+ * doc is never deleted. The move is committed on main in the main checkout (those paths only, never pushed) under the guards Run a
+ * plan…'s archive uses (plan.ts noCommit, F99); otherwise it is moved and left uncommitted, with why. Undefined when the path is outside
+ * that folder, is README.md, or is gone (archived already, by hand or by another card).
+ */
+export function archiveHandoffFile(repo: string, file: string, card: { id: string; title: string }, now = new Date()): { from: string; to: string; committed?: string; skipped?: string } | undefined {
+  const abs = path.resolve(file), dir = handoffDir(repo);
+  const same = (a: string, b: string) => process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
+  if (!same(path.dirname(abs), path.resolve(dir)) || !/\.md$/i.test(abs) || path.basename(abs).toLowerCase() === "readme.md") return undefined;
+  try { if (!fs.statSync(abs).isFile()) return undefined; } catch { return undefined; }
+  const archive = path.join(dir, "archive");
+  fs.mkdirSync(archive, { recursive: true });
+  const name = path.basename(abs);
+  let target = path.join(archive, name);
+  if (fs.existsSync(target)) target = path.join(archive, name.replace(/\.md$/i, (ext) => `-${stampOf(now)}${ext}`));
+  const relOf = (f: string) => path.relative(repo, f).split(path.sep).join("/");
+  const from = relOf(path.join(dir, name)), to = relOf(target);
+  // A doc never committed is untracked: only a tracked old path goes into the commit's pathspec, or git refuses it.
+  const tracked = git(repo, ["ls-files", "--error-unmatch", "--", from]).ok;
+  const text = fs.readFileSync(abs, "utf8"), eol = text.includes("\r\n") ? "\r\n" : "\n", lines = text.split(/\r?\n/);
+  const note = `**Archived ${longDay(now)} by Entomatical: card ${card.id} (${card.title.replace(/\s+/g, " ").trim()}), started from this handoff, is Done.**`;
+  const out = /^#\s/.test(lines[0]) ? [lines[0], "", note, ...(lines[1]?.trim() ? [""] : []), ...lines.slice(1)] : [note, "", ...lines];
+  fs.renameSync(abs, target);
+  fs.writeFileSync(target, out.join(eol));
+  const why = noCommit(repo);
+  if (why) return { from, to, skipped: why };
+  const paths = tracked ? [from, to] : [to];
+  const add = git(repo, ["add", "-A", "--", ...paths]);
+  if (!add.ok) return { from, to, skipped: `git add failed: ${add.out}` };
+  if (git(repo, ["diff", "--cached", "--quiet", "--", ...paths]).ok) return { from, to };
+  const msg = `Archive handoff ${from} (card ${card.id})\n\nMoved to ${to} by Entomatical (F129) when the card started from it was Done, so Load handoff no longer lists it.`;
+  const done = git(repo, ["commit", "-q", "-m", msg, "--", ...paths]);
+  if (!done.ok) return { from, to, skipped: `git commit failed: ${done.out}` };
+  const sha = git(repo, ["rev-parse", "--short", "HEAD"]);
+  return { from, to, committed: sha.ok ? sha.out : "?" };
+}
+
+/**
+ * Write handoff (F129, review 2026-11-27 gap 2): the one follow-up the card action sends. It names the guide placed at
+ * ~/.entomatical/HANDOFF-GUIDE.md and the main checkout's handoff folder, both absolute with forward slashes, so a card in any
+ * repository can write a doc Load handoff lists.
+ */
+export function writeHandoffPrompt(guide: string, folder: string, today = new Date()): string {
+  const fwd = (p: string) => p.replace(/\\/g, "/");
+  return [
+    "Write a handoff doc for this card's work, so a fresh session with none of your context can pick it up.",
+    `Follow the guide at ${fwd(guide)}: its sections, word budgets and template. Check each State claim against a tool result from this session; put the rest under done but unverified.`,
+    `Save it as ${fwd(folder).replace(/\/?$/, "/")}${localDay(today)}-<short-kebab-name>.md: that folder is in the main checkout, not your worktree, and Load handoff lists it.`,
+    "Do not start the work it describes. Reply with the doc's path.",
+  ].join("\n\n");
 }

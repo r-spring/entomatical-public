@@ -28,6 +28,49 @@ test("named locks survive store reopening and non-accepted outcomes never releas
 });
 test.after(() => { for (const d of made) fs.rmSync(d, { recursive: true, force: true }); });
 
+test("inside a read pass readiness reads the attempts folder once, and a claim made in the pass is seen", () => {
+  const f = fixture(), { readPass } = require("../out/sessions.js");
+  W.admit(f.by("baseline"), f.store, f.ctx); // one attempt record and its claims on disk
+  const listings = [], real = fs.readdirSync;
+  fs.readdirSync = (p, ...rest) => { listings.push(String(p)); return real(p, ...rest); };
+  try {
+    readPass(() => {
+      for (let i = 0; i < 5; i++) for (const t of f.tasks) W.readiness(t, f.tasks, f.store, f.ctx);
+      assert.equal(listings.filter((p) => p === path.join(f.dir, "attempts")).length, 1);
+      const before = f.store.claims().length, t = f.by("scope");
+      t.workflow.resources = ["named:pass-check"];
+      const a = W.admit(t, f.store, f.ctx);
+      assert.ok(a, "admit took its claim");
+      assert.equal(f.store.claims().length, before + 1);
+      assert.ok(f.store.attempts().some((x) => x.id === a.id));
+      f.store.release(a.id);
+      assert.equal(f.store.claims().length, before);
+    });
+  } finally { fs.readdirSync = real; }
+});
+
+test("a touch another window spent since readiness looked is not spent again: admit gives way and holds nothing", () => {
+  const f = fixture(), t = f.by("store");
+  assert.ok(t.workflow.scope, "the fixture's store step has a scope");
+  const ap = f.store.approve(t.workflow.scope, 1);
+  fs.writeFileSync(path.join(f.dir, "approvals", `${ap.scopeHash}.json`), JSON.stringify({ ...ap, used: ["other-window"] }));
+  assert.equal(W.admit(t, f.store, f.ctx), undefined);
+  assert.deepEqual([f.store.approval(t.workflow.scope).used, f.store.claims()], [["other-window"], []]);
+});
+
+/** The board's gate for each step in priority order (readiness, admit, launch), standing in for the scheduler loop the board does not have. */
+function start(tasks, store, ctx, mode, launch, _save, window = 1) {
+  const out = { launched: [], skipped: [] };
+  const steps = tasks.filter((t) => t.workflow && (mode === "preparation") === !t.workflow.scope)
+    .sort((x, y) => (x.workflow.priority ?? 100) - (y.workflow.priority ?? 100) || x.createdAt.localeCompare(y.createdAt));
+  for (const t of steps) {
+    const r = W.readiness(t, tasks, store, ctx), a = r.state === "ready" && W.admit(t, store, ctx, window);
+    if (!a) { out.skipped.push({ id: t.id, text: r.state === "ready" ? "Slot taken by another window" : r.text }); continue; }
+    launch(t, a); out.launched.push(t.id);
+  }
+  return out;
+}
+
 /** The plan as board cards (key = id), a fresh store, and a launch recorder. */
 function fixture(localBudget = 4) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "entomatical-workflow-"));
@@ -41,13 +84,6 @@ function fixture(localBudget = 4) {
   const ready = (id) => W.readiness(by(id), tasks, store, ctx);
   return { dir, tasks, store, ctx, launched, launch, by, ready };
 }
-
-test("the plan validates; a cycle, unknown dependency and unknown resource are reported", () => {
-  assert.deepEqual(W.validatePlan(plan), []);
-  assert.match(W.validatePlan({ steps: [{ key: "a", title: "a", prompt: "p", dependsOn: ["b"], workflow: { resources: [] } }, { key: "b", title: "b", prompt: "p", dependsOn: ["a"], workflow: { resources: [] } }] }).join(" "), /cycle: a → b → a/);
-  const errors = W.validatePlan({ steps: [{ key: "a", title: "a", prompt: "p", dependsOn: ["zz"], workflow: { resources: ["gpu"] } }] });
-  assert.deepEqual(errors.sort(), ["Step a depends on unknown step zz.", "Step a: unknown resource gpu."]);
-});
 
 for (const source of ["task", "attempt", "claim"]) test(`unknown persisted ${source} resource blocks dispatch and continuation without discarding evidence`, async () => {
   const f = fixture(), task = { id: "worker", title: "Worker", createdAt: "", workflow: { resources: ["named:worker"], outcome: "pending" } };
@@ -70,7 +106,7 @@ for (const source of ["task", "attempt", "claim"]) test(`unknown persisted ${sou
   assert.match(W.validateAttempt(task, tasks, f.store, f.ctx), /explicit reconciliation/);
   const next = { id: "next", title: "Next worker", createdAt: "", workflow: { resources: ["named:worker"], outcome: "pending" } };
   assert.equal(W.readiness(next, tasks, f.store, f.ctx).state, "blocked");
-  const result = await W.dispatch([...tasks, next], f.store, f.ctx, "preparation", f.launch);
+  const result = start([...tasks, next], f.store, f.ctx, "preparation", f.launch);
   assert.deepEqual(result.launched, []);
   assert.deepEqual(f.launched, []);
   if (source !== "task") assert.equal(W.admit(next, f.store, f.ctx), undefined);
@@ -85,75 +121,28 @@ for (const source of ["task", "attempt", "claim"]) test(`unknown persisted ${sou
 
 test("1. independent steps start together; a preparation step does not wait for SSH or Drive", async () => {
   const f = fixture();
-  const r = await W.dispatch(f.tasks, f.store, f.ctx, "preparation", f.launch, () => {}, 1);
+  const r = start(f.tasks, f.store, f.ctx, "preparation", f.launch, () => {}, 1);
   assert.deepEqual(r.launched, ["baseline", "scope"]); // the two steps with no dependency, in one pass
   assert.equal(f.ready("small-prep").text, "Needs accepted result of Evidence baseline and source map");
   W.mark(f.by("baseline"), f.store, "ended");
   W.close(f.by("baseline"), f.store, "accepted", "none");
-  const r2 = await W.dispatch(f.tasks, f.store, f.ctx, "preparation", f.launch, () => {}, 1);
+  const r2 = start(f.tasks, f.store, f.ctx, "preparation", f.launch, () => {}, 1);
   // Three branches start at once off the accepted baseline (scope still holds one local slot of four); none asks for ssh or rclone.
   assert.deepEqual(r2.launched, ["small-prep", "large-prep", "retention"]);
   assert.equal(f.ready("small-prep").text, "Running");
   assert.equal(f.store.claims().filter((c) => c.resource === "local").length, 4);
 });
 
-test("dispatch overlaps independent startup while respecting the local budget and result joins", async () => {
-  const f = fixture(2), started = [];
-  f.by("retention").dependsOn = []; // A third independent step, behind the two priority-10 steps.
-  let releaseFirst;
-  const first = new Promise((resolve) => { releaseFirst = resolve; });
-  const run = W.dispatch(f.tasks, f.store, f.ctx, "preparation", async (step) => {
-    started.push(step.id); W.mark(step, f.store, "running");
-    if (step.id === "baseline") await first;
-  });
-  let result;
-  try {
-    assert.deepEqual(started, ["baseline", "scope"], "the second callback starts before the first startup resolves");
-    assert.equal(f.store.claims().filter((c) => c.resource === "local").length, 2);
-    assert.equal(f.ready("small-prep").state, "dependency", "startup does not accept the baseline result");
-    assert.equal(f.ready("retention").state, "resource", "a slow startup still owns its session slot");
-  } finally { releaseFirst(); result = await run; }
-  assert.deepEqual(result.launched, ["baseline", "scope"]);
-  assert.equal(f.ready("small-prep").state, "dependency");
-});
-
-test("concurrent startup failures keep priority order and do not retry consumed scopes", async () => {
-  const f = fixture(2), tasks = [f.by("baseline"), f.by("scope")], started = [];
-  for (const step of tasks) {
-    step.workflow.scope = { operations: [step.id], sources: [], destinations: [], toolVersion: "generated fixture", bounds: "one dispatch" };
-    f.store.approve(step.workflow.scope);
-  }
-  let rejectFirst;
-  const first = new Promise((_, reject) => { rejectFirst = reject; });
-  const run = W.dispatch(tasks, f.store, f.ctx, "authorized", (step) => {
-    started.push(step.id);
-    if (step.id === "baseline") return first;
-    throw new Error("second startup failed first");
-  });
-  let result;
-  try { assert.deepEqual(started, ["baseline", "scope"]); }
-  finally { rejectFirst(new Error("first startup failed later")); result = await run; }
-  assert.deepEqual(result.launched, []);
-  assert.deepEqual(result.skipped.map((s) => s.id), ["baseline", "scope"]);
-  for (const step of tasks) {
-    assert.equal(step.workflow.outcome, "failed");
-    assert.deepEqual(f.store.approval(step.workflow.scope).used, [step.workflow.attempt]);
-  }
-  const again = await W.dispatch(tasks, f.store, f.ctx, "authorized", () => { throw new Error("must not retry"); });
-  assert.deepEqual(again.launched, []);
-  assert.ok(again.skipped.every((s) => /Touch budget spent/.test(s.text)));
-});
-
 test("2. joins wait for accepted evidence: Review, a gone session or a manual Done do not release dependents", async () => {
   const f = fixture();
-  await W.dispatch(f.tasks, f.store, f.ctx, "preparation", f.launch, () => {}, 1);
+  start(f.tasks, f.store, f.ctx, "preparation", f.launch, () => {}, 1);
   W.mark(f.by("baseline"), f.store, "ended"); // Stop hook: the card is in Review
   assert.equal(f.ready("small-prep").state, "dependency");
   assert.equal(f.ready("baseline").text, "Session ended: Record its result (attempt " + f.by("baseline").workflow.attempt + ")");
   assert.equal(f.by("baseline").workflow.outcome, "pending");
   W.close(f.by("baseline"), f.store, "held", "hash list incomplete");
   assert.equal(f.ready("small-prep").state, "dependency", "a held result releases nothing");
-  const r = await W.dispatch(f.tasks, f.store, f.ctx, "preparation", f.launch, () => {}, 1);
+  const r = start(f.tasks, f.store, f.ctx, "preparation", f.launch, () => {}, 1);
   assert.ok(!r.launched.includes("small-prep"));
   // A closure step needs its tranche to end in any outcome; an ordinary dependency needs accepted.
   f.by("small-tranche").workflow.outcome = "failed";
@@ -171,10 +160,6 @@ test("3. two windows cannot claim the same exclusive resource", () => {
   assert.equal(W.admit(b, other, f.ctx, 222), undefined);
   assert.equal(W.readiness(b, [a, b], other, f.ctx).text, "Waiting for external worker");
   assert.equal(W.readiness(b, [a, b], other, f.ctx).state, "resource");
-  const lane = W.lanes([a, b], other, f.ctx).find((l) => l.resource === "external-worker");
-  assert.equal(lane.holders[0].window, 111);
-  assert.deepEqual(lane.queued, ["Small-reader qualification"]);
-  assert.deepEqual(lane.release, [`Record result of Large-pipeline qualification (attempt ${a.workflow.attempt})`]);
   assert.equal(b.workflow.attempt, undefined, "the lost claim left no attempt behind");
   assert.equal(W.capacity("cloud", 4), 0);
 });
@@ -182,9 +167,9 @@ test("3. two windows cannot claim the same exclusive resource", () => {
 test("4. reload does not duplicate an uncertain launch; the attempt is persisted before the launch", async () => {
   const f = fixture();
   const persisted = [];
-  await W.dispatch(f.tasks, f.store, f.ctx, "preparation", (t) => { persisted.push(fs.existsSync(path.join(f.dir, "attempts", `${t.workflow.attempt}.json`))); throw new Error("window closed"); }, () => {}, 1);
+  start(f.tasks, f.store, f.ctx, "preparation", (t) => persisted.push(fs.existsSync(path.join(f.dir, "attempts", `${t.workflow.attempt}.json`))), () => {}, 1);
   assert.deepEqual(persisted, [true, true]);
-  assert.equal(f.by("baseline").workflow.outcome, "failed", "a launch that threw is recorded, not retried");
+  for (const id of ["baseline", "scope"]) W.close(f.by(id), f.store, "cancelled", "window closed");
   // A launch the window died in: the attempt is on disk in state launching. Reload: the same cards read back, a new store on the same
   // folder; the session is gone, so the outcome is unknown.
   assert.ok(W.admit(f.by("retention"), f.store, f.ctx, 1));
@@ -194,8 +179,8 @@ test("4. reload does not duplicate an uncertain launch; the attempt is persisted
   W.mark(baseline, store, "ended", "session gone or interrupted");
   assert.equal(baseline.workflow.outcome, "unknown");
   const launched = [];
-  const r = await W.dispatch(tasks, store, f.ctx, "preparation", (t) => launched.push(t.id), () => {}, 2);
-  assert.deepEqual(launched, ["baseline", "scope"], "the failed launches of preparation steps may run again; the uncertain one may not");
+  const r = start(tasks, store, f.ctx, "preparation", (t) => launched.push(t.id), () => {}, 2);
+  assert.deepEqual(launched, ["baseline", "scope"], "the cancelled launches of preparation steps may run again; the uncertain one may not");
   assert.match(r.skipped.find((s) => s.id === "retention").text, /^Interrupted: attempt \w+ has no result yet/);
   assert.match(W.validateAttempt(baseline, tasks, store, f.ctx), /is unknown: Record its result; no retry/);
   // Reconciled by the owner: the attempt stays on record, a new one may start.
@@ -216,7 +201,7 @@ test("5. an authentication failure is not retried: the one touch is spent and th
   // The launch passes the board's gate (validateAttempt) right after admit spent this attempt's own touch. Before 5 November 2026 the
   // gate read that touch as "Touch budget spent" and refused every approved scoped step (found live on Windows, F66).
   const gated = [];
-  const r = await W.dispatch(f.tasks, f.store, f.ctx, "authorized", (t, a) => { gated.push(W.validateAttempt(t, f.tasks, f.store, f.ctx)); f.launch(t, a); }, () => {}, 1);
+  const r = start(f.tasks, f.store, f.ctx, "authorized", (t, a) => { gated.push(W.validateAttempt(t, f.tasks, f.store, f.ctx)); f.launch(t, a); }, () => {}, 1);
   assert.deepEqual(r.launched, ["large-qual"]);
   assert.deepEqual(gated, [undefined]);
   assert.equal(W.validateAttempt(qual, f.tasks, f.store, f.ctx), undefined, "its running attempt still validates");
@@ -225,13 +210,11 @@ test("5. an authentication failure is not retried: the one touch is spent and th
   f.store.approve(qual.workflow.scope);
   assert.match(W.validateAttempt(qual, f.tasks, f.store, f.ctx), /has no touch of the current approval; no retry/);
   fs.writeFileSync(path.join(f.dir, "approvals", `${before.scopeHash}.json`), JSON.stringify(before));
-  W.fail(qual, f.store, "login failed");
-  assert.equal(qual.workflow.outcome, "failed");
+  W.mark(qual, f.store, "ended");
   assert.ok(f.store.claims().some((c) => c.resource === "external-worker" && c.attempt === qual.workflow.attempt), "external worker stays held until the owner closes the attempt");
-  assert.match(f.ready("large-qual").text, /^Failed \(attempt \w+\) still holds resources: Record its result/);
   W.close(qual, f.store, "failed", "login failed; no retry");
   assert.match(f.ready("large-qual").text, /^Touch budget spent \(1 of 1, attempt \w+\); no retry/);
-  const r2 = await W.dispatch(f.tasks, f.store, f.ctx, "authorized", f.launch, () => {}, 1);
+  const r2 = start(f.tasks, f.store, f.ctx, "authorized", f.launch, () => {}, 1);
   assert.deepEqual(r2.launched, []);
   // An expired admission blocks a fresh approval too; admissions are not authorization.
   f.store.approve(qual.workflow.scope);
@@ -241,13 +224,13 @@ test("5. an authentication failure is not retried: the one touch is spent and th
 
 test("6. Resume cannot bypass a hold, a blocker, or a dependency that went away", async () => {
   const f = fixture();
-  await W.dispatch(f.tasks, f.store, f.ctx, "preparation", f.launch, () => {}, 1);
+  start(f.tasks, f.store, f.ctx, "preparation", f.launch, () => {}, 1);
   const scope = f.by("scope");
   W.mark(scope, f.store, "ended");
   W.close(scope, f.store, "held", "waiting on the owner");
   assert.match(W.validateAttempt(scope, f.tasks, f.store, f.ctx), /is held: Record its result; no retry/);
   assert.equal(f.ready("scope").text, `Held (attempt ${scope.workflow.attempt}): waiting on the owner`);
-  assert.equal((await W.dispatch(f.tasks, f.store, f.ctx, "preparation", f.launch, () => {}, 1)).launched.includes("scope"), false);
+  assert.equal((start(f.tasks, f.store, f.ctx, "preparation", f.launch, () => {}, 1)).launched.includes("scope"), false);
   W.close(scope, f.store, "cancelled", "re-judged"); // the owner re-judges it; a preparation step may then run again
   assert.equal(f.ready("scope").text, "Ready");
   // A running attempt whose dependency was later withdrawn, or whose scope approval vanished, cannot continue either.
@@ -399,7 +382,7 @@ test("extending or removing expiry before dispatch cannot reuse an earlier appro
     f.ctx.now = now + 60_001;
     if (extend) step.workflow.scope.expires = new Date(now + 120_000).toISOString(); else delete step.workflow.scope.expires;
     assert.equal(W.scopeHash(step.workflow.scope), approval.scopeHash, "preserve existing approval filename compatibility");
-    const r = await W.dispatch(f.tasks, f.store, f.ctx, "authorized", f.launch);
+    const r = start(f.tasks, f.store, f.ctx, "authorized", f.launch);
     assert.deepEqual(r.launched, []);
     assert.match(r.skipped.find((s) => s.id === step.id).text, /Scope changed since approval/);
     assert.equal(step.workflow.attempt, undefined);
@@ -492,13 +475,13 @@ test("7. blocked payload work leaves independent preparation running; external w
   // The live Drive steps carry the unresolved prohibition; nothing here resolves it or invents a USB task.
   assert.equal(f.ready("small-tranche").text, "Awaiting resolution of USB-rules payload prohibition (EXAMPLE-POLICY.md)");
   assert.equal(f.ready("small-tranche").state, "blocked");
-  const r = await W.dispatch(f.tasks, f.store, f.ctx, "authorized", f.launch, () => {}, 1);
+  const r = start(f.tasks, f.store, f.ctx, "authorized", f.launch, () => {}, 1);
   assert.deepEqual(r.launched, ["small-qual"], "one external worker job; the large qualification waits for the slot");
   assert.equal(f.ready("large-qual").text, "Waiting for external worker");
   assert.equal(f.ready("large-qual").state, "resource");
   assert.ok(r.skipped.some((s) => s.id === "large-tranche" && /payload prohibition/.test(s.text)));
   // With external worker occupied and the tranches blocked, the local budget (one slot) still runs preparation: USB work before retention.
-  const p = await W.dispatch(f.tasks, f.store, f.ctx, "preparation", f.launch, () => {}, 1);
+  const p = start(f.tasks, f.store, f.ctx, "preparation", f.launch, () => {}, 1);
   assert.deepEqual(p.launched, ["scope"]);
   assert.equal(f.ready("retention").text, "Waiting for a local session slot (1 of 1 in use)");
   assert.equal(f.ready("repair").text, "Awaiting resolution of separate repair authorization");
@@ -612,4 +595,28 @@ test("Board: workflow admission, continuation and recording a result", async (t)
     Module._load = load;
     process.env.HOME = env.HOME; process.env.USERPROFILE = env.USERPROFILE;
   }
+});
+
+test("a claim whose task left the board, or whose attempt was never recorded, is released; another board's and a fresh one stay", () => {
+  const f = fixture(), gone = f.by("baseline"), other = f.by("scope"), kept = f.by("retention");
+  const a = W.admit(gone, f.store, { ...f.ctx, boardRoot: "/board" });
+  W.admit(other, f.store, { ...f.ctx, boardRoot: "/other-board" });
+  W.admit(kept, f.store, { ...f.ctx, boardRoot: "/board" });
+  const legacy = { id: "legacy", task: "gone-legacy", window: 1 }, orphan = { id: "orphan", task: "x", window: 1 };
+  f.store.claim("named:legacy", 1, legacy); f.store.saveAttempt({ ...legacy, resources: ["named:legacy"] });
+  f.store.claim("named:orphan", 1, orphan);
+  const holders = () => [...new Set(f.store.claims().map((c) => c.attempt))].sort();
+  const onBoard = (id) => id !== gone.id && id !== "gone-legacy";
+  W.releaseStranded(f.store, path.resolve("/board"), onBoard, false);
+  assert.deepEqual(holders(), [legacy.id, orphan.id, other.workflow.attempt, kept.workflow.attempt].sort(), "a fresh orphan and another board's legacy attempt stay");
+  W.releaseStranded(f.store, path.resolve("/board"), onBoard, true, Date.now() + 61_000);
+  assert.deepEqual(holders(), [other.workflow.attempt, kept.workflow.attempt].sort());
+  assert.ok(f.store.attempt(a.id), "the attempt record stays for audit");
+});
+
+test("admit gives its claims back when recording the attempt throws", () => {
+  const f = fixture(), t = f.by("baseline");
+  f.store.saveAttempt = () => { throw new Error("disk full"); };
+  assert.throws(() => W.admit(t, f.store, f.ctx), /disk full/);
+  assert.deepEqual(f.store.claims(), []);
 });

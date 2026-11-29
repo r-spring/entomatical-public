@@ -66,27 +66,11 @@ test("webview: a Claude Max account shows its weekly limit only; a Pro account a
     // F93: who is signed in, and the tokens used on this computer; a signed-out row says so.
     assert.match(descriptions[0], /^Grok · me@example\.comProfile workThis computer: 24 h 1\.2M tokens \(30k output\) · 7 days 5\.4M \(88\.1k output\)Sign in again/);
     assert.match(descriptions[1], /^Antigravity · Not signed inShared Google sign-inSign in/);
+    // Model efficiency (F93, F106) was removed on 26 November 2026: a host message that still carries its rows draws nothing.
     await page.evaluate(`window.__host(${JSON.stringify({ tasks: [], live: [], own: [], accounts: ["acct"], accountRows: external, modelEfficiency: [
-      { provider: "grok", model: "grok-4.7", finished: 3, measured: 3, partial: 0, medianTotal: 1030, medianFresh: 330, medianOutput: 30,
-        attempts: 7, passed: 5, failed: 1, unverified: 1, perPassed: 12_345, freshPerPassed: 4_000, medianFollowUps: 1, fewCards: false },
-      { provider: "claude", model: "claude-opus-5-5", finished: 2, measured: 2, partial: 2, medianTotal: 2_500_000, medianFresh: 40_000,
-        attempts: 3, passed: 0, failed: 1, unverified: 2, medianFollowUps: 0, fewCards: true }] })}); true`);
-    assert.deepEqual(await page.evaluate(`[...document.querySelectorAll(".model-table tr")].map(r => [...r.cells].map(c => c.textContent))`), [
-      ["Model"], ["Done", "Measured", "Tokens", "Without cache reads", "Output"],
-      ["Grok · grok-4.7"], ["3", "3", "1k", "330", "30"], ["5/7 passed · 12.3k per passed task · follow-ups 1"],
-      ["Claude · claude-opus-5-5"], ["2", "2 (2 partial)", "2.5M", "40k", "–"], ["0/3 passed · – per passed task · follow-ups 0"]]);
-    // F106: one cell across the five columns, its mouse-over, and a dimmed row when too few cards were measured.
-    const outcomes = await page.evaluate(`[...document.querySelectorAll(".model-table tr.model-outcome")].map(r => ({ span: r.cells[0].colSpan, muted: r.cells[0].classList.contains("muted"),
-      few: r.classList.contains("model-few"), title: r.cells[0].title, opacity: getComputedStyle(r).opacity }))`);
-    assert.deepEqual(outcomes, [
-      { span: 5, muted: true, few: false, opacity: "1",
-        title: "Passed: acceptance checks passed, or Review said done. 1 failed (discarded, or checks failed), 1 unverified. Per passed task: all tokens of these cards, failed ones included, divided by the passed ones; 4k without cache reads." },
-      { span: 5, muted: true, few: true, opacity: "0.6",
-        title: "Passed: acceptance checks passed, or Review said done. 1 failed (discarded, or checks failed), 2 unverified. Per passed task: all tokens of these cards, failed ones included, divided by the passed ones; – without cache reads. Too few cards to compare (under 5 measured)." }]);
-    // The new line wraps rather than widening the table: it still fits the 284 px sidebar.
-    const width = await page.evaluate(`(() => { const box = document.querySelector(".model-scroll"), d = box.closest("details"), was = d.open, w = document.body.style.width;
-      d.open = true; document.body.style.width = "284px"; const r = [box.scrollWidth, box.clientWidth]; document.body.style.width = w; d.open = was; return r; })()`);
-    assert.ok(width[0] <= width[1] && width[1] <= 284, `model table ${width[0]} px in ${width[1]} px`);
+      { provider: "grok", model: "grok-4.7", finished: 3, measured: 3, partial: 0, medianTotal: 1030, attempts: 7, passed: 5, fewCards: false }] })}); true`);
+    assert.equal(await page.evaluate(`document.querySelectorAll(".model-table, details.models").length`), 0);
+    assert.ok(!(await page.evaluate(`document.body.textContent`)).includes("Model efficiency"));
     assert.ok(descriptions.every((text) => !text.includes("Use in IDE")));
     await page.evaluate(`document.querySelector("details.accounts").open = true; [...document.querySelectorAll(".accounts button")].find(b => b.textContent === "Open Grok").focus(); true`);
     await page.evaluate(`window.__host(${JSON.stringify({ tasks: [], live: [], own: [], accounts: ["acct"], accountRows: external })}); true`);

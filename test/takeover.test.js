@@ -1,4 +1,4 @@
-// F95 (docs/agents/README.md): claim, claim-tree, request-takeover, handoff, actionable refusals, the
+// F95 (docs/agents/README.md): claim, claim-tree, request-takeover, transfer (handoff until 27 November 2026), actionable refusals, the
 // audit record, the claim hold and the operator's terminal. The handoff's seven acceptance tests run on a real Board with the same
 // VS Code stand-in as test/orchestrator-board.test.js; the rules' edges run on src/orchestrator.ts directly.
 const test = require("node:test");
@@ -142,7 +142,7 @@ test("2: a live owner: claim is refused with the request-takeover hint; the requ
   assert.deepEqual([notice.task.id, notice.by.id, notice.text], [target.id, asker.id, "it duplicates my step"]);
   assert.ok(board.statusOf(target).chips.includes(`takeover asked by ${asker.id}`));
   assert.deepEqual([o.runSummary(owner, board.tasks, () => 0).needsYou, o.runSummary(owner, board.tasks, () => 0).children[0].asked], [1, true], "the run row shows it as needing the user");
-  assert.match(board.receiveMessages(owner.id).join("\n"), new RegExp(`board\\.js handoff ${target.id} --to ${asker.id}`));
+  assert.match(board.receiveMessages(owner.id).join("\n"), new RegExp(`board\\.js transfer ${target.id} --to ${asker.id}`));
   assert.match((await request(board, req({ op: "request-takeover", id: target.id, reason: "again" }))).error, /already asked/);
   assert.equal(board.approveTakeover(target.id, target.takeoverAsk), `Card ${target.id} is ${asker.id}'s now.`);
   assert.deepEqual([target.openedBy, target.takeoverAsk, target.transfers.at(-1).approvedBy, target.transfers.at(-1).via], [asker.id, undefined, "the user", "request"]);
@@ -279,23 +279,37 @@ test("4: claim-tree on a Done root with one live descendant: the dead cards move
   assert.equal(busyCard.openedBy, busy.id);
 });
 
-test("5: handoff self by the owner needs no approval and moves the verbs to the receiver", async () => {
-  const { board } = fixture();
+test("5: transfer self by the owner needs no approval and moves the verbs to the receiver; the old name handoff still works", async () => {
+  const { repo, board } = fixture();
   const giver = await root(board), receiver = await root(board);
   const x = card(board, giver, "x"), y = card(board, giver, "y");
   const done = card(board, giver, "done one"); board.update(done, { status: "done" });
-  const given = await request(board, as(giver)({ op: "handoff", self: true, to: receiver.id, reason: "I am finishing" }));
+  const given = await request(board, as(giver)({ op: "transfer", self: true, to: receiver.id, reason: "I am finishing" }));
   assert.equal(given.ok, true, JSON.stringify(given));
   assert.deepEqual([x.openedBy, y.openedBy, done.openedBy], [receiver.id, receiver.id, giver.id]);
   assert.ok(board.statusOf(x).chips.includes(`handed to ${receiver.id}`));
   assert.equal((await request(board, as(receiver)({ op: "cancel", id: x.id }))).ok, true);
   assert.match((await request(board, as(giver)({ op: "cancel", id: y.id }))).error, new RegExp(`^Card ${y.id} is controlled by ${receiver.id} \\(running\\)`));
-  assert.match(board.receiveMessages(receiver.id).join("\n"), new RegExp(`Handoff: card ${giver.id} \\(Root\\) gave you`));
-  assert.deepEqual(transfers(board).map((r) => [r.op, r.via, r.by]), [["handoff", "handoff", giver.id], ["handoff", "handoff", giver.id]]);
-  // A handoff to a card that cannot hold cards, or under the card itself, is refused.
-  assert.equal((await request(board, as(receiver)({ op: "handoff", id: y.id, to: y.id }))).error, `handoff: card ${y.id} is not an orchestrator, so it cannot hold cards`);
+  assert.match(board.receiveMessages(receiver.id).join("\n"), new RegExp(`Transfer: card ${giver.id} \\(Root\\) gave you`));
+  assert.deepEqual(transfers(board).map((r) => [r.op, r.via, r.by]), [["transfer", "transfer", giver.id], ["transfer", "transfer", giver.id]]);
+  // A transfer to a card that cannot hold cards, or under the card itself, is refused; a request under the old name reads as transfer.
+  assert.equal((await request(board, as(receiver)({ op: "handoff", id: y.id, to: y.id }))).error, `transfer: card ${y.id} is not an orchestrator, so it cannot hold cards`);
   const coordinator = card(board, y, "coordinator under y", { orchestrator: { caps: { ...o.DEFAULT_CAPS }, opened: 0, root: receiver.id } });
-  assert.equal((await request(board, as(receiver)({ op: "handoff", id: y.id, to: coordinator.id }))).error, `handoff: card ${coordinator.id} is under ${y.id}; that would create a cycle`);
+  assert.equal((await request(board, as(receiver)({ op: "transfer", id: y.id, to: coordinator.id }))).error, `transfer: card ${coordinator.id} is under ${y.id}; that would create a cycle`);
+  // A card's own board.js, by both names: handoff (the old one) gives y back, transfer gives it on again; both are recorded as transfers.
+  const asCard = (c) => ({ ENTOMATICAL_TASK: c.id, CLAUDE_CODE_SESSION_ID: c.sessionId });
+  const back = await cli(board, repo, ["handoff", y.id, "--to", giver.id], asCard(receiver));
+  assert.deepEqual([back.code, y.openedBy], [0, giver.id], back.out);
+  const on = await cli(board, repo, ["transfer", y.id, "--to", receiver.id, "--reason", "yours"], asCard(giver));
+  assert.deepEqual([on.code, y.openedBy], [0, receiver.id], on.out);
+  assert.deepEqual(transfers(board).slice(-2).map((r) => [r.id, r.op, r.via, r.to]), [[y.id, "transfer", "transfer", giver.id], [y.id, "transfer", "transfer", receiver.id]]);
+  assert.equal(coordinator.openedBy, y.id, "the card under y moved with it");
+  // A record written before the rename (op and via "handoff") still reads as a transfer: the chip says handed to.
+  board.update(x, { transfers: [{ op: "handoff", via: "handoff", id: x.id, from: giver.id, to: receiver.id, by: giver.id, at: "2026-11-20T00:00:00.000Z" }] });
+  assert.ok(board.statusOf(x).chips.includes(`handed to ${receiver.id}`));
+  // The help text names transfer.
+  const help = await cli(board, repo, ["--help"], {});
+  assert.match(help.out, /board\.js transfer <id\|self> --to <card>/);
 });
 
 test("6: the user's terminal: no ENTOMATICAL_TASK and a valid operator token stops a card; a wrong token reads as Missing by; a card's session cannot sign", async () => {
@@ -332,14 +346,17 @@ test("6: the user's terminal: no ENTOMATICAL_TASK and a valid operator token sto
   const signed = JSON.parse(done.find((t) => t.includes('"ok":true')));
   delete signed.ok; delete signed.note;
   assert.equal(op.verifyOperator(signed, "another-nonce", token), false);
-  // Approve and deny from the terminal; handoff to an orchestrator.
+  // Approve and deny from the terminal; transfer to an orchestrator, under its old name handoff and its new one.
   const asker = await root(board);
   await request(board, as(asker)({ op: "request-takeover", id: running.id, reason: "please" }));
   await assert.rejects(cli(board, repo, ["approve", running.id, "--operator"], {}), /No operator token at ~\/\.entomatical\/operator-token/, "--operator reads the home folder's token, which this test never made");
   const approve2 = await cli(board, repo, ["approve", running.id], { ENTOMATICAL_OPERATOR_TOKEN: token });
   assert.deepEqual([approve2.code, running.openedBy], [0, asker.id], approve2.out);
   const back = await cli(board, repo, ["handoff", running.id, "--to", owner.id, "--reason", "back"], { ENTOMATICAL_OPERATOR_TOKEN: token });
-  assert.deepEqual([back.code, running.openedBy, running.transfers.at(-1).via], [0, owner.id, "operator"], back.out);
+  assert.deepEqual([back.code, running.openedBy, running.transfers.at(-1).via, running.transfers.at(-1).op], [0, owner.id, "operator", "transfer"], back.out);
+  const again = await cli(board, repo, ["transfer", running.id, "--to", asker.id], { ENTOMATICAL_OPERATOR_TOKEN: token });
+  assert.deepEqual([again.code, running.openedBy], [0, asker.id], again.out);
+  assert.match(board.receiveMessages(asker.id).join("\n"), new RegExp(`Transfer: the user gave you card ${running.id}`));
   await assert.rejects(cli(board, repo, ["approve", running.id], { ENTOMATICAL_TASK: owner.id }), /approve answers a takeover request and is the user's/);
 });
 
@@ -444,8 +461,10 @@ test("claim: only the root, unless the approved caps carry mayClaim 1; never a c
   assert.equal(o.capsFrom({ mayClaim: 0 }).mayClaim, undefined);
   assert.match(o.validateRequest({ v: 1, op: "plan", by: "aaaaaa", caps: { mayClaim: 2 } }, "n").error, /mayClaim must be 0 or 1/);
   assert.equal(o.validateRequest({ v: 1, op: "claim", by: "aaaaaa", id: "cccccc" }, "n").error, "claim needs reason");
-  assert.equal(o.validateRequest({ v: 1, op: "handoff", by: "aaaaaa", id: "cccccc", self: true, to: "bbbbbb" }, "n").error, "handoff takes a card id or self, not both");
-  assert.deepEqual(o.validateRequest({ v: 1, op: "handoff", by: "aaaaaa", at: "t", self: true, to: "bbbbbb", reason: " r " }, "n").request, { v: 1, op: "handoff", by: "aaaaaa", session: null, at: "t", nonce: "n", self: true, to: "bbbbbb", reason: "r" });
+  assert.equal(o.validateRequest({ v: 1, op: "transfer", by: "aaaaaa", id: "cccccc", self: true, to: "bbbbbb" }, "n").error, "transfer takes a card id or self, not both");
+  for (const name of ["transfer", "handoff"]) // the old name is read as transfer
+    assert.deepEqual(o.validateRequest({ v: 1, op: name, by: "aaaaaa", at: "t", self: true, to: "bbbbbb", reason: " r " }, "n").request, { v: 1, op: "transfer", by: "aaaaaa", session: null, at: "t", nonce: "n", self: true, to: "bbbbbb", reason: "r" });
+  assert.deepEqual(op.validateOperatorRequest({ v: 1, op: "handoff", id: "cccccc", to: "bbbbbb" }).request, { op: "transfer", id: "cccccc", to: "bbbbbb" });
 });
 
 test("operator signatures: the HMAC covers the nonce and the whole body, and expires", () => {

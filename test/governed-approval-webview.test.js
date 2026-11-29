@@ -9,11 +9,16 @@ const path = require("node:path");
 const cdp = require("./compile-webview-cdp");
 
 const plan = (updatedAt) => ({ id: "root", title: "Card root", prompt: "p", status: "review", account: "acct", createdAt: "2026-11-18T01:00:00Z", updatedAt,
-  orchestrator: { caps: {}, opened: 0 }, plan: { steps: 3, points: 12, caps: { open: 2, total: 4, depth: 2, pending: 2, watchers: 1, perWatcher: 2 } } });
+  orchestrator: { caps: {}, opened: 0 }, plan: { preview: "reviewed-proposal", text: "## Steps\n- First step", steps: 3, points: 12, caps: { followUps: 3, open: 2, total: 4, depth: 2, pending: 2, watchers: 1, perWatcher: 2 } } });
 const REASON = "Capability profile Docs only r1 is blocked on claude:terminal: skill docs is not installed or configured for this account and worktree. "
   + `Missing from /fixture/${"long-worktree-name-".repeat(12)}docs.`;
 const profiles = { errors: [], entries: [{ ref: "workspace:d0c5", scope: "workspace", name: "Docs only", revision: 1, blocked: { acct: REASON, other: "This account cannot see the profile inventory." } }] };
-const host = (updatedAt) => JSON.stringify({ tasks: [plan(updatedAt)], live: [], own: [], accounts: ["acct", "other"], activeAccount: "other", profiles });
+const host = (updatedAt, patch = {}) => {
+  const task = plan(updatedAt);
+  Object.assign(task.plan, patch);
+  return JSON.stringify({ tasks: [task], live: [], own: [], accounts: ["acct", "other"], activeAccount: "other", profiles,
+    councils: { entries: [{ ref: "workspace:build", name: "Build", revision: 1, members: 2 }] } });
+};
 
 test("webview: governed approval shows blocked reasons by keyboard, keeps typed choices across updates, and fits narrow side bars", { timeout: 60_000 }, async (t) => {
   if (!cdp.edgePath()) { t.skip("Microsoft Edge, Chrome or Chromium is not available on this machine; the webview check was not run."); return; }
@@ -65,6 +70,7 @@ test("webview: governed approval shows blocked reasons by keyboard, keeps typed 
 
     await page.evaluate(`window.__posted.length = 0; [...document.querySelectorAll('[data-task="root"] button')].find((b) => b.textContent === "Approve").click(); true`);
     const sent = (await page.evaluate("window.__posted")).find((m) => m.type === "approvePlan");
+    assert.equal(sent?.preview, "reviewed-proposal");
     assert.deepEqual(sent?.governed, { limits: { active: 6, directChildren: 3, depth: 2 }, allowed: ["provider-defaults"], defaultChild: "provider-defaults" });
 
     // W1: the filled fieldset, its controls and the expanded reason text fit at both reported widths and at 360 px.
@@ -83,6 +89,41 @@ test("webview: governed approval shows blocked reasons by keyboard, keeps typed 
       })()`), `the ${width} px viewport`);
       assert.deepEqual(w1, { over: [], reasonFits: true }, `governed approval fits at ${width} px`);
     }
+    await page.evaluate(`(() => {
+      const council = ${q('select[aria-label="Council"]')}; council.value = "workspace:build@1"; council.dispatchEvent(new Event("change", { bubbles: true }));
+      const limit = ${q('input[aria-label="Open cards"]')}; limit.value = "3"; limit.dispatchEvent(new Event("input", { bubbles: true }));
+      window.__posted.length = 0;
+      ${q(".plan button.primary")}.click();
+    })()`);
+    assert.deepEqual((await page.evaluate("window.__posted")).filter(m => ["previewPlanLimits", "approvePlan"].includes(m.type)),
+      [{ type: "previewPlanLimits", id: "root", preview: "reviewed-proposal", caps: { open: 3 } }]);
+    const current = plan("2026-11-18T01:00:06Z").plan;
+    const updated = { preview: "new-limits", limitsFrom: current.preview, caps: { ...current.caps, open: 3 } };
+    const update = async (at, patch) => {
+      await page.evaluate(`window.__beforeApprovalRefresh = ${q(".plan")}; window.__host(${host(at, patch)}); true`);
+      await cdp.waitFor(() => page.evaluate(`${q(".plan")} !== window.__beforeApprovalRefresh`), "the refreshed plan approval row");
+    };
+    await update("2026-11-18T01:00:06Z", updated);
+    assert.equal(await page.evaluate("state.tasks[0].plan.limitsFrom"), "reviewed-proposal");
+    assert.equal(await page.evaluate(`${q('select[aria-label="Council"]')}.value`), "workspace:build@1");
+    assert.equal(await page.evaluate(`${q('input[aria-label="Approve as a governed run"]')}.checked`), true);
+    assert.match(await page.evaluate(`${q(".plan")}.textContent`), /Updated limits are ready for approval/);
+    assert.equal(await page.evaluate(`${q(".plan button.primary")}.textContent`), "Approve");
+    assert.equal((await page.evaluate("window.__posted")).filter(m => m.type === "approvePlan").length, 0);
+    await page.evaluate(`${q(".plan button.primary")}.click(); true`);
+    const latest = (await page.evaluate("window.__posted")).find(m => m.type === "approvePlan");
+    assert.equal(latest.preview, "new-limits");
+    assert.equal(latest.governed.council, "workspace:build@1");
+    await page.evaluate(`(() => {
+      ${q('input[aria-label="Approve as a governed run"]')}.click();
+      ${q('input[aria-label="Allow automatic pressure watchers"]')}.click();
+      const limit = ${q('input[aria-label="Open cards"]')}; limit.value = "4"; limit.dispatchEvent(new Event("input", { bubbles: true }));
+      ${q(".plan button.primary")}.click();
+    })()`);
+    await update("2026-11-18T01:00:07Z", { preview: "more-limits", limitsFrom: "new-limits", caps: { ...updated.caps, open: 4 } });
+    assert.equal(await page.evaluate(`${q('input[aria-label="Allow automatic pressure watchers"]')}.checked`), true);
+    await update("2026-11-18T01:00:08Z", { preview: "resubmitted-plan" });
+    assert.equal(await page.evaluate(`${q('input[aria-label="Allow automatic pressure watchers"]')}.checked`), false, "a resubmitted proposal starts a fresh approval draft");
   } finally {
     page?.close();
     if (edge) await edge.kill();

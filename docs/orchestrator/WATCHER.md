@@ -81,7 +81,7 @@ Branch task/<your id> at <hash>; worktree clean: yes|no
 ## Edge cases
 
 - **Taken over:** a card shows "taken over" (the user resumed it). Don't message it. Hand it back.
-- **Card removed from you:** a card leaves your assignment through a handoff, Stop run, or a refusal naming another owner. Drop it and say so in the report.
+- **Card removed from you:** a card leaves your assignment through a transfer, Stop run, or a refusal naming another owner. Drop it and say so in the report.
 - **Merge conflict:** run `git merge --abort` and hand the card back, naming the files. Never resolve a conflict by guessing.
 - **Duplicate notice:** handle it once. Check `git log` before merging again after you are resumed.
 - **Usage limit:** if the board parks you (`waitsForReset`), wait. Never switch accounts yourself.

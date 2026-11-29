@@ -496,6 +496,69 @@ async function isolated() {
     nextRecord = { ...fixture("small-task"), status: "ready", conflicts: [{ earlier: "a", later: "b", why: "c" }] };
     await assert.rejects(compile.compileDraft(path.join(work, "g7"), draft, answers, configDir, "opus", "high", signal), /invalid task record/i);
     assert.equal(calls.length, 2);
+  } else if (scenario === "done") {
+    // Plan "Redesign Done when", step 1: Improve proposes the Done when in the same call. Saved response: the rough example prompt.
+    const catalogue = { build: { run: "npm run build", what: "Compiles the extension." }, "review-regressions": { run: "node test/run.js test/checks.test.js", what: "Check receipts and Retry checks." } };
+    const rough = "Fix Retry checks on Windows";
+    const record = { version: 1, status: "ready", outcome: { goal: "Retry checks works on Windows.", deliverable: "", beneficiary: "" },
+      context: { facts: [], identifiers: ["Retry checks"], sources: [], dependencies: [] },
+      success: { criteria: [{ text: "Pressing Retry checks on Windows starts a new check run.", provenance: "user", covers: ["R1"] }, { text: "A new test covers it.", provenance: "assumption", covers: [] }] },
+      requirements: [{ text: "Fix Retry checks on Windows.", provenance: "user", strength: "mandatory", rationale: "" }],
+      permissions: { authorized: [], confirm: [], prohibited: [] }, unresolved: [], conflicts: [] };
+    const done = { goal: "Retry checks works on Windows.", conditions: [
+      { text: "The extension compiles", evidence: "npm run build exits 0.", check: "build", basis: "proposed", note: "" },
+      { text: "A retry on Windows leaves a new receipt under .entomatical/checks/<card id>", evidence: "To collect: the new run folder from a retry on the Windows machine.", check: "npm test -- --windows", basis: "proposed", note: "" }] };
+    nextRecord = { ...record, done };
+    const result = await compile.compileDraft(path.join(work, "done"), rough, "", configDir, "fable", "max", signal, [], undefined, { done: { catalogue } });
+    assert.equal(calls.length, 1, "one call: the record and its Done when come back together");
+    assert.equal(calls[0].stdin, compile.compilePrompt(rough, "", { done: { catalogue } }));
+    assert.ok(calls[0].stdin.startsWith(`${compile.COMPILE_INSTRUCTION}\n\nDONE WHEN. `), "the Done when instruction follows the compile instruction");
+    assert.ok(calls[0].stdin.includes("<check_catalogue>\n- build: Compiles the extension.\n- review-regressions: Check receipts and Retry checks.\n</check_catalogue>"));
+    assert.deepEqual(calls[0].schema, compile.COMPILE_DONE_SCHEMA);
+    assert.deepEqual(result.record, validTaskRecord(compile.numberFreshRecord(record)), "done never enters the task record");
+    assert.ok(!result.rendered.text.includes("compiles"), "the rendered prompt is the record's alone");
+    assert.deepEqual(result.done.conditions.map((c) => [c.text, c.check, c.proof, c.basis, c.criterion]), [
+      ["The extension compiles", "build", "check", "proposed", undefined],
+      ["A retry on Windows leaves a new receipt under .entomatical/checks/<card id>", "", "collect", "proposed", undefined],
+      ["Pressing Retry checks on Windows starts a new check run.", "", "collect", "stated", "A1"]], "the user's criterion is carried; the assumed one is not");
+    assert.deepEqual(result.done.checks, ["build"]);
+    assert.deepEqual(result.done.refusedChecks, ['npm test -- --windows (for "A retry on Windows leaves a new receipt under .entomatical/checks/<card id>")']);
+    assert.deepEqual(result.done.completion.commands, [], "a suggestion only: nothing to run");
+    const receipt = JSON.parse(fs.readFileSync(result.receipt, "utf8"));
+    assert.equal(receipt.doneVersion, require(path.join(path.dirname(compileModule), "text-actions")).DONE_PROPOSAL_VERSION);
+    assert.deepEqual(receipt.doneOutcome, { conditions: 3, checks: ["build"], refusedChecks: result.done.refusedChecks, restored: [] });
+    // An unfinished record withholds Done when; a malformed separate proposal still keeps stated criteria.
+    nextRecord = { ...fixture("unfinished"), done };
+    const unfinished = await compile.compileDraft(path.join(work, "done-unfinished"), rough, "", configDir, "fable", "max", signal, [], undefined, { done: { catalogue } });
+    assert.deepEqual([unfinished.record.status, unfinished.done, unfinished.doneError], ["unfinished", undefined, undefined]);
+    nextRecord = { ...record, done: { goal: 5, conditions: [] } };
+    const malformed = await compile.compileDraft(path.join(work, "done-bad"), rough, "", configDir, "fable", "max", signal, [], undefined, { done: { catalogue } });
+    assert.equal(malformed.record.status, "ready");
+    assert.deepEqual(malformed.done.conditions.map((c) => c.criterion), ["A1"]);
+    // A malformed accepted Done when is refused before any call, so approved criteria are never dropped silently.
+    await assert.rejects(compile.compileDraft(path.join(work, "done-accepted"), rough, "", configDir, "fable", "max", signal, [], undefined, { done: { catalogue, accepted: { goal: "g", conditions: "x" } } }), /malformed/);
+    assert.equal(calls.length, 3);
+    const accepted = (conditions) => ({ goal: "Goal", conditions });
+    const options = (done) => ({ done: { catalogue: { ...catalogue, numericDescription: { run: "echo ok", what: 42 } }, accepted: done } });
+    const call = (name, prior) => compile.compileDraft(path.join(work, name), rough, "", configDir, "fable", "max", signal, [], undefined, options(prior));
+    const criterion = (text) => ({ text, provenance: "user", covers: ["R1"] });
+    const criteria = Array.from({ length: 10 }, (_, i) => criterion(i ? `Condition ${i + 1}` : "x".repeat(500)));
+    nextRecord = { ...record, success: { criteria }, done: { goal: done.goal, conditions: [] } };
+    const boundary = await call("done-boundary");
+    assert.equal(boundary.done.conditions.length, 10);
+    assert.equal(boundary.done.conditions[0].text.length, 500);
+    assert.match(calls.at(-1).stdin, /numericDescription: echo ok[\s\S]*non-text description/);
+    const prior = accepted(boundary.done.conditions);
+    const refreshed = await call("done-refresh", prior);
+    assert.deepEqual(refreshed.done.conditions.map(({ text, criterion }) => [text, criterion]), boundary.done.conditions.map(({ text, criterion }) => [text, criterion]));
+    nextRecord = { ...nextRecord, done: { goal: done.goal, conditions: [done.conditions[0]] } };
+    await assert.rejects(call("done-merged-eleven"), /11 conditions.*up to 10.*combine/);
+    nextRecord = { ...record, success: { criteria: [criterion("x".repeat(501))] }, done: { goal: done.goal, conditions: [] } };
+    await assert.rejects(call("done-merged-long"), /condition 1.*text longer than 500.*Shorten/);
+    const beforeLegacy = calls.length;
+    await assert.rejects(call("done-legacy-eleven", accepted([...prior.conditions, prior.conditions[0]])), /applied Done when has 11.*Keep the original draft/);
+    await assert.rejects(call("done-legacy-long", accepted([{ text: "x".repeat(501), evidence: "", check: "" }])), /applied Done when, condition 1.*Keep the original draft/);
+    assert.equal(calls.length, beforeLegacy, "legacy oversized criteria are held intact before starting another helper");
   } else throw new Error(`unknown scenario ${scenario}`);
 }
 function runIsolated(scenario) {
@@ -512,11 +575,24 @@ function runIsolated(scenario) {
 test("M7: compileDraft sends compilePrompt(draft, answers) on stdin with the task record schema, the requested model and effort, and writes the receipt", () => runIsolated("transport"));
 test("M7/M4: an unfinished record resolves with conflicts, no rendered text, and an unfinished receipt", () => runIsolated("unfinished"));
 test("M7: compileDraft refuses bad model, effort, oversize input and invalid records without spending a call", () => runIsolated("guards"));
+test("Done when: Improve returns the Done when from the same call, links the user's criteria, suggests only catalogue checks and keeps the record unchanged", () => runIsolated("done"));
+test("Done when: without the option the packet is the frozen one, and an older saved candidate without done still binds", () => {
+  assert.equal(compilePrompt("d", "a", { done: undefined }), compilePrompt("d", "a"));
+  assert.ok(!compilePrompt("d", "a").includes("DONE WHEN"));
+  const board = fs.mkdtempSync(path.join(os.tmpdir(), "ab-done-candidate-"));
+  try {
+    const record = validTaskRecord(fixture("small-task")), rendered = renderExecutionPrompt(record), controls = compile.controlsOf({});
+    const older = { record, rendered, model: "claude-fable-5-2", promptVersion: COMPILE_PROMPT_VERSION, receipt: path.join(board, "helpers", "x", "compile-receipt.json") };
+    const saved = compile.saveCandidate(board, "old-request", "new", "Export it.", "", controls, older);
+    assert.equal("done" in saved, false);
+    assert.deepEqual(compile.staleReasons(compile.loadCandidate(board, "old-request"), rendered.text, controls, "new"), []);
+  } finally { fs.rmSync(board, { recursive: true, force: true }); }
+});
 
 test("M7: compilePrompt has the frozen shape and COMPILE_PROMPT_VERSION is set", () => {
   assert.equal(compilePrompt("d", "a"), `${COMPILE_INSTRUCTION}\n\nEXECUTOR:\n${compile.DEFAULT_EXECUTOR}\n\nORIGINAL REQUEST:\nd\n\nCONFIRMED CLARIFICATION DECISIONS:\na`);
   assert.equal(compilePrompt("d", ""), `${COMPILE_INSTRUCTION}\n\nEXECUTOR:\n${compile.DEFAULT_EXECUTOR}\n\nORIGINAL REQUEST:\nd\n\nCONFIRMED CLARIFICATION DECISIONS:\nNone`);
-  assert.equal(COMPILE_PROMPT_VERSION, "compile-2026-11-25-c4");
+  assert.equal(COMPILE_PROMPT_VERSION, "compile-2026-11-29-c5");
 });
 
 test("M7: COMPILE_INSTRUCTION keeps the document's candidate instruction sentences verbatim and makes no claim of proven superiority", () => {

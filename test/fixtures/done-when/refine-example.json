@@ -1,0 +1,42 @@
+{
+  "source": "Real call, 27 November 2026, answered by claude-fable-5-2: Refine draft at max effort on the draft 'Fix Retry checks on Windows', answered with the suggested answer to refine-clarification's question (refine-example-answers.json), with this repository's project context and workflows/checks.json. response is the provider's structured output as saved in the helper folder's text.result.json.",
+  "response": {
+    "kind": "revision",
+    "revision": "Fix Retry checks on Windows.\n\nThe failure is not described: where Retry checks is used, what was expected, what happens instead and any error text are not given. So reproduce the Retry checks failure on Windows first, tell me which failure you found, then fix that one. If nothing reproduces, ask me instead of guessing.",
+    "questions": [],
+    "assumptions": [],
+    "done": {
+      "goal": "The Retry checks failure that was reproduced on Windows and reported to the user no longer happens there.",
+      "conditions": [
+        {
+          "text": "The Retry checks failure was reproduced on Windows before any change was made.",
+          "evidence": "To collect on Windows before any change: the steps taken and the output or error text they produced.",
+          "check": "",
+          "basis": "stated",
+          "note": ""
+        },
+        {
+          "text": "The user was told which failure was found.",
+          "evidence": "The session's message to the user naming the failure: where Retry checks was used, what happened and any error text.",
+          "check": "",
+          "basis": "stated",
+          "note": ""
+        },
+        {
+          "text": "The same reproduction on Windows no longer fails after the change.",
+          "evidence": "To collect on Windows after the change: the same steps run again, with their output set beside the output from before the change.",
+          "check": "",
+          "basis": "stated",
+          "note": ""
+        },
+        {
+          "text": "Every existing test still passes on Windows after the change.",
+          "evidence": "The full suite (npm test) run on Windows after the change exits 0; attach its summary output.",
+          "check": "test",
+          "basis": "proposed",
+          "note": ""
+        }
+      ]
+    }
+  }
+}

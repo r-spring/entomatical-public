@@ -90,7 +90,7 @@ export async function speechOptions(secrets: vscode.SecretStorage, selectedProvi
   if (!valid(provider)) throw new Error("Choose a speech provider in Speech Settings.");
   const isLocal = provider === "local" || provider === "parakeet";
   const local = localSelection(config, provider);
-  if (isLocal && local.folder && !local.models.some(m => m.path === local.modelPath)) throw new Error(`Choose a model from the ${provider === "parakeet" ? "Parakeet" : "Whisper"} model dropdown.`);
+  if (isLocal && local.folder && !local.models.some(m => m.path === local.modelPath)) throw new Error(`Choose a ${provider === "parakeet" ? "Parakeet" : "Whisper"} model in Speech settings.`);
   return { provider, executable: local.executable, modelPath: local.modelPath,
     language: config.get<string>("language", "en"), model: config.get<string>("model", ""),
     silenceSeconds: config.get<number>("silenceSeconds", 4),
@@ -102,13 +102,27 @@ export async function speechOptions(secrets: vscode.SecretStorage, selectedProvi
     apiKey: isLocal ? undefined : await secrets.get(keyName(provider)) };
 }
 
-export async function setSpeechProvider(provider: unknown) {
-  if (!valid(provider)) throw new Error("Unknown speech provider.");
-  await vscode.workspace.getConfiguration(PREFIX).update("provider", provider, vscode.ConfigurationTarget.Global);
+/**
+ * Why dictation cannot start on the saved speech settings, saying what to set, or undefined when it can. The board's Mic then opens
+ * Speech settings (26 November 2026). The same checks dictation itself makes (speechOptions, validateSpeech), before any microphone.
+ */
+export async function speechSetupProblem(secrets: vscode.SecretStorage): Promise<string | undefined> {
+  const config = vscode.workspace.getConfiguration(PREFIX), provider = storedProvider(config);
+  if (provider === "local" || provider === "parakeet") {
+    const found = localSelection(config, provider);
+    if (!found.folder && !found.executable) return `Choose the ${provider === "parakeet" ? "Parakeet" : "Whisper"} folder, or a cloud provider.`;
+  }
+  try { validateSpeech(await speechOptions(secrets, provider)); return undefined; }
+  catch (e) { return e instanceof Error ? e.message : String(e); }
 }
-export async function setWhisperModel(model: unknown) {
+
+/** The engine a folder or model command sets up: the one a Settings link names, else the selected provider's. */
+const engineOf = (config: vscode.WorkspaceConfiguration, engine?: unknown): "local" | "parakeet" =>
+  engine === "parakeet" || engine === "local" ? engine : storedProvider(config) === "parakeet" ? "parakeet" : "local";
+
+export async function setWhisperModel(model: unknown, engine?: "local" | "parakeet") {
   const config = vscode.workspace.getConfiguration(PREFIX);
-  const parakeet = storedProvider(config) === "parakeet";
+  const parakeet = engineOf(config, engine) === "parakeet";
   const choices = localSelection(config, parakeet ? "parakeet" : "local").models;
   if (typeof model !== "string" || !choices.some(m => m.path === model)) throw new Error("That model is not in the selected engine's folder.");
   await config.update(parakeet ? "parakeetModelPath" : "modelPath", model, vscode.ConfigurationTarget.Global);
@@ -180,9 +194,10 @@ export function registerSpeechSettings(context: vscode.ExtensionContext) {
         finally { subscription.dispose(); }
       });
     }),
-    vscode.commands.registerCommand("entomatical.configureLocalSpeech", async () => {
+    // engine: "local" or "parakeet" from a Speech settings link (package.json); the palette passes none.
+    vscode.commands.registerCommand("entomatical.configureLocalSpeech", async (engine?: unknown) => {
       const config = vscode.workspace.getConfiguration(PREFIX);
-      const parakeet = storedProvider(config) === "parakeet", name = parakeet ? "Parakeet" : "Whisper";
+      const parakeet = engineOf(config, engine) === "parakeet", name = parakeet ? "Parakeet" : "Whisper";
       const chosen = await vscode.window.showOpenDialog({ title: `Choose the ${name} folder (containing its programs and models)`, canSelectMany: false, canSelectFiles: false, canSelectFolders: true });
       if (!chosen?.[0]) return;
       const folder = chosen[0].fsPath, local = discoverWhisper(folder, parakeet ? "parakeet" : "local");
@@ -193,13 +208,16 @@ export function registerSpeechSettings(context: vscode.ExtensionContext) {
       await config.update(key, local.models.some(m => m.path === previous) ? previous : local.models[0].path, vscode.ConfigurationTarget.Global);
       await config.update("provider", parakeet ? "parakeet" : "local", vscode.ConfigurationTarget.Global);
     }),
-    vscode.commands.registerCommand("entomatical.chooseWhisperModel", async () => {
-      const items = speechSnapshot().models.map(m => ({ label: m.label, description: m.path, path: m.path }));
-      if (!items.length) return vscode.commands.executeCommand("entomatical.configureLocalSpeech");
-      const selected = await vscode.window.showQuickPick(items, { title: speechSnapshot().provider === "parakeet" ? "Parakeet model" : "Whisper model" });
-      if (selected) await setWhisperModel(selected.path);
+    vscode.commands.registerCommand("entomatical.chooseWhisperModel", async (engine?: unknown) => {
+      const config = vscode.workspace.getConfiguration(PREFIX), chosen = engineOf(config, engine);
+      const items = localSelection(config, chosen).models.map(m => ({ label: m.label, description: m.path, path: m.path }));
+      if (!items.length) return vscode.commands.executeCommand("entomatical.configureLocalSpeech", chosen);
+      const selected = await vscode.window.showQuickPick(items, { title: chosen === "parakeet" ? "Parakeet model" : "Whisper model" });
+      if (selected) await setWhisperModel(selected.path, chosen);
     }),
     vscode.commands.registerCommand("entomatical.speechSettings", open),
+    // The gear in the board's title bar (26 November 2026): every Entomatical setting, Speech among them, in VS Code's Settings editor.
+    vscode.commands.registerCommand("entomatical.openSettings", () => vscode.commands.executeCommand("workbench.action.openSettings", `@ext:${context.extension.id}`)),
     vscode.commands.registerCommand("entomatical.setSpeechApiKey", async () => {
       const provider = await choose(); if (!provider || !Object.hasOwn(PROVIDERS, provider)) return;
       const key = await vscode.window.showInputBox({ title: `Speech API key — ${provider}`, password: true, ignoreFocusOut: true,

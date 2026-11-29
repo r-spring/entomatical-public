@@ -4,16 +4,18 @@ import type { HelperOutput } from "./worker";
 import { hostClock } from "./local-time";
 
 /**
- * Refine draft, Improve prompt and Review prompt each run in their own editor tab beside the board (the user, 4 November 2026).
+ * Refine draft, Improve prompt and a card's Review each run in their own editor tab beside the board (the user, 4 November 2026).
  * They used to run as hidden processes with one status line on the board. The tab shows what was sent, the activity of each provider
  * call, each model's thinking and answer as they stream in, how long it has run, and the result. The board keeps the result and its
  * Apply, answers, Restore and Keep buttons exactly as before; the tab only shows. Everything here lives in memory: nothing is written to disk.
  */
-export type HelperKind = "refine" | "improve" | "review" | "work";
+export type HelperKind = "refine" | "improve" | "work";
 /** A model's live output: its thinking and its answer, in the order they arrived. */
 interface Segment { source: string; stream: "thinking" | "answer"; text: string }
-/** What the tab shows as the result; the host formats it (refineView, improveView, reviewView below). */
-export interface ResultView { text: string; notes: string[] }
+/** What the tab shows as the result; the host formats it (refineView and improveView below). */
+/** done: the Done when the same call proposed, drawn as a list in the tab; lines are the notes that say the same in words (the tab
+ *  page leaves those out, "Open in editor" keeps them). */
+export interface ResultView { text: string; notes: string[]; done?: { goal: string; conditions: { text: string; evidence: string; check: string; basis: string; note: string }[]; lines: string[]; where: string } }
 interface Run {
   requestId: string; kind: HelperKind; title: string; target: string; detail: string; draft: string; answers: string; prompt?: string;
   startedAt: number; finishedAt?: number; status: "running" | "done" | "failed" | "cancelled"; stage?: string;
@@ -40,7 +42,7 @@ function displaySegments(chunks: Segment[]) {
   }
   return segments;
 }
-const LABEL: Record<HelperKind, [string, string]> = { refine: ["Refine draft", "Refine"], improve: ["Improve prompt", "Improve"], review: ["Review prompt", "Review"], work: ["Review work", "Review"] };
+const LABEL: Record<HelperKind, [string, string]> = { refine: ["Refine draft", "Refine"], improve: ["Improve prompt", "Improve"], work: ["Review work", "Review"] };
 /** The tab title: the button's name for the new-task box, or the short form and the task title for a card's box. */
 export function helperTitle(kind: HelperKind, taskTitle?: string) {
   if (!taskTitle) return LABEL[kind][0];
@@ -112,7 +114,7 @@ export class HelperTabs {
       }
       this.post(key, true);
     };
-    /** Live output of one model call; source names the model when several run (Review prompt). */
+    /** Live output of one model call; source names the model when several run in one tab. */
     const output = (label = ""): HelperOutput => {
       const source = diagnostic(label);
       return (text, stream) => append(source, text, stream);
@@ -284,12 +286,4 @@ export function improveView(result: any, target: string): ResultView {
     ...(result.oversize ? [`This prompt is ${result.oversize.chars} characters, over the ${result.oversize.limit}-character limit: the board will not apply it.`] : []),
     ...(result.lint || []).map((f: any) => `Check: ${f.message} (${f.text})`),
     `The improved prompt is also on the board ${where(target)}: ${result.oversize ? "copy what you need from it there" : "apply it there"}.`] };
-}
-/** Review prompt's result: Astra's review, then each attempt's outcome. */
-export function reviewView(result: any): ResultView {
-  const v = result.review;
-  const parts = v ? [v.overview, ...v.attempts.map((a: any) => [`${a.model}: ${a.approach}`, ...a.worked.map((w: string) => `Worked: ${w}`), ...a.didNotWork.map((w: string) => `Did not work: ${w}`)].join("\n")),
-    v.comparison ? `Comparison: ${v.comparison}` : "", v.takeaways.length ? ["Takeaways:", ...v.takeaways.map((t: string) => `- ${t}`)].join("\n") : ""].filter(Boolean)
-    : [`Astra could not review the attempts: ${result.reviewError}`];
-  return { text: parts.join("\n\n"), notes: (result.attempts || []).map((a: any) => `${a.label} (${a.model || "no model"} · ${a.effort} effort): ${a.error ? `failed: ${a.error}` : a.status === "unfinished" ? "unfinished" : "finished"}`) };
 }

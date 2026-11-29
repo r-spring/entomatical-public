@@ -37,8 +37,15 @@ commit, and a status: `not started`, `partial` or `blocked`. It tells the reader
 ## Where to save it
 
 `<repo>/docs/handoffs/<yyyy-mm-dd>-<short-kebab-name>.md` in the repository's main checkout, not in a worktree, for example
-`docs/handoffs/2026-11-14-speech-model-picker.md`. Load handoff lists that folder's `*.md` files newest first (by file time) and
-leaves out `README.md`.
+`docs/handoffs/2026-11-14-speech-model-picker.md`. Load handoff lists that folder's `*.md` files newest first by the date the name
+starts with (then by file time) and leaves out `README.md`, so start the name with today's date.
+
+When the card started from a handoff is Done, Entomatical moves the doc to `docs/handoffs/archive/` with one dated line under its
+title and commits the move on `main` in the main checkout. If the handoff is replaced instead, move it there yourself with one line
+at its top saying when and why. Load handoff lists only the files directly in `docs/handoffs/`, so a finished handoff stops being
+offered as a prompt.
+
+Entomatical places this guide at `~/.entomatical/HANDOFF-GUIDE.md`, so a card in any repository can read it by that path.
 
 ## Template
 

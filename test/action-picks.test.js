@@ -18,14 +18,30 @@ const CODEX = { accounts: ["cx"], models: [{ model: "gpt-6-astra", efforts: ["me
 test("cleanPick keeps only what the action can use; an empty pick is a reset; an unknown action is refused", () => {
   assert.deepEqual(picks.cleanPick("review", { account: "a@x", provider: "claude", model: "opus", effort: "high", permission: "bypass", extra: 1 }),
     { action: "review", pick: { account: "a@x", provider: "claude", model: "opus", effort: "high" } }, "no permission mode outside Finish");
+  // Finish (28 November 2026, card 59eb1b): an account, model and effort of any provider, and each permission key; finishRun decides what applies.
   assert.deepEqual(picks.cleanPick("finish", { account: "a@x", provider: "claude", model: "opus", permission: "bypass" }),
-    { action: "finish", pick: { provider: "claude", model: "opus", permission: "bypass" } }, "Finish takes no account");
-  assert.deepEqual(picks.cleanPick("finish", { provider: "codex", model: "astra", permission: "ask" }), { action: "finish", pick: undefined }, "Finish is Claude only, and never Ask");
+    { action: "finish", pick: { account: "a@x", provider: "claude", model: "opus", permission: "bypass" } });
+  assert.deepEqual(picks.cleanPick("finish", { account: "cx", provider: "codex", model: "astra", effort: "ultra", permission: "bypass-codex" }),
+    { action: "finish", pick: { account: "cx", provider: "codex", model: "astra", effort: "ultra", permission: "bypass-codex" } });
+  for (const permission of ["edits", "auto", "bypass", "bypass-codex", "bypass-grok", "bypass-antigravity"])
+    assert.deepEqual(picks.cleanPick("finish", { permission }).pick, { permission }, permission);
+  for (const permission of ["ask", "guarded", "bypass-claude", "bypassPermissions", "danger-full-access"])
+    assert.deepEqual(picks.cleanPick("finish", { permission }), { action: "finish", pick: undefined }, `never ${permission}`);
   assert.deepEqual(picks.cleanPick("refine", {}), { action: "refine", pick: undefined });
   assert.deepEqual(picks.cleanPick("refine", { provider: "claude" }), { action: "refine", pick: undefined }, "a provider alone picks nothing");
   assert.throws(() => picks.cleanPick("deploy", {}), /Unknown action deploy/);
   assert.deepEqual(picks.readPicks({ refine: { model: "x" }, improve: { provider: "claude", effort: "max" }, deploy: { account: "a" } }), { improve: { provider: "claude", effort: "max" } });
   assert.deepEqual(picks.readPicks(undefined), {});
+});
+
+// the user, 28 November 2026 (card 59eb1b): the add-task form's Title toggle is a pick action too, on any provider. The Done When toggle was
+// removed from the form the same day (F54), so there is no "rule" action, and a saved one is read past.
+test("cleanPick and readPicks take Title picks for any provider, and no permission mode; there is no Done When action", () => {
+  assert.deepEqual(picks.cleanPick("title", { account: "cx", provider: "codex", model: "gpt-6.1-sol", effort: "high", permission: "bypass" }),
+    { action: "title", pick: { account: "cx", provider: "codex", model: "gpt-6.1-sol", effort: "high" } });
+  assert.throws(() => picks.cleanPick("rule", { account: "g", provider: "grok", model: "grok-x" }), /Unknown action rule/);
+  assert.deepEqual(picks.readPicks({ title: { provider: "claude", model: "opus" }, rule: { provider: "antigravity", effort: "high" } }),
+    { title: { provider: "claude", model: "opus" } });
 });
 
 test("helperPolicy: no pick is the maximum policy exactly; a pick applies only on its own provider", () => {
@@ -66,6 +82,37 @@ test("Finish: no pick is Haiku for the commit message and acceptEdits with the s
   assert.deepEqual(picks.finishRun({ permission: "auto" }).permission, "auto");
 });
 
+test("Finish (card 59eb1b): no pick, a Claude pick and a Claude account are today's finishRun exactly; another provider's key does nothing on Claude", () => {
+  const accounts = [{ name: "me@x" }, { name: "cx", provider: "codex" }, { name: "g", provider: "grok" }];
+  const today = { messageModel: "haiku", messageEffort: undefined, model: undefined, effort: undefined, permission: "acceptEdits" };
+  assert.deepEqual(picks.finishRun(undefined, { accounts, codex: CODEX.models }), today);
+  assert.deepEqual(picks.finishRun({}, { accounts }), today);
+  assert.deepEqual(picks.finishRun({ account: "me@x" }, { accounts }), today);
+  for (const key of ["bypass-codex", "bypass-grok", "bypass-antigravity"]) assert.deepEqual(picks.finishRun({ permission: key }, { accounts }), today, key);
+  assert.deepEqual(picks.finishRun({ account: "me@x", provider: "claude", model: "opus", effort: "high", permission: "bypass" }, { accounts }),
+    { messageModel: "opus", messageEffort: "high", model: "opus", effort: "high", permission: "bypassPermissions" });
+  // A stored Claude Bypass, then the account changed to another provider's: that resolver does not run.
+  for (const account of ["cx", "g"]) {
+    const run = picks.finishRun({ permission: "bypass", account }, { accounts, codex: CODEX.models });
+    assert.equal(run.permission, "default");
+    assert.match(run.refusal, new RegExp(`^Finish did not resolve the conflict on ${account}: nothing can keep (Codex|Grok)'s agent from pushing there\\.`));
+  }
+});
+
+test("a Claude pick of an exact id the claude binary lists applies to the action and to Finish; unlisted, the default stays (28 November 2026)", () => {
+  const { setClaudeListed } = require("../out/models");
+  const base = () => ({ model: "fable", effort: "medium" }), pick = { provider: "claude", model: "claude-opus-4-8", effort: "high" };
+  assert.deepEqual(picks.applyPick("claude", pick, base), { model: "fable", effort: "high", picked: true }, "unlisted: only the effort applies");
+  assert.equal(picks.finishRun(pick).model, undefined);
+  setClaudeListed([{ id: "claude-opus-4-8", label: "Opus 4.8", efforts: ["low", "medium", "high", "xhigh", "max"] }]);
+  try {
+    assert.deepEqual(picks.applyPick("claude", pick, base), { model: "claude-opus-4-8", effort: "high", picked: true });
+    assert.deepEqual(picks.finishRun({ ...pick, permission: "bypass" }),
+      { messageModel: "claude-opus-4-8", messageEffort: "high", model: "claude-opus-4-8", effort: "high", permission: "bypassPermissions" });
+    assert.equal(picks.applyPick("claude", { provider: "claude", model: "claude-opus-5-4" }, base).model, "fable", "an id the binary does not list");
+  } finally { setClaudeListed([]); }
+});
+
 test("headlessClaude passes the Finish pick's model, effort and permission mode; without one its arguments are as before", async () => {
   const cp = require("node:child_process"), was = cp.spawn, seen = [];
   cp.spawn = (bin, args) => {
@@ -77,8 +124,12 @@ test("headlessClaude passes the Finish pick's model, effort and permission mode;
   try {
     await finish.headlessClaude("/wt", "", "sess-1", "PROMPT", new AbortController().signal);
     await finish.headlessClaude("/wt", "", "sess-1", "PROMPT", new AbortController().signal, undefined, picks.finishRun({ provider: "claude", model: "opus", effort: "high", permission: "bypass" }));
+    await finish.headlessClaude("/wt", "", "sess-1", "PROMPT", new AbortController().signal, undefined, picks.finishRun(undefined));
+    await finish.headlessClaude("/wt", "", "sess-1", "PROMPT", new AbortController().signal, undefined, picks.finishRun({ permission: "bypass-codex" }));
   } finally { cp.spawn = was; }
   const tools = finish.helperTools();
+  assert.deepEqual(finish.HELPER_DENIED, ["Bash(git push:*)", "Bash(git switch:*)"]);
   assert.deepEqual(seen[0], ["-p", "--resume", "sess-1", "--permission-mode", "acceptEdits", "--disallowedTools", ...finish.HELPER_DENIED, "--allowedTools", tools]);
+  assert.deepEqual([seen[2], seen[3]], [seen[0], seen[0]], "no pick, and another provider's key on Claude: the same arguments, HELPER_DENIED included");
   assert.deepEqual(seen[1], ["-p", "--resume", "sess-1", "--model", "claude-opus-5-5", "--effort", "high", "--permission-mode", "bypassPermissions", "--disallowedTools", ...finish.HELPER_DENIED, "--allowedTools", tools]); // the full id (models.ts CLAUDE_MODEL_IDS)
 });

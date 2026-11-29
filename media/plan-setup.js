@@ -32,8 +32,10 @@
       if (account && !accounts().includes(account)) return [];
       if (key === "permission") return (external ? ["ask", "bypass"] : codex ? ["ask", "auto", "bypass"] : ["ask", "edits", "auto", "bypass"]).filter((p) => p !== "ask" || catalog?.ask !== null).map((v) => [v, v]);
       if (external) return catalog?.[key === "model" ? "models" : "efforts"] || [];
-      if (key === "model") return codex ? (state.codex?.models || []).map((m) => [m.model, m.label && m.label !== m.model ? `${m.label} (${m.model})` : m.model]) : state.claudeModels || ["opus", "sonnet", "haiku", "fable"].map((v) => [v, v]);
-      return (codex ? (state.codex?.models || []).find((m) => m.model === model)?.efforts || [] : ["low", "medium", "high", "xhigh", "max"]).map((v) => [v, v]);
+      // Codex's hidden models come last, marked (28 November 2026: "list the hidden ones too"), as on the board (media/board.js hiddenMark).
+      if (key === "model") return codex ? (state.codex?.models || []).map((m) => { const text = m.label && m.label !== m.model ? `${m.label} (${m.model})` : m.model; return [m.model, m.hidden ? `${text} · hidden` : text]; }) : state.claudeModels || ["opus", "sonnet", "haiku", "fable"].map((v) => [v, v]);
+      // Claude: the levels the binary lists for the model (state.claudeEfforts; Haiku 4.5 lists none), all five for the default model.
+      return (codex ? (state.codex?.models || []).find((m) => m.model === model)?.efforts || [] : (model && state.claudeEfforts?.[model]) || ["low", "medium", "high", "xhigh", "max"]).map((v) => [v, v]);
     }
     function request() {
       revision++; result = undefined; pending = false; bulk = false;

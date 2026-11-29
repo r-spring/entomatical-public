@@ -9,12 +9,14 @@ export interface QueueTask {
   sessionId?: string; dependsOn?: string[]; workflow?: unknown;
   /** Opened by, or reported to, an orchestrator or a plan card: its work counts only once that card has merged it and marked it Done. */
   openedBy?: string; watchedBy?: string;
+  branch?: string; role?: string; integrated?: { into: string };
   /** Added with auto-start on but held back: the board starts it once waitReason clears. */
   held?: boolean;
   /** The last turn ended without a Stop (Esc, a declined prompt, the session gone): unfinished work, never a finished card. */
   interrupted?: boolean;
   /** Thrown away with Discard (F72): Done in its column, but its work never landed, so it releases nobody. */
   discarded?: boolean;
+  cancelled?: boolean;
   /** The title of a Start after card that was discarded and then deleted from the board (F72): this card stays held. */
   blocked?: string;
   completion?: { commands: string[] };
@@ -24,12 +26,16 @@ export interface QueueTask {
 /** Holds a session slot: in Running, or started and not yet reporting (queued with a session id). */
 export const active = (t: QueueTask) => t.status === "running" || (t.status === "queued" && !!t.sessionId);
 
+/** Ordinary workers with a branch still on the board need proof it landed in their opener. Plans and watchers have their own gates. */
+export const needsParentIntegration = (t: QueueTask) => !!t.openedBy && !!t.branch && !t.workflow && !t.role &&
+  (!t.watchedBy || t.watchedBy === t.openedBy) && t.integrated?.into !== t.openedBy;
+
 /**
  * A card that releases the cards waiting on it: Done, or in Review after a real Stop with its acceptance checks passed (or none).
  * A watched card (an orchestrator's child, a plan step) only at Done: until its watcher merges it, a card that branches from the
  * watcher's branch would not have its changes (plan files, F72, 5 November 2026). A discarded card never: its work did not land.
  */
-export const finished = (t: QueueTask) => !t.discarded && (t.status === "done"
+export const finished = (t: QueueTask) => !t.discarded && !t.cancelled && (t.status === "done" && !needsParentIntegration(t)
   || (!(t.watchedBy ?? t.openedBy) && t.status === "review" && !t.interrupted && (!t.completion?.commands.length || t.checks?.status === "complete")));
 
 // The discarded-blocker rule (discarded, blocked, discardedText) is from the parallel F72 build on card 3a156f's helper branch
@@ -44,6 +50,8 @@ export function waitReason(task: QueueTask, tasks: QueueTask[], maxRunning: numb
     const d = tasks.find((t) => t.id === id);
     if (!d) continue; // a deleted card holds nothing back (a discarded one that was deleted left `blocked` behind)
     if (d.discarded) return discardedText(d.title);
+    if (d.cancelled) return `Blocked: ${d.title} was cancelled`;
+    if (d.status === "done" && needsParentIntegration(d)) return `Waiting for ${d.title} to be integrated`;
     if (!finished(d)) return d.status === "review" && d.interrupted ? `Waiting: ${d.title} was interrupted` : `Starts after ${d.title}`;
   }
   if (maxRunning <= 0) return undefined;

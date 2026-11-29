@@ -3,13 +3,13 @@
   "displayName": "Entomatical",
   "description": "Manage Claude Code, Codex, Grok and Antigravity tasks in Git worktrees, with checks, orchestration and optional dictation.",
   "publisher": "r-spring",
-  "version": "0.8.25",
+  "version": "0.8.29",
   "license": "SEE LICENSE IN LICENSE",
   "repository": {
     "type": "git",
     "url": "https://github.com/r-spring/entomatical-public.git"
   },
-  "homepage": "https://github.com/r-spring/entomatical-public",
+  "homepage": "https://github.com/r-spring/entomatical-public#readme",
   "bugs": {
     "url": "https://github.com/r-spring/entomatical-public/issues"
   },
@@ -59,6 +59,10 @@
     },
     "commands": [
       {
+        "command": "entomatical.setUpWorkspace",
+        "title": "Entomatical: Set Up This Workspace"
+      },
+      {
         "command": "entomatical.switchAccount",
         "title": "Entomatical: Switch Claude Account"
       },
@@ -97,6 +101,10 @@
       {
         "command": "entomatical.task.followUp",
         "title": "Follow-up"
+      },
+      {
+        "command": "entomatical.task.writeHandoff",
+        "title": "Write handoff"
       },
       {
         "command": "entomatical.task.switchAccount",
@@ -236,8 +244,9 @@
         "icon": "$(link-external)"
       },
       {
-        "command": "entomatical.reviewPrompt",
-        "title": "Entomatical: Review Prompt (Experimental)"
+        "command": "entomatical.openSettings",
+        "title": "Entomatical: Settings",
+        "icon": "$(gear)"
       },
       {
         "command": "entomatical.openErrorLog",
@@ -257,341 +266,454 @@
         }
       ]
     },
-    "configuration": {
-      "title": "Entomatical",
-      "properties": {
-        "entomatical.notifications": {
-          "type": "boolean",
-          "default": true,
-          "description": "Show a notification when a task started from the board needs input or finishes."
-        },
-        "entomatical.quietStartup": {
-          "type": "boolean",
-          "default": true,
-          "description": "On startup or reload, show the Entomatical board and the session tabs that were open, nothing else: close the right (secondary) sidebar and turn off chatgpt.openOnStartup, so Codex does not open and load its sidebar there."
-        },
-        "entomatical.codexStart": {
-          "type": "string",
-          "enum": [
-            "editor",
-            "terminal"
-          ],
-          "default": "editor",
-          "enumDescriptions": [
-            "Ask and Auto open a terminal for approvals. Bypass opens in Codex's editor before the first turn with the permission-aware panel bridge, or after the background turn otherwise. Needs the Codex extension (openai.chatgpt).",
-            "The Codex CLI runs in a terminal in the task's worktree, with follow-ups, Stop and Resume from the board."
-          ],
-          "description": "Where a Codex task runs."
-        },
-        "entomatical.codexPath": {
-          "type": "string",
-          "default": "",
-          "scope": "machine",
-          "description": "The Codex CLI that runs Codex tasks, sign-in and usage reads. Empty: in WSL when chatgpt.runCodexInWindowsSubsystemForLinux is on (the `codex` on the Ubuntu distro's PATH), else chatgpt.cliExecutable, else the `codex` installed on PATH (for example `npm i -g @openai/codex`). Never the Codex extension's bundled copy. Takes effect after a window reload."
-        },
-        "entomatical.autoStart": {
-          "type": "boolean",
-          "default": true,
-          "description": "Start a task's Claude session as soon as it is added."
-        },
-        "entomatical.maxRunning": {
-          "type": "number",
-          "default": 0,
-          "minimum": 0,
-          "description": "How many cards may be in Running before a new auto-started or Start after card waits in Queued for a slot. 0: no limit. Start on a card always goes ahead."
-        },
-        "entomatical.workflow.localBudget": {
-          "type": "integer",
-          "minimum": 0,
-          "default": 3,
-          "description": "How many local preparation steps of an imported plan may run at once. Payload work on external worker stays one job regardless."
-        },
-        "entomatical.contextSource": {
-          "type": "string",
-          "enum": [
-            "asana",
-            "obsidian",
-            "none"
-          ],
-          "default": "asana",
-          "scope": "resource",
-          "description": "The context source shown for new cards. Existing card links remain active when it changes."
-        },
-        "entomatical.obsidian.folder": {
-          "type": "string",
-          "default": "",
-          "scope": "resource",
-          "description": "The local Obsidian vault or folder whose Markdown notes cards can link to. Set it with Entomatical: Choose Obsidian Folder."
-        },
-        "entomatical.asana.project": {
-          "type": "string",
-          "default": "",
-          "scope": "resource",
-          "description": "The Asana project (its id or link) whose tasks cards can be linked to. Set it with Entomatical: Choose Asana Project. The token comes from ASANA_PAT, else Entomatical: Set Asana Token."
-        },
-        "entomatical.speech.provider": {
-          "type": "string",
-          "enum": [
-            "local",
-            "parakeet",
-            "openai",
-            "groq",
-            "deepgram"
-          ],
-          "default": "local",
-          "enumDescriptions": [
-            "Local whisper.cpp. Requires a whisper-cli executable and model file. Audio stays on this machine.",
-            "Local Parakeet via parakeet-cli. Transcribes after Stop or silence; audio stays on this machine.",
-            "OpenAI Transcriptions API. Requires your API key; audio is uploaded to OpenAI.",
-            "Groq Whisper API. Requires your API key; audio is uploaded to Groq.",
-            "Deepgram Nova API. Requires your API key; audio is uploaded to Deepgram."
-          ],
-          "description": "Speech recognition provider. Independent local and cloud options do not use Claude or Codex login tokens.",
-          "scope": "application"
-        },
-        "entomatical.speech.whisperPath": {
-          "type": "string",
-          "default": "",
-          "description": "Optional advanced executable override. Usually discovered from the Whisper folder.",
-          "scope": "application"
-        },
-        "entomatical.speech.modelPath": {
-          "type": "string",
-          "default": "",
-          "description": "Selected local model. Choose from the model dropdown on the board.",
-          "scope": "application"
-        },
-        "entomatical.speech.silenceSeconds": {
-          "type": "number",
-          "default": 4,
-          "minimum": 0.5,
-          "maximum": 60,
-          "description": "Local Whisper or Parakeet dictation stops by itself after this many seconds of silence, in tenths of a second (for example 1.2 or 4.5). Text still in progress is put in the text box.",
-          "scope": "application"
-        },
-        "entomatical.speech.language": {
-          "type": "string",
-          "default": "en",
-          "description": "Language code, or auto for automatic detection (Deepgram uses detect_language). Parakeet detects language automatically and ignores this setting.",
-          "scope": "application"
-        },
-        "entomatical.speech.model": {
-          "type": "string",
-          "default": "",
-          "description": "Optional cloud model override. Blank uses gpt-transcribe (OpenAI), whisper-large-v3-turbo (Groq), or nova-3 (Deepgram).",
-          "scope": "application"
-        },
-        "entomatical.speech.whisperFolder": {
-          "type": "string",
-          "default": "",
-          "scope": "application",
-          "description": "Local Whisper installation folder. Select it from the board to discover executables and model files."
-        },
-        "entomatical.speech.parakeetFolder": {
-          "type": "string",
-          "default": "",
-          "scope": "application",
-          "description": "Parakeet installation folder. If empty, looks in the Whisper folder for parakeet-cli and compatible Parakeet models."
-        },
-        "entomatical.speech.parakeetPath": {
-          "type": "string",
-          "default": "",
-          "scope": "application",
-          "description": "Optional advanced parakeet-cli executable override. Never uses whisper-cli."
-        },
-        "entomatical.speech.parakeetModelPath": {
-          "type": "string",
-          "default": "",
-          "scope": "application",
-          "description": "Selected Parakeet TDT GGML model. Separate from the Whisper model selection."
-        },
-        "entomatical.speech.parakeetThreads": {
-          "type": "integer",
-          "default": 4,
-          "scope": "application",
-          "description": "CPU threads passed to parakeet-cli. Minimum 1. Applies to dictation and file transcription.",
-          "minimum": 1
-        },
-        "entomatical.speech.parakeetUseGpu": {
-          "type": "boolean",
-          "default": true,
-          "scope": "application",
-          "description": "Use GPU acceleration. Turn off to pass --no-gpu and run on CPU."
-        },
-        "entomatical.speech.parakeetGpuDevice": {
-          "type": "integer",
-          "default": 0,
-          "scope": "application",
-          "description": "Zero-based GPU device index passed to --device. The installed CLI help lists detected devices. Ignored for computation when Use GPU is off.",
-          "minimum": 0
-        },
-        "entomatical.speech.parakeetPrintSegments": {
-          "type": "boolean",
-          "default": false,
-          "scope": "application",
-          "description": "Include segments and token timing/probability fields in Last Transcription Details. Details contain recognized speech and remain in memory until replaced or the window closes."
-        },
-        "entomatical.speech.parakeetQuiet": {
-          "type": "boolean",
-          "default": false,
-          "scope": "application",
-          "description": "Suppress most Parakeet model and timing diagnostics (--no-prints). Startup backend and audio-decoder messages may still appear. Does not suppress requested segment details."
-        },
-        "entomatical.deliver.everyTurns": {
-          "type": "integer",
-          "default": 3,
-          "minimum": 0,
-          "description": "Bring a card's work into the main folder at the end of every N turns, and when the card reaches Review. 0: only Finish does."
-        },
-        "entomatical.finish.vaults": {
-          "type": "object",
-          "default": {},
-          "scope": "machine",
-          "additionalProperties": {
-            "type": "object",
-            "required": [
-              "command"
+    "configuration": [
+      {
+        "title": "Entomatical",
+        "properties": {
+          "entomatical.notifications": {
+            "type": "boolean",
+            "default": true,
+            "description": "Show a notification when a task started from the board needs input or finishes."
+          },
+          "entomatical.quietStartup": {
+            "type": "boolean",
+            "default": true,
+            "description": "On startup or reload, show the Entomatical board and the session tabs that were open, nothing else: close the right (secondary) sidebar and turn off chatgpt.openOnStartup, so Codex does not open and load its sidebar there."
+          },
+          "entomatical.codexStart": {
+            "type": "string",
+            "enum": [
+              "editor",
+              "terminal"
             ],
-            "additionalProperties": false,
-            "properties": {
-              "name": {
-                "type": "string",
-                "description": "What the vault is called in Finish's dialog and on the card. Default: the helper's file name."
-              },
-              "command": {
-                "type": "string",
-                "description": "The full path of the installed helper. It is run as it is, with no shell. A file inside the repo is refused."
-              },
-              "args": {
-                "type": "array",
-                "items": {
-                  "type": "string"
-                },
-                "default": [],
-                "description": "The helper's arguments for an upload, exactly as given here."
-              },
-              "verifyArgs": {
-                "type": "array",
-                "items": {
-                  "type": "string"
-                },
-                "description": "Optional: arguments with which the helper exits 0 only when the vault already holds the repo as it is now. Used before another upload when the branch moved or the last upload did not report a result. Without it you are asked instead."
-              },
-              "timeoutSeconds": {
-                "type": "number",
-                "default": 600,
-                "minimum": 1,
-                "maximum": 3600,
-                "description": "How long the helper may run, PIN and touch included, before its terminal is closed and the upload is left pending."
-              }
-            }
-          },
-          "markdownDescription": "Finish to an encrypted vault, for a repo with no Git remote to push to. An object from a repo's main folder (full path) to its upload helper, for example `{ \"/home/user/sample-project\": { \"name\": \"recovery vault\", \"command\": \"/home/user/.local/bin/sample-vault\", \"args\": [\"push\"] } }`.\n\nFinish of a repo listed here merges into the local branch only, whatever the branch tracks: no Git remote is fetched or pushed. After the merge, your own Finish (its dialog shows the vault and the command) runs the helper in a terminal, where it asks for your PIN and a touch itself. The helper gets the window's own environment; `terminal.integrated.env.*` is not applied to it. If it does not finish, the merge stays and the card says the upload is pending; **Entomatical: Upload to Vault** tries it again. An automatic finish and `board.js finish <id>` merge and stop at upload pending.\n\nRead from your user settings only: a workspace's or folder's settings cannot set it. A repo not listed here finishes as before."
-        },
-        "entomatical.orchestrator.enabled": {
-          "type": "boolean",
-          "default": true,
-          "description": "Enable card delegation and saved plan runs. Turning this off hides Allow delegation and disables agent requests through the board inbox."
-        },
-        "entomatical.orchestrator.caps": {
-          "type": "object",
-          "default": {
-            "open": 4,
-            "total": 600,
-            "depth": 4,
-            "followUps": 3,
-            "pending": 3,
-            "watchers": 3,
-            "perWatcher": 4
-          },
-          "description": "Caps the board enforces on every run (docs/agents/README.md): open (unfinished, uncancelled cards at once), total (default 600; root-wide cards over the run; adjustable at plan approval), depth (default 4, maximum 8), followUps (per child), pointsFiveHour (refuse opening a card on an account past this many points of its 5-hour window; unset = no limit), points (the run's measured budget: points of the 5-hour window its cards' runs moved, across accounts; at 80 % the master is told, at 100 % the run is paused, each once; unset = no budget). pending (notices before a watcher), watchers (maximum coordinators) and perWatcher (cards per watcher) apply only when automatic watchers are explicitly enabled during run approval."
-        },
-        "entomatical.orchestrator.childNotifications": {
-          "type": "boolean",
-          "default": false,
-          "description": "Show the usual 'needs your input' and 'finished' notifications for cards an orchestrator opened. Off: the run raises one notification per event that matters (started, a card needs you, paused, finished)."
-        },
-        "entomatical.orchestrator.claimAfterMinutes": {
-          "type": "number",
-          "default": 30,
-          "minimum": 0,
-          "description": "board.js claim (F95): how long a card's holder must sit in Review, Queued or Needs input with no live session before an orchestrator may take its cards without asking. A holder that is Done or cancelled needs no wait, nor one from an earlier run of the same plan file."
-        },
-        "entomatical.battleRoyale.enabled": {
-          "type": "boolean",
-          "default": false,
-          "markdownDescription": "Show the **Battle Royale** button on the new-task form. Off (the default) hides it and refuses every battle.\n\nBattle Royale gives one prompt to several models at once: each contestant gets its own card, running in its card terminal with every permission (Bypass) and nobody to answer its questions or approve its plan. You then compare the results and keep the best one. The board's Haiku title, Done when, parent and Allow delegation setting apply to every contestant; the form's account, model, effort and permission do not. Contestants are set in `#entomatical.battleRoyale.contestants#`. By default the arena is cleared first (see `#entomatical.battleRoyale.clearArena#`). It costs as much as every contestant together."
-        },
-        "entomatical.battleRoyale.contestants": {
-          "type": "array",
-          "minItems": 2,
-          "maxItems": 8,
-          "items": {
-            "type": "object",
-            "required": [
-              "provider"
+            "default": "editor",
+            "enumDescriptions": [
+              "Ask and Auto open a terminal for approvals. Bypass opens in Codex's editor before the first turn with the permission-aware panel bridge, or after the background turn otherwise. Needs the Codex extension (openai.chatgpt).",
+              "The Codex CLI runs in a terminal in the task's worktree, with follow-ups, Stop and Resume from the board."
             ],
-            "additionalProperties": false,
-            "properties": {
-              "provider": {
-                "type": "string",
-                "enum": [
-                  "claude",
-                  "codex",
-                  "grok",
-                  "antigravity"
-                ],
-                "description": "Which CLI this contestant runs on."
-              },
-              "model": {
-                "type": "string",
-                "description": "Model short name or id, for example fable, opus, sol or carbon. Empty: the provider's default (Sol for Codex). Ignored for Grok."
-              },
-              "effort": {
-                "type": "string",
-                "description": "Effort, for example max, high or ultra. Empty: the provider's default (for Codex, the model's top effort). Ignored for Grok."
-              },
-              "account": {
-                "type": "string",
-                "description": "Account name as the board's account list shows it. Empty: the form's account when it is this provider's, else this provider's first signed-in account."
-              }
-            }
+            "description": "Where a Codex task runs."
           },
-          "default": [
-            {
-              "provider": "claude",
-              "model": "fable",
-              "effort": "max"
+          "entomatical.codexPath": {
+            "type": "string",
+            "default": "",
+            "scope": "machine",
+            "description": "The Codex CLI that runs Codex tasks, sign-in and usage reads. Empty: in WSL when chatgpt.runCodexInWindowsSubsystemForLinux is on (the `codex` on the Ubuntu distro's PATH), else chatgpt.cliExecutable, else the `codex` installed on PATH (for example `npm i -g @openai/codex`). Never the Codex extension's bundled copy. Takes effect after a window reload."
+          },
+          "entomatical.antigravityStart": {
+            "type": "string",
+            "enum": [
+              "panel",
+              "terminal"
+            ],
+            "default": "panel",
+            "enumDescriptions": [
+              "A new Antigravity task opens a conversation in the Antigravity extension's panel, in the task's worktree, on the model and mode picked in that panel. Needs the Antigravity extension (google.google-antigravity). Without it, or with Card terminal ticked for the task, the task runs in a terminal inside its card.",
+              "The agy CLI runs in a terminal inside the card, with the task's model, effort and permission mode."
+            ],
+            "description": "Where an Antigravity task runs. Orchestrators, the cards they open and Battle Royale cards are not affected."
+          },
+          "entomatical.grokExtension": {
+            "type": "string",
+            "default": "",
+            "scope": "machine",
+            "description": "The folder of the VS Code extension that Grok tasks open in: the folder that holds its package.json, for example one under ~/.vscode/extensions. Empty: Grok tasks run in a terminal inside their card. There is no official Grok extension, so Entomatical assumes nothing about the one named here: it opens that extension's view, runs its new-session command when it declares one, and puts the task's prompt on the clipboard for you to paste. It cannot type there or see a turn end, so press Stop on the card when the turn has ended."
+          },
+          "entomatical.autoStart": {
+            "type": "boolean",
+            "default": true,
+            "description": "Start a task's Claude session as soon as it is added."
+          },
+          "entomatical.maxRunning": {
+            "type": "number",
+            "default": 0,
+            "minimum": 0,
+            "description": "How many cards may be in Running before a new auto-started or Start after card waits in Queued for a slot. 0: no limit. Start on a card always goes ahead."
+          },
+          "entomatical.workflow.localBudget": {
+            "type": "integer",
+            "minimum": 0,
+            "default": 3,
+            "description": "How many local preparation steps of an imported plan may run at once. Payload work on external worker stays one job regardless."
+          },
+          "entomatical.contextSource": {
+            "type": "string",
+            "enum": [
+              "asana",
+              "obsidian",
+              "none"
+            ],
+            "default": "asana",
+            "scope": "resource",
+            "description": "The context source shown for new cards. Existing card links remain active when it changes."
+          },
+          "entomatical.obsidian.folder": {
+            "type": "string",
+            "default": "",
+            "scope": "resource",
+            "description": "The local Obsidian vault or folder whose Markdown notes cards can link to. Set it with Entomatical: Choose Obsidian Folder."
+          },
+          "entomatical.asana.project": {
+            "type": "string",
+            "default": "",
+            "scope": "resource",
+            "description": "The Asana project (its id or link) whose tasks cards can be linked to. Set it with Entomatical: Choose Asana Project. The token comes from ASANA_PAT, else Entomatical: Set Asana Token."
+          },
+          "entomatical.deliver.everyTurns": {
+            "type": "integer",
+            "default": 3,
+            "minimum": 0,
+            "description": "Bring a card's work into the main folder at the end of every N turns, and when the card reaches Review. 0: only Finish does."
+          },
+          "entomatical.finish.vaults": {
+            "type": "object",
+            "default": {},
+            "scope": "machine",
+            "additionalProperties": {
+              "type": "object",
+              "required": [
+                "command"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "name": {
+                  "type": "string",
+                  "description": "What the vault is called in Finish's dialog and on the card. Default: the helper's file name."
+                },
+                "command": {
+                  "type": "string",
+                  "description": "The full path of the installed helper. It is run as it is, with no shell. A file inside the repo is refused."
+                },
+                "args": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "default": [],
+                  "description": "The helper's arguments for an upload, exactly as given here."
+                },
+                "verifyArgs": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "description": "Optional: arguments with which the helper exits 0 only when the vault already holds the repo as it is now. Used before another upload when the branch moved or the last upload did not report a result. Without it you are asked instead."
+                },
+                "timeoutSeconds": {
+                  "type": "number",
+                  "default": 600,
+                  "minimum": 1,
+                  "maximum": 3600,
+                  "description": "How long the helper may run, PIN and touch included, before its terminal is closed and the upload is left pending."
+                }
+              }
             },
-            {
-              "provider": "codex",
-              "model": "sol"
+            "markdownDescription": "Finish to an encrypted vault, for a repo with no Git remote to push to. An object from a repo's main folder (full path) to its upload helper, for example `{ \"/home/user/sample-project\": { \"name\": \"recovery vault\", \"command\": \"/home/user/.local/bin/sample-vault\", \"args\": [\"push\"] } }`.\n\nFinish of a repo listed here merges into the local branch only, whatever the branch tracks: no Git remote is fetched or pushed. After the merge, your own Finish (its dialog shows the vault and the command) runs the helper in a terminal, where it asks for your PIN and a touch itself. The helper gets the window's own environment; `terminal.integrated.env.*` is not applied to it. If it does not finish, the merge stays and the card says the upload is pending; **Entomatical: Upload to Vault** tries it again. An automatic finish and `board.js finish <id>` merge and stop at upload pending.\n\nRead from your user settings only: a workspace's or folder's settings cannot set it. A repo not listed here finishes as before."
+          },
+          "entomatical.orchestrator.enabled": {
+            "type": "boolean",
+            "default": true,
+            "description": "Enable card delegation and saved plan runs. Turning this off hides Allow delegation and disables agent requests through the board inbox."
+          },
+          "entomatical.orchestrator.caps": {
+            "type": "object",
+            "default": {
+              "open": 4,
+              "total": 600,
+              "depth": 4,
+              "followUps": 3,
+              "pending": 3,
+              "watchers": 3,
+              "perWatcher": 4
             },
-            {
-              "provider": "grok"
+            "description": "Caps the board enforces on every run (docs/agents/README.md): open (unfinished, uncancelled cards at once), total (default 600; root-wide cards over the run; adjustable at plan approval), depth (default 4, maximum 8), followUps (per child), pointsFiveHour (refuse opening a card on an account past this many points of its 5-hour window; unset = no limit), points (the run's measured budget: points of the 5-hour window its cards' runs moved, across accounts; at 80 % the master is told, at 100 % the run is paused, each once; unset = no budget). pending (notices before a watcher), watchers (maximum coordinators) and perWatcher (cards per watcher) apply only when automatic watchers are explicitly enabled during run approval."
+          },
+          "entomatical.orchestrator.childNotifications": {
+            "type": "boolean",
+            "default": false,
+            "description": "Show the usual 'needs your input' and 'finished' notifications for cards an orchestrator opened. Off: the run raises one notification per event that matters (started, a card needs you, paused, finished)."
+          },
+          "entomatical.orchestrator.claimAfterMinutes": {
+            "type": "number",
+            "default": 30,
+            "minimum": 0,
+            "description": "board.js claim (F95): how long a card's holder must sit in Review, Queued or Needs input with no live session before an orchestrator may take its cards without asking. A holder that is Done or cancelled needs no wait, nor one from an earlier run of the same plan file."
+          },
+          "entomatical.battleRoyale.enabled": {
+            "type": "boolean",
+            "default": false,
+            "markdownDescription": "Show the **Battle Royale** button on the new-task form. Off (the default) hides it and refuses every battle.\n\nBattle Royale gives one prompt to several models at once: each contestant gets its own card, running in its card terminal with every permission (Bypass) and nobody to answer its questions or approve its plan. You then compare the results and keep the best one. The board's Haiku title, Done when, parent and Allow delegation setting apply to every contestant; the form's account, model, effort and permission do not. Contestants are set in `#entomatical.battleRoyale.contestants#`. By default the arena is cleared first (see `#entomatical.battleRoyale.clearArena#`). It costs as much as every contestant together."
+          },
+          "entomatical.battleRoyale.contestants": {
+            "type": "array",
+            "minItems": 2,
+            "maxItems": 8,
+            "items": {
+              "type": "object",
+              "required": [
+                "provider"
+              ],
+              "additionalProperties": false,
+              "properties": {
+                "provider": {
+                  "type": "string",
+                  "enum": [
+                    "claude",
+                    "codex",
+                    "grok",
+                    "antigravity"
+                  ],
+                  "description": "Which CLI this contestant runs on."
+                },
+                "model": {
+                  "type": "string",
+                  "description": "Model short name or id, for example fable, opus, sol or carbon. Empty: the provider's default (Sol for Codex). Ignored for Grok."
+                },
+                "effort": {
+                  "type": "string",
+                  "description": "Effort, for example max, high or ultra. Empty: the provider's default (for Codex, the model's top effort). Ignored for Grok."
+                },
+                "account": {
+                  "type": "string",
+                  "description": "Account name as the board's account list shows it. Empty: the form's account when it is this provider's, else this provider's first signed-in account."
+                }
+              }
             },
-            {
-              "provider": "antigravity",
-              "model": "carbon",
-              "effort": "high"
-            }
-          ],
-          "markdownDescription": "Battle Royale's contestants, one card each, in this order: how many fight (2 to 8) and on which provider, model, effort and account. A provider may appear more than once (its cards are then titled Claude 1, Claude 2 and so on). A contestant whose account is not signed in is skipped with a warning; fewer than two left refuses the battle."
-        },
-        "entomatical.battleRoyale.clearArena": {
-          "type": "boolean",
-          "default": true,
-          "markdownDescription": "Before a battle, clear the arena: every running card and run on this window's boards is warned, given 30 seconds to save its work, then stopped and parked in Review, and leftover agent processes are ended. Off: nothing is stopped, and the contestants run beside the cards already running."
+            "default": [
+              {
+                "provider": "claude",
+                "model": "fable",
+                "effort": "max"
+              },
+              {
+                "provider": "codex",
+                "model": "sol"
+              },
+              {
+                "provider": "grok"
+              },
+              {
+                "provider": "antigravity",
+                "model": "carbon",
+                "effort": "high"
+              }
+            ],
+            "markdownDescription": "Battle Royale's contestants, one card each, in this order: how many fight (2 to 8) and on which provider, model, effort and account. A provider may appear more than once (its cards are then titled Claude 1, Claude 2 and so on). A contestant whose account is not signed in is skipped with a warning; fewer than two left refuses the battle."
+          },
+          "entomatical.battleRoyale.clearArena": {
+            "type": "boolean",
+            "default": true,
+            "markdownDescription": "Before a battle, clear the arena: every running card and run on this window's boards is warned, given 30 seconds to save its work, then stopped and parked in Review, and leftover agent processes are ended. Off: nothing is stopped, and the contestants run beside the cards already running."
+          }
+        }
+      },
+      {
+        "title": "Cards",
+        "properties": {
+          "entomatical.cards.tokenCounts": {
+            "type": "boolean",
+            "default": false,
+            "description": "Show the token counts on each card: the call ledger's line (prompts, calls, context size) and the session's measured tokens (input, cache read, cache write, output). They sit in Session details when that is on, and straight on the card when it is off.",
+            "order": 1
+          },
+          "entomatical.cards.prompts": {
+            "type": "boolean",
+            "default": false,
+            "description": "Show the prompts on each card: a collapsible list of every prompt the session got, each with the answer it got. Off: the card keeps its title and the first line of the latest answer.",
+            "order": 2
+          },
+          "entomatical.cards.sessionDetails": {
+            "type": "boolean",
+            "default": false,
+            "description": "Show the collapsible Session details on each card: its id, account, model, effort, permission mode and age, a run's permissions, and a Grok or Antigravity card's model and effort choices for its next follow-up.",
+            "order": 3
+          },
+          "entomatical.cards.timeline": {
+            "type": "boolean",
+            "default": false,
+            "description": "Show the collapsible Timeline on each card: its last twenty events, one line each.",
+            "order": 4
+          },
+          "entomatical.cards.runReport": {
+            "type": "boolean",
+            "default": false,
+            "description": "Show the collapsible Run report on the card of an orchestrator or a plan: its final reply and each card's outcome and cost. Off: the card keeps the Open report button.",
+            "order": 5
+          },
+          "entomatical.cards.subagents": {
+            "type": "boolean",
+            "default": false,
+            "description": "Show the collapsible list of subagents on each card: each one's type, what it is doing, its steps and its model.",
+            "order": 6
+          },
+          "entomatical.cards.review": {
+            "type": "boolean",
+            "default": false,
+            "description": "Show the collapsible Review panel on a reviewed card: the findings, the prompt for the session and the reviewer's questions. Off: the card keeps the verdict chip, Accept prompt and Open findings. Answering an Unsure review's questions on the card needs this on.",
+            "order": 7
+          },
+          "entomatical.cards.ruleComparison": {
+            "type": "boolean",
+            "default": false,
+            "description": "Show the collapsible Previous completion-rule comparison on a card made before single-model Done when rules.",
+            "order": 8
+          },
+          "entomatical.cards.checkFailure": {
+            "type": "boolean",
+            "default": false,
+            "description": "Show the collapsible What failed on a card whose acceptance check failed: the lines that name the failure and the end of the check's output. Off: the card keeps the failure's one-line message, Fix it and Retry checks.",
+            "order": 9
+          },
+          "entomatical.cards.blockedProfile": {
+            "type": "boolean",
+            "default": false,
+            "description": "Make a blocked capability profile's chip on a card collapsible, with the reason under it. Off: the chip stays and shows the reason on mouse-over.",
+            "order": 10
+          },
+          "entomatical.cards.planProfileReasons": {
+            "type": "boolean",
+            "default": false,
+            "description": "Show the collapsible reason under each blocked profile where a card asks you to approve a governed run. Off: the reason is the mouse-over of that profile's box.",
+            "order": 11
+          },
+          "entomatical.cards.improveHeldBack": {
+            "type": "boolean",
+            "default": false,
+            "description": "Show the collapsible list of what the model assumed and did not send, under an Improve prompt result in a card's follow-up box. Off: the result keeps the count of what was held back. The new-task form always shows the list.",
+            "order": 12
+          }
+        }
+      },
+      {
+        "title": "Speech",
+        "properties": {
+          "entomatical.speech.provider": {
+            "type": "string",
+            "enum": [
+              "local",
+              "parakeet",
+              "openai",
+              "groq",
+              "deepgram"
+            ],
+            "default": "local",
+            "enumDescriptions": [
+              "Local whisper.cpp. Requires a whisper-cli executable and model file. Audio stays on this machine.",
+              "Local Parakeet via parakeet-cli. Transcribes after Stop or silence; audio stays on this machine.",
+              "OpenAI Transcriptions API. Requires your API key; audio is uploaded to OpenAI.",
+              "Groq Whisper API. Requires your API key; audio is uploaded to Groq.",
+              "Deepgram Nova API. Requires your API key; audio is uploaded to Deepgram."
+            ],
+            "scope": "application",
+            "markdownDescription": "Speech recognition provider for the board's **Mic** and F8 terminal dictation. Independent local and cloud options do not use Claude or Codex login tokens.\n\nLocal Whisper: [choose the Whisper folder](command:entomatical.configureLocalSpeech?%5B%22local%22%5D), then [choose a Whisper model](command:entomatical.chooseWhisperModel?%5B%22local%22%5D). Local Parakeet: [choose the Parakeet folder](command:entomatical.configureLocalSpeech?%5B%22parakeet%22%5D), then [choose a Parakeet model](command:entomatical.chooseWhisperModel?%5B%22parakeet%22%5D). OpenAI, Groq or Deepgram: [set its speech API key](command:entomatical.setSpeechApiKey), which is kept in VS Code's secret storage, not in settings ([remove a key](command:entomatical.clearSpeechApiKey)).",
+            "order": 1
+          },
+          "entomatical.speech.whisperFolder": {
+            "type": "string",
+            "default": "",
+            "scope": "application",
+            "markdownDescription": "Local Whisper installation folder: [choose it](command:entomatical.configureLocalSpeech?%5B%22local%22%5D) to find whisper-cli and the Whisper models in it or its subfolders. Choosing it selects Local Whisper as the provider.",
+            "order": 2
+          },
+          "entomatical.speech.modelPath": {
+            "type": "string",
+            "default": "",
+            "scope": "application",
+            "markdownDescription": "Selected Whisper model: [choose it](command:entomatical.chooseWhisperModel?%5B%22local%22%5D) from the models found in the Whisper folder.",
+            "order": 3
+          },
+          "entomatical.speech.parakeetFolder": {
+            "type": "string",
+            "default": "",
+            "scope": "application",
+            "markdownDescription": "Parakeet installation folder: [choose it](command:entomatical.configureLocalSpeech?%5B%22parakeet%22%5D). If empty, looks in the Whisper folder for parakeet-cli and compatible Parakeet models. [Parakeet tools](command:entomatical.parakeetTools): transcribe audio files, the last transcription's details, and the installed CLI's help.",
+            "order": 4
+          },
+          "entomatical.speech.parakeetModelPath": {
+            "type": "string",
+            "default": "",
+            "scope": "application",
+            "markdownDescription": "Selected Parakeet TDT GGML model, separate from the Whisper model: [choose it](command:entomatical.chooseWhisperModel?%5B%22parakeet%22%5D) from the models found in the Parakeet folder.",
+            "order": 5
+          },
+          "entomatical.speech.language": {
+            "type": "string",
+            "default": "en",
+            "scope": "application",
+            "description": "Language code, or auto for automatic detection (Deepgram uses detect_language). Parakeet detects language automatically and ignores this setting.",
+            "order": 6
+          },
+          "entomatical.speech.silenceSeconds": {
+            "type": "number",
+            "default": 4,
+            "minimum": 0.5,
+            "maximum": 60,
+            "scope": "application",
+            "description": "Local Whisper or Parakeet dictation stops by itself after this many seconds of silence, in tenths of a second (for example 1.2 or 4.5). Text still in progress is put in the text box.",
+            "order": 7
+          },
+          "entomatical.speech.model": {
+            "type": "string",
+            "default": "",
+            "scope": "application",
+            "description": "Optional cloud model override. Blank uses gpt-transcribe (OpenAI), whisper-large-v3-turbo (Groq), or nova-3 (Deepgram).",
+            "order": 8
+          },
+          "entomatical.speech.whisperPath": {
+            "type": "string",
+            "default": "",
+            "scope": "application",
+            "description": "Optional advanced executable override. Usually discovered from the Whisper folder.",
+            "order": 9
+          },
+          "entomatical.speech.parakeetPath": {
+            "type": "string",
+            "default": "",
+            "scope": "application",
+            "description": "Optional advanced parakeet-cli executable override. Never uses whisper-cli.",
+            "order": 10
+          },
+          "entomatical.speech.parakeetThreads": {
+            "type": "integer",
+            "default": 4,
+            "scope": "application",
+            "minimum": 1,
+            "description": "CPU threads passed to parakeet-cli. Minimum 1. Applies to dictation and file transcription.",
+            "order": 11
+          },
+          "entomatical.speech.parakeetUseGpu": {
+            "type": "boolean",
+            "default": true,
+            "scope": "application",
+            "description": "Use GPU acceleration. Turn off to pass --no-gpu and run on CPU.",
+            "order": 12
+          },
+          "entomatical.speech.parakeetGpuDevice": {
+            "type": "integer",
+            "default": 0,
+            "scope": "application",
+            "minimum": 0,
+            "description": "Zero-based GPU device index passed to --device. The installed CLI help lists detected devices. Ignored for computation when Use GPU is off.",
+            "order": 13
+          },
+          "entomatical.speech.parakeetPrintSegments": {
+            "type": "boolean",
+            "default": false,
+            "scope": "application",
+            "description": "Include segments and token timing/probability fields in Last Transcription Details. Details contain recognized speech and remain in memory until replaced or the window closes.",
+            "order": 14
+          },
+          "entomatical.speech.parakeetQuiet": {
+            "type": "boolean",
+            "default": false,
+            "scope": "application",
+            "description": "Suppress most Parakeet model and timing diagnostics (--no-prints). Startup backend and audio-decoder messages may still appear. Does not suppress requested segment details.",
+            "order": 15
+          }
         }
       }
-    },
+    ],
     "menus": {
       "webview/context": [
-        {
-          "command": "entomatical.reviewPrompt",
-          "when": "webviewId =~ /^entomatical\\.board/ && webviewSection == 'draft'",
-          "group": "entomatical@9"
-        },
         {
           "command": "entomatical.task.rename",
           "when": "webviewId =~ /^entomatical\\.board/ && webviewSection == 'entomaticalTask'",
@@ -605,6 +727,11 @@
         {
           "command": "entomatical.task.followUp",
           "when": "webviewId =~ /^entomatical\\.board/ && webviewSection == 'entomaticalTask' && entomaticalOwn",
+          "group": "entomatical@2"
+        },
+        {
+          "command": "entomatical.task.writeHandoff",
+          "when": "webviewId =~ /^entomatical\\.board/ && webviewSection == 'entomaticalTask' && entomaticalCanAsk",
           "group": "entomatical@2"
         },
         {
@@ -697,6 +824,10 @@
           "when": "false"
         },
         {
+          "command": "entomatical.task.writeHandoff",
+          "when": "false"
+        },
+        {
           "command": "entomatical.task.switchAccount",
           "when": "false"
         },
@@ -761,6 +892,18 @@
         {
           "command": "entomatical.openBoardTab",
           "when": "view == 'entomatical.board'",
+          "group": "navigation@1"
+        },
+        {
+          "command": "entomatical.openSettings",
+          "when": "view == 'entomatical.board'",
+          "group": "navigation@2"
+        }
+      ],
+      "editor/title": [
+        {
+          "command": "entomatical.openSettings",
+          "when": "activeWebviewPanelId == 'entomatical.boardTab'",
           "group": "navigation"
         }
       ]

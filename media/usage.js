@@ -1,9 +1,20 @@
 // Use the owning machine's offset at this instant. Snapshots with only a zone use Intl as before.
+// The same instant, method, options and clock always print the same text, and each locale call builds a formatter: a redraw of 181 cards
+// asked for about 3,600 of them (9 % of the extension host's freezes in its profiles of 25 November 2026), so answers are kept.
+const hostDates = new Map();
 function formatHostDate(at, clock, method, options = {}) {
   const date = new Date(at);
   const offset = clock.hostTimeOffsets?.findLast(([from]) => from <= date.getTime())?.[1];
-  if (typeof offset === "number") return new Date(date.getTime() + offset * 1000)[method]([], { ...options, timeZone: "UTC" });
-  return date[method]([], { ...options, timeZone: clock.hostTimezone });
+  const fixed = typeof offset === "number";
+  const key = `${date.getTime()}|${method}|${fixed ? `+${offset}` : `z${clock.hostTimezone}`}|${JSON.stringify(options)}`;
+  let text = hostDates.get(key);
+  if (text === undefined) {
+    text = fixed ? new Date(date.getTime() + offset * 1000)[method]([], { ...options, timeZone: "UTC" })
+      : date[method]([], { ...options, timeZone: clock.hostTimezone });
+    if (hostDates.size >= 20000) hostDates.clear();
+    hostDates.set(key, text);
+  }
+  return text;
 }
 
 // A reported quota is a snapshot, never an estimate of available requests.

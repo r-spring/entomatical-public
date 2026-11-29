@@ -311,12 +311,26 @@ test("an Antigravity card keeps its form model, effort and permission and starts
   agy = ["gemini-4-argon", "claude-opus-5-5"];
   assert.throws(() => board.add("Other", "x", "Antigravity · Shared", undefined, "gemini-3.8-flash", "high"), /Unknown Antigravity model gemini-3\.8-flash\. Valid models: opus, argon, carbon \(each runs its newest version\)/, "F88: Opus, Argon and Carbon only");
   assert.throws(() => board.add("Other", "x", "Antigravity · Shared", undefined, "gemini-4-argon", "max"), /Unknown effort level max/);
-  assert.throws(() => board.add("Other", "x", "Grok · Work", undefined, undefined, "high"), /A Grok card in its own terminal runs the model `grok models` names as its default, at Grok's own effort; a model or effort can be picked only for an unattended Grok card/);
+  assert.throws(() => board.add("Other", "x", "Grok · Work", undefined, undefined, "high"), /A Grok card in its own terminal runs at Grok's own effort; an effort can be picked only for an unattended Grok card \(Orchestrator\)\./);
   assert.throws(() => board.add("Other", "x", "Grok · Work", undefined, undefined, undefined, undefined, { permission: "plan" }), /Unknown permission mode plan/);
   const grok = board.add("Grok card", "Look.", "Grok · Work", undefined, undefined, undefined, undefined, { permission: "edits" });
   await board.startCardTerminal(grok);
   assert.deepEqual(started.args, ["--model=grok-4.7", "--permission-mode=acceptEdits", "--", `Look.\n\n${CARD_TERMINAL_TURN_NOTE}`], "Grok's default as its exact id");
   assert.deepEqual(grokHomes, [path.join(repo, "grok")], "grok models is asked with the card's profile");
+  // Any model `grok models` lists for the profile (28 November 2026): a non-default id is stored and passed as it is; once the
+  // profile has listed, an id it does not list is refused at add.
+  const older = board.add("Grok older", "Look.", "Grok · Work", undefined, "grok-4.6", undefined, undefined, { permission: "edits" });
+  assert.deepEqual([older.provider, older.model], ["grok", "grok-4.6"]);
+  await board.startCardTerminal(older);
+  assert.equal(started.args[0], "--model=grok-4.6", "the card's own listed id, not Grok's default");
+  assert.deepEqual(board.grokModelIds(), { "Grok · Work": ["grok-4.7", "grok-4.7-build-fast", "grok-4.6"] }, "the form's menu for a Grok terminal card");
+  // An unlisted version of a listed family (grok-9.9) is taken and runs that family's newest listed id (fix 11); an unlisted family is refused.
+  const unlistedVersion = board.add("Grok 9.9", "Look.", "Grok · Work", undefined, "grok-9.9", undefined, undefined, { permission: "edits" });
+  assert.equal(unlistedVersion.model, "grok-9.9");
+  await board.startCardTerminal(unlistedVersion);
+  assert.equal(started.args[0], "--model=grok-4.7");
+  assert.throws(() => board.add("Grok unlisted", "Look.", "Grok · Work", undefined, "grok-5-heavy"), /This Grok profile does not list grok-5-heavy\. It lists: grok-4\.7, grok-4\.7-build-fast, grok-4\.6/);
+  assert.throws(() => board.add("Grok effort", "Look.", "Grok · Work", undefined, "grok-4.6", "high"), /runs at Grok's own effort/, "a model, but never an effort");
   // Exact ids only (17 November 2026): with no default named, and with no model on an Antigravity card, nothing starts.
   board.grokModels = async () => ({ ids: [] });
   const noDefault = board.add("Grok no default", "Look.", "Grok · Work");

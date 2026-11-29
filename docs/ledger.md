@@ -36,7 +36,6 @@ node ~/.entomatical/ledger/ledger.js prompt <session> <n>   # prompt n's text, r
 node ~/.entomatical/ledger/ledger.js calls <session> [n]    # call lines as JSON
 node ~/.entomatical/ledger/ledger.js summary <session>      # the efficiency summary and a per-prompt table
 node ~/.entomatical/ledger/ledger.js compare --since 2026-11-01 [--cwd entomatical]   # sessions grouped by model
-node ~/.entomatical/ledger/ledger.js compare --board <repo>/.entomatical              # Done cards by model: passed, tokens per passed task
 ```
 
 `<session>` can be a unique prefix of the id.
@@ -53,7 +52,7 @@ node ~/.entomatical/ledger/ledger.js compare --board <repo>/.entomatical        
 
 `compare --since <date>` groups the sessions whose last call is on or after the date by the model that made most of their calls, and prints per model: sessions, median calls per prompt, mean context per call (over all their calls) and median tail. Five sessions of one task class per model is the least to compare (see `docs/research/2026-11-02-paperclip-ideas-analysis.md`).
 
-`compare --board <folder>` reads that board's `tasks.json` and each card's token measurement (`measurements/<id>.json`; a card without one, or with source `unknown`, is unmeasured) and prints the board's model comparison (F93, `modelEfficiency` in `src/efficiency.ts`), one line per provider and model: `passed/attempts passed`, tokens per passed task, the same without cache reads, median follow-ups, and "too few to compare" under five measured attempts. An attempt is a Done card (a found session that only closed is not one): **failed** when it was discarded or its checks errored, even if they passed; **passed** when its acceptance checks completed or its done review said done; **unverified** otherwise. Tokens per passed task are all the tokens of every measured attempt, failed and unverified ones included, divided by the passed cards, so a model that often fails costs more per result; "-" with no pass. `tools/prompt-outcomes.js` adds the same outcome counts and tokens per passed task to each prompt-source group.
+`compare --board <folder>`, the board's model comparison (Model efficiency, F93 and F106), was removed on 26 November 2026: it showed which work each model was given, not how efficient it was. `tools/prompt-outcomes.js --board <folder>` still reads that board's `tasks.json` and each card's token measurement (`measurements/<id>.json`; a card without one, or with source `unknown`, is unmeasured) and gives each prompt-source group its outcome counts and tokens per passed task. An attempt is a Done card (a found session that only closed is not one): **failed** when it was discarded or its checks errored, even if they passed; **passed** when its acceptance checks completed or its done review said done; **unverified** otherwise (`outcomeOf` in `src/efficiency.ts`). Tokens per passed task are all the tokens of every measured attempt, failed and unverified ones included, divided by the passed cards; "-" with no pass.
 
 Create and Battle write a provenance row for each allocated card. The row stores its card ID and the hash and length of the exact submitted prompt, including whitespace. Planning templates, completion rules and orchestrator briefs can change the prompt stored on the card. The report uses the recorded ID to look up checks, follow-ups and token measurements.
 

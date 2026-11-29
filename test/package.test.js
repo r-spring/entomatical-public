@@ -344,11 +344,12 @@ test("vsix-check: a mirrored file that differs from its source, or is missing, i
 test(".vscodeignore ships workflows, selected role briefs, public guides and the Windows binaries", () => {
   const lines = fs.readFileSync(path.join(repo, ".vscodeignore"), "utf8").split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith("#"));
   assert.equal(lines[0], "**", "everything is out unless listed");
-  for (const want of ["!workflows/**", "!docs/orchestrator/BRIEF.md", "!docs/orchestrator/REVIEWER.md", "!docs/orchestrator/WATCHER.md", "!docs/user-guide.md", "!docs/development.md", "!docs/agents/README.md", "!docs/agents/schemas/*.json", "!docs/agents/examples/*.json", "!wrapper/entomatical-claude.js", "!wrapper/entomatical-claude.exe", "!wrapper/entomatical-rec.exe", "!hook/**", "!media/**", "!out/*.js", "!tools/board.js", "!node_modules/node-addon-api/LICENSE.md"])
+  for (const want of ["!workflows/checks.json", "!workflows/README.md", "!docs/orchestrator/BRIEF.md", "!docs/orchestrator/REVIEWER.md", "!docs/orchestrator/WATCHER.md", "!docs/user-guide.md", "!docs/development.md", "!docs/agents/README.md", "!docs/agents/schemas/*.json", "!docs/agents/examples/*.json", "!wrapper/entomatical-claude.js", "!wrapper/entomatical-claude.exe", "!wrapper/entomatical-rec.exe", "!hook/**", "!media/**", "!out/*.js", "!tools/board.js", "!node_modules/node-addon-api/LICENSE.md"])
     assert.ok(lines.includes(want), `${want} is in .vscodeignore`);
   assert.ok(!lines.some((l) => /^!(src|test|docs\/evidence|\.entomatical)/.test(l)), "no development or private folder is let through");
   assert.ok(!lines.includes("!node_modules/**"), "only listed terminal dependencies are let through");
   assert.ok(!lines.includes("!docs/orchestrator/**"), "internal orchestrator notes are excluded by default");
+  assert.ok(!lines.some((l) => /^!workflows\/(\*\*|archive)/.test(l)), "internal plans in workflows/archive/ stay out");
 });
 
 test("package.js: the Linux ignore file is the shared one without the .exe lines (vsce lets any negated file through); defaults follow the platform", () => {

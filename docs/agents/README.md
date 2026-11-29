@@ -54,7 +54,7 @@ Rules the schema cannot show, all checked by the board before it makes any card:
 - Cards (steps × items, plus `judge` and `scribe`) ≤ `entomatical.orchestrator.caps` `total` (default 600).
 - `"judge": true` on a step needs the plan's `judge` model and at least one check.
 - Top-level `"mayOpen": true` lets a v1 model reviewer open additional workers using `board.js add` after the operator approves the plan. The preview shows this permission. A file without this permission keeps its original assignments. Checks-only plans have no reviewer session, and v2 approval pins its assignments.
-- `"mayOpen": true` on a step lets that step open its own cards with `board.js add` (F119). The step accepts its children before `board.js ready`. Each child counts against the same run limits, including when it uses a different provider.
+- In v1, `"mayOpen": true` on a step lets that step open its own cards with `board.js add` (F119). The step accepts its children before `board.js ready`. Each child counts against the same run limits, including when it uses a different provider. In v2, list each governed assignment as a separate step.
 - The worker cannot ask questions. Put everything in `goal` (or a `source` file), say what to reply in `reply`.
 
 Examples that pass, in `docs/agents/examples/`: `example.plan.json`, `parity-sweep.plan.json`, `research-write.plan.json`, `test-fix.plan.json`. Copy one into `workflows/` to run it.
@@ -65,7 +65,10 @@ Use `board.js add --json` to read the allocation receipt, including its `id`, `s
 
 When you hand work to a later session, follow [HANDOFF-FORMAT.md](HANDOFF-FORMAT.md): a header, then Goal, State, Next steps,
 Constraints, Pointers, Open questions and optional History. Save it as `<repo>/docs/handoffs/<yyyy-mm-dd>-<short-kebab-name>.md`
-in the main checkout; the user's **Load handoff** lists that folder newest first and puts the doc's text in the prompt box.
+in the main checkout; the user's **Load handoff** lists that folder newest first (by the date in the name) and puts the doc's text
+in the prompt box. The extension also places the guide at `~/.entomatical/HANDOFF-GUIDE.md`, and **Write handoff** on a card asks
+its session for one by that path. When the card started from a handoff is Done, the board moves the doc to
+`docs/handoffs/archive/` (F129), so it is no longer offered; a doc replaced by another one you move there yourself.
 
 ## Writing ORCHESTRATION.md so `board.js plan` counts it
 
@@ -74,8 +77,9 @@ is refused: "ORCHESTRATION.md lists no steps (a list under a Steps heading)". Th
 
 - The section is the **first heading whose text contains** `step`, `steps`, `plan`, `card` or `cards` (any level, any case), for
   example `## Steps`.
-- A **later** heading with one of those words starts the section over. So `# Plan` then `## Steps` counts only under `## Steps`, and a
-  `## Plan notes` after your steps would replace them. Do not reuse those words in later headings.
+- A **later** heading with one of those words starts the section over only while the section has no list items yet. So `# Plan`
+  then `## Steps` counts only under `## Steps`. Once the section has items, the next heading of any kind ends it: a `## Cards` record
+  table or `## Plan notes` after your steps leaves them counted (fixed 27 November 2026; before, such a heading wiped them).
 - The section ends at the first other heading after it has items.
 - A step is a list line starting with at most 3 spaces then `-`, `*`, `+`, `1.` or `1)`. **Put sub-detail 4+ spaces deep** (or
   as plain text) so it is not counted. `- [x]` items are not counted. Tables are not counted.
@@ -104,7 +108,8 @@ and exits 1. Write verbs other than `send`, `receive`, `rebind`, `screen`, `type
 | `accounts` | `--json` | `board.js accounts` |
 | `capabilities` | (always JSON) | `board.js capabilities` |
 | `wait` | `--mine` or `--ids a,b`, `--timeout S` (default 600); exit 2 on timeout; remembers what you saw | `board.js wait --mine --timeout 600` |
-| `watch` | `--mine`; never exits (for a Monitor tool) | `board.js watch --mine` |
+| `watch` | `--mine`; never exits; one line per change of a card's record, several a turn | `board.js watch --mine` |
+| `listen` | — ; an orchestrator in the Claude Code panel runs it under Claude Code's Monitor tool (F132). Prints each notice the board would type into a terminal, as it comes; never exits; the newest listener is the card's, and an older one ends; arm it again when the Monitor expires | `board.js listen` |
 | `events` | `<id\|self>`, `--from N` | `board.js events self --from 40` |
 | `add` | `--title T` and `--prompt-file F` (or `--prompt T`); `--parent id`, `--account A`, `--runtime claude\|codex\|grok\|antigravity`, `--model M`, `--effort E`, `--permission P`, `--rule-file F.json` or `--autoRule`, `--after a,b`, `--start auto\|manual`, `--json`, `--may-open` (or `--orchestrator`), `--role judge\|scribe\|research`, `--judge`, `--watch id,id` | `board.js add --title "Fix parser" --prompt-file p.md --runtime codex --model gpt-6.1-sol --rule-file rule.json` |
 | `send` | `<id>` `--text-file F` or `--text T` | `board.js send 744cc3 --text "Step 2 is merged."` |
@@ -113,7 +118,7 @@ and exits 1. Write verbs other than `send`, `receive`, `rebind`, `screen`, `type
 | `claim` | `<id>` `--reason T`; the card's holders finished (see below) | `board.js claim 5b3cc6 --reason "run 9126b7 is done; I cancel its leftover"` |
 | `claim-tree` | `<root>` `--reason T`; every open card a finished or idle run left behind | `board.js claim-tree 9126b7 --reason "superseded by this run"` |
 | `request-takeover` | `<id>` `--reason T`; the user answers Approve or Deny | `board.js request-takeover 5b3cc6 --reason "duplicate of my step 2da895"` |
-| `handoff` | `<id\|self>` `--to <card>`, `--reason T` | `board.js handoff 5c41bc --to 744cc3` |
+| `transfer` | `<id\|self>` `--to <card>`, `--reason T` (old name `handoff`, still accepted) | `board.js transfer 5c41bc --to 744cc3` |
 | `rebind` | `--session S` | `board.js rebind --session "$CLAUDE_CODE_SESSION_ID"` |
 | `ready` | — | `board.js ready` |
 | `note` | `"<text>"` | `board.js note "Plan ready for review"` |
@@ -134,13 +139,25 @@ and exits 1. Write verbs other than `send`, `receive`, `rebind`, `screen`, `type
 A `--rule-file` holds `{ "commands": ["test"], "doneWhen": "…", "goal": "…" }`; each command must be a `workflows/checks.json` name
 or its exact `run` text.
 
+Use `conditions` to link individual outcomes to the checks that establish them. For example,
+`{ "commands": [], "conditions": [{ "text": "Parser handles empty input", "check": "test", "evidence": "The empty-input test passes" }] }`.
+The board writes the numbered Done when from these conditions. Each rule can specify one to twelve conditions. Each must have nonblank
+`text` of at most 400 characters. Optional `evidence` may contain up to 400 characters and `check` up to 80. A spelling error such as
+`chek` is refused with the field path. See [the request schema](schemas/orchestrator.schema.json).
+
+For a delegated worker, write the observable outcome and its evidence in `doneWhen` when you open the card. The worker gets that text
+at launch. It commits its result and reports the evidence; the board runs any named commands on entry to Review. On a settled notice,
+use the check result and judge any remaining criteria against the evidence, then `board.js integrate <child>` to accept the revision
+into your worktree. `board.js done <child>` checks that a direct worker's revision has already landed and records that integration.
+Use `--after <child>` for the next step. It waits for the accepted work to reach the parent's branch.
+
 ## Models, effort and permissions
 
 Use only what `board.js models` and `board.js accounts` print. **Never invent a model name.**
 
 | Runtime | Models | Effort | Permission |
 |---|---|---|---|
-| Claude | `opus`, `sonnet`, `haiku`, `fable` (full `claude-…` ids are shortened to these) | `low`, `medium`, `high`, `xhigh`, `max` | `ask`, `edits`, `auto`, `bypass` |
+| Claude | `opus`, `sonnet`, `haiku`, `fable`, or another version's full id that `board.js models` lists (for example `claude-opus-4-8`), which runs as it is; any other full `claude-…` id is shortened to its name | `low`, `medium`, `high`, `xhigh`, `max` | `ask`, `edits`, `auto`, `bypass` |
 | Codex | ids from `board.js models` (for example `gpt-6.1-sol`) | that model's `efforts` in `models --json` | `ask`, `auto`, `bypass` |
 | Grok, Antigravity | only ids the account **last advertised** (`models` shows them with the account and "last seen") | its advertised thought levels | `ask`, `bypass` |
 
@@ -170,7 +187,7 @@ the user may tick **Governed run** when he approves a root's plan. Then, and onl
   (`{ "allowed"?, "defaultChild"?, "depth"? }`, a subset of yours and shallower). Your own profile does not bound what you delegate;
   the user's allowance does. A request never changes the run's limits or profiles (`plan` with caps or policy is refused).
 - **Same key, same card**: an `add` with an assignment key you already used returns that card; another payload under it is refused.
-- **Handoffs**: a child commits, then `board.js submit`; the board checks the clean HEAD and base, records the files git says changed
+- **Submissions**: a child commits, then `board.js submit`; the board checks the clean HEAD and base, records the files git says changed
   and tells you. You accept with `board.js done <id>` only while that submission is still its HEAD. Claimed checks stay claims.
 - **State**: `board.js overview` prints the brief, the leases and the cards grouped as running, queued, waiting, blocked, ready to
   integrate, completed, cancelled, plus decisions (needs input, launch failures, capacity deadlock, overlapping `owns`). `--since <seq>`
@@ -196,7 +213,7 @@ the user may tick **Governed run** when he approves a root's plan. Then, and onl
   material finding with `board.js council reconcile <checkpoint> --file F.json`: confirmed, disproved (with evidence), outside-scope
   (with a rationale; never a listed requirement) or unresolved. Finish needs each saved checkpoint's last round passed for a package
   that still matches the run; at the round limit the user decides (a waiver, recorded as an exception, is never a pass).
-- **Not supported** in a governed run: `--watch`, `adopt`, `claim`, `claim-tree`, `handoff`, `request-takeover`, Battle Royale,
+- **Not supported** in a governed run: `--watch`, `adopt`, `claim`, `claim-tree`, `transfer`, `request-takeover`, Battle Royale,
   plan-file runs and adopted sessions. A missing or failed (cancelled, discarded, never started) dependency blocks; it is never
   counted as accepted.
 
@@ -213,10 +230,10 @@ A card is held by its opener chain (the card that opened it, that card's opener,
 - **`claim-tree <root> --reason T`** does the same for every open card of another run whose root is finished or idle. Live cards,
   the cards above and under them, and the cards they watch stay where they are and are listed in the reply. The root stays with the user.
 - **`request-takeover <id> --reason T`** when `claim` is refused (a live owner, a live card, an unrelated run, no right to claim).
-  the user gets a notification with Approve and Deny; a live owner is told and may `handoff` it to you first. The answer comes as a
+  the user gets a notification with Approve and Deny; a live owner is told and may `transfer` it to you first. The answer comes as a
   message; `board.js wait --ids <id>` also wakes when the card changes hands. Keep working meanwhile.
-- **`handoff <id|self> --to <card>`** gives a card you hold (or, with `self`, every open card you opened) to another orchestrator
-  card. No approval.
+- **`transfer <id|self> --to <card>`** gives a card you hold (or, with `self`, every open card you opened) to another orchestrator
+  card. No approval. Its old name `handoff` (until 27 November 2026) still works; "handoff" now means only the docs above.
 
 Every move is recorded on the card (`show <id>`: "taken over" or "handed" lines, chip `taken over by <id>` or `handed to <id>`) and
 in `.entomatical/transfers.jsonl` (`events <id>` prints the card's records after its hook events). `discard` and `finish` never move.

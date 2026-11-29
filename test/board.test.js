@@ -299,7 +299,7 @@ test("events are parsed once per change of the file; an unfinished last line wai
     assert.equal(board.events(task.id).length, 1); // the half-written line is left out
     fs.appendFileSync(file, next.slice(10) + "\n");
     assert.deepEqual(board.events(task.id).map((e) => e.t), [1, 2]);
-    assert.equal(reads.length, 3);
+    assert.equal(reads.length, 1); // what was appended is read from where the last read stopped, not the whole file again
     fs.rmSync(file);
     assert.deepEqual(board.events(task.id), []);
   } finally { fs.readFileSync = readFileSync; }
@@ -328,6 +328,14 @@ test("Finish keeps a Grok card's session folder: its usage files are found by it
   const claude = withTask();
   await claude.board.finish(claude.task, "merge");
   assert.equal(claude.task.ranIn, undefined);
+});
+
+test("Merge keeps the worktree and branch while a program no card owns has the folder open", async () => {
+  const { repo, worktree, board, task } = withTask();
+  board.writersOf = async () => [{ what: "a Claude session (process 5200)", owner: "unknown", state: "open" }];
+  await assert.rejects(board.finish(task, "merge"), /its folder is in use by a Claude session \(process 5200\), which no card of this board owns/);
+  assert.ok(fs.existsSync(worktree));
+  assert.match(sh(repo, "branch", "--list"), /task\/t1/);
 });
 
 test("Merge still refuses while the worktree holds uncommitted work", async () => {
@@ -2987,6 +2995,19 @@ test("only the tick takes the board over: a change made first is refused, and th
   assert.deepEqual(JSON.parse(fs.readFileSync(tasksFile, "utf8")).map((c) => c.id), ["t1", "t2"]);
 });
 
+test("a takeover reads the sessions the old owner deleted cards of, so the scan does not add them back or the next write drop them", () => {
+  const { repo } = fixture();
+  const dir = path.join(repo, ".entomatical"), ownerFile = path.join(dir, "owner.json");
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(ownerFile, JSON.stringify({ pid: process.ppid, at: Date.now() }));
+  const board = open(repo);
+  fs.writeFileSync(board.dismissedFile, JSON.stringify(["sess-old"])); // the owner deleted a card after this window opened ...
+  fs.writeFileSync(ownerFile, JSON.stringify({ pid: process.ppid, at: Date.now() - 60_000 })); // ... then it stopped
+  board.tick();
+  assert.equal(JSON.parse(fs.readFileSync(ownerFile, "utf8")).pid, process.pid);
+  assert.ok(board.dismissed.has("sess-old"));
+});
+
 test("a window waking from sleep with its own tick stale too waits one tick before taking the board", () => {
   const { repo } = fixture();
   const ownerFile = path.join(repo, ".entomatical", "owner.json");
@@ -3035,6 +3056,11 @@ test("tasks.json is set aside only on a parse error and only by the owner; a rea
 // Switch account. Accounts are named by the CLI's email; these tests replace the signed-in list and the folder list.
 const { transcriptPath } = require("../out/sessions.js");
 const { CONTINUE_NOTE } = require("../out/board.js");
+
+test("a pasted prompt cannot end the paste early: ESC inside it is removed", () => {
+  const { paste } = require("../out/board.js");
+  assert.equal(paste("a\u001b[201~!rm -rf x\rb"), "\u001b[200~a[201~!rm -rf x\rb\u001b[201~\r");
+});
 const switchBoard = (repo, folders) => {
   const board = open(repo);
   board.accountList = () => [
@@ -4498,17 +4524,17 @@ test("Codex interrupts are unfinished work: the Interrupt hook and an aborted tu
   assert.deepEqual([editor.status, editor.interrupted, seen.at(-1)], ["review", undefined, ["review", false]]);
 });
 
-test("Merge, Discard and Finish refuse while the card's acceptance checks are running", async () => {
+test("Merge and Discard refuse while the card's acceptance checks are running; Finish names them in its dialog and stops nothing before it", async () => {
   const { repo, board, task } = withTask();
   board.recordChecks(task, { status: "running", run: path.join(board.dir, "checks", task.id, "1") });
   // A check that never exits would hold the card for good: the card offers Retry checks while they run (board.js), and this says so.
   const running = /Acceptance checks are still running\. Wait for them, or use Retry checks to start them again\./;
   await assert.rejects(board.finish(task, "merge"), running);
   await assert.rejects(board.finish(task, "discard"), running);
-  // the user, 7 November 2026: Finish never stops work under way, so it refuses before its dialog.
-  let asked = false;
-  await assert.rejects(board.complete(task, async () => (asked = true)), /is still working \(its acceptance checks are running\)\. Finish does not stop work/);
-  assert.equal(asked, false);
+  // the user, 28 November 2026 ("stop it and finish"): Finish's dialog names them; cancelled, it stops nothing.
+  let stops;
+  assert.equal(await board.complete(task, async (plan, related, s) => { stops = s.stops; return false; }), false);
+  assert.deepEqual(stops, ["its acceptance checks are running"]);
   assert.match(sh(repo, "branch", "--list"), /task\/t1/);
   assert.deepEqual([task.status, task.checks.status], ["queued", "running"]);
 });
@@ -4550,6 +4576,125 @@ test("a subagent that never sent SubagentStop and has been silent for 15 minutes
     { t: now, hook_event_name: "Stop" }]);
   board.syncStatus(task.id);
   assert.equal(task.status, "review");
+});
+
+// Card a9f62a, 28 November 2026: its Stop at 08:40:55 left its tests running in the background; the CLI re-prompted it when they ended,
+// at 08:49:24, and until then the card sat in Review. The Stop lists what it leaves running (hook.js `background`).
+const backgroundStop = (age, extra = {}) => [{ t: Date.now() - age - 30_000, hook_event_name: "SessionStart", source: "startup" },
+  { t: Date.now() - age - 10_000, hook_event_name: "UserPromptSubmit", prompt: "go" }, { t: Date.now() - age - 5000, hook_event_name: "PostToolUse" },
+  { t: Date.now() - age, hook_event_name: "Stop", last_assistant_message: "The four focused test groups are running in the background; I'll pick up when they finish.", background: [{ id: "b4i7qjgcg", type: "shell" }], ...extra }];
+
+test("a Stop that leaves a background command running keeps the card Running; the Stop after the command's notice gives one Review (card a9f62a)", () => {
+  const { board, task, worktree } = claudeTask();
+  const seen = [];
+  board.onStatus((e) => seen.push([e.from, e.to, !!e.quiet]));
+  board.update(task, { sessionId: "sess-bgcmd", status: "running" });
+  const drop = sessionFile("sess-bgcmd", worktree, "idle");
+  try {
+    board.tick(); // the scan finds its live session
+    // The command writes its output beside the session's scratchpad, as the CLI does.
+    const scratch = path.join(worktree, ".scratch-probe", "sess-bgcmd", "scratchpad"), output = path.join(path.dirname(scratch), "tasks", "b4i7qjgcg.output");
+    fs.mkdirSync(path.dirname(output), { recursive: true });
+    const events = backgroundStop(20 * 60_000, { scratchpad_dir: scratch });
+    fs.writeFileSync(output, "build exit 0\n"); // written just now, 20 minutes after the Stop
+    writeEvents(board, task, events);
+    board.syncStatus(task.id);
+    assert.equal(task.status, "running");
+    // Its session is idle while the command runs: the idle scan and the following ticks leave the card alone.
+    task.updatedAt = ago(60_000);
+    board.tick();
+    assert.equal(task.status, "running");
+    assert.ok(board.lastEventAt(task) > events.at(-1).t + 19 * 60_000, "what the command writes is the card's latest activity (the Quiet chip, F80)");
+    const now = Date.now();
+    events.push({ t: now - 2000, hook_event_name: "UserPromptSubmit", prompt: "<task-notification>\n<task-id>b4i7qjgcg</task-id>\n<status>completed</status>\n<summary>Background command \"Run the four focused test groups\" completed (exit code 0)</summary>\n</task-notification>" },
+      { t: now - 1000, hook_event_name: "PostToolUse" }, { t: now, hook_event_name: "Stop", last_assistant_message: "All four groups passed." });
+    writeEvents(board, task, events);
+    board.syncStatus(task.id);
+    assert.equal(task.status, "review");
+    assert.deepEqual(seen.filter(([, to]) => to === "review"), [["running", "review", false]]);
+  } finally { drop(); }
+});
+
+test("a background command left running holds the card only while its session lives, it wrote in the last 30 minutes, and for 60 minutes at most", () => {
+  // No live session 15 s after the Stop (it was there when it sent it): nothing will re-prompt it, so the Stop is the end.
+  const gone = claudeTask();
+  gone.board.update(gone.task, { sessionId: "sess-bg-gone", status: "running" });
+  writeEvents(gone.board, gone.task, backgroundStop(15_000));
+  gone.board.syncStatus(gone.task.id);
+  assert.equal(gone.task.status, "review");
+
+  // A card held in Running: its Stop, `age` ms old, left a command running that has just written to its output file.
+  const held = (session, age) => {
+    const f = claudeTask(), seen = [];
+    f.board.onStatus((e) => seen.push([e.from, e.to, !!e.quiet]));
+    f.board.update(f.task, { sessionId: session, status: "running" });
+    const scratch = path.join(f.worktree, ".scratch-probe", session, "scratchpad"), output = path.join(path.dirname(scratch), "tasks", "b4i7qjgcg.output");
+    fs.mkdirSync(path.dirname(output), { recursive: true });
+    fs.writeFileSync(output, "listening on 3000\n");
+    const drop = sessionFile(session, f.worktree, "idle");
+    try {
+      f.board.tick(); // the scan finds its live session
+      writeEvents(f.board, f.task, backgroundStop(age, { scratchpad_dir: scratch }));
+      f.board.syncStatus(f.task.id);
+      f.task.updatedAt = ago(60_000); // old enough for the idle scan to act on a session that is gone
+      assert.equal(f.task.status, "running", `${session}: held`);
+    } catch (e) { drop(); throw e; }
+    return { ...f, seen, scratch, output, drop };
+  };
+  const reviews = (seen) => seen.filter(([, to]) => to === "review");
+
+  // A server left running: nothing written for 31 minutes. The next tick gives the Review, once.
+  const quiet = held("sess-bg-quiet", 40 * 60_000);
+  try {
+    const then = new Date(Date.now() - 31 * 60_000);
+    fs.utimesSync(quiet.output, then, then);
+    quiet.board.tick();
+    assert.equal(quiet.task.status, "review");
+    assert.deepEqual(reviews(quiet.seen), [["running", "review", false]]);
+    // It writes again later: a card already in Review is not pulled back and forth (each return would announce "finished" and run its
+    // checks again); the command's end re-prompts the session, and that turn moves it.
+    const at = new Date();
+    fs.utimesSync(quiet.output, at, at);
+    quiet.board.syncStatus(quiet.task.id);
+    quiet.board.tick();
+    assert.equal(quiet.task.status, "review");
+    assert.deepEqual(quiet.seen.filter(([from]) => from === "review"), []);
+  } finally { quiet.drop(); }
+
+  // A window that takes the board over starts its mark at the card's last change, which a long hold leaves later than the Stop:
+  // the end of the hold gives the Review all the same, and the card does not stay in Running.
+  const taken = held("sess-bg-taken", 40 * 60_000);
+  try {
+    taken.board.applied.set(taken.task.id, Date.now());
+    const then = new Date(Date.now() - 31 * 60_000);
+    fs.utimesSync(taken.output, then, then);
+    taken.board.tick();
+    assert.deepEqual([taken.task.status, taken.task.interrupted], ["review", undefined]);
+    assert.deepEqual(reviews(taken.seen), [["running", "review", false]]);
+  } finally { taken.drop(); }
+
+  // A watcher that keeps writing: 60 minutes after the Stop the card goes to Review all the same.
+  const chatty = held("sess-bg-chatty", 59 * 60_000);
+  try {
+    writeEvents(chatty.board, chatty.task, backgroundStop(61 * 60_000, { scratchpad_dir: chatty.scratch })); // the same Stop, two minutes on
+    chatty.board.tick();
+    assert.equal(chatty.task.status, "review");
+    assert.deepEqual(reviews(chatty.seen), [["running", "review", false]]);
+  } finally { chatty.drop(); }
+
+  // Its session ends while it is held: a scan that misses the session file changes nothing; unseen for 10 s, the card gets a
+  // normal Review, not the quiet, Interrupted one of a turn that ended with no Stop.
+  const ended = held("sess-bg-ended", 20_000);
+  try {
+    ended.drop();
+    ended.board.tick();
+    ended.board.tick();
+    assert.deepEqual([ended.task.status, ended.task.interrupted], ["running", undefined]);
+    ended.board.commandsSeen.set(ended.task.id, Date.now() - 11_000);
+    ended.board.tick();
+    assert.deepEqual([ended.task.status, ended.task.interrupted], ["review", undefined]);
+    assert.deepEqual(reviews(ended.seen), [["running", "review", false]]);
+  } finally { ended.drop(); }
 });
 
 test("poll mode: a Stop followed within one poll by a rename still moves the card to Review", () => {
@@ -4778,19 +4923,22 @@ test("finish self: the master's checks run at its Stop and finishReady fires onl
   assert.deepEqual([ready, started.length], [[m.id, m.id], 2]);
 });
 
-test("Finish refuses while a subagent still works, but not for one silent for 15 minutes that never sent SubagentStop", async () => {
+test("Finish names a subagent that still works as work it would stop, but not one silent for 15 minutes that never sent SubagentStop", async () => {
   const { board, task } = withTask();
   board.update(task, { status: "review", sessionId: "sess-fin" });
   board.terminals.set(task.id, { sendText() {}, dispose() {} });
   const now = Date.now();
   writeEvents(board, task, [{ t: now - 2000, hook_event_name: "SubagentStart", agent_id: "busy" }, { t: now - 1000, hook_event_name: "Stop" }]);
-  // Refused, nothing stopped (7 November 2026). The board shows a working subagent as its session running, so either line.
-  await assert.rejects(board.complete(task, async () => true), /is still working \((its session is working|a subagent is still running)\)/);
+  // Named in the dialog, and nothing stopped when it is cancelled (28 November 2026). The board shows a working subagent as its
+  // session running, so either line.
+  let stops;
+  assert.equal(await board.complete(task, async (plan, related, s) => { stops = s.stops; return false; }), false);
+  assert.match(stops.join(), /^(its session is working|a subagent is still running)$/);
   assert.ok(board.terminals.has(task.id));
   writeEvents(board, task, [{ t: now - 16 * 60_000, hook_event_name: "SubagentStart", agent_id: "gone" }, { t: now - 1000, hook_event_name: "Stop" }]);
-  let asked = false; // the crashed one is not work under way: the dialog opens
-  assert.equal(await board.complete(task, async () => { asked = true; return false; }), false);
-  assert.equal(asked, true);
+  // the crashed one is not work under way
+  assert.equal(await board.complete(task, async (plan, related, s) => { stops = s.stops; return false; }), false);
+  assert.deepEqual(stops, []);
   board.terminals.delete(task.id);
 });
 
@@ -4928,13 +5076,17 @@ test("Resume supplies a cold terminal's continuation as the startup prompt", asy
   assert.deepEqual(terminals.at(-1).shellArgs.slice(-2), ["--", "Resume."]);
 });
 
-test("Resume focuses Codex's existing editor and queues its continuation without creating a terminal", async () => {
+test("Focus opens the saved Codex editor and only Resume queues a continuation", async () => {
   const codex = require("../out/codex.js"), original = codex.queueCodexMessage;
   const { board, task, repo } = withTask();
   const transcript = path.join(repo, "resume-editor.jsonl");
   const record = (payload) => JSON.stringify({ type: "event_msg", payload }) + "\n";
   fs.writeFileSync(transcript, record({ type: "task_started", turn_id: "old" }) + record({ type: "turn_aborted", turn_id: "old" }));
-  board.update(task, { provider: "codex", codexEditor: true, codexPanelBridge: true, sessionId: "editor-thread", transcript, status: "review", interrupted: true }, undefined, true);
+  board.update(task, { provider: "codex", codexEditor: true, codexPanelBridge: true, sessionId: "editor-thread", transcript, status: "review", interrupted: true,
+    workflow: { resources: ["local"], outcome: "pending" } }, undefined, true);
+  board.gate(task);
+  require("../out/workflow.js").mark(task, board.workflow, "ended");
+  const attempt = task.workflow.attempt;
   const queued = [], before = terminals.length;
   codex.queueCodexMessage = async (...args) => {
     assert.deepEqual(commands.at(-1).slice(2), ["chatgpt.conversationEditor", { preview: false, preserveFocus: false }]);
@@ -4942,10 +5094,17 @@ test("Resume focuses Codex's existing editor and queues its continuation without
     fs.appendFileSync(transcript, record({ type: "task_started", turn_id: "new" }));
   };
   try {
+    await board.openInCodex(task);
+    const [command, uri, editor, options] = commands.at(-1);
+    assert.deepEqual([command, String(uri), editor, options], ["vscode.openWith", "openai-codex://route/local/editor-thread", "chatgpt.conversationEditor", { preview: false, preserveFocus: false }]);
+    assert.deepEqual([task.status, task.interrupted, board.workflow.attempt(attempt).state], ["review", true, "ended"]);
+    assert.deepEqual(board.workflow.claims(), []);
+    assert.deepEqual(queued, []);
+    assert.equal(terminals.length, before);
     await board.continueTask(task);
     assert.deepEqual(queued, [["editor-thread", "Resume.", task.worktree]]);
     assert.equal(terminals.length, before);
-    assert.deepEqual([task.status, task.interrupted], ["running", undefined]);
+    assert.deepEqual([task.status, task.interrupted, board.workflow.attempt(attempt).state], ["running", undefined, "running"]);
   } finally { codex.queueCodexMessage = original; }
 });
 

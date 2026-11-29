@@ -7,7 +7,6 @@ const fs = require("node:fs");
 const path = require("node:path");
 const Module = require("node:module");
 const BATTLE_PREAMBLE = require("../out/battle.js").battlePreamble(3); // four contestants
-const { withRule } = require("../out/text-actions.js");
 
 const ACCOUNTS = [
   { name: "user@claude-one" }, { name: "user@claude-two" },
@@ -48,8 +47,8 @@ function arenaApi(board, log, forbidden, { owner = true, stopError } = {}) {
   return board;
 }
 
-function fixture({ accounts = ACCOUNTS, addError, maxRunning, title = "Split the parser", owner = true, stopError, processes = [], warnMs = 0, orchestratorEnabled = true, battle = {} } = {}) {
-  const added = [], starts = [], warnings = [], errors = [], infos = [], titled = [], rules = [], log = [], forbidden = [];
+function fixture({ accounts = ACCOUNTS, addError, maxRunning, title = "Split the parser", owner = true, stopError, processes = [], warnMs = 0, orchestratorEnabled = true, battle = {}, dir } = {}) {
+  const added = [], checked = [], starts = [], warnings = [], errors = [], infos = [], titled = [], rules = [], log = [], forbidden = [];
   const forbid = () => { throw new Error("This test must not open a window or launch a process."); };
   const vscode = {
     ProgressLocation: { Notification: 15 },
@@ -76,8 +75,10 @@ function fixture({ accounts = ACCOUNTS, addError, maxRunning, title = "Split the
     "./sessions": { otherAccountDirs: () => ["/other"] },
     "./jobs": { projectContext: () => ({}) },
     "./checks": require("../out/checks.js"),
+    ...(dir ? { "./done-review": require("../out/done-review.js") } : {}), // the applied Done when's record (the test at the end)
     "./queue": require("../out/queue.js"),
     "./models": require("../out/models.js"),
+    "./action-picks": require("../out/action-picks.js"), // pure: the Title pick (F102) and how it applies
     "./plan": require("../out/plan.js"),
     "./battle": require("../out/battle.js"),
     "./orchestrator": require("../out/orchestrator.js"),
@@ -97,18 +98,22 @@ function fixture({ accounts = ACCOUNTS, addError, maxRunning, title = "Split the
     return require(name);
   };
   extension._compile(fs.readFileSync(filename, "utf8") + '\nstate = { get: key => key === "panelDeclined" }; module.exports.handle = handle;'
-    + ` module.exports.arenaMessage = arenaMessage; module.exports.windowBoards = windowBoards; arenaTiming = { warnMs: ${warnMs}, settleMs: 0 };\n`, filename);
-  const tasks = [];
+    + ` module.exports.arenaMessage = arenaMessage; module.exports.windowBoards = windowBoards; arenaTiming = { warnMs: ${warnMs}, settleMs: 0 };`
+    + " module.exports.keepDoneBinding = keepDoneBinding; module.exports.markDoneBinding = markDoneBinding;\n", filename);
+  const tasks = [], battleStarts = [];
   const board = {
-    tasks, dir: path.join(__dirname, "no-board"), repo: path.join(__dirname, "no-repo"),
+    tasks, dir: dir ?? path.join(__dirname, "no-board"), repo: path.join(__dirname, "no-repo"),
     accountList: () => accounts, configDirOf: () => "/acct", orchestratorEnabled: () => orchestratorEnabled, notInMainOf: () => undefined, deliverEveryTurns: () => 3,
     capsOf: () => ({ ...CAPS }), briefPath: BRIEF_FILE,
+    async battleStart(parentId) { battleStarts.push(parentId); return "a".repeat(40); },
     add(...args) {
-      if (addError && args[2] === addError.account) throw new Error(addError.message);
+      // args[8], a batch: battleCheck's dry run of the card (F105), which a `late` addError passes.
+      if (addError && args[2] === addError.account && !(addError.late && args[8])) throw new Error(addError.message);
+      if (args[8]) { checked.push(args[2]); return {}; }
       log.push(["add", args[0]]);
       added.push(args);
       const provider = accounts.find((a) => a.name === args[2])?.provider;
-      const task = { id: `saved-${tasks.length + 1}`, status: "queued", createdAt: "", title: args[0], prompt: args[1], account: args[2], provider, ...args[7] };
+      const task = { id: `saved-${tasks.length + 1}`, status: "queued", createdAt: "", title: args[0], prompt: args[1], account: args[2], provider, completion: args[6], ...args[7] };
       tasks.push(task);
       return task;
     },
@@ -121,8 +126,8 @@ function fixture({ accounts = ACCOUNTS, addError, maxRunning, title = "Split the
   arenaApi(board, log, forbidden, { owner, stopError });
   /** Another board of this window (one per window today; the arena takes any number). */
   const other = (repo, options) => { const b = arenaApi({ repo, tasks: [], update(t, p) { log.push(["update", repo, t.id, p]); Object.assign(t, p); } }, log, forbidden, options); extension.exports.windowBoards.add(b); return b; };
-  return { battle: (m) => extension.exports.handle(board, { type: "battle", ...m }), message: (m) => extension.exports.arenaMessage(board, m, 1), other,
-    board, added, tasks, starts, warnings, errors, infos, titled, rules, log, forbidden };
+  return { battle: (m) => extension.exports.handle(board, { type: "battle", ...m }), message: (m) => extension.exports.arenaMessage(board, m, 1), other, host: extension.exports,
+    board, added, checked, tasks, starts, battleStarts, warnings, errors, infos, titled, rules, log, forbidden };
 }
 
 /** A run (its master and a child running), a card running alone, a held card, and a Done card. */
@@ -140,17 +145,18 @@ const leftover = (pid, ppid, ...parts) => ({ pid, ppid, name: "node", command: `
 const form = { title: "", prompt: "Split parser.ts into a lexer and a parser.", account: "user@claude-two", parentId: "", model: "haiku", effort: "low",
   permission: "ask", planFirst: true, cardTerminal: false, orchestrator: false, asana: "123", obsidian: "note.md" };
 
-test("a battle message makes four cards: same prompt and Done when, each provider's model and effort, card terminal, bypass, one battle id", async () => {
+test("a battle message makes four cards: same prompt, no Done when written, each provider's model and effort, card terminal, bypass, one battle id", async () => {
   const f = fixture();
-  assert.deepEqual(await f.battle({ ...form, autoTitle: true, autoRule: true }), f.tasks.map((card) => card.id));
+  // The fields of the removed Done When toggle, as an older board would still send them: read without effect.
+  assert.deepEqual(await f.battle({ ...form, autoTitle: true, autoRule: true, ruleModel: "opus", ruleEffort: "max" }), f.tasks.map((card) => card.id));
   assert.deepEqual(f.errors, []);
   assert.equal(f.added.length, 4);
-  // The Done when is written once, on the user's prompt, by the default writer; every card carries it.
-  assert.deepEqual(f.rules, [{ prompt: form.prompt, model: "fable", effort: "high" }]);
-  const prompt = `${BATTLE_PREAMBLE}\n\n${withRule(form.prompt, RULE)}`;
+  // No model writes a Done when at the battle (step 4): every card gets the user's prompt as typed and no completion record.
+  assert.deepEqual(f.rules, []);
+  const prompt = `${BATTLE_PREAMBLE}\n\n${form.prompt}`;
   for (const a of f.added) {
     assert.equal(a[1], prompt);
-    assert.deepEqual(a[6], { commands: [], doneWhen: RULE.doneWhen, goal: RULE.goal, writer: "claude-fable-5-1", effort: "high" });
+    assert.equal(a[6], undefined);
     assert.equal(a[3], "", "no parent");
   }
   // Account, model and effort per provider; the form's Claude account is used, its model and effort are not.
@@ -158,7 +164,8 @@ test("a battle message makes four cards: same prompt and Done when, each provide
     ["user@claude-two", "fable", "max"], ["Codex · user@codex", "sol", "ultra"], ["Grok · ~/.grok", "", ""], ["user@antigravity", "carbon", "high"]]);
   const battle = f.added[0][7].battle;
   assert.match(battle, /^[0-9a-f]{8}$/);
-  for (const a of f.added) assert.deepEqual(a[7], { permission: "bypass", cardTerminal: true, battle }); // no planFirst, no orchestrator
+  assert.deepEqual(f.battleStarts, [""]);
+  for (const a of f.added) assert.deepEqual(a[7], { permission: "bypass", cardTerminal: true, battle, battleBase: "a".repeat(40) }); // no planFirst, no orchestrator
   // Named once, from the user's prompt; each title ends in its provider.
   assert.equal(f.titled.length, 1);
   assert.deepEqual([f.titled[0].draft, f.titled[0].model, f.titled[0].effort], [form.prompt, "haiku", "low"]);
@@ -179,8 +186,9 @@ test("with Orchestrator ticked each battle card is an orchestrator in its card t
   assert.equal(f.added.length, 4);
   const battle = f.added[0][7].battle;
   for (const a of f.added) {
-    const { orchestrator, approved, runPolicy, ...rest } = a[7];
-    assert.deepEqual(rest, { permission: "bypass", cardTerminal: true, battle }, "no headless, no planFirst");
+    const { orchestrator, approved, runPolicy, reviewPromptText, ...rest } = a[7];
+    assert.equal(reviewPromptText, form.prompt);
+    assert.deepEqual(rest, { permission: "bypass", cardTerminal: true, battle, battleBase: "a".repeat(40) }, "no headless, no planFirst");
     assert.deepEqual(orchestrator, { caps: CAPS, opened: 0 });
     assert.deepEqual([approved.hash, typeof approved.at, runPolicy], ["battle", "string", { allow: [], deny: [], noSync: true }]);
     assert.equal(a[1], masterPrompt(fs.readFileSync(BRIEF_FILE, "utf8"), `${BATTLE_PREAMBLE}\n\n${form.prompt}`));
@@ -190,12 +198,13 @@ test("with Orchestrator ticked each battle card is an orchestrator in its card t
   // The orchestrator setting off: the tickbox changes nothing, as for Add task.
   const off = fixture({ orchestratorEnabled: false });
   await off.battle({ ...form, orchestrator: true });
-  for (const a of off.added) assert.deepEqual([a[1], a[7]], [`${BATTLE_PREAMBLE}\n\n${form.prompt}`, { permission: "bypass", cardTerminal: true, battle: off.added[0][7].battle }]);
+  for (const a of off.added) assert.deepEqual([a[1], a[7]], [`${BATTLE_PREAMBLE}\n\n${form.prompt}`, { permission: "bypass", cardTerminal: true, battle: off.added[0][7].battle, battleBase: "a".repeat(40) }]);
 });
 
 test("a battle honours parent and a typed title; without Done when the prompt is the user's; Haiku title off keeps the prompt's first line", async () => {
   const f = fixture();
   await f.battle({ ...form, title: "Parser race", parentId: "p1", autoTitle: true });
+  assert.deepEqual(f.battleStarts, ["p1"]);
   assert.deepEqual([f.titled, f.rules], [[], []]);
   assert.deepEqual(f.added.map((a) => [a[0], a[3], a[6]]).at(-1), ["Parser race · Antigravity", "p1", undefined]);
   assert.equal(f.added[0][1], `${BATTLE_PREAMBLE}\n\n${form.prompt}`);
@@ -204,12 +213,44 @@ test("a battle honours parent and a typed title; without Done when the prompt is
   assert.deepEqual([off.titled, off.added[1][0]], [[], `${form.prompt} · Codex`]);
 });
 
-test("a skipped provider is named in one warning; a refused card leaves the others and one warning names it and why", async () => {
-  const f = fixture({ accounts: ACCOUNTS.filter((a) => a.provider !== "grok"), addError: { account: "Codex · user@codex", message: "Unknown model sol." } });
+test("a skipped provider is named in one warning; a card refused only when it is made leaves the others and one warning names it and why", async () => {
+  const f = fixture({ accounts: ACCOUNTS.filter((a) => a.provider !== "grok"), addError: { account: "Codex · user@codex", message: "Unknown model sol.", late: true } });
   assert.deepEqual(await f.battle(form), ["saved-1", "saved-2"]);
   assert.deepEqual(f.added.map((a) => a[0].split(" · ").at(-1)), ["Claude", "Antigravity"]);
   assert.deepEqual(f.starts, ["saved-1", "saved-2"]);
   assert.deepEqual(f.warnings, ["Entomatical: Battle Royale runs without Grok (no Grok account is signed in).", "Entomatical: Battle Royale made no Codex card. Unknown model sol."]);
+});
+
+// F105 (linux parity run, 25 November 2026): a contestant whose card board.add refuses is dropped before anything is warned, stopped or made.
+const BATTLE_ROYALE_ONE = require("../out/battle.js").battlePreamble(1);
+const AGY_LOW = { provider: "antigravity", model: "gemini-3.8-flash-low", effort: "low" };
+const AGY_REFUSED = { account: "user@antigravity", message: "Antigravity's gemini-3.8-flash-low takes no effort level: it runs at the effort agy gives it." };
+
+test("an Antigravity contestant with a refused effort and one Claude contestant: refused before any arena step, no card made", async () => {
+  const f = fixture({ addError: AGY_REFUSED, battle: { contestants: [{ provider: "claude" }, AGY_LOW] } });
+  seed(f.board);
+  const refusal = /Battle Royale needs at least two contestants, and only Claude can run\. Antigravity: Antigravity's gemini-3\.8-flash-low takes no effort level: it runs at the effort agy gives it\.$/;
+  for (const type of ["battlePrepare", "battleWarn"]) assert.match((await f.message({ ...form, type })).battleRefused, refusal);
+  await assert.rejects(f.battle(form), refusal);
+  assert.deepEqual([f.log, f.added, f.starts, f.titled, f.warnings, f.infos, f.forbidden], [[], [], [], [], [], [], []]);
+});
+
+test("three contestants with one refused run with two, and one warning names the dropped one and why", async () => {
+  const f = fixture({ addError: AGY_REFUSED, battle: { contestants: [{ provider: "claude" }, AGY_LOW, { provider: "grok" }] } });
+  assert.deepEqual(await f.battle(form), ["saved-1", "saved-2"]);
+  assert.deepEqual(f.added.map((a) => a[0].split(" · ").at(-1)), ["Claude", "Grok"]);
+  assert.equal(f.added[0][1].split("\n")[0], BATTLE_ROYALE_ONE); // the preamble counts the one other contestant
+  assert.deepEqual(f.warnings, [`Entomatical: Battle Royale runs without Antigravity (${AGY_REFUSED.message.replace(/\.$/, "")}).`]);
+});
+
+test("a card refused only when it is made, leaving one: that card is stopped and deleted and the battle is refused", async () => {
+  const f = fixture({ addError: { ...AGY_REFUSED, late: true }, battle: { contestants: [{ provider: "claude" }, AGY_LOW], clearArena: false } });
+  const removed = [];
+  f.board.remove = (t) => // the one call that may delete here
+     { removed.push(t.id); f.tasks.splice(f.tasks.indexOf(t), 1); };
+  await assert.rejects(f.battle(form), /^Error: Battle Royale needs at least two contestants, and only one card was made, so it was stopped and deleted\.$/);
+  assert.deepEqual([removed, f.tasks, f.forbidden], [["saved-1"], [], []]);
+  assert.deepEqual(f.warnings, [`Entomatical: Battle Royale made no Antigravity card. ${AGY_REFUSED.message}`]);
 });
 
 test("the running limit holds battle cards in Queued as it holds a created card", async () => {
@@ -235,7 +276,7 @@ const kinds = (log) => log.map((c) => c[0]);
 const REPO = path.join(__dirname, "no-repo"); // every fixture's board
 
 test("battlePrepare checks, finds the targets and lists the processes, and changes nothing", async () => {
-  const g = fixture({ processes: [leftover(70, 1, REPO, ".entomatical", "wt", "abc", "a.js"), leftover(71, 1, __dirname, "elsewhere", ".entomatical", "wt", "x")] });
+  const g = fixture({ processes: [leftover(70, 1, REPO, ".entomatical", "wt", "abc123", "a.js"), leftover(71, 1, __dirname, "elsewhere", ".entomatical", "wt", "x")] });
   seed(g.board);
   const before = structuredClone(g.tasks);
   assert.deepEqual(await g.message({ type: "battlePrepare", ...form }), { battleReady: { cards: 3, runs: 1, skipped: [], processes: 1 } });
@@ -267,8 +308,8 @@ test("battleWarn warns every live card, pauses the run and clears held; battleCa
 
 test("battle after the warning: the wait, then the stop, the sweep and one report, then the four cards", async () => {
   const repo = REPO;
-  const procs = [leftover(80, 1, repo, ".entomatical", "wt", "m1", "a.js"), { pid: 81, ppid: 80, name: "git", command: "git status" },
-    leftover(82, 1, repo, ".entomatical", "tmp", "t-1", "run.js"), leftover(83, 1, __dirname, "not-a-board", ".entomatical", "wt", "x.js"),
+  const procs = [leftover(80, 1, repo, ".entomatical", "wt", "a1b2c3", "a.js"), { pid: 81, ppid: 80, name: "git", command: "git status" },
+    leftover(82, 1, repo, ".entomatical", "tmp", "d4e5f6", "run.js"), leftover(83, 1, __dirname, "not-a-board", ".entomatical", "wt", "x.js"),
     { pid: process.pid, ppid: 1, name: "node", command: `node "${path.join(repo, ".entomatical", "wt", "host")}"` }];
   const g = fixture({ warnMs: 60, processes: procs });
   seed(g.board);
@@ -364,7 +405,7 @@ test("a refused battle clears nothing, and a warning that went out is called off
 
 test("a board another window owns is skipped and reported; its cards, runs and processes are left alone", async () => {
   const elsewhere = path.join(__dirname, "elsewhere");
-  const g = fixture({ processes: [leftover(90, 1, REPO, ".entomatical", "wt", "a1", "x.js"), leftover(91, 1, elsewhere, ".entomatical", "wt", "a1", "x.js")] });
+  const g = fixture({ processes: [leftover(90, 1, REPO, ".entomatical", "wt", "a1a1a1", "x.js"), leftover(91, 1, elsewhere, ".entomatical", "wt", "a1a1a1", "x.js")] });
   seed(g.board);
   const gOther = g.other(elsewhere, { owner: false });
   seed(gOther);
@@ -385,10 +426,45 @@ test("a failing stop does not block the battle; nothing calls finish, cancel or 
   assert.equal(f.added.length, 4);
   assert.deepEqual(f.starts, f.tasks.slice(-4).map((t) => t.id)); // the four battle cards, each started
   assert.deepEqual(f.log.filter((c) => c[0] === "checks.stop").map((c) => c[2]), ["k1"]);
-  // The Done when is written during the wait, before anything is stopped; then the one report.
-  assert.deepEqual(f.infos, ["Entomatical: Fable 5.2 wrote when the task is done at high effort.",
-    'Entomatical: Battle Royale cleared the arena. Stopped 3 cards, 1 run; ended 0 leftover processes. Stopped cards wait in Review; Resume continues each. Failed: "alone": its terminal is gone.']);
+  // No Done when is written at the battle (the removed toggle's field is ignored); the one report.
+  assert.deepEqual(f.rules, []);
+  assert.deepEqual(f.infos, ['Entomatical: Battle Royale cleared the arena. Stopped 3 cards, 1 run; ended 0 leftover processes. Stopped cards wait in Review; Resume continues each. Failed: "alone": its terminal is gone.']);
   assert.deepEqual(f.forbidden, []);
   for (const [kind, , , patch] of f.log) if (kind === "update") assert.ok(!("cancelled" in patch) && !("merged" in patch) && patch.status !== "done", JSON.stringify(patch));
   assert.deepEqual(f.errors, []);
+});
+
+// An applied draft in a battle (plan "Redesign Done when", step 2): the host's saved Done when for the applied text goes to every
+// contestant as the same completion record and the same block in its prompt, and nothing writes another (the old toggle's field, still
+// sent by an older board, changes nothing).
+test("a battle on an applied draft gives every contestant the same Done when and calls no rule writer; an edited draft gets none", async () => {
+  const dir = fs.mkdtempSync(path.join(require("node:os").tmpdir(), "entomatical-battle-done-"));
+  try {
+    const { withDoneRecord, doneWhenConditions } = require("../out/done-review.js");
+    const done = { version: "done-proposal-2026-11-27", goal: "The parser is split.", checks: ["build"], refusedChecks: [], restored: [],
+      conditions: [{ text: "src/lexer.ts and src/parser.ts exist", evidence: "List src/.", check: "", basis: "stated", proof: "collect", note: "" },
+        { text: "The extension compiles", evidence: "npm run build exits 0.", check: "build", basis: "proposed", proof: "check", note: "" }] };
+    const f = fixture({ dir });
+    assert.equal(f.host.keepDoneBinding(dir, "b1", { helper: "refine", target: "new", text: form.prompt, done, model: "claude-fable-5-2" }, () => {}), true);
+    f.host.markDoneBinding(dir, "b1", { applied: true });
+    await f.battle({ ...form, autoTitle: true, autoRule: true, done: { requestId: "b1", kind: "refine" } });
+    assert.deepEqual([f.added.length, f.rules.length, f.warnings.length], [4, 0, 0], "four cards, no Done when written at the battle");
+    const record = f.added[0][6];
+    assert.deepEqual(doneWhenConditions(record.doneWhen), done.conditions.map((c) => c.text));
+    assert.deepEqual([record.goal, record.commands, record.from.requestId], [done.goal, [], "b1"]);
+    for (const a of f.added) {
+      assert.deepEqual(a[6], record, "the same criteria on every contestant");
+      assert.equal(a[1], `${BATTLE_PREAMBLE}\n\n${withDoneRecord(form.prompt, record)}`);
+    }
+    assert.notEqual(f.added[1][6], record, "each card has its own copy of the record");
+    // The same binding again, and an edited draft: refused with a warning, the cards get the text as written and no criteria.
+    await f.battle({ ...form, autoRule: true, done: { requestId: "b1", kind: "refine" } }); // the removed toggle's field: still no rule writer
+    assert.match(f.warnings.at(-1), /the battle's cards were added with the text as written, without the Done when shown with the draft: it already went to card saved-1/);
+    f.host.keepDoneBinding(dir, "b2", { helper: "improve", target: "new", text: form.prompt, done, model: "claude-fable-5-2" }, () => {});
+    f.host.markDoneBinding(dir, "b2", { applied: true });
+    await f.battle({ ...form, autoRule: true, prompt: `${form.prompt} And add tests.`, done: { requestId: "b2", kind: "improve" } });
+    assert.match(f.warnings.at(-1), /the text changed after Apply/);
+    assert.deepEqual(f.added.slice(4).map((a) => a[6]), Array(8).fill(undefined));
+    assert.deepEqual(f.rules, []);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });

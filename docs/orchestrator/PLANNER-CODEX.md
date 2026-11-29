@@ -7,7 +7,8 @@ Plan this task. A plan of two or more steps becomes an Entomatical plan file, an
    - Its rules ("Writing a workflow plan file"): {{guide}}
    - Name checks only by their names in {{checks}}. When a step needs a check that is not there, say so in your reply instead of inventing one.
    - Each step's worker cannot ask questions: put everything it needs in its `goal`.
-   - When the task is one the user will repeat with different inputs, declare those inputs as `vars` (see the rules); such a plan stays listed in Run a plan… after it finishes.
+   - A v1 step may declare `"mayOpen": true` to open its own cards. List every governed v2 assignment as a separate step.
+   - For repeatable tasks, use `vars` for v1 or typed `inputs` and `"reusable": true` for v2. A reusable plan stays listed in Run a plan… after it finishes.
 4. Run a plan… lists that folder at once. Do not run its steps, do not commit it, and do not write a copy of it on your branch.
 5. End your last reply with the full path the file was saved to.
 

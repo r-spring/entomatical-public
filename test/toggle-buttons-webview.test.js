@@ -31,7 +31,8 @@ test("webview: every checkbox is drawn as a toggle button with a mouse-over expl
       return { id: b.id || b.getAttribute('aria-label'), text: l?.textContent.trim(), title: l?.title, checked: b.checked, background: cs?.backgroundColor, color: cs?.color,
         boxHidden: getComputedStyle(b).opacity === '0' }; })`);
     const before = await read();
-    assert.deepEqual(before.map((x) => x.text), ["Title: Haiku", "Done When: Fable", "Plan first", "Card terminal", "Allow delegation", "Watchers off", "Governed run", "Provider defaults"], "every checkbox sits in a toggle button");
+    assert.deepEqual(before.map((x) => x.text), ["Title: Haiku", "Plan first", "Card terminal", "Allow delegation", "Watchers off", "Governed run", "Provider defaults"], "every checkbox sits in a toggle button; the Done When toggle is gone (plan \"Redesign Done when\", step 4)");
+    assert.equal(await page.evaluate(`document.getElementById('autoRule')`), null);
     for (const x of before) {
       assert.ok(x.title && x.title.length > 20, `${x.text} explains itself on mouse-over`);
       assert.ok(x.boxHidden, `${x.text}: the checkbox itself is not drawn`);

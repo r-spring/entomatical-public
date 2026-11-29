@@ -1,0 +1,112 @@
+{
+  "build": {
+    "run": "npm run build",
+    "what": "Compiles the extension's TypeScript to out/ (tsc -p .). Fails on a type error.",
+    "minutes": 1
+  },
+  "restart-ledger": {
+    "run": "node tools/check-review-restart.js ledger",
+    "what": "Validates the finding ledger against its pinned catalog and Git target. Checks exact finding IDs, predecessor edges, revision-bound evidence and outstanding verification.",
+    "minutes": 2
+  },
+  "restart-batch": {
+    "run": "node tools/check-review-restart.js batch",
+    "what": "Validates the proposed batch, predecessor evidence and explicit empty-batch outcome. Checks fixed scope, meaningful checks and the retained finding IDs.",
+    "minutes": 2
+  },
+  "review-stop": {
+    "run": "node tools/check-review-stop.js",
+    "what": "After build, run the CORE-GOV-15 regression for stopping a Review card's active acceptance worker and command. Requires an executed, passing named case.",
+    "minutes": 1
+  },
+  "review-regressions": {
+    "run": "node test/run.js --test-reporter=tap test/done-review.test.js test/finish.test.js test/checks.test.js test/review-webview.test.js test/review-eval.test.js eval/review/selftest.js",
+    "what": "After the build check, tests Review evidence and verdicts, Finish, check receipts, review controls and the offline evaluation fixtures.",
+    "minutes": 6
+  },
+  "finish-regressions": {
+    "run": "node test/run.js --test-reporter=tap test/finish.test.js test/deliver.test.js test/checks.test.js test/full-test-lock.test.js",
+    "what": "After build, exercise Finish and delivery in throwaway Git repositories, check execution and the full-suite lock. Four of the test files, so it takes no suite lock and waits for no other run (test/full-test-lock.js: only a run of every test file takes it). Measured on Windows 11 (Ryzen 9 9950X, Node 26.7.0), 19 November 2026, before the merge with main: 385 s alone at 8d5e9887 (138 tests) and 424 s with the Finish acceptance tests added (146 tests). minutes is that run plus a quarter, rounded up. Linux: not measured.",
+    "minutes": 9
+  },
+  "finish-boundaries": {
+    "run": "node test/run.js --test-reporter=tap --test-name-pattern=\"F120:|deliver: two cards whose turns end together\" test/orchestrator-board.test.js test/board.test.js",
+    "what": "Exercise landed-only orchestrator Finish and simultaneous deliveries using local fixtures.",
+    "minutes": 2
+  },
+  "test": {
+    "run": "npm test",
+    "what": "Compiles, then runs every test/*.test.js with node --test, which includes the parity check (test/parity.test.js). The suite spawns headless Edge and PowerShell process listings on Windows; the launcher must be built first (build-wrapper) or test/metrics.test.js fails with ENOENT. BUG-14, 23 November 2026: on Linux (170951f) it took 112 to 132 s directly, 138 s through the Finish check worker, and 186 s there behind another full run (79 s of it waiting on the suite lock); on Windows 521.3 s at the review audit, and 383 s and 575 s on 19 November 2026 on the Finish repair's branch (before and after its acceptance tests). minutes is the audit's run plus a quarter, rounded up; Finish stops the check at three times it (33 minutes), room for two full runs queued ahead on the lock.",
+    "minutes": 11
+  },
+  "parity": {
+    "run": "npm run parity",
+    "what": "Compares media/board.js's visible text with docs/parity/FEATURES.md for this machine's side (tools/parity.js). Exit 1 on drift.",
+    "minutes": 1
+  },
+  "build-wrapper": {
+    "run": "npm run build:wrapper",
+    "what": "Windows only: compiles wrapper/launcher.cs and wrapper/recorder.cs to wrapper/*.exe with the C# compiler that ships with .NET Framework 4.x (wrapper/build.ps1). On Linux there is no csc.exe, so this check fails there.",
+    "minutes": 1
+  },
+  "package": {
+    "run": "npm run package",
+    "what": "Builds and packages this machine's extension into dist/entomatical-<os>.vsix (tools/package.js: on Windows build:wrapper, then tsc, then vsce 4.0.0), then inspects the archive (tools/vsix-check.js: compiled code, shared wrapper, hooks, board command, every file under workflows/ and docs/orchestrator/ byte-identical to source; both .exe files in the Windows package; nothing generated or private). Installs nothing. Needs the network once for npx vsce. Measured 8 s on Windows, 4 November 2026.",
+    "minutes": 1
+  },
+  "package-linux": {
+    "run": "npm run package:linux",
+    "what": "The Linux package, dist/entomatical-linux.vsix: the same files without the two native Windows .exe files (a generated dist/.vscodeignore.linux). Runs on either machine, so the Linux inclusion set can be inspected on Windows; it is the package the Linux machine installs. Installs nothing.",
+    "minutes": 1
+  },
+  "helper-receipts": {
+    "run": "node tools/helper-receipts.js",
+    "what": "Read-only summary of the helper runs under .entomatical/helpers of this repository (F83). Exits 1 with 'No helper folder' when the worktree has none, which a fresh worktree does; use it only where helper runs exist.",
+    "minutes": 1
+  },
+  "replay-dry-run": {
+    "run": "node eval/compile-format/replay.js --manifest eval/compile-format/prompt-prep.json --dry-run",
+    "what": "Replays the stored helper inputs through the current prompts without calling a model (F83); a case whose input is not stored is reported as refused. Needs out/ built.",
+    "minutes": 1
+  },
+  "parent-test": {
+    "run": "npm test; if ($LASTEXITCODE -ne 0) { exit 1 }",
+    "what": "Parent acceptance check 1 of run d60bfd: the full suite, exiting 1 on any failure (PowerShell). Same suite and time limit as test.",
+    "minutes": 11
+  },
+  "parent-parity": {
+    "run": "npm run parity; if ($LASTEXITCODE -ne 0) { exit 1 }",
+    "what": "Parent acceptance check 2 of run d60bfd: the parity check, exiting 1 on drift (PowerShell).",
+    "minutes": 1
+  },
+  "parent-evidence-readme": {
+    "run": "if (-not (Test-Path 'docs/evidence/parity-win-2026-11-04/README.md')) { exit 1 }",
+    "what": "Parent acceptance check 3 of run d60bfd: the authoritative Windows evidence index exists (PowerShell).",
+    "minutes": 1
+  },
+  "parent-evidence-features": {
+    "run": "$t = Get-Content 'docs/evidence/parity-win-2026-11-04/README.md' -Raw; foreach ($f in 'F19','F37','F64','F72','F73','F74') { if ($t -notmatch $f) { exit 1 } }",
+    "what": "Parent acceptance check 4 of run d60bfd: the evidence index names F19, F37, F64, F72, F73 and F74 (PowerShell). Later steps add those rows; it is not a bootstrap success requirement.",
+    "minutes": 1
+  },
+  "example-note": {
+    "run": "git ls-files --error-unmatch docs/plan-example/notes.md",
+    "what": "Used by docs/agents/examples/example.plan.json only: the note its steps write is added to git. Needs nothing installed, so it runs in a fresh step worktree.",
+    "minutes": 1
+  },
+  "battle-regressions": {
+    "run": "node test/run.js --test-reporter=tap test/battle.test.js test/extension-battle.test.js test/battle-orchestrator.test.js test/card-terminal.test.js test/card-terminal-control.test.js test/card-terminal-turn.test.js",
+    "what": "After build: Battle Royale's line-up and start, battle orchestrators, and card terminals' start-up answers and waiting prompts. Throwaway boards and stand-in terminals only.",
+    "minutes": 3
+  },
+  "vault-regressions": {
+    "run": "node test/run.js --test-reporter=tap --test-name-pattern=\"vault\" test/finish.test.js test/orchestrator-board.test.js",
+    "what": "After build: Finish to a vault (F125) with throwaway repos, a local bare repository as the vault and a fake helper.",
+    "minutes": 4
+  },
+  "webview-regressions": {
+    "run": "node test/run.js --test-reporter=tap test/provider-ui-webview.test.js test/responsive-webview.test.js test/toggle-buttons-webview.test.js test/form-width-webview.test.js test/webview-gates.test.js",
+    "what": "After build: the board's form and cards in headless Chrome or Edge with the real media/board.js and board.css.",
+    "minutes": 3
+  }
+}

@@ -54,6 +54,16 @@ test("fewer than two contestants is refused, naming what is missing", () => {
   assert.equal(battleLineup([{ name: "a" }, { name: "Grok · g", provider: "grok" }], "", []).lineup.length, 2); // two is enough
 });
 
+test("a contestant whose card is refused is skipped with its reason; fewer than two left is refused the same way (F105)", () => {
+  const seen = [];
+  const refused = (e) => { seen.push(e.label); return e.provider === "antigravity" ? "no effort on this model" : undefined; };
+  const { lineup, skipped } = battleLineup(ACCOUNTS, "", CODEX, DEFAULT_CONTESTANTS, refused);
+  assert.deepEqual([seen, lineup.map((e) => e.label), skipped], [["Claude", "Codex", "Grok", "Antigravity"], ["Claude", "Codex", "Grok"],
+    [{ provider: "antigravity", label: "Antigravity", reason: "no effort on this model" }]]);
+  assert.throws(() => battleLineup(ACCOUNTS, "", CODEX, [{ provider: "claude" }, { provider: "antigravity" }], refused),
+    /^Error: Battle Royale needs at least two contestants, and only Claude can run\. Antigravity: no effort on this model\.$/);
+});
+
 test("every card's prompt is the battle line, a blank line, then the prepared prompt; the fallback title is the prompt's first line", () => {
   assert.equal(battlePrompt("Do it.", 3), `${battlePreamble(3)}\n\nDo it.`);
   assert.equal(battlePreamble(3), "Battle Royale: three other models have this same task. Nobody will answer a question or approve a plan. Decide for yourself and finish the task.");

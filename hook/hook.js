@@ -13,6 +13,9 @@
 // its id, status, tokens, tool calls and time go on the UserPromptSubmit line of the notification that reports its end (9 November 2026).
 // stop_hook_active (17 November 2026): Claude Code sets it true on a Stop that follows a Stop-hook block, so a hook-forced turn shows
 // in the card's events; false is kept as sent. The block reason is not in the Stop input and is not recorded.
+// background (28 November 2026): at Stop, the background tasks the turn leaves running (background_tasks in the Stop input of Claude Code
+// 2.1.332): each one's id and type, never its command or description; with them scratchpad_dir, beside which the CLI writes each task's
+// output file. The board keeps the card in Running while one of them still works (card a9f62a: its tests ran for 8 minutes after the Stop).
 const fs = require("fs");
 const crypto = require("crypto");
 const path = require("path");
@@ -43,6 +46,13 @@ const agentSummary = (event) => {
   const str = (v) => (typeof v === "string" ? v : undefined), num = (v) => (Number.isFinite(v) ? v : undefined);
   return present({ id: str(r.agentId), type: str(input.subagent_type), model: str(r.resolvedModel), tokens: num(r.totalTokens),
     calls: num(r.totalToolUseCount), ms: num(r.totalDurationMs), status: str(r.status), chars });
+};
+/** The background tasks a Stop lists as left running: id and type of each (at most 50), or undefined when it lists none. */
+const background = (event) => {
+  const left = (Array.isArray(event.background_tasks) ? event.background_tasks : [])
+    .filter((b) => b && typeof b === "object" && typeof b.id === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(b.id))
+    .slice(0, 50).map((b) => present({ id: b.id, type: typeof b.type === "string" ? b.type.slice(0, 32) : undefined }));
+  return left.length ? left : undefined;
 };
 // How a completed sub-agent's notification ends (Claude Code 2.1.319; the only two endings among 166 seen on linux by 9 November 2026,
 // the <worktree> element for an agent run in a worktree of its own).
@@ -156,6 +166,8 @@ const append = (event, env = process.env, print = (text) => process.stdout.write
   const desc = describe(event);
   if (desc) line.desc = desc;
   if (event.hook_event_name === "Stop" && typeof event.last_assistant_message === "string") line.asks = asks(event.last_assistant_message);
+  const left = event.hook_event_name === "Stop" ? background(event) : undefined;
+  if (left) { line.background = left; const dir = event.scratchpad_dir; if (typeof dir === "string" && dir.length < 1024 && path.isAbsolute(dir)) line.scratchpad_dir = dir; }
   if (event.hook_event_name === "PostToolUse" && typeof event.tool_name === "string") line.hash = hash(event);
   if (event.hook_event_name === "PostToolUse" && event.tool_name === "Agent") { const a = agentSummary(event); if (a) line.agent = a; }
   if (event.hook_event_name === "UserPromptSubmit") { const a = notifiedAgent(event.prompt); if (a) line.agent = a; }
@@ -176,4 +188,4 @@ if (require.main === module) {
   process.stdin.setEncoding("utf8");
   process.stdin.on("data", (c) => (data += c)).on("end", () => append(parse(data)));
 }
-module.exports = { asks, hash, describe, agentSummary, notifiedAgent, callId, refusalStop, stopDecision, append, REFUSAL_REPEAT, REFUSAL_STREAK };
+module.exports = { asks, hash, describe, agentSummary, notifiedAgent, background, callId, refusalStop, stopDecision, append, REFUSAL_REPEAT, REFUSAL_STREAK };

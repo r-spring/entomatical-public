@@ -10,7 +10,7 @@ import type { Account, Status } from "./board";
 import type { Measurement, Tokens } from "./metrics";
 import { CodexWsl, fromWsl, rememberCodexHome, toWsl, WSL_PREFIX, wslCommand, wslEnv } from "./wsl";
 import { isTempRoot } from "./workspace";
-import { Exchange, inRepo, inside, LiveSession, readUsage, REPLY_CAP, Subagent, Usage, USAGE_DIR, usageKey, UsageWindow, writeFileAtomic } from "./sessions";
+import { Exchange, inRepo, inside, LiveSession, perPass, readUsage, REPLY_CAP, Subagent, Usage, USAGE_DIR, usageKey, UsageWindow, writeFileAtomic } from "./sessions";
 import { exactModel } from "./models";
 
 /** The CLI's own folder. There is one Codex account: whichever this folder is signed into. */
@@ -245,27 +245,40 @@ export function nameCodexThread(threadId: string, name: string, opts: { file?: s
   return appServer(async (request) => { await request("thread/name/set", { threadId, name }); }, { timeoutMs: 20_000, ...opts });
 }
 
-/** Every page of model/list, as the CLI returns them. */
+/**
+ * Every page of model/list, as the CLI returns them, its hidden models included (the user, 28 November 2026: "list the hidden ones too").
+ * Asked plainly, codex-cli lists 10 models on 28 November 2026; with `includeHidden: true`, 12 (gpt-reserve and codex-auto-review,
+ * both hidden). A CLI that refuses `includeHidden` is asked again plainly from the first page, so its models are still listed.
+ */
 export async function listModels(request: Request): Promise<any[]> {
-  const all: any[] = [];
-  let cursor: string | undefined;
-  do {
-    const page = await request("model/list", cursor ? { cursor } : {});
-    all.push(...(Array.isArray(page?.data) ? page.data : []));
-    cursor = typeof page?.nextCursor === "string" && page.nextCursor ? page.nextCursor : undefined;
-  } while (cursor);
-  return all;
+  const pages = async (extra: Record<string, unknown>) => {
+    const all: any[] = [];
+    let cursor: string | undefined;
+    do {
+      const page = await request("model/list", { ...extra, ...(cursor ? { cursor } : {}) });
+      all.push(...(Array.isArray(page?.data) ? page.data : []));
+      cursor = typeof page?.nextCursor === "string" && page.nextCursor ? page.nextCursor : undefined;
+    } while (cursor);
+    return all;
+  };
+  try { return await pages({ includeHidden: true }); } catch { return pages({}); }
 }
 
-/** isDefault: the model Codex runs when none is named (model/list `isDefault`); the board sends that id, never nothing (17 November 2026). */
-export interface CodexModel { model: string; efforts: string[]; defaultEffort?: string; isDefault?: boolean }
+/**
+ * isDefault: the model Codex runs when none is named (model/list `isDefault`); the board sends that id, never nothing (17 November 2026).
+ * hidden: one model/list marks hidden (28 November 2026). It is listed after the others and runs when picked by its exact id, but a short
+ * name, another version of its family or Codex's default never resolves to it (models.ts resolveModel's `hidden`).
+ */
+export interface CodexModel { model: string; efforts: string[]; defaultEffort?: string; isDefault?: boolean; hidden?: boolean }
 export interface CodexStatus { loggedIn: boolean; email?: string; plan?: string; models: CodexModel[]; error?: string }
 
 let status: CodexStatus | undefined; // undefined: no Codex CLI on this machine
 export const codexStatus = () => status;
 export const codexModels = () => status?.models ?? [];
 /** The id Codex runs when none is named, as its model/list marks it; undefined before Codex listed one. */
-export const codexDefaultModel = (models: readonly CodexModel[] = codexModels()) => models.find((m) => m.isDefault)?.model;
+export const codexDefaultModel = (models: readonly CodexModel[] = codexModels()) => models.find((m) => m.isDefault && !m.hidden)?.model;
+/** The listed ids Codex hides: run only when picked by their exact id (CodexModel.hidden). */
+export const codexHiddenIds = (models: readonly CodexModel[] = codexModels()) => models.filter((m) => m.hidden).map((m) => m.model);
 
 /**
  * The model Codex runs in `cwd` when none is named: `model` in its effective config (config.toml in CODEX_HOME or the WSL home, and a
@@ -287,13 +300,15 @@ export async function discoverCodex(): Promise<void> {
     status = await appServer(async (request) => {
       const account = (await request("account/read", {}))?.account;
       if (!account) return { loggedIn: false, models: [] };
-      const models = (await listModels(request)).filter((m) => typeof m?.model === "string" && !m.hidden).map((m) => ({
+      const rows: CodexModel[] = (await listModels(request)).filter((m) => typeof m?.model === "string").map((m) => ({
         model: m.model as string,
         efforts: (Array.isArray(m.supportedReasoningEfforts) ? m.supportedReasoningEfforts : [])
           .map((e: any) => (typeof e === "string" ? e : e?.reasoningEffort)).filter((e: unknown): e is string => typeof e === "string"),
         defaultEffort: typeof m.defaultReasoningEffort === "string" ? m.defaultReasoningEffort : undefined,
         ...(m.isDefault === true ? { isDefault: true } : {}),
+        ...(m.hidden === true ? { hidden: true } : {}),
       }));
+      const models = [...rows.filter((m) => !m.hidden), ...rows.filter((m) => m.hidden)]; // every list shows the hidden ones last
       return { loggedIn: true, email: typeof account.email === "string" ? account.email.toLowerCase() : undefined, plan: account.planType ?? undefined, models };
     });
   } catch (e) {
@@ -306,8 +321,8 @@ export async function discoverCodex(): Promise<void> {
 /** The signed-in Codex account. Named apart from a Claude account that uses the same email. */
 export const codexAccounts = (): Account[] => (status?.loggedIn ? [{ name: `Codex · ${status.email ?? "API key"}`, configDir: "", provider: "codex" }] : []);
 
-/** Whether a Codex model (or, with no model chosen, any of them) offers this effort level. */
-export const codexEffortOk = (model: string | undefined, effort: string) => codexModels().filter((m) => !model || m.model === model).some((m) => m.efforts.includes(effort));
+/** Whether a Codex model (a hidden one too, named exactly; with no model chosen, any visible one) offers this effort level. */
+export const codexEffortOk = (model: string | undefined, effort: string) => codexModels().filter((m) => model ? m.model === model : !m.hidden).some((m) => m.efforts.includes(effort));
 
 /**
  * Codex's quota windows as Entomatical's Usage, each kept at the length Codex itself reports (`windowDurationMins`), never forced into
@@ -721,8 +736,16 @@ function apply(s: Rollout, r: any) {
   }
 }
 
-/** The rollout's state, updated from complete JSONL records. Unchanged polls read no file contents. */
+/**
+ * The rollout's state, updated from complete JSONL records. Unchanged polls read no file contents. Inside a read pass (sessions.ts
+ * readPass) a file is looked at once: a redraw asks about each Codex card's rollout several times, and those looks alone were 15 % of
+ * the extension host's freezes in its profiles of 25 November 2026.
+ */
 export function readRollout(file: string): Rollout | undefined {
+  return rolloutOnce(file);
+}
+const rolloutOnce = perPass(readRolloutNow);
+function readRolloutNow(file: string): Rollout | undefined {
   let c = rollouts.get(file);
   let fd: number | undefined;
   try {
@@ -758,15 +781,43 @@ export function readRollout(file: string): Rollout | undefined {
 }
 
 /** A found session's card status from its rollout: Needs input while an escalated command or a patch waits for the user. */
+/** Finish releases the thread's stdio MCP processes before Git touches its worktree. */
+export async function pruneCodexHelpers(repo: string, folder: string, thread: string): Promise<void> {
+  const file = rolloutFor(thread);
+  let size = "-1", mtime = "-1";
+  if (file) {
+    const before = fs.statSync(file, { bigint: true, throwIfNoEntry: false });
+    const r = readRollout(file);
+    if (before && r?.thread === thread && r.turn === "review" && r.cwd && fs.existsSync(fromCodexPath(r.cwd)) &&
+        !path.relative(fs.realpathSync.native(folder), fs.realpathSync.native(fromCodexPath(r.cwd)))) {
+      size = String(before.size);
+      mtime = String(before.mtimeNs / 1000000n);
+    }
+  }
+  const script = path.join(__dirname, "..", "tools", "prune-codex-helpers.py");
+  const args = ["-I", ...[script, repo, folder, CODEX_DIR].map(toCodexPath), thread, file ? toCodexPath(file) : "", size, mtime];
+  const executable = wsl ? "wsl.exe" : process.platform === "win32" ? "python.exe" : "python3";
+  if (wsl) args.unshift("-d", wsl.distro, "--exec", "python3");
+  await new Promise<void>((resolve, reject) => {
+    execFile(executable, args,
+      { cwd: os.homedir(), windowsHide: true, timeout: 45_000 }, (e, _out, stderr) => {
+        if (!e) return resolve();
+        const why = stderr.includes("No module named 'psutil'") ? "Python needs psutil to inspect the helpers."
+          : stderr.trim().split(/\r?\n/).pop() || "The helper inspector could not run.";
+        reject(new Error(`Codex helper cleanup could not finish. ${why}`));
+      });
+  });
+}
+
 export const rolloutStatus = (r: Rollout): Status | undefined =>
   r.turn === "running" ? ([...r.pending.values()].some(Boolean) ? "needs-input" : "running") : r.turn;
 
-/** Every day folder under sessions, newest first. */
-function dayFolders(): string[] {
+/** Every day folder under sessions, newest first. Listed once per read pass: each thread not found yet walks all of them. */
+const dayFolders = perPass((): string[] => {
   const list = (dir: string) => { try { return fs.readdirSync(dir).filter((n) => /^\d+$/.test(n)).sort().reverse(); } catch { return []; } };
   return list(SESSIONS).flatMap((y) => list(path.join(SESSIONS, y)).flatMap((m) => list(path.join(SESSIONS, y, m)).map((d) => path.join(SESSIONS, y, m, d))));
-}
-const rolloutFiles = (day: string) => { try { return fs.readdirSync(day).filter((n) => n.startsWith("rollout-") && n.endsWith(".jsonl")); } catch { return []; } };
+});
+const rolloutFiles = perPass((day: string) => { try { return fs.readdirSync(day).filter((n) => n.startsWith("rollout-") && n.endsWith(".jsonl")); } catch { return []; } });
 
 const located = new Map<string, { file?: string; at: number }>();
 /** The rollout file of a thread, found by its id in the file name. A miss is retried after 10 s. */
@@ -774,7 +825,7 @@ export function rolloutFor(thread: string): string | undefined {
   const hit = located.get(thread);
   if (hit && (hit.file || Date.now() - hit.at < 10_000)) return hit.file;
   let file: string | undefined;
-  for (const day of dayFolders()) {
+  for (const day of dayFolders("")) {
     const name = rolloutFiles(day).find((n) => n.endsWith(`-${thread}.jsonl`));
     if (name) { file = path.join(day, name); break; }
   }

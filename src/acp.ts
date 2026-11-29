@@ -128,14 +128,21 @@ export function acpModelChoice(provider: AcpProvider, options: AcpOption[], aske
   if (!isExactModel(provider, value)) throw new Error(`${who} would run "${value}", which is not an exact model id, so nothing was started. Add a new card with one of its exact ids, or move this card to another account: ${offered.filter((v) => isExactModel(provider, v)).join(", ") || "none"}.`);
   return { option, value };
 }
-const grokDefaults = new Map<string, string | undefined>();
-/** The default `grok models` last named for a profile, for the form's "Default: …" entry; asked: whether it has answered yet. */
-export const grokDefaultSeen = (grokHome: string) => ({ asked: grokDefaults.has(grokHome), id: grokDefaults.get(grokHome) });
+const grokSeen = new Map<string, { ids: string[]; default?: string }>();
+/**
+ * What `grok models` last listed for a profile: its ids, for the form's model menu of a Grok terminal card (the user, 28 November 2026:
+ * every model the binary lists), and the default it named, for the "Default: …" entry. asked: whether it has answered yet.
+ */
+export const grokListed = (grokHome: string) => ({ asked: grokSeen.has(grokHome), ids: grokSeen.get(grokHome)?.ids ?? [], default: grokSeen.get(grokHome)?.default });
+/** Keeps a profile's answer for grokListed. A failed read (nothing listed) keeps the ids of the last good one. */
+export function rememberGrokModels(grokHome: string, listed: { ids: string[]; default?: string }) {
+  grokSeen.set(grokHome, listed.ids.length ? listed : { ids: grokSeen.get(grokHome)?.ids ?? [], default: listed.default });
+}
 /** Asks `grok models` (with this profile's GROK_HOME) which models it has and which is its default; a failure lists none. */
 export function discoverGrokModels(grokHome: string): Promise<{ ids: string[]; default?: string }> {
   const { file, args, env } = acpCommand("grok", grokHome);
   return new Promise((resolve) => execFile(file, [...args.slice(0, -2), "models"], { env, timeout: 20_000, windowsHide: true, encoding: "utf8" },
-    (error, stdout) => { const listed = error ? { ids: [] } : parseGrokModels(stdout); grokDefaults.set(grokHome, listed.default); resolve(listed); }));
+    (error, stdout) => { const listed = error ? { ids: [] } : parseGrokModels(stdout); rememberGrokModels(grokHome, listed); resolve(listed); }));
 }
 
 /** The agent owns authentication. Remove ambient keys so a selected CLI login is not silently replaced. */

@@ -3,7 +3,7 @@ import * as os from "os";
 import * as path from "path";
 import { execFile, execFileSync } from "child_process";
 import type { Board, Task } from "./board";
-import { checkRuleId, isTop } from "./done-review";
+import { checkRuleId, doneWhenConditions, isTop } from "./done-review";
 import { runCards } from "./orchestrator";
 import { alive, readJson, saveJson, startWorker, type Receipt } from "./jobs";
 import { tempEnv, tempRoot } from "./workspace";
@@ -128,6 +128,128 @@ export function limitToCatalogue(commands: string[], catalogue: Catalogue | unde
   for (const c of commands) { const name = inCatalogue(c, catalogue); if (name) kept.push(catalogue[name].run); else refused.push(c); }
   return { kept, refused };
 }
+/** The catalogue, or undefined when it is absent or cannot be read: for display and binding, never to widen what a check may run. */
+export function catalogueOrNone(repo: string): Catalogue | undefined {
+  try { return readCatalogue(repo); } catch { return undefined; }
+}
+/** A condition's check name as the command the runner runs (its catalogue `run`), or undefined when the catalogue lacks the name. */
+export const checkCommand = (name: string, catalogue: Catalogue | undefined) => {
+  const found = name.trim() && catalogue ? inCatalogue(name, catalogue) : undefined;
+  return found ? catalogue![found].run : undefined;
+};
+
+/**
+ * Plan "Redesign Done when", step 3: a Done when condition's check (a catalogue name chosen with the applied draft) runs with the card's
+ * other acceptance checks, through the same runner and receipts. This adds each named check's command to completion.commands once.
+ * The same record comes back when nothing resolves (no catalogue, or no condition names a check): nothing new runs.
+ */
+export function withConditionChecks(completion: Task["completion"], catalogue: Catalogue | undefined): Task["completion"] {
+  if (!completion?.conditions?.length) return completion;
+  const add = completion.conditions.map((c) => checkCommand(c.check ?? "", catalogue)).filter((x): x is string => !!x && !completion.commands.includes(x));
+  return add.length ? { ...completion, commands: [...completion.commands, ...new Set(add)] } : completion;
+}
+
+/** The worktree a result is compared with: its HEAD and whether it has uncommitted or untracked changes (undefined: not read yet). */
+export interface WorkState { head?: string; clean?: boolean }
+/**
+ * What one Done when condition has as evidence, and who or what gave it (`by`). Objective conditions name a check: pass and fail come
+ * from that command's result in the card's latest check run (`log` is its index, for check-<log>.log); stale when the run was on another
+ * revision, the tree changed, or the condition itself changed since. Other conditions have the user's confirmation or the last Review's
+ * finding, each only while its text and revision still apply. `objective` is the check's own state, which alone can release integration.
+ */
+export type EvidenceState = "pass" | "fail" | "stale" | "running" | "needs-evidence" | "confirmed" | "met" | "not-met";
+export interface ConditionEvidence { index: number; text: string; check?: string; state: EvidenceState; by: string; detail: string; objective?: EvidenceState; /** The check's own reason, when another source decided state. */ need?: string; /** The run had uncommitted changes: shown, never a release. */ unclean?: boolean; log?: number; revision?: string; at?: string }
+/** the user's confirmation of a condition (the board's Confirm or Attach): the evidence he recorded, on the revision he saw. */
+export interface DoneConfirmation { text: string; note: string; by: "the user"; at: string; revision?: string }
+interface CheckJob { commands: string[]; revision?: string; at?: string; clean?: boolean; conditions?: { text: string; check: string; command?: string }[] }
+type CommandResult = { exitCode: number | null; timedOut?: boolean } | undefined;
+
+const short = (rev?: string) => rev ? rev.slice(0, 7) : "an unrecorded revision";
+/** Finished runs never change: their job and per-command results are read once. */
+const runCache = new Map<string, { job?: CheckJob; results: CommandResult[] }>();
+function readRun(run: string, finished: boolean): { job?: CheckJob; results: CommandResult[] } {
+  const hit = finished ? runCache.get(run) : undefined;
+  if (hit) return hit;
+  const read = <T>(name: string): T | undefined => { try { return readJson<T>(path.join(run, name)); } catch { return undefined; } };
+  const job = read<CheckJob>("job.json");
+  const results = Array.isArray(job?.commands) ? job!.commands.map((_, i) => read<{ exitCode: number | null; timedOut?: boolean }>(`check-${i}.json`)) : [];
+  const out = { job, results };
+  if (finished && job) { if (runCache.size > 200) runCache.clear(); runCache.set(run, out); }
+  return out;
+}
+
+/** The card's conditions: the applied record's, else its Done when split as Review splits it (older cards). */
+function conditionsOf(task: Task) {
+  const c = task.completion;
+  if (!c) return [];
+  return c.conditions?.length ? c.conditions : doneWhenConditions(c.doneWhen).map((text) => ({ text, evidence: "", check: "", basis: "" }));
+}
+
+/** One check-bound condition's evidence from the latest run (see ConditionEvidence). */
+function checkEvidence(task: Task, text: string, check: string, work: WorkState): Omit<ConditionEvidence, "index" | "text"> {
+  const k = task.checks, by = `check ${check}`;
+  if (!k?.run) return { check, state: "needs-evidence", by, detail: task.completion?.commands.length ? `Check ${check} has not run yet: it runs when the work comes to Review.` : `Check ${check} is not set to run: it is not in workflows/checks.json.` };
+  if (k.status === "running") return { check, state: "running", by, detail: `Check ${check} is running.` };
+  const { job, results } = readRun(k.run, true);
+  if (!job) return { check, state: "needs-evidence", by, detail: `The last check run has no readable record. Retry checks.` };
+  const entry = job.conditions?.find((x) => x.text === text && x.check === check);
+  if (!entry) {
+    const moved = job.conditions?.some((x) => x.check === check);
+    return { check, state: moved ? "stale" : "needs-evidence", by, detail: moved ? `The condition changed after check ${check} ran. Retry checks.` : `The last check run did not include check ${check}. Retry checks.` };
+  }
+  if (!entry.command) return { check, state: "needs-evidence", by, detail: `Check ${check} is not in workflows/checks.json, so nothing ran for it.` };
+  const i = job.commands.indexOf(entry.command), r = i < 0 ? undefined : results[i];
+  const named = `${by} (${entry.command})`;
+  if (!r) return { check, state: "needs-evidence", by: named, detail: k.status === "error" ? `Check ${check} did not run: an earlier check failed or the run stopped.` : `Check ${check} has no result in the last run.` };
+  const passed = r.exitCode === 0 && !r.timedOut;
+  const base = { check, by: named, log: i, revision: job.revision, at: job.at };
+  // A failed run is never recorded clean on the card (sync), so only a passed run reads the card's flag; any run reads its start's.
+  const dirtyRun = job.clean === false || (k.status === "complete" && k.clean === false);
+  const why = job.revision && work.head && job.revision !== work.head ? `It ran on ${short(job.revision)}; the work is now at ${short(work.head)}.`
+    : !dirtyRun && work.clean === false ? "The worktree has changed since (uncommitted changes)."
+    : dirtyRun && work.clean === true ? "It ran on uncommitted changes that are gone now."
+    : !job.revision ? "The run recorded no revision." : "";
+  const result = passed ? "passed" : r.timedOut ? "timed out" : `exited with ${r.exitCode}`;
+  if (why) return { ...base, state: "stale", detail: `Check ${check} ${result} on ${short(job.revision)}, which no longer applies. ${why} Retry checks.` };
+  // On uncommitted work the result is shown, but it proves no commit: it never releases integration (requiredEvidenceProblem).
+  if (dirtyRun) return { ...base, state: passed ? "pass" : "fail", unclean: true, detail: `Check ${check} ${result} on uncommitted work at ${short(job.revision)}. Commit the work and Retry checks to prove a revision.` };
+  return { ...base, state: passed ? "pass" : "fail", detail: `Check ${check} ${result} on ${short(job.revision)}.` };
+}
+
+/** Each condition's evidence, in order (see ConditionEvidence). A card with no Done when has none: prompt-only Review is unchanged. */
+export function conditionEvidence(task: Task, work: WorkState): ConditionEvidence[] {
+  const review = task.doneReview;
+  return conditionsOf(task).map((c, index) => {
+    const text = c.text, check = c.check?.trim();
+    const objective = check ? checkEvidence(task, text, check, work) : undefined;
+    if (objective && (objective.state === "pass" || objective.state === "fail" || objective.state === "running")) return { index, text, ...objective, objective: objective.state };
+    // the user's confirmation and the last Review's finding: the newer of the two that still applies.
+    const mine = task.doneEvidence?.find((x) => x.text === text);
+    const finding = review?.findings.find((f) => f.conditionIndex === index + 1 && f.condition === text);
+    const confirmed: ConditionEvidence | undefined = mine && { index, text, check, objective: objective?.state, need: objective?.detail, at: mine.at, revision: mine.revision, by: "the user", detail: mine.note,
+      state: mine.revision && work.head && mine.revision !== work.head ? "stale" : "confirmed" };
+    if (confirmed?.state === "stale") confirmed.detail = `the user confirmed it on ${short(mine!.revision)}; the work is now at ${short(work.head)}. Evidence then: ${mine!.note}`;
+    const reviewed: ConditionEvidence | undefined = finding && { index, text, check, objective: objective?.state, need: objective?.detail, at: review!.at, by: `Review (${review!.model})`, detail: finding.evidence,
+      state: review!.workedAfter ? "stale" : finding.status === "met" ? "met" : finding.status === "not-met" ? "not-met" : "needs-evidence" };
+    if (reviewed?.state === "stale") reviewed.detail = `The session worked after this review. It said: ${finding!.evidence}`;
+    const live = [confirmed, reviewed].filter((x): x is ConditionEvidence => !!x).sort((a, b) => (a.state === "stale" ? 1 : 0) - (b.state === "stale" ? 1 : 0) || (b.at ?? "").localeCompare(a.at ?? ""));
+    if (live[0] && live[0].state !== "stale") return live[0];
+    if (objective) return { index, text, ...objective, objective: objective.state };
+    return live[0] ?? { index, text, state: "needs-evidence", by: "", detail: "No evidence yet: run Review, or confirm it with the evidence." };
+  });
+}
+
+/**
+ * The integration gate for a card whose Done when names checks (plan "Redesign Done when", step 3): every check-bound condition needs its
+ * check passed on the current, clean revision, with the condition as it was when the check ran. Failed, missing and stale evidence each
+ * refuse. Judgment conditions keep their existing gates (Review, the standing judge). the user's own confirmation never releases this.
+ */
+export function requiredEvidenceProblem(task: Task, work: WorkState): string | undefined {
+  const label: Record<string, string> = { fail: "Fail", stale: "Stale", running: "running", "needs-evidence": "Needs evidence" };
+  const open = conditionEvidence(task, work).filter((e) => e.check && (e.objective !== "pass" || e.unclean));
+  if (!open.length) return;
+  return `Done when evidence is not current: ${open.map((e) => `${e.index + 1}. ${e.text}: ${e.unclean ? "Not on a commit" : label[e.objective ?? "needs-evidence"] ?? e.objective} (${e.need ?? e.detail})`).join(" ")}`;
+}
 
 /**
  * A task's acceptance checks. They run in its worktree each time its work comes to Review, in a detached worker, and the card shows
@@ -199,7 +321,10 @@ export class TaskChecks {
     this.board.recordChecks(task, { status: "running", run, ...context });
     try {
       const children = isTop(task) ? runCards(task.id, this.board.tasks).map(t => ({ id: t.id, prompt: t.prompt, doneWhen: t.completion?.doneWhen })) : [];
-      saveJson(path.join(run, "job.json"), { commands: task.completion!.commands, cwd: task.worktree, ruleId: checkRuleId(task.prompt, task.completion, children), ...context });
+      // Step 3: which command answers each check-bound condition, as the condition read when this run started (ConditionEvidence).
+      const catalogue = task.completion!.conditions?.some((c) => c.check?.trim()) ? catalogueOrNone(this.board.repo) : undefined;
+      const conditions = task.completion!.conditions?.filter((c) => c.check?.trim()).map((c) => ({ text: c.text, check: c.check.trim(), command: checkCommand(c.check, catalogue) }));
+      saveJson(path.join(run, "job.json"), { commands: task.completion!.commands, cwd: task.worktree, ruleId: checkRuleId(task.prompt, task.completion, children), ...context, ...(conditions?.length ? { conditions } : {}) });
       startWorker(path.join(run, "job.json"), tempEnv(this.board.cardTemp(task), tempRoot(this.board.repo)));
     } catch (e) {
       this.board.recordChecks(task, { status: "error", run, ...context, error: `Acceptance checks could not start: ${e instanceof Error ? e.message : e}` });

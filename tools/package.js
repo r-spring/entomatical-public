@@ -14,7 +14,7 @@
 // wrapper/entomatical-rec.exe (the recorder), compiled by wrapper/build.ps1 with the C# compiler that ships with Windows; the
 // Linux one leaves them out through a generated ignore file (dist/.vscodeignore.linux = .vscodeignore + wrapper/*.exe), so a
 // Linux package can also be made on Windows for inspection. The shared panel wrapper wrapper/entomatical-claude.js, the hooks,
-// the board command, workflows/ (check catalogue, workflow files and prompts) and docs/orchestrator/ (the role briefs) are in
+// the board command, workflows/checks.json and workflows/README.md (the check catalogue and its guide) and docs/orchestrator/ (the role briefs) are in
 // both; .vscodeignore decides that, and tools/vsix-check.js verifies it after packaging. Same TypeScript and vsce as the
 // install scripts in package.json; no new dependency.
 "use strict";

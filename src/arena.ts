@@ -137,8 +137,8 @@ export function stopArena(boards: readonly ArenaBoard[], busy: (id: string) => b
 export interface Proc { pid: number; ppid: number; name: string; command: string; started?: number }
 
 /**
- * The leftover processes the sweep ends (pure): each process whose command line names a path under <root>/.entomatical/wt/ or
- * <root>/.entomatical/tmp/ of a cleared board, with every process below it, never a protected pid (the extension host), anything above
+ * The leftover processes the sweep ends (pure): each process whose command line names a path under <root>/.entomatical/wt/<card> or
+ * <root>/.entomatical/tmp/<card> of a cleared board (<card> being a card's 6-hex id), with every process below it, never a protected pid (the extension host), anything above
  * one, or a system pid (4 and below). A path counts only where a path can start (the line's start, a space, a quote, = , ; : ( or /), so
  * /backup/home/rob/Entomatical does not pass for /home/rob/Entomatical. On Windows paths compare without case and with either slash. A
  * child counts only when it started after its parent: Windows hands a dead parent's pid to new processes.
@@ -151,7 +151,8 @@ export function leftovers(procs: readonly Proc[], roots: readonly string[], prot
     const line = norm(command ?? "");
     return dirs.some((d) => {
       for (let i = line.indexOf(d); i >= 0; i = line.indexOf(d, i + 1)) {
-        if ((i === 0 || /[\s"'=,;:(/]/.test(line[i - 1])) && /[^\s"'/]/.test(line[i + d.length] ?? "")) return true;
+        // Only a card's own folder (its 6-hex id): tmp/claude/, the scratchpad of sessions outside any card (CLAUDE.md rule 11), is not swept.
+        if ((i === 0 || /[\s"'=,;:(/]/.test(line[i - 1])) && /^[0-9a-f]{6}(?![^\s"'/])/.test(line.slice(i + d.length, i + d.length + 7))) return true;
       }
       return false;
     });

@@ -28,8 +28,9 @@ export const battleFallbackTitle = (prompt: string) => prompt.split("\n").map((l
 const CODEX_EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
 
 /** A Codex model's top effort (Sol's by default): ultra, else the highest it lists; undefined when the Codex CLI lists no such model. */
-export function solEffort(codexModels: readonly { model: string; efforts: readonly string[] }[], model = "sol"): string | undefined {
-  const id = tryResolve("codex", model, codexModels.map((m) => m.model));
+export function solEffort(codexModels: readonly { model: string; efforts: readonly string[]; hidden?: boolean }[], model = "sol"): string | undefined {
+  // A hidden model (28 November 2026) only when the contestant names its exact id: the default Sol never resolves to one.
+  const id = tryResolve("codex", model, codexModels.filter((m) => !m.hidden).map((m) => m.model), codexModels.filter((m) => m.hidden).map((m) => m.model));
   const efforts = codexModels.find((m) => m.model === id)?.efforts ?? [];
   if (!id || !efforts.length) return undefined;
   if (efforts.includes("ultra")) return "ultra";
@@ -61,11 +62,12 @@ export function contestantsFrom(raw: unknown): BattleContestant[] {
  * else on the form's account when it is that provider's, else on that provider's first account. A Codex contestant runs on Sol when it names
  * no model, and at its model's top effort when it names no effort; Grok's model and effort are never passed (the board refuses either in Grok's own terminal). A provider named
  * more than once is labelled "Claude 1", "Claude 2" and so on. A contestant whose account is missing (or a Codex model the CLI does not
- * list) is skipped. Throws, naming what is missing, when fewer than two contestants are left.
+ * list) is skipped, as is one whose card `refused` refuses (its reason). Throws, naming what is missing, when fewer than two contestants are left.
  */
 export function battleLineup(accounts: readonly { name: string; provider?: string }[], picked: string,
-  codexModels: readonly { model: string; efforts: readonly string[] }[], contestants: readonly BattleContestant[] = DEFAULT_CONTESTANTS): BattleLineup {
+  codexModels: readonly { model: string; efforts: readonly string[]; hidden?: boolean }[], contestants: readonly BattleContestant[] = DEFAULT_CONTESTANTS, refused?: (entry: BattleEntry) => string | undefined): BattleLineup {
   const lineup: BattleEntry[] = [], skipped: BattleLineup["skipped"] = [];
+  const keep = (entry: BattleEntry) => { const reason = refused?.(entry); if (reason) skipped.push({ provider: entry.provider, label: entry.label, reason }); else lineup.push(entry); };
   const seen = new Map<BattleProvider, number>();
   for (const c of contestants) {
     const { provider } = c, base = BATTLE_PROVIDERS.find((p) => p.provider === provider)!.label;
@@ -74,14 +76,14 @@ export function battleLineup(accounts: readonly { name: string; provider?: strin
     const own = accounts.filter((a) => (a.provider ?? "claude") === provider);
     const account = c.account ? own.find((a) => a.name === c.account) : own.find((a) => a.name === picked) ?? own[0];
     if (!account) { skipped.push({ provider, label, reason: c.account ? `the ${base} account "${c.account}" is not signed in` : `no ${base} account is signed in` }); continue; }
-    if (provider === "grok") { lineup.push({ provider, label, account: account.name }); continue; }
+    if (provider === "grok") { keep({ provider, label, account: account.name }); continue; }
     const model = c.model || (provider === "codex" ? "sol" : undefined);
     let effort = c.effort || undefined;
     if (provider === "codex" && !effort) {
       effort = solEffort(codexModels, model);
       if (!effort) { skipped.push({ provider, label, reason: `the Codex CLI lists no ${model} model` }); continue; }
     }
-    lineup.push({ provider, label, account: account.name, ...(model ? { model } : {}), ...(effort ? { effort } : {}) });
+    keep({ provider, label, account: account.name, ...(model ? { model } : {}), ...(effort ? { effort } : {}) });
   }
   if (lineup.length < 2) {
     const why = skipped.map((s) => `${s.label}: ${s.reason}`).join("; ");

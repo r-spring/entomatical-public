@@ -12,10 +12,9 @@ import * as path from "path";
 import { spawnSync } from "child_process";
 import type { Catalogue } from "./checks";
 import { CODEX_PERMISSIONS, codexThreadPermissions } from "./codex";
+import { claudeName } from "./models";
 import { executionProblems, validateContract, type Contract, type Execution, type Input, type InputValues } from "./plan-contract";
 
-/** Plan files end in this, in <repo>/workflows (shared through git) or <repo>/.entomatical/workflows (private). */
-export const PLAN_SUFFIX = ".plan.json";
 /** Who decides that a step is finished: the board by its checks alone, or a reviewer model that also reads the step's changes. */
 export type Review = "checks" | "model";
 export interface PlanStep {
@@ -78,7 +77,33 @@ export function standingJudgePermission(provider: PlanProvider, configured?: str
  */
 export interface PlanProfile { name: string; provider: PlanProvider; models: { id: string; efforts: string[] }[]; permissions: string[]; efforts?: string[]; pending?: boolean }
 const ACP = (p: PlanProfile) => p.provider === "grok" || p.provider === "antigravity";
-export interface PlanRules { catalogue?: Catalogue; models: string[]; efforts: string[]; permissions: string[]; accounts?: string[]; profiles?: PlanProfile[]; defaultAccount?: string; maxSteps: number; cards?: string[] }
+export interface PlanRules { catalogue?: Catalogue; models: string[]; efforts: string[]; permissions: string[]; accounts?: string[]; profiles?: PlanProfile[]; defaultAccount?: string; maxSteps: number; cards?: string[];
+  /** The runtime a model id names (board.ts runtimeOfModel), so a step's account resolves as its card's will. */
+  runtimeOf?: (model: string) => PlanProvider | undefined }
+
+/**
+ * The account a card's name, runtime and model pick: the board's resolveAccount and the plan check share it. An exact Antigravity label wins
+ * when no runtime is given; else the runtime (given, a "Codex ·"/"Grok ·"/"Antigravity ·" label's, or the model's) filters the list, then
+ * the exact label, the label in any case (two such throw), Codex's short label or "codex", "grok" or "antigravity" (the first account).
+ */
+export function pickAccount<A extends { name: string; provider?: string }>(accounts: A[], name?: string | null, runtime?: string, modelRuntime: () => string | undefined = () => undefined): A | undefined {
+  // An explicit provider label (Codex, Grok, Antigravity) identifies the runtime even when the model is invalid.
+  // Filtering it out first would silently turn that card into a Claude card.
+  // An Antigravity account named exactly is that account, whatever its model: claude-opus-5-5 would otherwise ask for a Claude one.
+  const antigravity = !runtime && name ? accounts.find((a) => a.name === name.trim() && a.provider === "antigravity") : undefined;
+  if (antigravity) return antigravity;
+  const explicit = name ? /^(codex|grok|antigravity)(?:\s*[·:]|$)/i.exec(name.trim())?.[1].toLowerCase() : undefined;
+  const wanted = runtime ?? explicit ?? modelRuntime();
+  const list = accounts.filter((a) => !wanted || (a.provider ?? "claude") === wanted);
+  if (!name) return list[0];
+  const text = name.trim(), key = text.toLowerCase();
+  const exact = list.find((a) => a.name === text);
+  if (exact) return exact;
+  const matches = list.filter((a) => a.name.toLowerCase() === key);
+  if (matches.length > 1) throw new Error(`Account ${text} is ambiguous. Choose its exact profile label.`);
+  return matches[0] ?? list.find((a) => a.provider === "codex" && (key === "codex" || a.name.replace(/^Codex\s*[·:]\s*/i, "").toLowerCase() === key))
+    ?? (key === "grok" || key === "antigravity" ? list.find((a) => a.provider === key) : undefined);
+}
 
 const TOP = ["v", "name", "about", "review", "reviewer", "account", "model", "effort", "permission", "judge", "scribe", "vars", "steps", "inputs", "execution", "reusable", "mayOpen", "deliveryChecks"];
 const STEP = ["id", "title", "goal", "source", "files", "avoid", "checks", "reply", "after", "each", "as", "account", "model", "effort", "permission", "judge", "contract", "mayOpen"];
@@ -232,6 +257,7 @@ export function validatePlanFile(raw: unknown, rules: PlanRules, vars: InputValu
     if (st.judge !== undefined && typeof st.judge !== "boolean") errors.push(`${where} "judge" must be true or false.`);
     if (st.judge === true && typeof r.judge !== "string") errors.push(`${where} requests a judge, but the plan has no judge model.`);
     if (st.mayOpen !== undefined && typeof st.mayOpen !== "boolean") errors.push(`${where} "mayOpen" must be true or false.`);
+    if (r.v === 2 && st.mayOpen === true) errors.push(`${where} "mayOpen": true is only supported in v1. Remove it and list each governed assignment as its own step.`);
     text(st.reply, `${where} "reply"`, 500, false);
     if (!rules.profiles) { choice(st.model, `${where} "model"`, rules.models); choice(st.effort, `${where} "effort"`, rules.efforts); choice(st.permission, `${where} "permission"`, rules.permissions); }
     if (st.each !== undefined && (typeof st.each !== "string" || !own(values, st.each))) errors.push(`${where}: "each" must name one of the plan's variables${Object.keys(values).length ? ` (${Object.keys(values).join(", ")})` : ""}.`);
@@ -251,15 +277,14 @@ export function validatePlanFile(raw: unknown, rules: PlanRules, vars: InputValu
   // so the same inherited model, effort or permission may be valid for one worker but invalid for another.
   let judgeProvider: PlanProvider | undefined;
   if (rules.profiles) {
-    const profile = (name: unknown, where: string): PlanProfile | undefined => {
+    // The account the card's own add() resolves: its name (or the plan's, or the default) with the model it runs.
+    const profile = (name: unknown, where: string, model?: unknown): PlanProfile | undefined => {
       if (name !== undefined) text(name, where, 200, true, true);
-      const requested = typeof name === "string" ? name : rules.defaultAccount;
+      const requested = typeof name === "string" ? name : typeof r.account === "string" ? r.account : rules.defaultAccount;
       if (!requested) { errors.push(`${where}: choose a signed-in Claude, Codex, Grok or Antigravity account.`); return; }
-      const exact = rules.profiles!.find((p) => p.name === requested), key = requested.toLowerCase();
-      // As board.ts resolveAccount: the exact label, Codex's short label, or a provider's name when it has one account.
-      const matches = rules.profiles!.filter((p) => p.name.toLowerCase() === key ||
-        (p.provider === "codex" && p.name.replace(/^Codex\s*[·:]\s*/i, "").toLowerCase() === key) || (p.provider !== "claude" && key === p.provider));
-      const found = exact ?? (matches.length === 1 ? matches[0] : undefined);
+      let found: PlanProfile | undefined;
+      try { found = pickAccount(rules.profiles!, requested, undefined, () => typeof model === "string" && model.trim() ? rules.runtimeOf?.(model.trim()) : undefined); }
+      catch { /* two labels differ only in case: reported below */ }
       if (!found) errors.push(`${where} ${requested} is not an available, unambiguous signed-in account (Claude, Codex, Grok or Antigravity).`);
       return found;
     };
@@ -267,6 +292,8 @@ export function validatePlanFile(raw: unknown, rules: PlanRules, vars: InputValu
       if (!p) return;
       // Nothing advertised yet: the value waits in acpSelections and the session refuses it at open if the agent does not offer it.
       const queued = (v: unknown) => !!p.pending && ACP(p) && typeof v === "string" && !!v.trim() && v.length <= 200 && !CONTROL.test(v);
+      // A Claude full id is checked as the card will store it (Board.add: claude-opus-5-5 is opus; a listed older id stays, dated or not).
+      if (p.provider === "claude" && typeof model === "string") model = claudeName(model);
       if (model !== undefined && !queued(model) && (typeof model !== "string" || !p.models.some((m) => m.id === model))) errors.push(`${where} "model" must be one of ${p.models.map((m) => m.id).join(", ") || "the models advertised for this account"}.`);
       if (effort !== undefined && !queued(effort)) {
         const offered = typeof model === "string" ? p.models.find((m) => m.id === model)?.efforts : p.provider === "claude" ? rules.efforts : p.efforts;
@@ -275,24 +302,28 @@ export function validatePlanFile(raw: unknown, rules: PlanRules, vars: InputValu
       }
       if (permission !== undefined && (typeof permission !== "string" || !p.permissions.includes(permission))) errors.push(`${where} "permission" must be one of ${p.permissions.join(", ")}.`);
     };
-    const base = profile(r.account, `"account"`);
+    const base = profile(r.account, `"account"`, r.model);
     for (const st of r.steps as unknown[]) {
       if (!st || typeof st !== "object" || Array.isArray(st)) continue;
       const step = st as Record<string, unknown>;
       const where = `Step "${typeof step.id === "string" ? step.id : "?"}"`;
-      const selected = step.account === undefined ? base : profile(step.account, `${where} "account"`);
+      const selected = step.account === undefined && step.model === undefined ? base : profile(step.account, `${where} "account"`, step.model === undefined ? r.model : step.model);
       settings(selected, where, step.model === undefined ? r.model : step.model, step.effort === undefined ? r.effort : step.effort, step.permission === undefined ? r.permission : step.permission);
     }
     const reviewer = r.reviewer && typeof r.reviewer === "object" && !Array.isArray(r.reviewer) ? r.reviewer as Record<string, unknown> : undefined;
     if (r.review === "model") {
-      const selected = reviewer?.account === undefined ? base : profile(reviewer.account, `"reviewer.account"`);
+      const selected = reviewer?.account === undefined && reviewer?.model === undefined ? base : profile(reviewer?.account, `"reviewer.account"`, reviewer?.model);
       settings(selected, `"reviewer"`, reviewer?.model, reviewer?.effort, reviewer?.permission);
     }
     if (r.judge !== undefined) {
-      judgeProvider = base?.provider;
-      settings(base, `"judge"`, r.judge, undefined, r.permission);
+      const judge = profile(r.account, `"judge"`, r.judge);
+      judgeProvider = judge?.provider;
+      settings(judge, `"judge"`, r.judge, undefined, r.permission);
     }
-    if (r.scribe && typeof r.scribe === "object" && !Array.isArray(r.scribe)) settings(base, `"scribe"`, (r.scribe as Record<string, unknown>).model, undefined, r.permission);
+    if (r.scribe && typeof r.scribe === "object" && !Array.isArray(r.scribe)) {
+      const model = (r.scribe as Record<string, unknown>).model;
+      settings(profile(r.account, `"scribe"`, model), `"scribe"`, model, undefined, r.permission);
+    }
   }
   const steps = (r.steps as Record<string, unknown>[]).filter((s) => s && typeof s === "object");
   if (r.scribe && typeof r.scribe === "object" && !Array.isArray(r.scribe)) {
@@ -307,7 +338,7 @@ export function validatePlanFile(raw: unknown, rules: PlanRules, vars: InputValu
       else if (!ids.has(d) && !(CARD_ID.test(d) && rules.cards?.includes(d))) errors.push(`Step "${st.id}" waits for "${d}", which is neither a step of this plan nor a card on the board.`);
     }
   }
-  // Circles: a step that, through what it waits for, waits for itself (validatePlan's visitor in workflow.ts, on step ids).
+  // Circles: a step that, through what it waits for, waits for itself (a depth-first visit on step ids).
   const state = new Map<string, number>(); // 1 visiting, 2 done
   const after = (id: string) => {
     const deps = steps.find((s) => s.id === id)?.after;
@@ -374,7 +405,7 @@ export function stepPrompt(plan: PlanFile, cards: PlanCard[], index: number, pla
       `Work in: ${step.files?.length ? step.files.join(", ") : "the files the goal needs"}.`,
       `Do not touch: ${step.avoid?.length ? `${step.avoid.join(", ")}. Also never` : "never"} push, merge into main, or change settings or CLAUDE.md.`,
       checks.length ? `When you finish, the board runs these checks in your worktree: ${checks.join(", ")}. Run them yourself first and fix what fails.` : "",
-      step.mayOpen ? "You may open your own cards for parts of this step (node ~/.entomatical/board.js add; the brief above says how). Merge each card you accept into this branch, mark it Done, and run board.js ready before your last reply. The board accepts this step only when every card you opened is Done or cancelled." : "",
+      plan.v === 1 && step.mayOpen ? "You may open your own cards for parts of this step (node ~/.entomatical/board.js add; the brief above says how). Merge each card you accept into this branch, mark it Done, and run board.js ready before your last reply. The board accepts this step only when every card you opened is Done or cancelled." : "",
       "Commit your work on this branch before you finish.",
       "Nobody can answer questions while you work. If something blocks you, stop and say what blocked you in your last reply.",
       `Your last reply must contain: ${(step.reply ?? DEFAULT_REPLY).trim()}.`,
@@ -472,13 +503,13 @@ export function planningPrompt(template: string, paths: { guide: string; schema:
   return task === undefined ? filled : filled.split("{{task}}").join(task.trim());
 }
 
-/** Runs git in dir: { ok, out } with trimmed stdout, or stderr when it failed. */
-function git(dir: string, args: string[]): { ok: boolean; out: string } {
+/** Runs git in dir: { ok, out } with trimmed stdout, or stderr when it failed. Also used to archive a handoff (src/handoffs.ts). */
+export function git(dir: string, args: string[]): { ok: boolean; out: string } {
   const r = spawnSync("git", ["-C", dir, ...args], { encoding: "utf8", windowsHide: true, timeout: 20000 });
   return { ok: r.status === 0, out: String((r.status === 0 ? r.stdout : r.stderr || r.stdout) || r.error || "").trim() };
 }
 /** Why the main checkout cannot take a commit now (the guards of hook/plan-folder.js commitPlan), or undefined. */
-function noCommit(repo: string): string | undefined {
+export function noCommit(repo: string): string | undefined {
   const head = git(repo, ["rev-parse", "--abbrev-ref", "HEAD"]);
   if (!head.ok) return `git could not read the main checkout: ${head.out}`;
   if (head.out !== "main") return `the main checkout is on ${head.out}, not main`;

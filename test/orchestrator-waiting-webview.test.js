@@ -1,4 +1,5 @@
-// The real media/board.js in headless Edge/Chrome: an orchestrator card whose own turn ended stays in Running while its cards work (F75).
+// The real media/board.js in headless Edge/Chrome: a card whose own turn ended stays in Running while cards under it work (F75), and
+// each card's dot and stripe go by the column it is drawn in (28 November 2026).
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -39,14 +40,43 @@ test("webview: an orchestrator card with working cards under it is drawn in Runn
     assert.deepEqual(await draw([orch(), child({ id: "mid", status: "review" }), child({ id: "deep", parentId: "mid", status: "queued" })]), { column: "running", chip: "Waiting on 1 card" }, "a grandchild counts");
     assert.deepEqual(await draw([card("plan", { planRun: { review: "checks" } }), child({ parentId: "plan" })], "plan"), { column: "running", chip: "Waiting on 1 card" }, "a plan card counts too");
 
-    assert.deepEqual(await draw([orch({ asks: true }), child()]), { column: "review", chip: null }, "a card that asks the user something stays in Review");
-    assert.deepEqual(await draw([orch({ interrupted: true }), child()]), { column: "review", chip: null }, "an interrupted card stays in Review");
-    assert.deepEqual(await draw([orch({ deliveryReady: true }), child()]), { column: "review", chip: null }, "a card that declared ready stays in Review");
+    // the user, 28 November 2026: nothing sits in Review while a card under it is running, whatever the card above it says.
+    for (const flag of ["asks", "interrupted", "deliveryReady"]) {
+      assert.deepEqual(await draw([orch({ [flag]: true }), child()]), { column: "running", chip: "Waiting on 1 card" }, `${flag}: a running card under it still holds it in Running`);
+      assert.deepEqual(await draw([orch({ [flag]: true }), ...kids("queued", "needs-input")]), { column: "review", chip: null }, `${flag}: cards that only wait leave it in Review`);
+    }
     assert.deepEqual(await draw([orch(), child({ status: "done" })]), { column: "review", chip: null }, "all cards done: back in Review");
     assert.deepEqual(await draw([orch(), ...kids("queued", "queued", "running", "running")].map((c, i) => i === 1 ? { ...c, blocked: "Other" } : i === 2 ? { ...c, cancelled: true } : i === 3 ? { ...c, discarded: true } : c)), { column: "running", chip: "Waiting on 1 card" }, "blocked, cancelled and discarded cards do not count");
     assert.deepEqual(await draw([orch(), ...kids("queued", "running").map((c) => ({ ...c, cancelled: true }))]), { column: "review", chip: null }, "only cancelled cards: Review");
-    assert.deepEqual(await draw([card("root"), child()]), { column: "review", chip: null }, "a plain parent is unchanged");
+    assert.deepEqual(await draw([card("root"), child()]), { column: "running", chip: "Waiting on 1 card" }, "a plain parent with a running card under it is in Running too");
+    assert.deepEqual(await draw([card("root"), child({ id: "mid", status: "review" }), child({ id: "deep", parentId: "mid" })]), { column: "running", chip: "Waiting on 1 card" }, "a plain parent: a running grandchild counts");
+    assert.deepEqual(await draw([card("root"), ...kids("queued", "needs-input", "review", "done")]), { column: "review", chip: null }, "a plain parent: cards that are not running leave it in Review");
     assert.deepEqual(await draw([orch({ status: "needs-input" }), child()]), { column: "needs-input", chip: null }, "other statuses are unchanged");
+
+    // The dot and the stripe go by the column the card is drawn in: blue and pulsing in Running, solid green in Review, with or
+    // without an open session. The real board.css is loaded, so this reads what is painted.
+    const paint = async (tasks, live, id = "root") => {
+      await page.evaluate(`window.__host(${JSON.stringify({ tasks, live, own: [], accounts: ["acct"] })}); true`);
+      return page.evaluate(`(() => { const c = document.querySelector('[data-task="${id}"]'), dot = c.querySelector(":scope > .title > .dot"), s = getComputedStyle(dot);
+        const probe = document.body.appendChild(document.createElement("span")), colour = (name) => { probe.style.background = "var(" + name + ")"; return getComputedStyle(probe).backgroundColor; };
+        const colours = { blue: colour("--status-running"), green: colour("--status-review"), orange: colour("--status-needs-input") }; probe.remove();
+        return { column: c.closest(".column").querySelector("h3").dataset.status, stripe: c.dataset.status, pulses: s.animationName === "breathe",
+          dot: Object.keys(colours).find((k) => colours[k] === s.backgroundColor) || "hollow", title: dot.title }; })()`);
+    };
+    const motion = (value) => page.send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value }] });
+    await motion("no-preference"); // whatever this machine's own setting is
+    const blue = (title) => ({ column: "running", stripe: "running", pulses: true, dot: "blue", title });
+    const green = (title) => ({ column: "review", stripe: "review", pulses: false, dot: "green", title });
+    assert.deepEqual(await paint([card("root", { status: "running" })], ["root"]), blue("Session running"), "Running, session open");
+    assert.deepEqual(await paint([card("root", { status: "running", headless: true })], []), blue("No session"), "Running with no session listed: still blue and pulsing");
+    assert.deepEqual(await paint([card("root"), child()], ["kid"]), blue("No session"), "held in Running by a card under it: blue and pulsing, blue stripe");
+    assert.deepEqual(await paint([card("root")], ["root"]), green("Session running"), "Review with its session still open: solid green, not the pulsing blue");
+    assert.deepEqual(await paint([card("root")], []), green("No session"), "Review, session closed: solid green");
+    assert.deepEqual(await paint([card("root", { status: "needs-input" })], ["root"]), { column: "needs-input", stripe: "needs-input", pulses: false, dot: "orange", title: "Session running" }, "Needs input is unchanged");
+    assert.deepEqual(await paint([card("root", { status: "queued" })], []), { column: "queued", stripe: "queued", pulses: false, dot: "hollow", title: "No session" }, "Queued with no session is unchanged");
+    await motion("reduce");
+    assert.deepEqual(await paint([card("root", { status: "running" })], ["root"]), { ...blue("Session running"), pulses: false }, "reduced motion: blue, no pulse");
+    await motion("no-preference");
 
     // A Done run keeps only its Done cards folded in the run row; a Review card under it is drawn in Review, outside the run row.
     const runOf = (...kids) => ({ children: kids.map((k) => ({ id: k.id, title: k.title, status: k.status })), running: 0, needsYou: 0, done: 0, points: 0 });
@@ -57,6 +87,17 @@ test("webview: an orchestrator card with working cards under it is drawn in Runn
     assert.equal(await where("fin"), null, "a Done card under a Done run stays folded (run row closed)");
     await draw([orch({ status: "review", asks: true, run: runOf(open) }), open]);
     assert.equal(await where("open"), null, "under a run that is not Done, a Review card stays folded as before");
+
+    // A card drawn inside another card's run row keeps its own dot: a running card under a Needs input master is blue and pulsing,
+    // not the master's solid orange.
+    const toggleRun = () => page.evaluate(`[...document.querySelectorAll('[data-task="root"] button')].find((b) => b.title === "Show or hide this run's cards").click(); true`);
+    const worker = child(), inRun = [orch({ status: "needs-input", run: runOf(worker) }), worker];
+    await paint(inRun, ["root", "kid"]);
+    await toggleRun();
+    assert.deepEqual(await where("kid"), { column: "needs-input", inRunRow: true });
+    assert.deepEqual(await paint(inRun, ["root", "kid"], "kid"), { column: "needs-input", stripe: "running", pulses: true, dot: "blue", title: "Session running" }, "a running card in a Needs input master's run row");
+    assert.deepEqual(await paint(inRun, ["root", "kid"]), { column: "needs-input", stripe: "needs-input", pulses: false, dot: "orange", title: "Session running" }, "the master's own dot stays orange");
+    await toggleRun();
   } finally {
     page?.close();
     if (edge) await edge.kill();

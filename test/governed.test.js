@@ -195,9 +195,11 @@ async function governedRoot(f, config) {
   const m = f.board.add("Project", "Ship the export feature.", "acct", undefined, "haiku", "low", undefined, { orchestrator: { caps: { ...o.DEFAULT_CAPS }, opened: 0 }, headless: true });
   await f.board.startHeadless(m);
   event(f.board, m.id, { hook_event_name: "SessionStart", session_id: m.sessionId });
-  f.board.update(m, { plan: { steps: 2, points: 1, caps: { ...o.DEFAULT_CAPS } } });
+  fs.writeFileSync(f.board.planFile(m), "## Steps\n- Implement export\n");
+  assert.equal((await request(f.board, { op: "plan", by: m.id, session: m.sessionId })).ok, true);
   f.board.govern(m, config, f.pin);
-  await f.board.approvePlan(m);
+  await f.board.approvePlan(m, { preview: m.plan.preview });
+  fs.unlinkSync(f.board.planFile(m));
   return m;
 }
 const LIMITS = { active: 3, directChildren: 2, depth: 2 };
@@ -556,6 +558,22 @@ test("Finish expires a displayed candidate even when its replacement passes all 
   assert.deepEqual([sh(f.repo, "rev-parse", "HEAD"), sh(bare, "rev-parse", "main"), pushes], [before, before, 0]);
   assert.match(error, /confirmation.*expired/i);
   assert.ok(error.includes(replacement.slice(0, 12)));
+});
+
+// the user's Finish stops a card's own work (28 November 2026, "stop it and finish"), but not a governed root's: readiness refuses it.
+test("a governed Finish still refuses a root whose own work is under way (its acceptance checks), and changes nothing", async () => {
+  const f = fixture(), bare = withRemote(f), m = await governedRoot(f, WIDE);
+  await f.board.ensureWorktree(m);
+  sh(m.worktree, "commit", "--allow-empty", "-qm", "candidate");
+  readyRoot(f, m);
+  f.board.update(m, { checks: { ...m.checks, status: "running" } });
+  const before = [sh(f.repo, "rev-parse", "HEAD"), sh(bare, "rev-parse", "main")];
+  assert.ok(codes(await f.board.readiness(m, "target")).includes("busy"));
+  // Its dialog shows the refusal; authorized anyway, the second readiness refuses with nothing stopped.
+  let shown;
+  await assert.rejects(finish(f, m, async (r) => { shown = codes(r); return auth()(r); }), /its acceptance checks are running/);
+  assert.ok(shown.includes("busy"), JSON.stringify(shown));
+  assert.deepEqual([m.checks.status, fs.existsSync(m.worktree), sh(f.repo, "rev-parse", "HEAD"), sh(bare, "rev-parse", "main")], ["running", true, ...before]);
 });
 
 test("Integrate expires the displayed destination when it advances during the modal", async () => {
@@ -1411,4 +1429,55 @@ test("review fixes (phase 4): a crash after an integration committed but before 
   f.board.requests.get("none");
   new S.RequestJournal(path.join(f.board.dir, "inbox", "journal.jsonl")).record({ nonce: "fromB", hash: "h", state: "started", at: Date.now() });
   assert.equal(f.board.requests.get("fromB")?.state, "started");
+});
+
+/**
+ * A check run as the runner leaves it (checks.ts start, worker.ts runChecks): job.json naming which command answers each condition, one
+ * check-<i>.json per command, and the card's receipt. `conditions: null` leaves the condition map out (a run that did not cover it).
+ */
+function checkRun(f, t, n, { revision, exitCode = 0, condition, check = "unit", conditions } = {}) {
+  const dir = path.join(f.board.dir, "checks", t.id, String(n));
+  fs.mkdirSync(dir, { recursive: true });
+  const map = conditions === null ? {} : { conditions: conditions ?? [{ text: condition, check, command: "true" }] };
+  fs.writeFileSync(path.join(dir, "job.json"), JSON.stringify({ commands: ["true"], revision, at: "now", clean: true, ...map }));
+  fs.writeFileSync(path.join(dir, "check-0.json"), JSON.stringify({ command: "true", exitCode }));
+  f.board.update(t, { checks: { status: exitCode === 0 ? "complete" : "error", run: dir, revision, clean: exitCode === 0 } });
+}
+const checkedRule = (text) => ({ commands: ["true"], doneWhen: `1. ${text}`, conditions: [{ text, evidence: "", check: "unit", basis: "delegated" }] });
+
+// Plan "Redesign Done when", step 3: governed integration by the opener goes through the Done when evidence gate; the user's confirmed
+// Merge of the same kind of card does not.
+test("Done when evidence: a governed integrate needs each condition's check passed for that condition on the submitted commit; the user's confirmed Merge is not gated", async () => {
+  const f = fixture();
+  const m = await governedRoot(f, WIDE);
+  await f.board.ensureWorktree(m);
+  const { c: a, head } = await submitted(f, m, "a", "a.txt", "A\n");
+  const text = "A is written";
+  f.board.update(a, { completion: checkedRule(text) });
+  const integrate = () => request(f.board, { op: "integrate", by: m.id, session: m.sessionId, protocol: 3, id: a.id });
+  // Failed: refused (the readiness check refuses a failed run first; the evidence says Fail).
+  checkRun(f, a, 1, { revision: head, condition: text, exitCode: 1 });
+  assert.ok((await integrate()).error, "a failed check never integrates");
+  assert.deepEqual(f.board.evidenceOf(a).map((e) => e.state), ["fail"]);
+  // Stale: the run passed for the condition as it was worded then. The receipt itself matches the submitted commit.
+  checkRun(f, a, 2, { revision: head, condition: "A is written somewhere" });
+  assert.ok(!codes(await f.board.readiness(a, "integrate", undefined, m.id)).includes("checks"), "readiness alone would let it through");
+  assert.match((await integrate()).error, /Done when evidence is not current: 1\. A is written: Stale \(The condition changed after check unit ran/);
+  // Missing: a passing run that did not cover this condition's check.
+  checkRun(f, a, 3, { revision: head, conditions: null });
+  assert.match((await integrate()).error, /1\. A is written: Needs evidence \(The last check run did not include check unit/);
+  assert.equal(a.integrated, undefined, "nothing was integrated");
+  // Passed for this condition on the submitted commit: integrated.
+  checkRun(f, a, 4, { revision: head, condition: text });
+  assert.deepEqual(f.board.evidenceOf(a).map((e) => e.state), ["pass"]);
+  const r = await integrate();
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.deepEqual([a.status, a.integrated.head, a.integrated.into], ["done", head, m.id]);
+  // the user's Merge, confirmed in its dialog, is his own decision: stale evidence does not hold it.
+  const { c: b, head: bHead } = await submitted(f, m, "b", "b.txt", "B\n");
+  f.board.update(b, { completion: checkedRule("B is written") });
+  checkRun(f, b, 1, { revision: bHead, condition: "B was written once" });
+  assert.match(await f.board.evidenceProblem(b), /Stale/);
+  await f.board.finish(b, "merge", confirmationFor(await f.board.readiness(b, "integrate")));
+  assert.equal(b.integrated.into, m.id);
 });

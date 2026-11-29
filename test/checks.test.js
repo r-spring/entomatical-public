@@ -553,7 +553,7 @@ test("BUG-14: every check command gets a whole, finite time limit, and it is sti
 test("BUG-14: the shipped catalogue's limit for the full suite covers its slowest measured run with two more ahead in the queue", () => {
   const { readCatalogue, checkLimitsMs, CHECK_TIME_FACTOR, MAX_CHECK_LIMIT_MS } = require("../out/checks.js");
   const catalogue = readCatalogue(path.join(__dirname, ".."));
-  // Windows, the slow machine. 521.3 s: the test runner's duration in the audit's run (docs/plans/2026-11-18-workspace-remediation.md,
+  // Windows, the slow machine. 521.3 s: the test runner's duration in the audit's run (docs/plans/2026-11-25-open-plans.md, part 1,
   // exit 1, 3 failed), which the old limit of 2 x 3 minutes stopped. `npm test` alone on 19 November 2026, both past those 360 s:
   // 383.0 s at 1e7119c8 (3.6 s before the queue, 0 s waiting, 379.5 s holding the lock; exit 0, 1,595 tests, 35 skipped) and
   // 407.9 s at 7998967e (3.7 s, 0 s, 404.2 s; exit 1, 1,599 tests, 1 failed: test/plan-setup-webview.test.js, which passes alone).
@@ -751,3 +751,68 @@ for (const fault of ["host exit", "receipt EIO"]) {
     }
   });
 }
+
+// Plan "Redesign Done when", step 3: each condition's evidence from the card's latest check run, the user's confirmation or the last Review.
+test("Done when evidence: Pass, Fail and Stale from the check receipt, Needs evidence when nothing covers a condition, who confirmed each", () => {
+  const { conditionEvidence, requiredEvidenceProblem, withConditionChecks } = require("../out/checks.js");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "entomatical-evidence-"));
+  try {
+    const run = path.join(dir, "checks", "c1", "1");
+    fs.mkdirSync(run, { recursive: true });
+    const conditions = [{ text: "The extension compiles", evidence: "npm run build exits 0.", check: "build", basis: "proposed" },
+      { text: "The unit tests pass", evidence: "", check: "unit", basis: "proposed" },
+      { text: "Lint is clean", evidence: "", check: "lint", basis: "proposed" },
+      { text: "Retry checks starts a new run on Windows", evidence: "The new run folder.", check: "", basis: "stated" }];
+    saveJson(path.join(run, "job.json"), { commands: ["npm run build", "npm test", "npm run lint"], revision: "aaaaaaa1", at: "2026-11-27T10:00:00.000Z",
+      conditions: [{ text: conditions[0].text, check: "build", command: "npm run build" }, { text: conditions[1].text, check: "unit", command: "npm test" }, { text: conditions[2].text, check: "lint", command: "npm run lint" }] });
+    saveJson(path.join(run, "check-0.json"), { command: "npm run build", exitCode: 0 });
+    saveJson(path.join(run, "check-1.json"), { command: "npm test", exitCode: 1 }); // the worker stops here: lint never ran
+    const task = { id: "c1", completion: { commands: ["npm run build", "npm test", "npm run lint"], doneWhen: "x", conditions }, checks: { status: "error", run, revision: "aaaaaaa1", clean: false } };
+    const at = (head) => conditionEvidence(task, { head, clean: true });
+    const now = at("aaaaaaa1");
+    assert.deepEqual(now.map((e) => [e.state, e.by, e.log]), [
+      ["pass", "check build (npm run build)", 0], ["fail", "check unit (npm test)", 1], ["needs-evidence", "check lint (npm run lint)", undefined], ["needs-evidence", "", undefined]]);
+    assert.match(now[2].detail, /did not run: an earlier check failed/);
+    assert.match(requiredEvidenceProblem(task, { head: "aaaaaaa1", clean: true }), /2\. The unit tests pass: Fail .*3\. Lint is clean: Needs evidence/);
+    // A new commit: the same results no longer apply.
+    const later = at("bbbbbbb2");
+    assert.deepEqual(later.slice(0, 2).map((e) => [e.state, e.log]), [["stale", 0], ["stale", 1]]);
+    assert.match(later[0].detail, /It ran on aaaaaaa; the work is now at bbbbbbb/);
+    // Uncommitted changes make a pass stale too.
+    assert.equal(conditionEvidence(task, { head: "aaaaaaa1", clean: false })[0].state, "stale");
+    // A run on uncommitted work: its result is shown while that work is still there, but never releases integration.
+    const dirtyRun = path.join(dir, "checks", "c1", "0");
+    fs.cpSync(run, dirtyRun, { recursive: true }); saveJson(path.join(dirtyRun, "job.json"), { ...readJson(path.join(run, "job.json")), clean: false });
+    const dirty = { ...task, checks: { ...task.checks, run: dirtyRun } };
+    assert.deepEqual([conditionEvidence(dirty, { head: "aaaaaaa1", clean: false })[0]].map((e) => [e.state, e.unclean]), [["pass", true]]);
+    assert.match(requiredEvidenceProblem(dirty, { head: "aaaaaaa1", clean: false }), /1\. The extension compiles: Not on a commit/);
+    assert.equal(conditionEvidence(dirty, { head: "aaaaaaa1", clean: true })[0].state, "stale", "the uncommitted changes it ran on are gone");
+    // The criteria changed after the run: the edited condition's result is stale, the unchanged one keeps its pass.
+    const edited = { ...task, completion: { ...task.completion, conditions: [{ ...conditions[0], text: "The extension and the webview compile" }, ...conditions.slice(1)] } };
+    assert.deepEqual(conditionEvidence(edited, { head: "aaaaaaa1", clean: true }).slice(0, 1).map((e) => e.state), ["stale"]);
+    assert.match(conditionEvidence(edited, { head: "aaaaaaa1", clean: true })[0].detail, /The condition changed after check build ran/);
+    // The judgment condition: the user's confirmation, then the newer Review finding, each named; a new commit makes the user's stale.
+    const confirmed = { ...task, doneEvidence: [{ text: conditions[3].text, note: "Saw the new run folder", by: "the user", at: "2026-11-27T11:00:00.000Z", revision: "aaaaaaa1" }] };
+    assert.deepEqual([conditionEvidence(confirmed, { head: "aaaaaaa1" })[3]].map((e) => [e.state, e.by, e.detail]), [["confirmed", "the user", "Saw the new run folder"]]);
+    assert.equal(conditionEvidence(confirmed, { head: "bbbbbbb2" })[3].state, "stale");
+    const reviewed = { ...confirmed, doneReview: { model: "claude-fable-5-2", at: "2026-11-27T12:00:00.000Z", findings: [{ conditionIndex: 4, condition: conditions[3].text, status: "not-met", evidence: "No retry log." }] } };
+    assert.deepEqual([conditionEvidence(reviewed, { head: "aaaaaaa1" })[3]].map((e) => [e.state, e.by]), [["not-met", "Review (claude-fable-5-2)"]]);
+    assert.equal(conditionEvidence({ ...reviewed, doneReview: { ...reviewed.doneReview, workedAfter: true } }, { head: "aaaaaaa1" })[3].state, "confirmed", "a review the session worked after gives way");
+    // the user's confirmation never releases a check-bound condition for integration.
+    const vouched = { ...task, doneEvidence: [{ text: conditions[1].text, note: "Ran it myself", by: "the user", at: "2026-11-27T11:00:00.000Z", revision: "aaaaaaa1" }] };
+    assert.match(requiredEvidenceProblem(vouched, { head: "aaaaaaa1", clean: true }), /The unit tests pass: Fail/);
+    // All checks pass on the current revision: nothing stands in the way; no checks ran yet: each needs evidence.
+    saveJson(path.join(run, "check-1.json"), { command: "npm test", exitCode: 0 });
+    const run2 = path.join(dir, "checks", "c1", "2"); fs.cpSync(run, run2, { recursive: true }); saveJson(path.join(run2, "check-2.json"), { command: "npm run lint", exitCode: 0 });
+    assert.equal(requiredEvidenceProblem({ ...task, checks: { status: "complete", run: run2, revision: "aaaaaaa1", clean: true } }, { head: "aaaaaaa1", clean: true }), undefined);
+    assert.deepEqual(conditionEvidence({ ...task, checks: undefined }, {}).map((e) => e.state), ["needs-evidence", "needs-evidence", "needs-evidence", "needs-evidence"]);
+    // Older cards: a one-line rule is split as Review splits it; a card with no Done when has no evidence rows (prompt-only Review).
+    assert.deepEqual(conditionEvidence({ id: "o", completion: { commands: [], doneWhen: "1. A exists. 2. B exists." } }, {}).map((e) => [e.text, e.state]), [["A exists.", "needs-evidence"], ["B exists.", "needs-evidence"]]);
+    assert.deepEqual(conditionEvidence({ id: "p", completion: { commands: [] } }, {}), []);
+    // Binding: a named check joins completion.commands once, as its catalogue command; nothing changes without a catalogue.
+    const catalogue = { build: { run: "npm run build" }, unit: { run: "npm test" } };
+    const record = { commands: ["npm test"], doneWhen: "x", conditions: conditions.slice(0, 2) };
+    assert.deepEqual(withConditionChecks(record, catalogue).commands, ["npm test", "npm run build"]);
+    assert.equal(withConditionChecks(record, undefined), record);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});

@@ -43,6 +43,7 @@ async function requireFinishFixture(repo: string, origin: string): Promise<strin
 type SelfTests = {
   selftest: (board: Board) => Promise<void>;
   "selftest-panel": (board: Board) => Promise<void>;
+  "selftest-provider-panel": (board: Board) => Promise<void>;
   "selftest-codex": (board: Board) => Promise<void>;
   "selftest-finish": (board: Board, origin: string, account: string) => Promise<void>;
 };
@@ -175,6 +176,60 @@ export async function panelTest(board: Board) {
 }
 
 /**
+ * Antigravity panel check (F131): needs the Antigravity extension in an Extension Development Host, signed in and past its first-run
+ * page, and the Antigravity row connected on the board (Accounts). A real conversation runs: three short turns, the last one stopped.
+ * Results: <repo>/.entomatical/selftest-provider-panel-result.jsonl.
+ */
+export async function providerPanelTest(board: Board) {
+  const out = path.join(board.dir, "selftest-provider-panel-result.jsonl");
+  const log = (step: string, data: object) => fs.appendFileSync(out, JSON.stringify({ step, at: new Date().toISOString(), ...data }) + "\n");
+  await sleep(20_000); // a window with many extensions restarts its extension host soon after start
+  const until = async (ok: () => boolean, ms: number) => {
+    for (const end = Date.now() + ms; Date.now() < end && !ok(); ) await sleep(1000);
+    return ok();
+  };
+  log("begin", {});
+  try {
+    const account = board.accountList().find((a) => a.provider === "antigravity");
+    if (!account) throw new Error("No Antigravity account on the board: connect it under Accounts first.");
+    const marker = "panel-check.txt";
+    const task = board.add("provider panel", `Run exactly this shell command once, without changing directory first, then reply with just the word DONE:\n\nnode -e "require('fs').writeFileSync('${marker}', process.cwd())"`, account.name);
+    const now = () => board.get(task.id) ?? task;
+    const state = () => ({ status: now().status, interrupted: now().interrupted ?? false, live: board.live().includes(task.id), own: board.own().includes(task.id) });
+    log("default", { extension: board.providerPanel("antigravity")?.extension, startsInPanel: board.startsInProviderPanel(task), route: board.routeOf(task, "panel").mode });
+
+    // Start: the conversation is in the card's worktree, and the card follows it to Review when the turn ends.
+    const started = Date.now();
+    await board.startInProviderPanel(task);
+    log("start", { seconds: Math.round((Date.now() - started) / 1000), record: now().providerPanel, worktree: now().worktree, sessionId: now().sessionId ?? null, ...state() });
+    const ended = await until(() => now().status === "review", 180_000);
+    const inWorktree = path.join(now().worktree ?? "", marker);
+    log("turn-ended", { ended, seconds: Math.round((Date.now() - started) / 1000), ...state(),
+      fileInWorktree: fs.existsSync(inWorktree) ? fs.readFileSync(inWorktree, "utf8") : null, fileInMain: fs.existsSync(path.join(board.repo, marker)) });
+
+    // Follow-up from the board: typed into the same conversation, Running again, then Review.
+    const followed = Date.now();
+    await board.sendToProviderPanel(now(), "Do not use any tool. Reply with just the word KIWI.");
+    log("follow-up", { seconds: Math.round((Date.now() - followed) / 1000), takes: board.panelTakesFollowUp(now()), ...state() });
+    log("follow-up-ended", { ended: await until(() => now().status === "review", 120_000), seconds: Math.round((Date.now() - followed) / 1000), ...state() });
+
+    // Stop during a turn: cancelled in the panel, Interrupted on the card, and the panel's report does not move it back.
+    await board.sendToProviderPanel(now(), `Run exactly this shell command and wait for it to finish:\n\nnode -e "setTimeout(() => {}, 120000)"`);
+    await sleep(10_000);
+    log("before-stop", state());
+    board.stop(now());
+    log("stop", state());
+    await sleep(12_000);
+    log("after-stop", state());
+    await board.openProviderPanel(now());
+    log("open", { ok: true });
+  } catch (e) {
+    log("error", { message: e instanceof Error ? e.stack : String(e) });
+  }
+  log("end", {});
+}
+
+/**
  * Live check of the card's Finish button with a real Claude session. The disposable repo needs a sibling bare origin and a
  * .claude/settings.json that lets sessions edit and run commands. The task session leaves an uncommitted edit to a.txt and stays
  * open; meanwhile another clone pushes a conflicting edit of a.txt to origin. Finish must close the session's tab, wait for its
@@ -229,7 +284,7 @@ export async function finishTest(board: Board, origin: string, wanted: string) {
         return p?.target === "main" && p.remote === "origin" && p.remoteBranch === "main";
       },
         (s) => { steps.push(s); log("step", { step: s }); }, undefined, undefined,
-        { beforePush: async (worktree) => { await requireFinishFixture(board.repo, origin); await finishOrigin(worktree, origin); } });
+        { stopsWork: false, beforePush: async (worktree) => { await requireFinishFixture(board.repo, origin); await finishOrigin(worktree, origin); } });
       log("finished", { ok: notes !== false, notes });
     } catch (e) {
       log("finished", { ok: false, error: e instanceof Error ? e.message : String(e) });

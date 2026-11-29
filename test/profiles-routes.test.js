@@ -88,7 +88,7 @@ test("Board: a strict card is refused on panel continuation, Codex's editor and 
   }
 });
 
-// ---- plan docs/plans/2026-11-17-strict-profile-faults-plan.md, steps 1 and 2 ----
+// ---- plan docs/plans/2026-11-25-open-plans.md, part 2, steps 1 and 2 ----
 
 test("resolver: a proven route supports only what its recipe can load, on the OS and CLI release it was proven with (AC-A)", () => {
   const snap = (items) => { const s = { id: "workspace:x", revision: 1, name: "S", variants: { claude: { items } } }; return { mode: "strict", pinnedAt: "t", snapshot: { ...s, hash: P.revisionHash(s) } }; };

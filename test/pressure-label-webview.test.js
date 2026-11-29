@@ -8,7 +8,8 @@ const cdp = require("./compile-webview-cdp");
 
 const now = new Date().toISOString();
 const plan = { id: "root", title: "Card root", prompt: "p", status: "review", createdAt: now, updatedAt: now,
-  orchestrator: { caps: {}, opened: 0 }, plan: { steps: 3, points: 12, caps: { open: 2, total: 4, depth: 2, pending: 2, watchers: 1, perWatcher: 2 } } };
+  orchestrator: { caps: {}, opened: 0 }, plan: { steps: 3, points: 12, preview: "submitted-preview", text: "## Steps\n- Ship the changes.",
+    caps: { open: 2, total: 4, depth: 2, followUps: 3, pending: 2, watchers: 1, perWatcher: 2 } } };
 
 test("webview: the pressure-watcher checkbox reads Watchers off, then Watchers on when ticked, and Approve sends its state", { timeout: 60_000 }, async (t) => {
   if (!cdp.edgePath()) { t.skip("Microsoft Edge, Chrome or Chromium is not available on this machine; the webview check was not run."); return; }
@@ -38,7 +39,7 @@ test("webview: the pressure-watcher checkbox reads Watchers off, then Watchers o
 
     await page.evaluate(`window.__posted.length = 0; [...document.querySelectorAll('[data-task="root"] button')].find((b) => b.textContent === "Approve").click(); true`);
     const sent = (await page.evaluate("window.__posted")).find((m) => m.type === "approvePlan");
-    assert.equal(sent?.pressureWatchers, true, "Approve sends the ticked state");
+    assert.deepEqual(sent, { type: "approvePlan", id: plan.id, preview: plan.plan.preview, pressureWatchers: true }, "Approve sends the ticked state for the displayed preview");
 
     await page.evaluate(`${box}.click(); true`);
     assert.equal((await read()).next, "Watchers off", "unticking shows Watchers off again");

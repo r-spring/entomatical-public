@@ -14,7 +14,9 @@
     getState: () => window.__state,
   });
   // The host is simulated by the test: window.__host(data) delivers one message as the extension would.
-  window.__host = (data) => window.dispatchEvent(new MessageEvent("message", { data }));
+  // F130: a board state (it has tasks) that names no `cards` gets every optional card part switched on, as in compile-webview-harness.html.
+  const ALL_CARD_PARTS = Object.fromEntries(["tokenCounts", "prompts", "sessionDetails", "timeline", "runReport", "subagents", "review", "ruleComparison", "checkFailure", "blockedProfile", "planProfileReasons", "improveHeldBack"].map((part) => [part, true]));
+  window.__host = (data) => window.dispatchEvent(new MessageEvent("message", { data: data && Array.isArray(data.tasks) && !("cards" in data) ? { ...data, cards: ALL_CARD_PARTS } : data }));
 </script>
 <script nonce="terminal-test" src="../node_modules/@xterm/xterm/lib/xterm.js"></script>
 <script nonce="terminal-test" src="../node_modules/@xterm/addon-fit/lib/addon-fit.js"></script>

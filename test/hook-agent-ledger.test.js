@@ -30,6 +30,21 @@ test("other tools get no agent field", () => {
   const line = run({ hook_event_name: "PostToolUse", session_id: "s", cwd: "/w", tool_name: "Bash", tool_input: { command: "ls" }, tool_response: { stdout: "x" } });
   assert.equal(line.agent, undefined);
 });
+// The Stop input as Claude Code 2.1.332 sends it (live probe on Windows, 28 November 2026, card a51eea): background_tasks lists what the
+// turn leaves running, and is empty once each has ended or was stopped.
+test("a Stop keeps the id and type of each background task it leaves running, never its command", () => {
+  const scratch = path.join(os.tmpdir(), "claude", "ebac871bf03374fc", "s", "scratchpad");
+  const stop = (background_tasks) => run({ hook_event_name: "Stop", session_id: "s", cwd: "/w", scratchpad_dir: scratch, last_assistant_message: "STARTED", background_tasks, session_crons: [] });
+  const line = stop([{ id: "bo05n0hhy", type: "shell", status: "running", description: "Background ping for live check", command: "ping -n 6 127.0.0.1" }, { id: "../x", type: "shell" }, "junk"]);
+  assert.deepEqual(line.background, [{ id: "bo05n0hhy", type: "shell" }]);
+  assert.equal(line.scratchpad_dir, scratch);
+  assert.ok(!JSON.stringify(line).includes("ping"), "command and description never copied");
+  const odd = run({ hook_event_name: "Stop", session_id: "s", cwd: "/w", scratchpad_dir: "not/absolute", background_tasks: [{ id: "b1" }] });
+  assert.deepEqual([odd.background, odd.scratchpad_dir], [[{ id: "b1" }], undefined], "a folder that is not an absolute path is left out");
+  const none = stop([]);
+  assert.deepEqual([none.background, none.scratchpad_dir], [undefined, undefined], "a Stop that leaves nothing running carries neither");
+  assert.equal(run({ hook_event_name: "PostToolUse", session_id: "s", cwd: "/w", tool_name: "Bash", tool_input: { command: "ls" }, background_tasks: [{ id: "b1", type: "shell" }] }).background, undefined, "only a Stop");
+});
 // A notification as Claude Code 2.1.319 sends it (card 631b83's events, 8 November 2026). The reply between <result> tags is the
 // sub-agent's own text; the <worktree> element comes only for an agent run in a worktree of its own.
 const USAGE = "<usage><subagent_tokens>76427</subagent_tokens><tool_uses>29</tool_uses><duration_ms>154657</duration_ms></usage>";

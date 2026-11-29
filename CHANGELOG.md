@@ -2,6 +2,32 @@
 
 Source changes are listed below. Check [GitHub Releases](https://github.com/r-spring/entomatical-public/releases) for published releases and any attached packages.
 
+## 0.8.29
+
+### Changed
+
+- The board hides **Queued**, **Needs input**, and **Review** when they have no visible cards. On a Codex editor card in Review, **Focus** opens the conversation and **Resume** starts another turn.
+- **Refine draft** and **Improve prompt** can propose **Done when** conditions. **Apply** saves the prompt and conditions together. Each condition on the card shows its check result and can be edited and confirmed.
+- When you add or resume a Claude orchestrator card, you can choose the Claude Code panel or the card terminal. **Hand Back** returns a card you took over to the board so it can handle waiting notices. Completed handoffs move to the archive.
+
+### Fixed
+
+- Plan approval records the proposal and limits you reviewed. Changed proposals need fresh approval, and an incompatible saved plan identifies the step to fix before it starts.
+- Whole-run review accounts for follow-up instructions and child work. Finish delivers the revision that passed its checks. In a Battle Royale, only the selected contestant can deliver.
+- On Linux, Finish releases verified helpers that still hold the card's worktree open.
+
+## 0.8.28
+
+### Fixed
+
+- **Switch account on a card with running subagents (F41):** a card's subagents can run as Claude Code background sessions, which Claude Code's own daemon hosts and no window holds. The board refused them as "This session is open in another window", so a card whose account had reached its limit could not be moved. Switch account on the parent card now stops every background session it started and moves each one to the chosen account, where it waits in Review with Resume. Switch account and Resume on a background session's own card stop it and continue it on the board, and that card shows Resume where Open was. A background session's card that is resumed continues on the model it ran on. Rename and the other refusals on such a card say it is a background session and what works.
+
+## 0.8.26
+
+### Fixed
+
+- **Board freezes with many cards (F68):** the board's redraw and its 3-second tick read the same Codex rollouts, account lists and session folders again for every card, and formatted every timeline time again. With 181 cards this froze the window's extension host for up to 5 seconds at a time, which made Claude Code's speech-to-text in that window slow or fail. Each is now read once per pass, and a formatted time is kept (25 November 2026). Every card's view is still built again on every redraw; that is in the request list as M-08.
+
 ## 0.8.25
 
 ### Removed
@@ -9,10 +35,6 @@ Source changes are listed below. Check [GitHub Releases](https://github.com/r-sp
 - **3D lattice tab (F121):** the command "Entomatical: Open 3D Lattice", its tab and the board code that served its Open card are gone. The lattice is being remade as a separate app (25 November 2026).
 
 ## 0.8.24
-
-### Added
-
-- **3D lattice tab (F121):** the command "Entomatical: Open 3D Lattice" opens one tab that draws the board's cards as a wireframe lattice, coloured by status, with lines from a subtask to its parent, from an orchestrator to the cards it opened, and from a card to the one it starts after. It follows board changes. Click a card to see its title, status, runtime, account and model; Open card does what Open does on the board. Done cards older than the newest 40 are left out and counted (18 November 2026).
 
 ### Changed
 

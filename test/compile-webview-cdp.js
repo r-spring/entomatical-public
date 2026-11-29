@@ -604,9 +604,8 @@ async function runPromptControlScenarios({ evaluate, reload }) {
   assert.equal(await followUpValue(), D, "follow-up improvements never apply themselves");
   assert.match(await evaluate(`document.querySelector('.completion').textContent`), /Done when written by claude-fable-5-5 · high effort\./);
   assert.doesNotMatch(await evaluate(`document.querySelector('.completion').textContent`), /prompt stated none/);
-  const ruleLabel = await evaluate(`document.querySelector('label[for="autoRule"]').textContent`);
-  assert.equal(ruleLabel, "Done When: Fable");
-  assert.match(await evaluate(`document.querySelector('label[for="autoRule"]').title`), /Fable at high effort.*goal and when it is done/);
+  // The standalone Done When toggle is gone from the form (plan "Redesign Done when", step 4); a stored rule still shows on its card (above).
+  assert.equal(await evaluate(`document.querySelector('label[for="autoRule"]')`), null);
   assert.ok(!(await evaluate(`window.__posted.map(m => m.type)`)).some(t => ["create", "send"].includes(t)), "helper controls never create or send a task");
   // Reset only the simulated task state before the existing compile scenarios.
   await host({ tasks: [], own: [], live: [], accounts: [account] });

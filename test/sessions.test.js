@@ -102,6 +102,41 @@ test("Claude discovery separates existing Linux Repo and repo checkouts", { skip
   }
 });
 
+// F41: a background session (`claude --bg`, or one a session started) is a separate CLI under Claude Code's daemon. Its file, read
+// on 26 November 2026 (CLI 2.1.332), holds kind "bg" and jobId, the first 8 characters of its session id, which `claude stop` takes.
+test("liveSessions reads what kind of session a file names, and a background session's job id", () => {
+  const repo = tmp(), sessions = path.join(s.DEFAULT_DIR, "sessions");
+  fs.mkdirSync(sessions, { recursive: true });
+  const write = (name, extra) => fs.writeFileSync(path.join(sessions, `${name}.json`), line({ pid: process.pid, cwd: repo, sessionId: name, status: "idle", ...extra }));
+  write("cfeb5340-bg", { kind: "bg", jobId: "cfeb5340", agent: "general-purpose" });
+  write("panel", { kind: "interactive" });
+  write("older-cli", {});
+  write("odd", { kind: "bg", jobId: "x; rm -rf" }); // a job id goes on a command line: only the CLI's own form is kept
+  try {
+    const by = Object.fromEntries(s.liveSessions(repo).map((x) => [x.sessionId, [x.kind, x.jobId]]));
+    assert.deepEqual(by, { "cfeb5340-bg": ["bg", "cfeb5340"], panel: ["interactive", undefined], "older-cli": [undefined, undefined], odd: ["bg", undefined] });
+  } finally {
+    for (const name of ["cfeb5340-bg", "panel", "older-cli", "odd"]) fs.rmSync(path.join(sessions, `${name}.json`), { force: true });
+  }
+});
+
+// F41, card b14f9e: a found card has no model of its own, so the board reads the one its saved conversation last ran on.
+test("lastModel reads the model of a saved conversation's last assistant message", () => {
+  const file = path.join(tmp(), "conversation.jsonl");
+  assert.equal(s.lastModel(file), undefined); // no file
+  const said = (model, extra = {}) => line({ type: "assistant", message: { role: "assistant", model, content: [{ type: "text", text: "ok" }] }, ...extra });
+  fs.writeFileSync(file, line({ type: "user", message: { role: "user", content: "p" } }));
+  assert.equal(s.lastModel(file), undefined); // nothing answered yet
+  fs.appendFileSync(file, said("claude-opus-5-5") + line({ type: "user", message: { role: "user", content: "again" } }) + said("claude-haiku-5-5"));
+  assert.equal(s.lastModel(file), "claude-haiku-5-5"); // the last one, not the first
+  // Not a model the conversation ran on: the CLI's own notices ("<synthetic>"), a subagent's line, a line still being written.
+  fs.appendFileSync(file, said("<synthetic>") + said("claude-sonnet-5-5", { isSidechain: true }) + line({ type: "user", message: { role: "user", content: "x" } }) + '{"type":"assistant","message":{"model":"claude-fab');
+  assert.equal(s.lastModel(file), "claude-haiku-5-5");
+  // Far from the end: a long tool result after it (the file is read backwards in pieces).
+  fs.appendFileSync(file, "\n" + line({ type: "user", message: { role: "user", content: "r".repeat(700_000) } }));
+  assert.equal(s.lastModel(file), "claude-haiku-5-5");
+});
+
 test("sessionName: the CLI's derived placeholder is not a title", () => {
   assert.equal(s.sessionName({ name: "c40724-15", nameSource: "derived" }), undefined);
   assert.equal(s.sessionName({ name: "Fix login", nameSource: "user" }), "Fix login");

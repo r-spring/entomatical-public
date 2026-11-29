@@ -88,6 +88,26 @@ test("webview: from 180 px to 1400 px nothing scrolls sideways, is cut at a card
     const target = await cdp.waitFor(async () => (await cdp.listTargets(edge.port)).find((x) => x.type === "page" && x.url.toLowerCase() === url.toLowerCase()), "the harness page");
     page = await cdp.Cdp.connect(target.webSocketDebuggerUrl);
     await cdp.waitFor(() => page.evaluate("window.__ready === true"), "board.js to finish loading in the harness");
+    await t.test("Queued, Needs input and Review appear with their first displayed card and disappear with their last", async () => {
+      const layout = async (tasks) => {
+        await page.evaluate(`window.__host(${JSON.stringify({ tasks, live: [], own: [], accounts: [] })}); true`);
+        return page.evaluate(`[...document.querySelectorAll(".columns > .stack")].map(stack =>
+          [...stack.children].map(column => column.querySelector("h3").textContent))`);
+      };
+      const running = "Running (0)", done = "▸ Done (0)";
+      const empty = [[running], [done]];
+      const moving = (status) => card("moving", { status });
+      assert.deepEqual(await layout([]), empty);
+      assert.deepEqual(await layout([moving("queued")]), [["Queued (1)", running], [done]]);
+      assert.deepEqual(await layout([moving("needs-input")]), [[running], ["Needs input (1)"], [done]]);
+      assert.deepEqual(await layout([moving("review"), card("other")]), [[running], ["Review (2)"], [done]]);
+      assert.deepEqual(await layout([moving("review")]), [[running], ["Review (1)"], [done]]);
+      assert.deepEqual(await layout([]), empty);
+
+      const run = tasks.find(t => t.id === "orch");
+      assert.deepEqual(await layout([run, ...kids]), [["Running (1)"], [done]],
+        "the parent displayed in Running and its folded Review child leave Review hidden");
+    });
     for (const open of [false, true]) {
       for (const width of [180, 283, 520, 900, 1400]) {
         await page.send("Emulation.setDeviceMetricsOverride", { width, height: 900, deviceScaleFactor: 1, mobile: false });

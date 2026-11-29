@@ -108,6 +108,48 @@ test("a resumed card finds its transcript and its subagents under another accoun
   assert.deepEqual(board.subagentsOf(done).map((a) => a.id).sort(), ["a1", "a2"]);
 });
 
+test("inside a read pass the account list is asked once for every card's folder; outside one, at every call", () => {
+  // A redraw resolves each card's account folder several times (claudePlaces), and each answer listed the provider profile folders
+  // again: 8 % of the extension host's freezes in its profiles of 25 November 2026.
+  const board = open(fs.mkdtempSync(path.join(os.tmpdir(), "entomatical-places-repo-")));
+  const first = path.join(home, ".claude-accounts", "first"), moved = path.join(home, ".claude-accounts", "moved");
+  let asked = 0, folder = first;
+  board.accountList = () => { asked++; return [{ name: "first@example.test", configDir: folder }, { name: "Codex", provider: "codex" }]; };
+  const cards = ["one", "two", "three"].map((id) => ({ id, account: "first@example.test" }));
+  const folders = () => cards.map((card) => board.configDirOf(card));
+  assert.deepEqual(folders(), [first, first, first]);
+  assert.equal(asked, 3);
+  assert.deepEqual(board.pass(folders), [first, first, first]);
+  assert.equal(asked, 4);
+  folder = moved; // a list that changes is seen by the next pass
+  assert.deepEqual(board.pass(folders), [moved, moved, moved]);
+  assert.equal(asked, 5);
+});
+
+test("a board's tick runs its scans as read passes: the account folders are listed per pass, however many cards there are", (t) => {
+  const board = open(fs.mkdtempSync(path.join(os.tmpdir(), "entomatical-places-repo-")));
+  board.accountList = () => [];
+  const root = path.join(home, ".claude-accounts");
+  fs.mkdirSync(root, { recursive: true });
+  let made = 0;
+  // Finished Claude cards whose transcripts are nowhere: each lookup of one lists the account folders (claudePlaces).
+  const add = (n) => { for (let i = 0; i < n; i++, made++) board.update(board.add(`card ${made}`, "prompt"), { sessionId: `00000000-0000-4000-8000-${String(made).padStart(12, "0")}`, status: "done" }); };
+  const listedInOneTick = () => {
+    board.tick(); // settles what a first tick or new cards bring
+    let listed = 0;
+    const real = fs.readdirSync;
+    const mock = t.mock.method(fs, "readdirSync", (folder, ...rest) => { if (String(folder) === root) listed++; return real.call(fs, folder, ...rest); });
+    try { board.tick(); } finally { mock.mock.restore(); }
+    return listed;
+  };
+  add(6);
+  const few = listedInOneTick();
+  add(18);
+  const many = listedInOneTick();
+  assert.ok(few >= 1, "a tick looks the cards' transcripts up");
+  assert.equal(many, few, `24 cards list the account folders as often as 6 do (${few} times)`);
+});
+
 test("the newest copy wins, one subagent seen in two places is listed once, and a vanished file is found again", () => {
   forgetSessionPlaces();
   const sessionId = "5e551011-0000-4000-8000-000000000002";

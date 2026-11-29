@@ -10,7 +10,7 @@ import * as path from "path";
 
 export const OPERATOR_TOKEN_FILE = () => path.join(os.homedir(), ".entomatical", "operator-token");
 /** What the operator may do from a terminal: what the card's own buttons do, plus answering a takeover request. Never Discard or Finish. */
-export const OPERATOR_OPS = ["stop", "resume", "done", "cancel", "send", "handoff", "approve", "deny"] as const;
+export const OPERATOR_OPS = ["stop", "resume", "done", "cancel", "send", "transfer", "approve", "deny"] as const;
 export type OperatorOp = typeof OPERATOR_OPS[number];
 export interface OperatorRequest { op: OperatorOp; id: string; text?: string; to?: string; reason?: string }
 /** How far a request's `at` may be from the board's clock. */
@@ -42,13 +42,13 @@ export function verifyOperator(raw: Record<string, unknown>, nonce: string, toke
 const ID = /^[0-9a-f]{6}$/;
 /** The operator request's own small schema: unknown fields refused, as for a card's requests. */
 export function validateOperatorRequest(raw: Record<string, unknown>): { request: OperatorRequest } | { error: string } {
-  const op = raw.op as OperatorOp;
+  const op = (raw.op === "handoff" ? "transfer" : raw.op) as OperatorOp; // transfer was handoff until 27 November 2026; the old name still works
   if (!(OPERATOR_OPS as readonly string[]).includes(String(op))) return { error: `The operator may ${OPERATOR_OPS.join(", ")}; not ${String(raw.op)} (Discard and Finish stay on the card)` };
   for (const k of Object.keys(raw)) if (!["v", "op", "by", "session", "at", "mac", "id", "text", "to", "reason"].includes(k)) return { error: `Unknown field "${k}" for ${op}` };
   if (typeof raw.id !== "string" || !ID.test(raw.id)) return { error: "id is not a card id" };
   const request: OperatorRequest = { op, id: raw.id };
   if (op === "send") { if (typeof raw.text !== "string" || !raw.text.trim() || raw.text.length > 24_000) return { error: "send needs text (up to 24000 characters)" }; request.text = raw.text; }
-  if (op === "handoff") { if (typeof raw.to !== "string" || !ID.test(raw.to)) return { error: "handoff needs --to <card id>" }; request.to = raw.to; }
+  if (op === "transfer") { if (typeof raw.to !== "string" || !ID.test(raw.to)) return { error: "transfer needs --to <card id>" }; request.to = raw.to; }
   if (raw.reason !== undefined) { if (typeof raw.reason !== "string" || raw.reason.length > 500) return { error: "reason must be text of at most 500 characters" }; request.reason = raw.reason.trim(); }
   return { request };
 }

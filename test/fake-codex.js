@@ -44,10 +44,14 @@ const answers = {
   // thread/name/set answers {} as the real CLI does; FAKE_CODEX_NAMES names a file that records each call as "<threadId>\t<name>\n".
   "thread/name/set": (p) => { if (process.env.FAKE_CODEX_NAMES) fs.appendFileSync(process.env.FAKE_CODEX_NAMES, `${p.threadId}\t${p.name}\n`); return {}; },
   "account/read": () => ({ account: process.env.FAKE_CODEX_LOGGED_OUT ? null : { type: "chatgpt", email: "User@Example.Test", planType: "pro" }, requiresOpenaiAuth: true }),
-  "model/list": (p) => p.cursor === "page-2"
-    ? { data: [{ model: "gpt-b", hidden: false, supportedReasoningEfforts: ["low", "high"], defaultReasoningEffort: "low" }], nextCursor: null }
-    : { data: [{ model: "gpt-a", hidden: false, isDefault: true, supportedReasoningEfforts: [{ reasoningEffort: "medium" }, { reasoningEffort: "ultra" }], defaultReasoningEffort: "medium" },
-      { model: "gpt-hidden", hidden: true, supportedReasoningEfforts: ["low"] }], nextCursor: "page-2" },
+  // As codex-cli does (28 November 2026): the hidden row only with includeHidden. FAKE_CODEX_NO_INCLUDE_HIDDEN plays an older CLI that refuses it.
+  "model/list": (p) => {
+    if ("includeHidden" in p && process.env.FAKE_CODEX_NO_INCLUDE_HIDDEN) throw new Error("unknown field includeHidden");
+    return p.cursor === "page-2"
+      ? { data: [{ model: "gpt-b", hidden: false, supportedReasoningEfforts: ["low", "high"], defaultReasoningEffort: "low" }], nextCursor: null }
+      : { data: [{ model: "gpt-a", hidden: false, isDefault: true, supportedReasoningEfforts: [{ reasoningEffort: "medium" }, { reasoningEffort: "ultra" }], defaultReasoningEffort: "medium" },
+        ...(p.includeHidden ? [{ model: "gpt-hidden", hidden: true, supportedReasoningEfforts: ["low"] }] : [])], nextCursor: "page-2" };
+  },
   "account/rateLimits/read": () => ({ rateLimits: { primary: { usedPercent: 12, windowDurationMins: 300, resetsAt: 1793000000 }, secondary: { usedPercent: 40, windowDurationMins: 10080, resetsAt: 1793600000 } } }),
 };
 send({ method: "account/updated", params: {} });
@@ -57,5 +61,7 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
   if (m.id === undefined) return; // the "initialized" notification
   if (process.env.FAKE_CODEX_LOG) fs.appendFileSync(process.env.FAKE_CODEX_LOG, JSON.stringify({ method: m.method, params: m.params, argv: process.argv.slice(2) }) + "\n");
   const answer = process.env.FAKE_CODEX_FAIL && m.method !== "initialize" ? undefined : answers[m.method];
-  send(answer ? { id: m.id, result: answer(m.params || {}) } : { id: m.id, error: { code: -32601, message: `unknown method ${m.method}` } });
+  let result;
+  try { result = answer?.(m.params || {}); } catch (e) { return send({ id: m.id, error: { code: -32602, message: e.message } }); }
+  send(answer ? { id: m.id, result } : { id: m.id, error: { code: -32601, message: `unknown method ${m.method}` } });
 });

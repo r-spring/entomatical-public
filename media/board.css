@@ -39,6 +39,8 @@ input, textarea, select { width: 100%; box-sizing: border-box; margin-bottom: va
   color: var(--vscode-input-foreground); background: var(--vscode-input-background); border: 1px solid var(--vscode-input-border, transparent); font: inherit; }
 /* max-width caps a flex item's content-sized minimum, so a long account name truncates in the select instead of widening the panel (F03). */
 select { width: auto; flex: 1; max-width: 100%; text-overflow: ellipsis; }
+/* F132: Panel or Terminal, beside Allow delegation and beside Resume: as wide as its word, on the buttons' line. */
+select.open-in { flex: none; margin-bottom: 0; font-size: calc(var(--fs-base) - 2px); min-height: 24px; padding: 0 var(--s1); }
 textarea { resize: vertical; overflow-y: auto; min-height: 3em; max-height: 40vh; caret-color: var(--vscode-input-foreground); }
 input:focus-visible, textarea:focus-visible { outline: 1px solid var(--vscode-focusBorder); outline-offset: 1px; }
 ::selection { background: var(--vscode-editor-selectionBackground); }
@@ -68,22 +70,21 @@ body.vscode-high-contrast button, body.vscode-high-contrast-light button { borde
 /* Accounts */
 .accounts { margin-bottom: var(--s2); }
 .accounts summary { cursor: pointer; font-weight: 600; margin-bottom: var(--s1); }
+.accounts .row > label { display: flex; align-items: center; gap: var(--s1); } /* Sync models' "Models" and its provider menu */
 .account { padding: 6px 0; border-top: 1px solid var(--line); } /* the user, 6 November 2026: less space between accounts */
 .account.active .account-who { color: var(--vscode-textLink-foreground); }
 .account-who { font-weight: 600; overflow-wrap: break-word; }
+.account-action { display: inline-block; flex: none; max-width: 100%; }
+.account-action > button { margin-inline-start: var(--s1); font-weight: normal; }
+@media (min-width: 240px) {
+  .account-heading { display: flex; align-items: center; gap: var(--s1); }
+  .account-heading .account-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+}
 .account .muted { margin: 1px 0 2px; }
 .provider.claude { color: var(--claude-color); }
 .provider.codex { color: var(--codex-color); }
 .provider.grok { color: var(--grok-color); }
 .provider.antigravity { color: var(--antigravity-color); }
-.model-table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; overflow-wrap: normal; } /* numbers stay whole; .model-scroll scrolls */
-.model-table th, .model-table td { text-align: right; padding: 2px 3px; }
-.model-table th[colspan] { text-align: left; overflow-wrap: anywhere; border-top: 1px solid var(--line); }
-.model-table thead th { font-weight: 600; font-size: var(--fs-small); color: var(--text-muted); vertical-align: bottom; }
-.model-scroll { overflow-x: auto; } /* a sidebar narrower than the table scrolls the table, not the board */
-.model-table tbody th { font-weight: normal; }
-.model-table .model-outcome td { text-align: left; overflow-wrap: anywhere; font-size: var(--fs-small); } /* F106: one line across the five columns; wraps, never widens the table */
-.model-table .model-few { opacity: 0.6; } /* under 5 measured cards: too few to compare */
 .quota { margin: var(--s1) 0; font-variant-numeric: tabular-nums; }
 .quota-label { display: flex; justify-content: space-between; flex-wrap: wrap; gap: var(--s1) var(--s3); }
 .quota meter { display: block; width: 100%; height: 12px; }
@@ -107,6 +108,9 @@ body.vscode-high-contrast button, body.vscode-high-contrast-light button { borde
 .dictate textarea { padding-right: 36px; }
 .dictate button { position: absolute; right: var(--s1); bottom: 10px; padding: 2px 6px; }
 .no-dictation .dictate button { display: none; }
+/* Attach (F127): the paperclip sits in the box's top right corner, above the mic, and stays when dictation is unavailable. */
+.dictate button.attach { top: var(--s1); bottom: auto; }
+.no-dictation .dictate button.attach { display: inline-block; }
 
 /* Columns */
 .columns { display: flex; flex-wrap: wrap; align-items: flex-start; gap: var(--s2); }
@@ -148,8 +152,10 @@ body.vscode-high-contrast .card::before, body.vscode-high-contrast-light .card::
 
 .title { font-weight: 600; font-size: var(--fs-title); margin: 2px 0; overflow-wrap: anywhere; }
 .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; border: 1px solid var(--text-muted); vertical-align: 1px; }
+/* By the column the card is drawn in (board.js): every Running card's dot is blue and pulses, every Review card's is solid green. */
 .dot.live { background: var(--status-running); border-color: transparent; animation: breathe 2s ease-in-out infinite; }
-.card[data-status="needs-input"] .dot.live { background: var(--status-needs-input); animation: none; }
+.dot.review { background: var(--status-review); border-color: transparent; }
+.card[data-status="needs-input"] > .title > .dot.live { background: var(--status-needs-input); animation: none; } /* its own dot, not those of the cards in its run row */
 @keyframes breathe { 0%, 100% { opacity: 1; } 50% { opacity: 0.45; } }
 @media (prefers-reduced-motion: reduce) { .dot.live { animation: none; } }
 
@@ -167,7 +173,7 @@ body.vscode-high-contrast .card::before, body.vscode-high-contrast-light .card::
 .completion button { margin-top: 2px; }
 .check-failure pre { max-height: 14em; overflow: auto; margin: 2px 0; padding: 4px; white-space: pre-wrap; font-size: 0.9em; background: var(--vscode-textCodeBlock-background); }
 .completion .rules textarea { width: 100%; box-sizing: border-box; margin-top: 4px; }
-/* Toggle buttons (the user, 11 November 2026): every on/off choice (Title: Haiku, Done When: Fable, Plan first, Card terminal, Orchestrator,
+/* Toggle buttons (the user, 11 November 2026): every on/off choice (Title: Haiku, Plan first, Card terminal, Orchestrator,
    Watchers) is a button, outlined with a hollow dot when off and filled with a solid dot when on. The checkbox
    inside keeps keyboard focus and state; it is just not drawn. The explanation is the label's title (mouse-over). */
 .toggle { position: relative; display: inline-flex; align-items: center; gap: 6px; cursor: pointer; user-select: none; padding: 2px var(--s2);
@@ -182,7 +188,7 @@ body.vscode-high-contrast .card::before, body.vscode-high-contrast-light .card::
 .toggle:has(input:disabled) { opacity: 0.5; cursor: not-allowed; }
 .toggle:has(input:focus-visible) { outline: 1px solid var(--vscode-focusBorder); outline-offset: 2px; }
 body.vscode-high-contrast .toggle:has(input:checked), body.vscode-high-contrast-light .toggle:has(input:checked) { border-color: var(--vscode-contrastActiveBorder, currentColor); }
-/* Title and Done When are split buttons (the user, 13 November 2026): the toggle, a 1 px line, then ▾ with the same border and
+/* Title is a split button (the user, 13 November 2026; Done When was one too until it was removed on 28 November 2026): the toggle, a 1 px line, then ▾ with the same border and
    on/off colours, so the two read as one control. ▾ opens .split-menu under it (board.js splitToggle shifts it left at a narrow panel). */
 .split { position: relative; display: inline-flex; align-items: stretch; }
 .split > .toggle { border-right: none; border-top-right-radius: 0; border-bottom-right-radius: 0; }
@@ -242,13 +248,6 @@ body.vscode-high-contrast .toggle:has(input:checked), body.vscode-high-contrast-
 .compilation .conflicts { padding-inline-start: 18px; margin: var(--s1) 0; overflow-wrap: anywhere; }
 .error, summary.error { color: var(--vscode-errorForeground); }
 
-.speech-controls { margin: var(--s2) 0 var(--s3); }
-.speech-controls > summary { cursor: pointer; font-weight: 600; padding-block: var(--s1); }
-.speech-controls[open] > summary { margin-bottom: var(--s1); }
-.speech-controls label { display: flex; align-items: center; gap: var(--s1); }
-.speech-controls .muted { overflow-wrap: anywhere; margin-top: var(--s1); }
-
-.speech-controls [hidden] { display: none; }
 .step { margin: 2px 0 6px; padding-left: 6px; border-left: 2px solid var(--vscode-textLink-foreground); overflow-wrap: anywhere; }
 .readiness { font-size: 0.9em; }
 .readiness.dependency, .readiness.resource { color: var(--vscode-editorWarning-foreground); }
@@ -287,6 +286,7 @@ body.vscode-high-contrast-light .chip:is(.asks, .repeating, .quiet.late, .verdic
 .profile-chip[open] > span { display: block; color: var(--text); margin-top: 2px; }
 .profile-lists > summary { cursor: pointer; font-size: var(--fs-small); }
 .plan { margin: 2px 0 6px; }
+.plan pre { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 300px; overflow-y: auto; }
 /* A fieldset is min-content wide by default, so the Governed run section was cut off in a narrow side bar (F111, W1). */
 .plan fieldset { min-inline-size: 0; }
 .run-row { display: block; width: 100%; text-align: left; margin-top: var(--s2); }

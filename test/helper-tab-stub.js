@@ -18,6 +18,6 @@ function helperTabStub() {
     show(requestId) { tabs.push({ shown: requestId }); }
     releaseBoard(boardKey) { tabs.push({ released: boardKey }); }
   }
-  return { tabs, module: { HelperTabs, helperTitle: real.helperTitle, refineView: real.refineView, improveView: real.improveView, reviewView: real.reviewView, usageNote: real.usageNote } };
+  return { tabs, module: { HelperTabs, helperTitle: real.helperTitle, refineView: real.refineView, improveView: real.improveView, usageNote: real.usageNote } };
 }
 module.exports = { helperTabStub };

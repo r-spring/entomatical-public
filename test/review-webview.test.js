@@ -125,29 +125,21 @@ test("webview: typed answers stay with their review: a redraw keeps them, a newe
   });
 });
 
-// 993639e added a second top-level reviewView; the later declaration replaced Review Prompt (Experimental)'s result view.
+// 993639e added a second top-level reviewView; the later declaration replaced the (since removed) Review prompt's result view.
 test("board.js declares each top-level function once", () => {
   const source = fs.readFileSync(path.join(__dirname, "..", "media", "board.js"), "utf8");
   const names = [...source.matchAll(/^(?:async\s+)?function\*?\s*([\w$]+)\s*\(/gm)].map((m) => m[1]);
   assert.deepEqual(names.filter((n, i) => names.indexOf(n) !== i), []);
-  assert.ok(names.includes("reviewView") && names.includes("doneReviewView"));
+  assert.ok(names.includes("doneReviewView"));
 });
 
-test("webview: Review Prompt (Experimental) shows its own result, and a card with a Done review keeps its Review dropdown", { timeout: 60_000 }, async (t) => {
+test("webview: a card with a Done review keeps its Review dropdown, and the removed Review prompt's message does nothing", { timeout: 60_000 }, async (t) => {
   await withBoard(t, [base("d2", { reviewFindings: "1. Tests pass: Not met.", doneReview: review() })], async (page) => {
     await cdp.waitFor(() => ev(page, `!!${panel("d2")}`), "the card's review dropdown");
-    const view = () => ev(page, `(() => { const v = document.querySelector('[data-refine-target="new"] .compilation'); return v && { status: v.querySelector('[role="status"]')?.textContent,
-      boxes: [...v.querySelectorAll("textarea")].map((x) => x.value), summaries: [...v.querySelectorAll("summary")].map((x) => x.textContent), buttons: [...v.querySelectorAll("button")].map((x) => x.textContent) }; })()`);
     await ev(page, `(() => { const b = document.querySelector('textarea[data-draft-target="new"]'); b.value = "Explain the test."; b.dispatchEvent(new Event("input")); return true; })()`);
     await ev(page, `window.__host({ cardAction: { type: "reviewPrompt", id: "new" } }); true`);
-    const [asked] = await posted(page, "reviewPrompt");
-    assert.equal(asked.draft, "Explain the test.");
-    assert.equal((await view())?.status, "Terra and Sol are improving the prompt…");
-    const result = { attempts: [{ label: "Terra", model: "gpt-6.1-terra", effort: "max", status: "ready", format: "prose", prompt: "Explain it." }],
-      review: { overview: "Terra kept the goal.", attempts: [], comparison: "", takeaways: [], model: "gpt-6-astra", effort: "ultra", elapsedMs: 5 } };
-    await ev(page, `window.__host(${JSON.stringify({ compilation: { requestId: asked.requestId, target: "new", original: "Explain the test.", ...result } })}); true`);
-    assert.deepEqual(await view(), { status: "Review by gpt-6-astra · ultra effort", boxes: ["Terra kept the goal.", "Explain it."],
-      summaries: ["Terra attempt (gpt-6.1-terra · max effort)"], buttons: ["Dismiss review"] });
+    assert.deepEqual(await posted(page, "reviewPrompt"), []);
+    assert.equal(await ev(page, `!!document.querySelector('[data-refine-target="new"] .compilation')`), false);
     assert.equal(await ev(page, `${panel("d2")}.querySelector("summary").textContent`), "Review: Not done");
   });
 });
@@ -269,5 +261,52 @@ test("webview: the recovered review replaces both progress messages and offers a
     assert.deepEqual(await posted(page, "reviewWork"), []);
     await clickIn(page, "cut", "Review");
     assert.deepEqual(await posted(page, "reviewWork"), [{ type: "reviewWork", id: "cut" }]);
+  });
+});
+
+// Plan "Redesign Done when", step 3: each condition shows Pass, Fail, Stale or Needs evidence and who or what gave it, with Log,
+// Confirm and Attach; Edit saves the box; a card with no Done when keeps its prompt-only Review panel.
+test("webview: Done when evidence per condition, its source, Log and Confirm, and Edit on the card", { timeout: 60_000 }, async (t) => {
+  const conditions = [{ text: "The extension compiles", evidence: "npm run build exits 0.", check: "build", basis: "proposed" },
+    { text: "The unit tests pass", evidence: "", check: "unit", basis: "proposed" },
+    { text: "Lint is clean", evidence: "", check: "lint", basis: "proposed" },
+    { text: "Retry checks starts a new run", evidence: "", check: "", basis: "stated" }];
+  const evidence = [
+    { index: 0, text: conditions[0].text, check: "build", state: "pass", by: "check build (npm run build)", detail: "Check build passed on aaaaaaa.", objective: "pass", log: 0 },
+    { index: 1, text: conditions[1].text, check: "unit", state: "stale", by: "check unit (npm test)", detail: "Check unit exited with 1 on aaaaaaa, which no longer applies.", objective: "stale", log: 1 },
+    { index: 2, text: conditions[2].text, check: "lint", state: "needs-evidence", by: "check lint (npm run lint)", detail: "Check lint did not run: an earlier check failed or the run stopped.", objective: "needs-evidence" },
+    { index: 3, text: conditions[3].text, state: "confirmed", by: "the user", detail: "Saw the new run folder", at: now }];
+  const card = base("ev", { completion: { commands: ["npm run build", "npm test", "npm run lint"], doneWhen: "x", conditions }, evidence,
+    doneEvidence: [{ text: conditions[3].text, note: "Saw the new run folder", by: "the user", at: now }] });
+  const failed = base("fl", { completion: { commands: ["npm test"], doneWhen: "1. Tests pass [check: unit]", conditions: [{ text: "Tests pass", evidence: "", check: "unit", basis: "proposed" }] },
+    evidence: [{ index: 0, text: "Tests pass", check: "unit", state: "fail", by: "check unit (npm test)", detail: "Check unit exited with 1 on aaaaaaa.", objective: "fail", log: 0 }] });
+  const promptOnly = base("po", { completion: { commands: [] }, reviewFindings: "1. A requirement: Met.", doneReview: review({ verdict: "done", prompt: "" }) });
+  await withBoard(t, [card, failed, promptOnly], async (page) => {
+    const rows = (id) => ev(page, `[...document.querySelectorAll('[data-task="${id}"] .completion li')].map((li) => ({ text: li.querySelector(".condition").textContent,
+      state: li.dataset.evidence, chip: li.querySelector(".chip.evidence").textContent, by: li.querySelector(".evidence-by").textContent,
+      buttons: [...li.querySelectorAll("button")].map((b) => b.textContent) }))`);
+    const seen = await cdp.waitFor(async () => { const r = await rows("ev"); return r.length === 4 && r; }, "the Done when rows");
+    assert.deepEqual(seen.map((r) => [r.text, r.state, r.chip, r.buttons]), [
+      ["The extension compiles", "pass", "Pass", ["Log", "Confirm", "Attach"]],
+      ["The unit tests pass", "stale", "Stale", ["Log", "Confirm", "Attach"]],
+      ["Lint is clean", "needs-evidence", "Needs evidence", ["Confirm", "Attach"]],
+      ["Retry checks starts a new run", "confirmed", "Confirmed", ["Confirm", "Attach", "Clear"]]]);
+    assert.match(seen[0].by, /^By check build \(npm run build\): Check build passed/);
+    assert.match(seen[3].by, /^By the user · .*: Saw the new run folder$/);
+    assert.deepEqual((await rows("fl")).map((r) => [r.state, r.chip]), [["fail", "Fail"]]);
+    await ev(page, `[...document.querySelectorAll('[data-task="ev"] .completion li')][1].querySelector("button").click(); true`);
+    assert.deepEqual(await posted(page, "openCheckLog"), [{ type: "openCheckLog", id: "ev", index: 1 }]);
+    await ev(page, `[...document.querySelectorAll('[data-task="ev"] .completion li')][2].querySelector("button").click(); true`);
+    assert.deepEqual(await posted(page, "confirmCondition"), [{ type: "confirmCondition", id: "ev", text: "Lint is clean" }]);
+    // Edit: the box holds each condition with its check; Save posts what the user typed.
+    await clickIn(page, "ev", "Edit");
+    const box = await cdp.waitFor(() => ev(page, `document.querySelector('[data-task="ev"] .done-edit textarea')?.value`), "the Done when editor");
+    assert.equal(box, "1. The extension compiles [check: build]\n2. The unit tests pass [check: unit]\n3. Lint is clean [check: lint]\n4. Retry checks starts a new run");
+    await ev(page, `(() => { const b = document.querySelector('[data-task="ev"] .done-edit textarea'); b.value = "1. The extension compiles [check: build]"; b.dispatchEvent(new Event("input")); return true; })()`);
+    await clickIn(page, "ev", "Save");
+    assert.deepEqual(await posted(page, "editDoneWhen"), [{ type: "editDoneWhen", id: "ev", text: "1. The extension compiles [check: build]" }]);
+    // Prompt-only Review is unchanged: no condition rows, the review panel as before.
+    assert.equal(await ev(page, `document.querySelectorAll('[data-task="po"] .completion li').length`), 0);
+    assert.equal(await ev(page, `${panel("po")}.querySelector("summary").textContent`), "Review: Done");
   });
 });

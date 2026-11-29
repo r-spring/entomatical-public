@@ -2,7 +2,7 @@ import * as fs from "fs";
 import * as path from "path";
 import * as crypto from "crypto";
 import type { Board, Task } from "./board";
-import { writeFileAtomic } from "./sessions";
+import { perPass, writeFileAtomic } from "./sessions";
 import * as os from "os";
 import { codexMeasurement } from "./codex";
 import { antigravityMeasurement, grokMeasurement } from "./providerUsage";
@@ -131,8 +131,18 @@ export class UsageCollector {
   private pending = new Map<string, Map<string, MeasurementDiagnostic>>();
   /** Grok and Antigravity readings per card (F93): the board asks on every post, and a live agy run changes its files each call. */
   private providerReadings = new Map<string, { at: number; key: string; m: Measurement }>();
+  /** The files read since the last sweep. */
+  private touched = new Set<string>();
   constructor(private board: Board) {}
+  /** After a pass over every card: drops what no card on the board read or owns any more (a deleted card's rows stayed for good). */
+  sweep(ids: ReadonlySet<string>) {
+    for (const file of this.cursors.keys()) if (!this.touched.has(file)) this.cursors.delete(file);
+    this.touched.clear();
+    for (const m of [this.saved, this.pending, this.failures, this.providerReadings]) for (const id of m.keys()) if (!ids.has(id)) m.delete(id);
+    for (const [key, d] of this.known) if (d.taskId && !ids.has(d.taskId)) this.known.delete(key);
+  }
   private read(file: string, transcript = false): { rows: any[]; diagnostics: MeasurementDiagnostic[] } {
+    this.touched.add(file);
     let source: Source = { kind: transcript ? "transcript" : "stream", file };
     try {
       const st = fs.statSync(file), identity = `${st.dev}:${st.ino}`;
@@ -189,7 +199,7 @@ export class UsageCollector {
       const cwd = task.worktree ?? task.ranIn; // a finished card has only ranIn
       const key = JSON.stringify([task.provider, task.status, cwd, task.configDir, task.model]), hit = this.providerReadings.get(task.id);
       if (hit && hit.key === key && Date.now() - hit.at < 10_000) return structuredClone(hit.m); // a copy: persist() adds notes to what it gets
-      const result = task.provider === "grok" ? grokMeasurement(task.configDir || path.join(os.homedir(), ".grok"), cwd, running)
+      const result = task.provider === "grok" ? grokMeasurement(task.configDir || path.join(os.homedir(), ".grok"), cwd, running, Date.parse(task.createdAt) || 0)
         : antigravityMeasurement(cwd, Date.parse(task.createdAt) || 0, running, task.model || "default model");
       note(result, diagnostic("source_unavailable", "Context usage is not reported for this provider.", undefined, undefined, "context"));
       this.providerReadings.set(task.id, { at: Date.now(), key, m: structuredClone(result) });
@@ -197,7 +207,7 @@ export class UsageCollector {
     }
     const dir = path.join(this.board.dir, "metrics");
     let files: string[] = []; const errors: MeasurementDiagnostic[] = [];
-    try { files = fs.readdirSync(dir).filter(f => task.sessionId && f.startsWith(task.sessionId + ".") && f.endsWith(".jsonl")); }
+    try { files = streamNames(dir).filter(f => task.sessionId && f.startsWith(task.sessionId + ".") && f.endsWith(".jsonl")); }
     catch (e) { errors.push(diagnostic("source_read_failed", "The stream directory could not be read.", { kind: "stream", file: dir }, safeError(e))); }
     const records = files.map(f => this.read(path.join(dir, f)));
     const stream = summarizeStream(records.flatMap(r => r.rows).sort((a, b) => (a.at || 0) - (b.at || 0) || (a.sequence || 0) - (b.sequence || 0)));
@@ -301,14 +311,23 @@ export class UsageCollector {
     return measurement;
   }
 }
-export function agentTranscripts(transcript: string, diagnostics: MeasurementDiagnostic[] = []): string[] {
-  const files: string[] = [];
+/** The stream folder's file names, listed once per read pass (sessions.ts readPass): every card's usage asks for them. */
+const streamNames = perPass((dir: string) => fs.readdirSync(dir));
+/** A session's worker transcripts and the folders that could not be read, listed once per read pass. */
+const workerFiles = perPass((transcript: string) => {
+  const files: string[] = [], unread: MeasurementDiagnostic[] = [];
   const visit = (dir: string) => {
     try { for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
       if (e.isSymbolicLink()) continue;
       const file = path.join(dir, e.name);
       if (e.isDirectory()) visit(file); else if (e.name.endsWith(".jsonl")) files.push(file);
-    } } catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") diagnostics.push(diagnostic("source_read_failed", "A worker transcript directory could not be read.", { kind: "transcript", file: dir }, safeError(e))); }
+    } } catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") unread.push(diagnostic("source_read_failed", "A worker transcript directory could not be read.", { kind: "transcript", file: dir }, safeError(e))); }
   };
-  visit(path.join(transcript.replace(/\.jsonl$/, ""), "subagents")); return files;
+  visit(path.join(transcript.replace(/\.jsonl$/, ""), "subagents"));
+  return { files, unread };
+});
+export function agentTranscripts(transcript: string, diagnostics: MeasurementDiagnostic[] = []): string[] {
+  const listed = workerFiles(transcript);
+  diagnostics.push(...listed.unread.map(d => ({ ...d })));
+  return listed.files.slice();
 }

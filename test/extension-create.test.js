@@ -5,7 +5,7 @@ const Module = require("node:module");
 
 const STUCK = Symbol("a title helper that never answers"); // fixture({ title: STUCK })
 
-function fixture({ autoStart, startError, title, provider, codexModels = [], maxRunning, allowInfo, wrapper, linkAsana } = {}) {
+function fixture({ autoStart, startError, title, provider, codexModels = [], maxRunning, allowInfo, wrapper, linkAsana, accountList, picks } = {}) {
   const added = [], starts = [], shown = [], errors = [], warnings = [], updates = [], titled = [], infos = [];
   const forbid = () => { throw new Error("This test must not open a window or launch a process."); };
   const vscode = {
@@ -37,6 +37,7 @@ function fixture({ autoStart, startError, title, provider, codexModels = [], max
     "./orchestrator": require("../out/orchestrator.js"), // pure: the brief before the task (masterPrompt)
     "./battle": require("../out/battle.js"), // pure: inCardTerminal
     "./asana-board": { linkAsana },
+    "./action-picks": require("../out/action-picks.js"), // pure: how the Title pick applies (F102)
   };
   const filename = require.resolve("../out/extension.js");
   const extension = new Module(filename, module);
@@ -51,13 +52,15 @@ function fixture({ autoStart, startError, title, provider, codexModels = [], max
   // Expose the compiled private handler only in this isolated test module.
   // panelDeclined selects the terminal path without calling activate or opening UI.
   extension._compile(fs.readFileSync(filename, "utf8") +
-    '\nstate = { get: key => key === "panelDeclined" }; module.exports.createHandler = handle; module.exports.startHeld = startHeld; module.exports.replaceHandler = f => { handle = f; };\n', filename);
+    '\nstate = { get: key => key === "panelDeclined" }; module.exports.createHandler = handle; module.exports.startHeld = startHeld; module.exports.replaceHandler = f => { handle = f; };\n' +
+    // picks: the F102 picks the host holds (globalState), here the Title pick (the user, 28 November 2026).
+    `actionPicks = ${JSON.stringify(picks ?? {})};\n`, filename);
   const tasks = [];
   const board = {
     add(...args) {
       added.push(args);
       const [titleArg, prompt] = args;
-      const task = { id: `saved-${tasks.length + 1}`, status: "queued", createdAt: new Date().toISOString(), ...(args[7]?.dependsOn ? { dependsOn: args[7].dependsOn } : {}), ...(args[7]?.orchestrator ? { orchestrator: args[7].orchestrator, cardTerminal: true } : {}), /* as Board.add: an orchestrator gets its card terminal */ title: titleArg.trim() || prompt.split("\n")[0].slice(0, 60), named: !!titleArg.trim() || undefined, prompt, provider };
+      const task = { id: `saved-${tasks.length + 1}`, status: "queued", createdAt: new Date().toISOString(), ...(args[7]?.dependsOn ? { dependsOn: args[7].dependsOn } : {}), ...(args[7]?.orchestrator ? { orchestrator: args[7].orchestrator, ...(args[7].orchestrator.panel && !provider ? {} : { cardTerminal: true }) } : {}), /* as Board.add: an orchestrator gets its card terminal, unless the panel was chosen for it on a Claude account (F132) */ title: titleArg.trim() || prompt.split("\n")[0].slice(0, 60), named: !!titleArg.trim() || undefined, prompt, provider };
       tasks.push(task);
       return task;
     },
@@ -68,7 +71,8 @@ function fixture({ autoStart, startError, title, provider, codexModels = [], max
     dispatchHeld(task, launch) { return stubs["./queue"].dispatchHeld(this, task, launch); },
     startWait(task) { return stubs["./queue"].waitReason(task, tasks, maxRunning ?? 0) ?? this.planCapacityWait?.(task); },
     tasks,
-    dir: "/board", configDirOf: () => "/acct",
+    dir: "/board", configDirOf: (t) => (t.provider ? "" : "/acct"), // as Board's: a Codex, Grok or Antigravity task has no Claude folder
+    ...(accountList ? { accountList: () => accountList } : {}),
     mustOwn() {}, // this window owns the board
     update(task, patch) { updates.push({ id: task.id, ...patch }); Object.assign(task, patch); },
     async start(task) {
@@ -187,7 +191,7 @@ test("F69: the Orchestrator tickbox passes no headless; with the panel on, a Cla
   const orchestrate = (f) => { Object.assign(f.board, { orchestratorEnabled: () => true, capsOf: () => ({ open: 4 }), briefPath: "/no/brief.md" }); return f; };
   const f = orchestrate(fixture({ wrapper: true }));
   await f.create({ ...request, mayOpen: true, cardTerminal: true });
-  assert.deepEqual(f.added[0][7], { permission: "bypass", orchestrator: { caps: { open: 4 }, opened: 0 } }, "no headless; Board.add gives the card terminal");
+  assert.deepEqual(f.added[0][7], { permission: "bypass", reviewPromptText: request.prompt, orchestrator: { caps: { open: 4 }, opened: 0 } }, "no headless; Board.add gives the card terminal");
   assert.match(f.added[0][1], /Implement the approved task\.$/, "the brief comes first, the task last");
   assert.deepEqual([f.starts, f.shown, f.errors], [["saved-1"], [true], []], "Board.start: the terminal, not the panel");
   // The control: the same fixture sends an ordinary card to the panel, which this test forbids.
@@ -206,13 +210,46 @@ test("F69: the Orchestrator tickbox passes no headless; with the panel on, a Cla
   assert.deepEqual([headless, codex.starts], [["older"], ["saved-1"]]);
 });
 
+test("F132: Panel beside Allow delegation saves the orchestrator for the panel and starts it there; with no panel to use it gets its card terminal back and starts in it; Terminal is as before", async () => {
+  const orchestrate = (f) => {
+    f.inPanel = []; f.moved = [];
+    Object.assign(f.board, { orchestratorEnabled: () => true, capsOf: () => ({ open: 4 }), briefPath: "/no/brief.md",
+      orchestratorInPanel: (t) => !!t.orchestrator?.panel && !t.provider,
+      setOrchestratorPanel(t, on) { f.moved.push([t.id, on]); if (on) { t.orchestrator.panel = true; delete t.cardTerminal; } else { delete t.orchestrator.panel; t.cardTerminal = true; } },
+      startInPanel: async (t) => { f.inPanel.push(t.id); } });
+    return f;
+  };
+  // The panel is on: the card is saved with the choice and no card terminal, with the same first prompt as a terminal one, and starts in the panel.
+  const on = orchestrate(fixture({ wrapper: true }));
+  await on.create({ ...request, mayOpen: true, openIn: "panel" });
+  assert.deepEqual(on.added[0][7], { permission: "bypass", reviewPromptText: request.prompt, orchestrator: { caps: { open: 4 }, opened: 0, panel: true } });
+  assert.match(on.added[0][1], /^You are an orchestrator card on the Entomatical\..*Your task:\n\nImplement the approved task\.$/s);
+  assert.doesNotMatch(on.added[0][1], /You run in the Claude Code panel/, "the listen note goes with the panel start, not into the saved prompt");
+  assert.deepEqual([on.inPanel, on.starts, on.moved, on.tasks[0].cardTerminal, on.errors], [["saved-1"], [], [], undefined, []]);
+  // Terminal, and a message with no choice (an older webview): as before F132.
+  for (const openIn of ["terminal", undefined]) {
+    const term = orchestrate(fixture({ wrapper: true }));
+    await term.create({ ...request, mayOpen: true, ...(openIn ? { openIn } : {}) });
+    assert.deepEqual(term.added[0][7], { permission: "bypass", reviewPromptText: request.prompt, orchestrator: { caps: { open: 4 }, opened: 0 } });
+    assert.deepEqual([term.inPanel, term.starts, term.moved, term.tasks[0].cardTerminal, term.errors], [[], ["saved-1"], [], true, []]);
+  }
+  // No panel to use (this fixture: Use Terminal Instead): the card is a terminal orchestrator after all, and says so before it starts.
+  const off = orchestrate(fixture());
+  await off.create({ ...request, mayOpen: true, openIn: "panel" });
+  assert.deepEqual([off.inPanel, off.moved, off.starts, off.tasks[0].cardTerminal, off.tasks[0].orchestrator.panel, off.errors], [[], [["saved-1", false]], ["saved-1"], true, undefined, []]);
+  // Panel without Allow delegation changes nothing: the choice is an orchestrator's.
+  const plain = orchestrate(fixture());
+  await plain.create({ ...request, openIn: "panel" });
+  assert.deepEqual([plain.added[0][7], plain.inPanel, plain.starts], [undefined, [], ["saved-1"]]);
+});
+
 test("new tasks auto-start with three sessions already running by default", async () => {
   const f = fixture();
   for (const id of ["one", "two", "three"]) f.tasks.push({ id, status: "running", title: id, createdAt: "" });
   await f.create(request);
   assert.deepEqual(f.starts, ["saved-4"]);
   assert.equal(f.tasks[3].held, undefined);
-  assert.equal(require("../package.json").contributes.configuration.properties["entomatical.maxRunning"].default, 0);
+  assert.equal(require("../package.json").contributes.configuration.find((c) => "entomatical.maxRunning" in c.properties).properties["entomatical.maxRunning"].default, 0);
 });
 
 test("the running limit holds a new card in Queued instead of starting it (F82); a startAfter field in the message is ignored", async () => {
@@ -271,21 +308,52 @@ test("an untitled task is named by Haiku at low effort before it starts; a typed
   assert.deepEqual([typed.titled, typed.updates, typed.starts], [[], [], ["saved-1"]]);
 });
 
-// The Haiku title drop-down (the user, 13 November 2026): only haiku, opus, fable and low to max are taken; anything else is the default.
-test("an untitled Claude task is named by the model and effort picked on the form; an unknown pick is Haiku at low", async () => {
-  const f = fixture({ title: "Named" });
-  await f.create({ ...request, title: "", titleModel: "opus", titleEffort: "high" });
-  assert.deepEqual([f.titled[0].model, f.titled[0].effort], ["opus", "high"]);
-  const bad = fixture({ title: "Named" });
-  await bad.create({ ...request, title: "", titleModel: "sonnet", titleEffort: "ultra" });
-  assert.deepEqual([bad.titled[0].model, bad.titled[0].effort], ["haiku", "low"]);
-  const failed = fixture({ title: new Error("No.") });
-  await failed.create({ ...request, title: "", titleModel: "fable", titleEffort: "max" });
+// The Title pick (F53, F102; the user, 28 November 2026, card 59eb1b: all four providers): only a model the claude binary lists and low to
+// max are taken on Claude; anything else is the default. The form sends no model for it any more: a titleModel in the message is ignored.
+test("an untitled Claude task is named by the Title pick; an unknown pick is Haiku at low; the form's titleModel is ignored", async () => {
+  const claude = (pick) => ({ title: { provider: "claude", ...pick } });
+  const f = fixture({ title: "Named", picks: claude({ model: "opus", effort: "high" }) });
+  await f.create({ ...request, title: "" });
+  assert.deepEqual([f.titled[0].model, f.titled[0].effort, f.titled[0].configDir], ["opus", "high", "/acct"]);
+  const bad = fixture({ title: "Named", picks: claude({ model: "claude-opus-5-4", effort: "ultra" }) });
+  await bad.create({ ...request, title: "" });
+  assert.deepEqual([bad.titled[0].model, bad.titled[0].effort], ["haiku", "low"], "a model the claude binary does not list");
+  const sonnet = fixture({ title: "Named", picks: claude({ model: "sonnet" }) });
+  await sonnet.create({ ...request, title: "" });
+  assert.deepEqual([sonnet.titled[0].model, sonnet.titled[0].effort], ["sonnet", "low"]);
+  const failed = fixture({ title: new Error("No."), picks: claude({ model: "fable", effort: "max" }) });
+  await failed.create({ ...request, title: "" });
   assert.match(failed.warnings[0], /Fable 5.2 did not name it/);
-  // A Codex task is still named by Luna at low effort.
-  const codex = fixture({ title: "Named", provider: "codex", codexModels: [{ model: "gpt-6-luna", efforts: ["low"] }] });
-  await codex.create({ ...request, title: "", titleModel: "opus", titleEffort: "max" });
+  const ignored = fixture({ title: "Named" });
+  await ignored.create({ ...request, title: "", titleModel: "opus", titleEffort: "max" });
+  assert.deepEqual([ignored.titled[0].model, ignored.titled[0].effort], ["haiku", "low"]);
+  // A Claude pick is not for a Codex task: it is still named by Luna at low effort.
+  const codex = fixture({ title: "Named", provider: "codex", codexModels: [{ model: "gpt-6-luna", efforts: ["low"] }], picks: claude({ model: "opus", effort: "max" }) });
+  await codex.create({ ...request, title: "" });
   assert.deepEqual([codex.titled[0].model, codex.titled[0].effort], ["gpt-6-luna", "low"]);
+});
+
+test("an untitled Codex task with a Codex Title pick of an exact id is named by that id at the picked effort through the Codex CLI", async () => {
+  const models = [{ model: "gpt-6-luna", efforts: ["low"] }, { model: "gpt-6.1-sol", efforts: ["low", "high"] }];
+  const f = fixture({ title: "Named", provider: "codex", codexModels: models, picks: { title: { provider: "codex", model: "gpt-6.1-sol", effort: "high" } } });
+  await f.create({ ...request, title: "" });
+  assert.deepEqual([f.titled[0].model, f.titled[0].effort, f.titled[0].codexPath, f.titled[0].configDir, f.titled[0].fallbacks], ["gpt-6.1-sol", "high", "/bin/codex", "", []]);
+  assert.deepEqual([f.tasks[0].title, f.starts, f.warnings], ["Named", ["saved-1"], []]);
+  // A picked model works where Codex lists no Luna (the default would fail); with no default and no effort picked, its highest effort.
+  const noLuna = fixture({ title: "Named", provider: "codex", codexModels: [models[1]], picks: { title: { provider: "codex", model: "gpt-6.1-sol" } } });
+  await noLuna.create({ ...request, title: "" });
+  assert.deepEqual([noLuna.titled[0].model, noLuna.titled[0].effort], ["gpt-6.1-sol", "high"]);
+});
+
+test("a Title pick of a Grok account names a Claude task on that Grok account with the picked advertised model", async () => {
+  const f = fixture({ title: "Named", accountList: [{ name: "selected-account" }, { name: "g", provider: "grok", configDir: "/grok" }],
+    picks: { title: { account: "g", provider: "grok", model: "grok-x", effort: "high" } } });
+  await f.create({ ...request, title: "" });
+  assert.deepEqual([f.titled[0].configDir, f.titled[0].model, f.titled[0].effort, f.titled[0].codexPath, f.titled[0].fallbacks], ["/grok", "grok-x", "high", { acp: "grok" }, []]);
+  // A picked account that left the board: the task's own account, on Haiku at low.
+  const gone = fixture({ title: "Named", accountList: [{ name: "selected-account" }], picks: { title: { account: "g", provider: "grok", model: "grok-x" } } });
+  await gone.create({ ...request, title: "" });
+  assert.deepEqual([gone.titled[0].configDir, gone.titled[0].model, gone.titled[0].effort, gone.titled[0].codexPath], ["/acct", "haiku", "low", undefined]);
 });
 
 test("an untitled Codex task is named by the newest Luna model at low effort through the Codex CLI", async () => {

@@ -40,8 +40,8 @@ function check(schema, value, rootSchema, where = "$") {
   }
   const t = typeOf(value);
   if (t === "string") {
-    if (schema.minLength !== undefined && value.length < schema.minLength) errs.push(`${where}: too short`);
-    if (schema.maxLength !== undefined && value.length > schema.maxLength) errs.push(`${where}: too long`);
+    if (schema.minLength !== undefined && [...value].length < schema.minLength) errs.push(`${where}: too short`);
+    if (schema.maxLength !== undefined && [...value].length > schema.maxLength) errs.push(`${where}: too long`);
     if (schema.pattern && !new RegExp(schema.pattern).test(value)) errs.push(`${where}: does not match ${schema.pattern}`);
   }
   if (t === "number") {
@@ -95,7 +95,7 @@ test("v2 example agrees with schema and runtime, including typed input and contr
     steps: [{ id: "a", title: "Check {{item}}", goal: "Write evidence", each: "targets", contract: { reads: ["README.md"], writes: ["report.md"], artifacts: ["report.md"], acceptance: ["Evidence is traceable"], resources: ["named:router"] } }] };
   assert.deepEqual(planErrors(raw), []);
   assert.ok(!("errors" in plan.validatePlanFile(raw, rules)));
-  for (const change of [(p) => p.mayOpen = true, (p) => p.reviewer.permission = null, (p) => p.inputs.targets.default = "A B", (p) => p.steps[0].contract.writes = ["../outside"], (p) => delete p.reusable]) {
+  for (const change of [(p) => p.mayOpen = true, (p) => p.steps[0].mayOpen = true, (p) => p.reviewer.permission = null, (p) => p.inputs.targets.default = "A B", (p) => p.steps[0].contract.writes = ["../outside"], (p) => delete p.reusable]) {
     const copy = structuredClone(raw); change(copy);
     assert.ok(planErrors(copy).length, JSON.stringify(copy));
     assert.ok("errors" in plan.validatePlanFile(copy, rules), JSON.stringify(copy));
@@ -194,7 +194,7 @@ const samples = {
   discard: { op: "discard", id: "5c41bc" }, switch: { op: "switch", id: "5c41bc", account: "Codex · Work" }, finish: { op: "finish", self: true },
   "turn-done": { op: "turn-done" }, screen: { op: "screen", id: "5c41bc", lines: 40 }, type: { op: "type", id: "5c41bc", text: "y", keys: ["escape"], enter: true },
   claim: { op: "claim", id: "5c41bc", reason: "its run finished" }, "claim-tree": { op: "claim-tree", id: "9126b7", reason: "superseded run" },
-  "request-takeover": { op: "request-takeover", id: "5c41bc", reason: "owner is live" }, handoff: { op: "handoff", id: "5c41bc", to: "744cc3" },
+  "request-takeover": { op: "request-takeover", id: "5c41bc", reason: "owner is live" }, transfer: { op: "transfer", id: "5c41bc", to: "744cc3" }, handoff: { op: "handoff", id: "5c41bc", to: "744cc3" },
   submit: { op: "submit", head: "abcdef1", summary: "Delivered", protocol: 3 },
   integrate: { op: "integrate", id: "5c41bc", protocol: 3 }, readiness: { op: "readiness", id: "5c41bc" }, council: { op: "council", action: "convene", checkpoint: "final" },
 };
@@ -258,6 +258,33 @@ test("the request schema and validateRequest agree on every op", () => {
   }
 });
 
+test("a delegated completion rule has the same nested bounds and fields in the schema and runtime", () => {
+  const request = { ...by, op: "add", title: "Task", prompt: "Work" };
+  const condition = { text: "😀".repeat(400), check: "x".repeat(80), evidence: "y".repeat(400) };
+  const completion = { commands: [], conditions: [condition] };
+  assert.deepEqual(reqErrors({ ...request, completion }), []);
+  const parsed = orch.validateRequest({ ...request, completion }, "n");
+  assert.deepEqual(parsed.request.completion.conditions, [{ ...condition, basis: "delegated" }]);
+  const invalid = [
+    [{ commands: [], conditons: [condition] }, /completion field "conditons"/],
+    [{ commands: [], conditions: "condition" }, /completion.conditions must be an array/],
+    [{ commands: [], conditions: [] }, /one to twelve/],
+    [{ commands: [], conditions: Array(13).fill(condition) }, /one to twelve/],
+    [{ commands: [], conditions: [{ ...condition, chek: "test" }] }, /conditions\[0\]\.chek/],
+    [{ commands: [], conditions: [{ ...condition, text: "  " }] }, /conditions\[0\]\.text/],
+    [{ commands: [], conditions: [{ ...condition, text: condition.text + "A" }] }, /conditions\[0\]\.text/],
+    [{ commands: [], conditions: [{ ...condition, check: null }] }, /conditions\[0\]\.check/],
+    [{ commands: [], conditions: [{ ...condition, check: condition.check + "A" }] }, /conditions\[0\]\.check/],
+    [{ commands: [], conditions: [{ ...condition, evidence: condition.evidence + "A" }] }, /conditions\[0\]\.evidence/],
+    [{ commands: [], goal: "x".repeat(1001) }, /completion.goal/],
+    [{ commands: [], doneWhen: false }, /completion.doneWhen/],
+  ];
+  for (const [completion, error] of invalid) {
+    assert.ok(reqErrors({ ...request, completion }).length);
+    assert.match(orch.validateRequest({ ...request, completion }, "n").error, error);
+  }
+});
+
 test("caps, policy and capabilities.json match the code", () => {
   assert.deepEqual(sorted(Object.keys(orchSchema.$defs.capsFile.properties)), sorted([...Object.keys(orch.DEFAULT_CAPS), ...orch.EXTRA_CAPS]));
   assert.deepEqual(Object.keys(orch.capsFrom({})).filter((k) => !(k in orchSchema.$defs.capsFile.properties)), [], "capsFrom keys are in the schema");
@@ -272,7 +299,7 @@ test("caps, policy and capabilities.json match the code", () => {
   assert.match(read("tools/board.js"), /cliProtocolVersion/);
   const sample = { protocolVersion: 2, at: "2026-11-06T00:00:00.000Z", hostTimezone: "America/Vancouver", live: ["0db6d1"],
     capabilities: { headless: ["claude", "codex", "grok", "antigravity"], nestedCards: true, nativeSubagents: true, pressureWatchers: true, standingRoles: ["judge", "scribe", "research"], controls: ["switch", "finish self"], runBudget: true },
-    models: [{ runtime: "claude", id: "opus" }, { runtime: "codex", id: "gpt-6.1-sol", efforts: ["low"] }], accounts: [{ name: "Codex · Work", runtime: "codex", aliases: ["Codex"] }] };
+    models: [{ runtime: "claude", id: "opus" }, { runtime: "codex", id: "gpt-6.1-sol", efforts: ["low"] }, { runtime: "codex", id: "gpt-reserve", hidden: true, efforts: ["max"] }], accounts: [{ name: "Codex · Work", runtime: "codex", aliases: ["Codex"] }] };
   assert.deepEqual(check(orchSchema.$defs.capabilities, sample, orchSchema), []);
 });
 

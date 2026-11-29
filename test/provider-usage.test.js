@@ -1,4 +1,5 @@
-// F93: Grok and Antigravity token counts, sign-in and recent totals from the CLIs' own files, and the model comparison.
+// F93: Grok and Antigravity token counts, sign-in and recent totals from the CLIs' own files. The model comparison (Model
+// efficiency) and its test were removed on 26 November 2026.
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -12,7 +13,6 @@ const home = test.mock.method(os, "homedir", () => tmp);
 const p = require("../out/providerUsage.js");
 home.mock.restore();
 const { UsageCollector } = require("../out/metrics.js");
-const { modelEfficiency } = require("../out/efficiency.js");
 
 // Minimal protobuf writer for fixtures: varints and length-delimited fields only, as agy's files use.
 const varint = (n) => { const out = []; do { let b = n % 128; n = Math.floor(n / 128); if (n) b |= 128; out.push(b); } while (n); return out; };
@@ -59,6 +59,9 @@ test("Grok card: only sessions of the card's worktree count; a running turn is n
   const none = p.grokMeasurement(home, path.join(tmp, "empty"), false);
   assert.equal(none.source, "unknown");
   assert.equal(p.grokMeasurement(home, undefined, false).source, "unknown");
+  // A session last updated before the card was made is another's (the folder was reused): it is not counted.
+  const since = Date.now() + 3_600_000;
+  assert.equal(p.grokMeasurement(home, wt, false, since).source, "unknown");
 });
 
 test("Grok measurements require both core counters, retain valid subtotals and keep explicit zeros", () => {
@@ -101,8 +104,6 @@ test("Grok measurements require both core counters, retain valid subtotals and k
     assert.equal(m.tokens.cacheRead, cacheRead, id);
     assert.equal(m.tokens.cacheWrite, cacheWrite, id);
     if (partial || expected === undefined) assert.match(m.gaps.join(" "), /usage.*(counters|could not be read)/i, id);
-    const [row] = modelEfficiency([{ ...task, measurement: m }]);
-    assert.deepEqual([row.measured, row.partial, row.medianTotal], [Number(expected !== undefined), Number(partial), expected], id);
     const running = collector.session({ ...task, status: "running", worktree: wt });
     assert.equal(running.complete, false, id);
     assert.equal(running.source, m.source, id);
@@ -184,8 +185,6 @@ test("Antigravity card: conversations naming the card's worktree, summed per cal
   assert.deepEqual(measurement.tokens, m.tokens);
   assert.equal(measurement.complete, false);
   assert.doesNotMatch(JSON.stringify(measurement), /PRIVATE_CALL_BODY/);
-  const [row] = modelEfficiency([{ ...task, measurement }]);
-  assert.deepEqual([row.measured, row.partial, row.medianTotal], [1, 1, m.total]);
   const running = collector.session({ ...task, status: "running", worktree: wt });
   assert.equal(running.complete, false);
   assert.deepEqual(running.tokens, m.tokens);
@@ -247,32 +246,4 @@ test("Antigravity sign-in: the newest log that records one", () => {
 test("samePath ignores a trailing separator", () => {
   assert.equal(p.samePath(tmp + path.sep, tmp), true);
   assert.equal(p.samePath(tmp, path.join(tmp, "x")), false);
-});
-
-test("model efficiency: Done cards by main model, medians, transcript output left out", () => {
-  const meas = (models, source = "stream", complete = true) => {
-    const tokens = { input: 0, cacheRead: 0, cacheWrite: 0, output: 0 };
-    for (const t of Object.values(models)) for (const k of Object.keys(tokens)) tokens[k] += t[k];
-    return { tokens, total: tokens.input + tokens.cacheRead + tokens.cacheWrite + tokens.output, complete, source, models };
-  };
-  const t = (input, cacheRead, output) => ({ input, cacheRead, cacheWrite: 0, output });
-  const rows = modelEfficiency([
-    { provider: "grok", status: "done", measurement: meas({ "grok-4.7": t(100, 900, 10) }) },
-    { provider: "grok", status: "done", measurement: meas({ "grok-4.7": t(300, 700, 30) }) },
-    { provider: "grok", status: "done", measurement: meas({ "grok-4.7": t(500, 500, 50) }) },
-    { provider: "grok", status: "review", measurement: meas({ "grok-4.7": t(1, 1, 1) }) }, // not finished
-    { status: "done", ended: true, measurement: meas({ opus: t(1, 1, 1) }) }, // a found session that closed
-    { provider: "grok", status: "done", discarded: true, measurement: meas({ "grok-4.7": t(1, 1, 1) }) }, // thrown away: its work never landed
-    { status: "done", model: "opus", measurement: meas({ "claude-opus-5-5": t(2000, 8000, 0), "claude-haiku-5-5": t(10, 0, 0) }, "transcript", false) },
-    { provider: "antigravity", status: "done", model: "gemini-3.8-flash", measurement: { tokens: t(0, 0, 0), complete: false, source: "unknown", models: {} } },
-  ]);
-  assert.deepEqual(rows, [
-    { provider: "antigravity", model: "gemini-3.8-flash", finished: 1, measured: 0, partial: 0, medianTotal: undefined, medianFresh: undefined, medianOutput: undefined,
-      attempts: 1, passed: 0, failed: 0, unverified: 1, perPassed: undefined, freshPerPassed: undefined, medianFollowUps: 0, fewCards: true },
-    { provider: "claude", model: "claude-opus-5-5", finished: 1, measured: 1, partial: 1, medianTotal: 10010, medianFresh: 2010, medianOutput: undefined,
-      attempts: 1, passed: 0, failed: 0, unverified: 1, perPassed: undefined, freshPerPassed: undefined, medianFollowUps: 0, fewCards: true },
-    // The discarded grok card is an attempt (failed), but not finished and not in the medians.
-    { provider: "grok", model: "grok-4.7", finished: 3, measured: 3, partial: 0, medianTotal: 1030, medianFresh: 330, medianOutput: 30,
-      attempts: 4, passed: 0, failed: 1, unverified: 3, perPassed: undefined, freshPerPassed: undefined, medianFollowUps: 0, fewCards: true },
-  ]);
 });

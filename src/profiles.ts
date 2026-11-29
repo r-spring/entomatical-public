@@ -8,6 +8,7 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import { CODEX_DIR } from "./codex";
+import { withLock } from "./jobs";
 
 export const PROFILE_FILE_VERSION = 1;
 export const PROFILE_FILE = "capability-profiles.json";
@@ -27,7 +28,7 @@ export type Selection = { mode: "provider-defaults" } | { mode: "strict"; snapsh
 /**
  * Provider/launch routes on which strict scoping is enabled, keyed "provider:mode". Empty until a route has its launch recipe wired
  * and has passed the user's by-hand check on that operating system (decisions.md, 17 November 2026: Claude and Codex interactive routes,
- * Linux first, never headless). Add a route with exactly what was proven; see docs/plans/2026-11-17-strict-profile-faults-plan.md.
+ * Linux first, never headless). Add a route with exactly what was proven; see docs/plans/2026-11-25-open-plans.md, part 2.
  */
 export const STRICT_ROUTES: Readonly<Record<string, StrictRoute>> = {};
 /**
@@ -136,24 +137,6 @@ function appendRevision(file: string, scope: Scope, content: Pick<Revision, "nam
 }
 
 /** Runs fn holding `<file>.lock`, so two windows saving at once cannot drop each other's revision (read, append and write happen inside). */
-function withLock<T>(file: string, fn: () => T): T {
-  const lock = `${file}.lock`, until = Date.now() + 2000;
-  for (;;) {
-    try { fs.writeFileSync(lock, `${process.pid}\n`, { flag: "wx" }); break; } catch (e) {
-      // Windows answers EPERM, not EEXIST, while the holder is deleting the lock: the name stays taken until the delete completes
-      // (18 November 2026: "three processes saving at once" failed there about one run in two). It is held, so wait like any other.
-      const code = (e as NodeJS.ErrnoException).code;
-      if (code !== "EEXIST" && !(process.platform === "win32" && code === "EPERM")) throw e;
-    }
-    // shortcut: a lock older than 10 s is taken as left by a crashed window (a save takes milliseconds); two takers racing on it can both proceed.
-    let stale = false;
-    try { stale = Date.now() - fs.statSync(lock).mtimeMs > 10_000; } catch { /* gone meanwhile: the next try takes it, within the same deadline */ }
-    if (stale) { try { fs.rmSync(lock, { force: true }); continue; } catch { /* still held open: wait for it within the deadline */ } }
-    if (Date.now() > until) throw new Error(`${file} is being saved by another window; try again.`);
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
-  }
-  try { return fn(); } finally { fs.rmSync(lock, { force: true }); }
-}
 const unscope = (ref: string, scope: Scope) => {
   if (!ref.startsWith(`${scope}:`)) throw new Error(`${ref} is not a ${scope} profile`);
   return ref.slice(scope.length + 1);

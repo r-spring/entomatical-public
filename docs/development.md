@@ -1,6 +1,6 @@
 # Entomatical development guide
 
-Use a checkout of [r-spring/wyarden](https://github.com/r-spring/entomatical-public) and start a focused branch from its current `main`. Read the [contributing guide](https://github.com/r-spring/entomatical-public/blob/main/CONTRIBUTING.md) before preparing a pull request. Preserve other contributors' edits and worktrees.
+Use a checkout of [r-spring/entomatical-public](https://github.com/r-spring/entomatical-public) and start a focused branch from its current `main`. Read the [contributing guide](https://github.com/r-spring/entomatical-public/blob/main/CONTRIBUTING.md) before preparing a pull request. Preserve other contributors' edits and worktrees.
 
 ## Build and package
 
@@ -60,6 +60,7 @@ The gate checks the saved workspace, checkout and Git directory, and consumes th
 |---|---|---|
 | Claude terminal | `.entomatical/selftest` | `.entomatical/selftest-result.jsonl`; host closes itself. |
 | Claude panel | `.entomatical/selftest-panel` | `.entomatical/selftest-panel-result.jsonl`; needs Claude extension and turns wrapper on. |
+| Antigravity panel | `.entomatical/selftest-provider-panel` | `.entomatical/selftest-provider-panel-result.jsonl`; needs the Antigravity extension, signed in and past its first-run page, and the Antigravity row connected under Accounts. Start, the turn's end, a follow-up, Stop and Focus; the host stays open. |
 | Codex, Linux | `.entomatical/selftest-codex` | `.entomatical/selftest-codex-result.jsonl`; start, permission, interrupt, worker, measurement, resume and discovery exercises. |
 | Finish | `.entomatical/selftest-finish` | `.entomatical/selftest-finish-result.jsonl`; tests a conflict against the fixture's bare origin, then closes the host. |
 

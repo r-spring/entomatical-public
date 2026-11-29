@@ -30,7 +30,7 @@ function fixture(savedState = new Map()) {
   f.board = board;
   const modules = { vscode, "./cardTerminal": require("../out/cardTerminal"), "./plan": P, "./plan-setup": require("../out/plan-setup"), "./profiles": require("../out/profiles"),
     "./checks": { readCatalogue: () => f.catalogue }, "./accounts": { onAccountsChanged: () => disposable },
-    "./codex": { codexModels: () => [] }, "./acp": { isAcpProvider: (provider) => ["grok", "antigravity"].includes(provider) } };
+    "./codex": { codexModels: () => [] }, "./models": require("../out/models"), "./acp": { isAcpProvider: (provider) => ["grok", "antigravity"].includes(provider) } };
   const filename = require.resolve("../out/extension");
   const extension = new Module(filename, module); extension.filename = filename;
   extension.require = (name) => name in modules ? modules[name] : name.startsWith("./") ? {} : require(name);

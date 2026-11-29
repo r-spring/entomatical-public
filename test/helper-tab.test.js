@@ -1,4 +1,4 @@
-// Refine draft, Improve prompt and Review prompt in their own editor tab (src/helper-tab.ts), and the live output behind it:
+// Refine draft, Improve prompt and a card's Review in their own editor tab (src/helper-tab.ts), and the live output behind it:
 // streamed Claude events and Codex reasoning summaries (src/worker.ts), the packet sent (src/text-actions.ts).
 const test = require("node:test");
 const assert = require("node:assert/strict");
@@ -134,10 +134,10 @@ test("the 120,000-character window keeps the latest output across models and str
   ]);
 });
 
-test("Review prompt's models each get their own output, named; stages show in the status and the log", () => {
+test("several models in one tab each get their own output, named; stages show in the status and the log", () => {
   const { vscode, panels } = fakeVscode();
   const { HelperTabs } = loadModule(vscode);
-  const h = new HelperTabs({ path: "/ext" }).start("1:new:review", run("r1", { kind: "review", title: "Review prompt" }));
+  const h = new HelperTabs({ path: "/ext" }).start("1:new:improve", run("r1", { kind: "improve", title: "Improve prompt" }));
   h.stage("Terra and Sol are improving the prompt…");
   const terra = h.output("Terra (gpt-6.1-terra)"), sol = h.output("Sol (gpt-6.1-sol)");
   terra("T thinks", "thinking"); sol("S thinks", "thinking"); terra(" more", "thinking"); sol("started.");
@@ -395,10 +395,10 @@ test("a card can reopen a running work review; terminal reviews retire when thei
 });
 
 test("titles and result views match what the board shows", () => {
-  const { helperTitle, refineView, improveView, reviewView } = loadModule({});
+  const { helperTitle, refineView, improveView } = loadModule({});
   assert.equal(helperTitle("refine"), "Refine draft");
   assert.equal(helperTitle("improve", "Fix the login test"), "Improve: Fix the login test");
-  assert.equal(helperTitle("review", "x".repeat(50)), `Review: ${"x".repeat(40)}…`);
+  assert.equal(helperTitle("work", "x".repeat(50)), `Review: ${"x".repeat(40)}…`);
   assert.deepEqual(refineView({ kind: "unchanged" }, "new").text, "Your draft is already clear.");
   assert.equal(refineView({ kind: "questions", questions: [{ question: "Which?", reason: "Scope", suggested: "All" }] }, "t1").text, "Which?\nWhy: Scope\nSuggested answer: All");
   assert.match(refineView({ kind: "revision", revision: "R", assumptions: [] }, "t1").notes[0], /follow-up box/);
@@ -416,11 +416,6 @@ test("titles and result views match what the board shows", () => {
   assert.deepEqual(log.notes.filter((n) => /^(Possibly not carried|Only in pasted)/.test(n)),
     ["Possibly not carried into the prompt: a, b", "Only in pasted material, not as an instruction: 4019, 514002, 00.970"]);
   assert.match(improveView({ record: { conflicts: [{ earlier: "A", later: "B", why: "C" }] } }, "new").text, /^Earlier: A\nLater: B\nWhy: C$/);
-  const review = reviewView({ review: { overview: "O", attempts: [{ model: "Terra", approach: "P", worked: ["w"], didNotWork: [] }], comparison: "", takeaways: ["t"] },
-    attempts: [{ label: "Terra", model: "m", effort: "max", status: "ready" }, { label: "Sol", effort: "max", error: "boom" }] });
-  assert.equal(review.text, "O\n\nTerra: P\nWorked: w\n\nTakeaways:\n- t");
-  assert.deepEqual(review.notes, ["Terra (m · max effort): finished", "Sol (no model · max effort): failed: boom"]);
-  assert.match(reviewView({ reviewError: "late", attempts: [] }).text, /could not review the attempts: late/);
 });
 
 test("Codex events become short activity lines; reasoning and the answer are left to the streams", () => {

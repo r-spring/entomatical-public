@@ -26,7 +26,7 @@
       "required": ["v", "op", "by"],
       "properties": {
         "v": { "description": "Request version. Must be 1.", "const": 1 },
-        "op": { "description": "The verb.", "enum": ["add", "send", "receive", "stop", "resume", "done", "cancel", "adopt", "rebind", "ready", "note", "plan", "discard", "switch", "finish", "screen", "type", "claim", "claim-tree", "request-takeover", "handoff", "turn-done", "submit", "integrate", "readiness", "council"] },
+        "op": { "description": "The verb.", "enum": ["add", "send", "receive", "stop", "resume", "done", "cancel", "adopt", "rebind", "ready", "note", "plan", "discard", "switch", "finish", "screen", "type", "claim", "claim-tree", "request-takeover", "transfer", "handoff", "turn-done", "submit", "integrate", "readiness", "council"] },
         "by": { "$ref": "#/$defs/cardId", "description": "The calling card (ENTOMATICAL_TASK). Missing: \"Missing by: run this from a task session\"." },
         "session": { "description": "The caller's session id. Must equal the card's bound controller, else \"Not bound\". null or missing is refused by the rights check.", "type": ["string", "null"] },
         "at": { "description": "When the request was written (ISO 8601). Not text: the board uses its own clock.", "type": "string" },
@@ -40,7 +40,7 @@
         { "$ref": "#/$defs/add" }, { "$ref": "#/$defs/submit" }, { "$ref": "#/$defs/send" }, { "$ref": "#/$defs/receive" }, { "$ref": "#/$defs/stop" }, { "$ref": "#/$defs/resume" },
         { "$ref": "#/$defs/done" }, { "$ref": "#/$defs/cancel" }, { "$ref": "#/$defs/adopt" }, { "$ref": "#/$defs/rebind" }, { "$ref": "#/$defs/ready" },
         { "$ref": "#/$defs/note" }, { "$ref": "#/$defs/plan" }, { "$ref": "#/$defs/discard" }, { "$ref": "#/$defs/switch" }, { "$ref": "#/$defs/finish" }, { "$ref": "#/$defs/screen" }, { "$ref": "#/$defs/type" },
-        { "$ref": "#/$defs/claim" }, { "$ref": "#/$defs/claim-tree" }, { "$ref": "#/$defs/request-takeover" }, { "$ref": "#/$defs/handoff" }, { "$ref": "#/$defs/turn-done" }, { "$ref": "#/$defs/integrate" }, { "$ref": "#/$defs/readiness" }, { "$ref": "#/$defs/council" }
+        { "$ref": "#/$defs/claim" }, { "$ref": "#/$defs/claim-tree" }, { "$ref": "#/$defs/request-takeover" }, { "$ref": "#/$defs/transfer" }, { "$ref": "#/$defs/handoff" }, { "$ref": "#/$defs/turn-done" }, { "$ref": "#/$defs/integrate" }, { "$ref": "#/$defs/readiness" }, { "$ref": "#/$defs/council" }
       ]
     },
     "reason": {
@@ -68,8 +68,17 @@
         "id": { "$ref": "#/$defs/cardId", "description": "The card you want." },
         "reason": { "$ref": "#/$defs/reason", "description": "Why, for the user." } }
     },
+    "transfer": {
+      "description": "board.js transfer <id|self> --to <card> [--reason R] (F95): give a card you control, with its subtree, or (self) every open card you opened, to another orchestrator card that is not Done or cancelled. No approval needed.",
+      "allOf": [{ "$ref": "#/$defs/common" }, { "description": "A card id or self, not both.", "oneOf": [{ "required": ["id"] }, { "required": ["self"] }] }], "unevaluatedProperties": false, "required": ["op", "to"],
+      "properties": { "op": { "const": "transfer", "description": "transfer" }, "v": true, "by": true, "session": true, "at": true, "nonce": true, "protocol": true,
+        "id": { "$ref": "#/$defs/cardId", "description": "The card to give." },
+        "self": { "description": "true: every open card you opened.", "const": true },
+        "to": { "$ref": "#/$defs/cardId", "description": "The receiving orchestrator card." },
+        "reason": { "description": "Why (--reason), at most 500 characters; optional.", "allOf": [{ "$ref": "#/$defs/plainText" }], "maxLength": 500 } }
+    },
     "handoff": {
-      "description": "board.js handoff <id|self> --to <card> [--reason R] (F95): give a card you control, with its subtree, or (self) every open card you opened, to another orchestrator card that is not Done or cancelled. No approval needed.",
+      "description": "The old name of transfer (until 27 November 2026), still accepted and read as transfer. New requests say transfer.",
       "allOf": [{ "$ref": "#/$defs/common" }, { "description": "A card id or self, not both.", "oneOf": [{ "required": ["id"] }, { "required": ["self"] }] }], "unevaluatedProperties": false, "required": ["op", "to"],
       "properties": { "op": { "const": "handoff", "description": "handoff" }, "v": true, "by": true, "session": true, "at": true, "nonce": true, "protocol": true,
         "id": { "$ref": "#/$defs/cardId", "description": "The card to give." },
@@ -96,11 +105,24 @@
           "anyOf": [
             {
               "type": "object",
+              "additionalProperties": false,
               "required": ["commands"],
               "properties": {
                 "commands": { "description": "Up to ten check names or commands, each at most 400 characters.", "type": "array", "maxItems": 10, "items": { "type": "string", "maxLength": 400 } },
-                "doneWhen": { "description": "What done means, in words. Cut at 1000 characters.", "type": "string" },
-                "goal": { "description": "The card's goal, in words. Cut at 1000 characters.", "type": "string" }
+                "doneWhen": { "description": "What done means, in words. The board uses the numbered conditions instead when supplied.", "type": "string", "maxLength": 1000 },
+                "goal": { "description": "The card's goal, in words.", "type": "string", "maxLength": 1000 },
+                "conditions": {
+                  "description": "Observable acceptance conditions, each optionally linked to a catalogue check.",
+                  "type": "array", "minItems": 1, "maxItems": 12,
+                  "items": {
+                    "type": "object", "additionalProperties": false, "required": ["text"],
+                    "properties": {
+                      "text": { "type": "string", "pattern": "\\S", "maxLength": 400 },
+                      "check": { "description": "A check from workflows/checks.json, or empty.", "type": "string", "maxLength": 80 },
+                      "evidence": { "description": "What to collect to establish this condition.", "type": "string", "maxLength": 400 }
+                    }
+                  }
+                }
               }
             },
             { "type": "null" }
@@ -140,7 +162,7 @@
     },
     "receive": { "description": "board.js receive: consume queued messages for this card.", "allOf": [{ "$ref": "#/$defs/common" }], "unevaluatedProperties": false, "properties": { "op": { "const": "receive", "description": "receive" }, "v": true, "by": true, "session": true, "at": true, "nonce": true, "protocol": true, "inferredEditor": { "const": true, "description": "The CLI resolved the card from its editor thread. The owner rechecks that binding before collecting mail." } } },
     "stop": { "description": "board.js stop <id>: stop a running card of your run; worktree and branch stay.", "allOf": [{ "$ref": "#/$defs/common" }, { "$ref": "#/$defs/idOnly" }], "unevaluatedProperties": false, "properties": { "op": { "const": "stop", "description": "stop" }, "v": true, "by": true, "session": true, "at": true, "nonce": true, "protocol": true, "id": true } },
-    "integrate": { "description": "board.js integrate <child> accepts a direct child's clean reviewed revision into the controller's branch. Required checks and any judgment must match the commit. Governed runs additionally verify the submitted handoff and journal the operation. A conflict leaves the card open.", "allOf": [{ "$ref": "#/$defs/common" }, { "$ref": "#/$defs/idOnly" }], "unevaluatedProperties": false, "properties": { "op": { "const": "integrate", "description": "integrate" }, "v": true, "by": true, "session": true, "at": true, "nonce": true, "protocol": true, "id": true } },
+    "integrate": { "description": "board.js integrate <child> accepts a direct child's clean reviewed revision into the controller's branch. Required checks and any judgment must match the commit. Governed runs additionally verify the submission and journal the operation. A conflict leaves the card open.", "allOf": [{ "$ref": "#/$defs/common" }, { "$ref": "#/$defs/idOnly" }], "unevaluatedProperties": false, "properties": { "op": { "const": "integrate", "description": "integrate" }, "v": true, "by": true, "session": true, "at": true, "nonce": true, "protocol": true, "id": true } },
     "council": {"description": "board.js council (phase 5, the governed root only): convene a checkpoint of the council the user saved and pinned at approval (a fixed package, one read-only judge card per member on exactly the saved account, model and effort; an unavailable member is recorded, never substituted; members take run leases), reconcile the round's material findings (confirmed, disproved with evidence, outside scope with a rationale, unresolved), retry an invalid or late member within the saved attempts, or show the full record. Refused when the round limit is reached: the user's decision then.", "allOf": [{"$ref": "#/$defs/common"}], "unevaluatedProperties": false, "required": ["op", "action"], "properties": {"op": {"const": "council", "description": "council"}, "v": true, "by": true, "session": true, "at": true, "nonce": true, "protocol": true, "action": {"description": "convene, reconcile, retry or show.", "enum": ["convene", "reconcile", "retry", "show"]}, "checkpoint": {"description": "plan, milestone or final; required except for show.", "enum": ["plan", "milestone", "final"]}, "member": {"description": "retry: the member's key.", "type": "string", "minLength": 1, "maxLength": 40}, "dispositions": {"description": "reconcile: 1 to 100 of {finding: \"<member>/<finding id>\", disposition, evidence?, rationale?}.", "type": "array", "minItems": 1, "maxItems": 100, "items": {"type": "object"}}}},
     "readiness": { "description": "board.js readiness [<id>|self] (phase 4): the board's readiness check now, read-only. A governed child: whether it can be integrated into its opener's branch; a governed root: whether the user's Finish could take the run to the target (it always lists the missing authorization, which only the user's Finish gives). Structured reasons, notes, exact candidate and target revisions.", "allOf": [{ "$ref": "#/$defs/common" }, { "$ref": "#/$defs/idOnly" }], "unevaluatedProperties": false, "properties": { "op": { "const": "readiness", "description": "readiness" }, "v": true, "by": true, "session": true, "at": true, "nonce": true, "protocol": true, "id": true } },
     "resume": { "description": "board.js resume <id>: continue a stopped or interrupted card of your run.", "allOf": [{ "$ref": "#/$defs/common" }, { "$ref": "#/$defs/idOnly" }], "unevaluatedProperties": false, "properties": { "op": { "const": "resume", "description": "resume" }, "v": true, "by": true, "session": true, "at": true, "nonce": true, "protocol": true, "id": true } },
@@ -273,7 +295,8 @@
               "efforts": { "description": "Efforts (Codex) or thought levels (Grok/Antigravity) this model offers.", "type": "array", "items": { "type": "string" } },
               "name": { "description": "Grok/Antigravity: the agent's display name for the model.", "type": "string" },
               "account": { "description": "Grok/Antigravity: the account that advertised it.", "type": "string" },
-              "lastSeen": { "description": "Grok/Antigravity: when it was last advertised (ISO 8601).", "type": "string" }
+              "lastSeen": { "description": "Grok/Antigravity: when it was last advertised (ISO 8601).", "type": "string" },
+              "hidden": { "description": "Codex: a model Codex lists as hidden (28 November 2026). It runs only when its exact id is passed; no short name resolves to it.", "const": true }
             }
           }
         },

@@ -8,7 +8,9 @@
 //   node ~/.entomatical/board.js show <id|self> [--last 20]    status, identity, permissions, checks and recent events
 //   node ~/.entomatical/board.js models|accounts|capabilities [--json]   valid labels and implemented runtime features
 //   node ~/.entomatical/board.js wait [--mine | --ids a,b] [--timeout 600]   prints unseen settled states or changes since this card last waited; exit 2 on timeout
-//   node ~/.entomatical/board.js watch [--mine]               streams one status line per change, never exits (for Claude Code's Monitor tool)
+//   node ~/.entomatical/board.js watch [--mine]               streams one status line per change, never exits (a card changes many times a turn: for Claude Code's Monitor tool use listen)
+//   node ~/.entomatical/board.js listen                        orchestrator in the Claude Code panel: run it under Claude Code's Monitor tool. Prints each notice the board
+//                               would type into a terminal ("Child settled: ...", messages, plan approval), as it comes; never exits. Arm it again when the Monitor expires
 //   node ~/.entomatical/board.js events <id|self> [--from n]  raw event lines
 //   node ~/.entomatical/board.js add --title T --prompt-file F [--parent <id>] [--account A] [--model M] [--effort E]
 //                               [--runtime claude|codex|grok|antigravity] [--permission bypass] [--rule-file F.json | --autoRule] [--after a,b] [--start auto|manual] [--json] [--may-open|--orchestrator] [--role judge|scribe|research] [--judge] [--watch id,id]
@@ -22,13 +24,13 @@
 //   node ~/.entomatical/board.js council reconcile <checkpoint> --file F.json   governed root: [{finding: "<member>/<id>", disposition: confirmed|disproved|outside-scope|unresolved, evidence?, rationale?}]
 //   node ~/.entomatical/board.js council retry <checkpoint> <member>  |  council show [<checkpoint>]   governed root: one more attempt for an invalid or late member; the full record
 //   node ~/.entomatical/board.js capabilities --profile REF   governed run: the full pinned manifest of one profile you may delegate
-//   Models: Claude opus, sonnet, haiku, fable each run the fixed full id in src/models.ts CLAUDE_MODEL_IDS, and a Claude full id runs as it is. For Codex sol, terra, luna, astra; Grok grok, build; and Antigravity's from models, a short name always runs the newest version of that model, and a full id of any version runs the newest too. `models` lists each name with the id it runs now (--effort: Codex efforts, or the agent's thought levels).
+//   Models: Claude opus, sonnet, haiku, fable each run the fixed full id in src/models.ts CLAUDE_MODEL_IDS; another version the claude binary lists runs by its full id (`models` lists them), and any other Claude full id runs its family's current one. For Codex sol, terra, luna, astra; Grok grok, build; and Antigravity's from models, a short name always runs the newest version of that model, and a full id of any version runs the newest too. `models` lists each name with the id it runs now (--effort: Codex efforts, or the agent's thought levels).
 //   node ~/.entomatical/board.js send <id> --text-file F | --text T
 //   node ~/.entomatical/board.js stop|resume|done|cancel|adopt <id>
 //   node ~/.entomatical/board.js claim <id> --reason "<text>"   take control of a card whose holders have finished (owner done, cancelled or idle 30 min, the card not live)
 //   node ~/.entomatical/board.js claim-tree <root> --reason "<text>"   claim every open card a finished or idle run left behind; live cards stay and are listed
 //   node ~/.entomatical/board.js request-takeover <id> --reason "<text>"   ask the user (Approve or Deny) when claim is refused; a live owner may hand it over first
-//   node ~/.entomatical/board.js handoff <id|self> --to <card> [--reason "<text>"]   give a card you control (self: every open card you opened) to another orchestrator
+//   node ~/.entomatical/board.js transfer <id|self> --to <card> [--reason "<text>"]   give a card you control (self: every open card you opened) to another orchestrator (old name: handoff)
 //   node ~/.entomatical/board.js rebind --session <current-session-id>   explicitly bind a detached controller (a session that is not the card's own waits for the user to Allow it on the board)
 //   node ~/.entomatical/board.js receive                       consume messages for this card (also works in detached sessions)
 //   node ~/.entomatical/board.js ready                         declare this orchestrator's delivery ready for final checks
@@ -46,7 +48,7 @@
 //   node ~/.entomatical/board.js reload-windows                reload every VS Code window running Entomatical (ends their sessions)
 // Write verbs carry the current runtime session id; a different controller must explicitly rebind, and the user must allow a rebind from a session that is not the card's own.
 // the user's own terminal (no ENTOMATICAL_TASK; F95, src/operator.ts): with ENTOMATICAL_OPERATOR_TOKEN, or --operator to read
-// ~/.entomatical/operator-token, stop|resume|done|cancel|send|handoff|approve|deny act as the card's buttons do. The request carries an
+// ~/.entomatical/operator-token, stop|resume|done|cancel|send|transfer|approve|deny act as the card's buttons do (handoff: transfer's old name). The request carries an
 // HMAC of the token, never the token. Kept out of the help text on purpose: it is not for agents.
 // Write verbs drop a request in <repo>/.entomatical/inbox/<nonce>.json and wait up to 20 s for inbox/done/<nonce>.json (spec 4.1).
 "use strict";
@@ -178,7 +180,7 @@ function showText(repo, id, now = Date.now(), lastCount = 5) {
   out.push(`launch state: ${record?.launchState ?? "not recorded"}`);
   if (task.controller) out.push(`controller: ${task.controller.mode} ${task.controller.sessionId}, last request ${task.controller.at}`);
   // F95: who controls it now and how it got there; the full record is in .entomatical/transfers.jsonl (`events <id>` prints it).
-  for (const r of (task.transfers ?? []).slice(-3)) out.push(`${r.op === "handoff" ? "handed" : "taken over"}: ${r.from ?? "none"} -> ${r.to} by ${r.by} (${r.via}${r.approvedBy ? `, approved by ${r.approvedBy}` : ""}) at ${r.at}${r.reason ? `: ${r.reason}` : ""}`);
+  for (const r of (task.transfers ?? []).slice(-3)) out.push(`${r.op === "takeover" ? "taken over" : "handed"}: ${r.from ?? "none"} -> ${r.to} by ${r.by} (${r.via}${r.approvedBy ? `, approved by ${r.approvedBy}` : ""}) at ${r.at}${r.reason ? `: ${r.reason}` : ""}`);
   if (task.takeoverAsk) out.push(`takeover asked: by ${task.takeoverAsk.by} at ${task.takeoverAsk.at}: ${task.takeoverAsk.reason} (the user decides)`);
   if (task.runPolicy) out.push(`run policy: ${JSON.stringify(task.runPolicy)}`);
   if (task.stepHold) out.push(`hold: ${task.stepHold}`);
@@ -207,7 +209,7 @@ function showText(repo, id, now = Date.now(), lastCount = 5) {
   if (task.headless) chips.push("headless");
   if (task.takenOver) chips.push("taken over");
   const moved = task.transfers?.at(-1);
-  if (moved && moved.to === task.openedBy) chips.push(`${moved.op === "handoff" ? "handed to" : "taken over by"} ${moved.to}`);
+  if (moved && moved.to === task.openedBy) chips.push(`${moved.op === "takeover" ? "taken over by" : "handed to"} ${moved.to}`); // transfer, or handoff before 27 November 2026
   if (task.takeoverAsk) chips.push(`takeover asked by ${task.takeoverAsk.by}`);
   if (task.deliveryReady) chips.push("delivery ready");
   if (task.cancelled) chips.push("cancelled");
@@ -325,7 +327,14 @@ function readArgText(argv, fileFlag, textFlag) {
 }
 /** The operator's signature (src/operator.ts operatorMac): HMAC-SHA256 of the nonce and the request without `mac`. */
 const operatorMac = (token, nonce, req) => crypto.createHmac("sha256", token).update(`${nonce}\n${JSON.stringify(req)}`).digest("hex");
-const OPERATOR_VERBS = ["stop", "resume", "done", "cancel", "send", "handoff", "approve", "deny"];
+const OPERATOR_VERBS = ["stop", "resume", "done", "cancel", "send", "transfer", "handoff", "approve", "deny"];
+/**
+ * F95: the verb `transfer` was `handoff` until 27 November 2026; both are accepted. The request says "transfer" to a host that lists it
+ * in capabilities.json, and "handoff" to an older one, which knows no other name.
+ */
+function transferOp(repo) {
+  try { return capabilities(repo).capabilities?.controls?.includes("transfer") ? "transfer" : "handoff"; } catch { return "transfer"; }
+}
 /** the user's own terminal (F95 item 5): the token, or undefined for a card's session. A card's session never signs as the operator. */
 function operatorToken(argv, env, home) {
   if (env.ENTOMATICAL_TASK !== undefined || env.ENTOMATICAL_RUNTIME || env.ENTOMATICAL_SESSION || env.CODEX_THREAD_ID || env.CLAUDE_CODE_SESSION_ID) {
@@ -337,15 +346,82 @@ function operatorToken(argv, env, home) {
   try { return fs.readFileSync(path.join(home ?? require("os").homedir(), ".entomatical", "operator-token"), "utf8").trim(); }
   catch { throw new Error("No operator token at ~/.entomatical/operator-token. A window running this Entomatical version makes it."); }
 }
+/** The runtime session this command runs in: what a write verb is bound by, and what `listen` marks itself with. */
+const sessionOf = (env) => env.ENTOMATICAL_RUNTIME === "claude" ? env.CLAUDE_CODE_SESSION_ID || env.ENTOMATICAL_SESSION
+  : env.ENTOMATICAL_RUNTIME === "codex" ? env.CODEX_THREAD_ID || env.ENTOMATICAL_SESSION
+  : ["grok", "antigravity"].includes(env.ENTOMATICAL_RUNTIME) ? env.ENTOMATICAL_SESSION
+  : env.CODEX_THREAD_ID || env.CLAUDE_CODE_SESSION_ID || env.ENTOMATICAL_SESSION;
+
+/**
+ * F132: this card's notices, for a session the board cannot type into (an orchestrator in the Claude Code panel). The session runs it
+ * under Claude Code's Monitor tool, where every printed line is an event that wakes it. Each poll it says "listening" in
+ * <repo>/.entomatical/notices/<card>/listening.json; while that is fresh the board leaves each notice it would have typed into a
+ * terminal as a file beside it (src/board.ts deliver), and this prints the file and deletes it. A file is renamed before it is
+ * printed and deleted only once the text has left this process, so the board never takes back one that was printed; when the
+ * write fails (nobody reads this listener any more) the file goes back and the listener ends. One a killed listener held is printed
+ * by the next. The newest listener is the card's: an older one may be printing into a Monitor that has gone, so it ends when it
+ * sees the newer mark. Never exits otherwise; `stop` is for the tests.
+ * Measured on card f69592 (27 November 2026): Monitor delivers one notice of several lines as one event, without its blank lines.
+ */
+const LISTEN_FRESH_MS = 10_000;
+const NOTICE_FILE = /^\d{15}-\d{4}\.txt$/;
+async function listen(repo, env, write, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), stop = () => false) {
+  const me = env.ENTOMATICAL_TASK;
+  if (!me || !ID.test(me)) throw new Error("listen prints the notices of this session's own card, and there is no ENTOMATICAL_TASK here.");
+  const dir = path.join(repo, ".entomatical", "notices", me), mark = path.join(dir, "listening.json"), started = Date.now();
+  fs.mkdirSync(dir, { recursive: true });
+  const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === "EPERM"; } };
+  const marked = () => { try { return JSON.parse(fs.readFileSync(mark, "utf8")); } catch { return undefined; } }; // none yet, or being written
+  const another = (m) => !!m && m.pid !== process.pid && alive(m.pid);
+  // Written aside and renamed in, as saveObserved does: the board reading it halfway took it for no listener and took a notice back.
+  const beat = () => {
+    const tmp = `${mark}.${process.pid}.tmp`;
+    try {
+      fs.writeFileSync(tmp, JSON.stringify({ session: sessionOf(env) || null, pid: process.pid, started, at: Date.now() }));
+      for (let attempt = 1; ; attempt++) { // as writeFileAtomic (src/sessions.ts): Windows refuses the rename while the board has the file open
+        try { fs.renameSync(tmp, mark); return; } catch (e) {
+          if (attempt >= 3 || (e.code !== "EPERM" && e.code !== "EBUSY")) throw e;
+          const until = Date.now() + 50 * attempt;
+          while (Date.now() < until); // brief busy-wait keeps the beat synchronous; at most 150 ms
+        }
+      }
+    } catch { try { fs.rmSync(tmp, { force: true }); } catch { /* the next beat overwrites it */ } } // the board is reading it: the next poll writes it
+  };
+  const names = () => { try { return fs.readdirSync(dir); } catch { return []; } };
+  const before = marked();
+  beat();
+  // An older listener that still runs may be printing a notice right now: it gets one poll to finish and to see this mark.
+  if (another(before) && Date.now() - before.at < LISTEN_FRESH_MS) for (let waited = 0; waited < WAIT_POLL_MS + 500; waited += 100) await sleep(100);
+  // What a killed listener had taken but perhaps not printed is printed again, in its place.
+  for (const f of names().filter((n) => n.endsWith(".txt.printing"))) try { fs.renameSync(path.join(dir, f), path.join(dir, f.slice(0, -9))); } catch { /* the board took it back to the inbox */ }
+  let poke = false, watcher;
+  try { watcher = fs.watch(dir, (_e, f) => { if (f && NOTICE_FILE.test(f)) poke = true; }); watcher.on("error", () => {}); } catch { /* the poll still runs */ }
+  try {
+    for (;;) {
+      const now = marked();
+      if (another(now) && now.started > started) return 0; // a newer listener is the card's now
+      beat();
+      poke = false;
+      for (const f of names().filter((n) => NOTICE_FILE.test(n)).sort()) {
+        const file = path.join(dir, f), taken = `${file}.printing`;
+        let text;
+        try { fs.renameSync(file, taken); text = fs.readFileSync(taken, "utf8"); } catch { continue; } // the board took it back first
+        try { await write(`${text.trimEnd()}\n`); }
+        catch (e) { try { fs.renameSync(taken, file); } catch { /* the board has it */ } throw e; } // nobody reads this listener: the notice stays for the next one, or goes back to the inbox
+        fs.rmSync(taken, { force: true });
+      }
+      if (stop()) return 0;
+      for (let waited = 0; waited < WAIT_POLL_MS && !poke; waited += 100) await sleep(100);
+    }
+  } finally { watcher?.close(); }
+}
+
 /** Writes the request and waits for the owner window's answer. */
 async function request(repo, body, env, timeoutMs = 20_000, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), token) {
   const inbox = path.join(repo, ".entomatical", "inbox");
   fs.mkdirSync(path.join(inbox, "done"), { recursive: true });
   const nonce = `${Date.now().toString(36)}-${crypto.randomBytes(4).toString("hex")}`;
-  const session = env.ENTOMATICAL_RUNTIME === "claude" ? env.CLAUDE_CODE_SESSION_ID || env.ENTOMATICAL_SESSION
-    : env.ENTOMATICAL_RUNTIME === "codex" ? env.CODEX_THREAD_ID || env.ENTOMATICAL_SESSION
-    : ["grok", "antigravity"].includes(env.ENTOMATICAL_RUNTIME) ? env.ENTOMATICAL_SESSION
-    : env.CODEX_THREAD_ID || env.CLAUDE_CODE_SESSION_ID || env.ENTOMATICAL_SESSION;
+  const session = sessionOf(env);
   // Phase 3: a host that speaks protocol 3 gets it named, so a governed run can refuse older clients; an older host never sees the field.
   let hostProtocol = 0; try { hostProtocol = Number(JSON.parse(fs.readFileSync(path.join(repo, ".entomatical", "capabilities.json"), "utf8")).protocolVersion) || 0; } catch { /* none yet */ }
   let req = { v: 1, by: env.ENTOMATICAL_TASK ?? null, session: session || null, at: new Date().toISOString(), ...(hostProtocol >= 3 && !token ? { protocol: PROTOCOL_VERSION } : {}), ...body };
@@ -361,7 +437,7 @@ async function request(repo, body, env, timeoutMs = 20_000, sleep = (ms) => new 
 async function writeVerb(argv, repo, env, timeoutMs, home) {
   const verb = argv[0];
   const token = operatorToken(argv, env, home);
-  if (token && !OPERATOR_VERBS.includes(verb)) throw new Error(`From the user's terminal: ${OPERATOR_VERBS.join(", ")}. ${verb} needs a card's session (ENTOMATICAL_TASK).`);
+  if (token && !OPERATOR_VERBS.includes(verb)) throw new Error(`From the user's terminal: ${OPERATOR_VERBS.filter((v) => v !== "handoff").join(", ")}. ${verb} needs a card's session (ENTOMATICAL_TASK).`);
   if (!token && (verb === "approve" || verb === "deny")) throw new Error(`${verb} answers a takeover request and is the user's: use Approve or Deny on the notification.`);
   const id = ["send", "stop", "resume", "done", "cancel", "adopt", "discard", "switch", "claim", "claim-tree", "request-takeover", "approve", "deny", "integrate", "readiness"].includes(verb) ? resolveId(argv[1], env) : undefined;
   let body;
@@ -371,11 +447,11 @@ async function writeVerb(argv, repo, env, timeoutMs, home) {
       if (!reason || !reason.trim()) throw new Error(`${verb} needs --reason "<why>"; it goes in the audit record${verb === "request-takeover" ? " and to the user" : ""}.`);
       body = { op: verb, id, reason }; break;
     }
-    case "handoff": {
+    case "transfer": case "handoff": {
       const to = opt(argv, "--to"), reason = opt(argv, "--reason");
-      if (!to || !ID.test(to)) throw new Error("handoff needs --to <card id>.");
-      if (token && argv[1] === "self") throw new Error("handoff self is a card's own; from the user's terminal name the card.");
-      body = { op: "handoff", ...(argv[1] === "self" ? { self: true } : { id: resolveId(argv[1], env) }), to, ...(reason ? { reason } : {}) };
+      if (!to || !ID.test(to)) throw new Error(`${verb} needs --to <card id>.`);
+      if (token && argv[1] === "self") throw new Error(`${verb} self is a card's own; from the user's terminal name the card.`);
+      body = { op: transferOp(repo), ...(argv[1] === "self" ? { self: true } : { id: resolveId(argv[1], env) }), to, ...(reason ? { reason } : {}) };
       break;
     }
     case "approve": case "deny": body = { op: verb, id }; break;
@@ -507,11 +583,11 @@ function reloadWindows(io) {
   return 0;
 }
 
-async function main(argv, io = { cwd: process.cwd(), env: process.env, write: (s) => process.stdout.write(s) }) {
+async function main(argv, io = { cwd: process.cwd(), env: process.env, write: (s) => process.stdout.write(s), written: (s) => new Promise((done, fail) => process.stdout.write(s, (e) => (e ? fail(e) : done()))) }) {
   const verb = argv[0];
   if (verb === "reload-windows") return reloadWindows(io);
-  const read = ["list", "show", "wait", "watch", "events", "models", "accounts", "capabilities", "overview"], write = ["add", "send", "receive", "stop", "resume", "done", "cancel", "adopt", "rebind", "ready", "note", "plan", "discard", "switch", "finish", "screen", "type",
-    "claim", "claim-tree", "request-takeover", "handoff", "turn-done", "submit", "integrate", "readiness", "council"];
+  const read = ["list", "show", "wait", "watch", "listen", "events", "models", "accounts", "capabilities", "overview"], write = ["add", "send", "receive", "stop", "resume", "done", "cancel", "adopt", "rebind", "ready", "note", "plan", "discard", "switch", "finish", "screen", "type",
+    "claim", "claim-tree", "request-takeover", "transfer", "handoff", "turn-done", "submit", "integrate", "readiness", "council"];
   if (!verb || flag(argv, "--help") || !(read.includes(verb) || write.includes(verb) || OPERATOR_VERBS.includes(verb))) {
     io.write(fs.readFileSync(__filename, "utf8").split("\n").filter((l) => l.startsWith("//   ")).map((l) => l.slice(5)).join("\n") + "\n");
     return !verb || flag(argv, "--help") ? 0 : 1;
@@ -526,7 +602,7 @@ async function main(argv, io = { cwd: process.cwd(), env: process.env, write: (s
       if (verb === "capabilities" && opt(argv, "--profile")) { io.write(JSON.stringify(profileManifest(repo, io.env, opt(argv, "--profile")), null, 2) + "\n"); return 0; }
       if (verb === "capabilities") { io.write(JSON.stringify({ ...c, cliProtocolVersion: PROTOCOL_VERSION, ...profileCatalog(repo, io.env) }, null, 2) + "\n"); return 0; }
       if (flag(argv, "--json")) io.write(JSON.stringify({ ...c, cliProtocolVersion: PROTOCOL_VERSION }, null, 2) + "\n");
-      else io.write((rows || []).map((r) => `${r.runtime}  ${r.id || r.name}${r.newest ? ` → ${r.newest}` : ""}${r.aliases?.length ? `  aliases: ${r.aliases.join(", ")}` : ""}${r.lastSeen ? `  ${r.account}, last seen ${r.lastSeen}` : ""}`).join("\n") + "\n");
+      else io.write((rows || []).map((r) => `${r.runtime}  ${r.id || r.name}${r.newest ? ` → ${r.newest}` : ""}${r.hidden ? "  (hidden)" : ""}${r.aliases?.length ? `  aliases: ${r.aliases.join(", ")}` : ""}${r.lastSeen ? `  ${r.account}, last seen ${r.lastSeen}` : ""}`).join("\n") + "\n");
       return 0;
     }
     case "list": {
@@ -549,6 +625,11 @@ async function main(argv, io = { cwd: process.cwd(), env: process.env, write: (s
     case "wait": return waitFor(repo, filterFor(argv, io.env, readTasks(repo)), (Number(opt(argv, "--timeout") ?? 600) || 600) * 1000, true, io.write, undefined,
       ID.test(io.env.ENTOMATICAL_TASK || "") ? path.join(repo, ".entomatical", "wait", `${io.env.ENTOMATICAL_TASK}.json`) : undefined);
     case "watch": return waitFor(repo, filterFor(argv, io.env, readTasks(repo)), Infinity, false, io.write);
+    case "listen":
+      // `written` resolves once the text has left this process and rejects when it could not: a closed pipe is then that failed write,
+      // which puts the notice back, and not an uncaught error on the stream.
+      if (io.written) process.stdout.on("error", () => {});
+      return listen(repo, io.env, io.written ?? io.write);
     default: {
       const result = await writeVerb(argv, repo, io.env, io.timeoutMs, io.home);
       if (verb === "add" && flag(argv, "--json")) { io.write(JSON.stringify(result) + "\n"); return result.error || result.launchError ? 1 : 0; }
@@ -560,5 +641,5 @@ async function main(argv, io = { cwd: process.cwd(), env: process.env, write: (s
   }
 }
 
-module.exports = { findRepo, readStatus, latest, listLines, showText, waitFor, request, main };
+module.exports = { findRepo, readStatus, latest, listLines, showText, waitFor, listen, request, main };
 if (require.main === module) main(process.argv.slice(2)).then((code) => { process.exitCode = code; }, (e) => { process.stderr.write(`${e.message}\n`); process.exitCode = 1; });

@@ -12,8 +12,10 @@ import { createInterface } from "node:readline";
 import { execFile, spawn } from "child_process";
 import { redact } from "./error-log";
 import { git } from "./git";
+import { retryMatchingUntracked } from "./finish-untracked";
 import { claudeModelId, exactModel } from "./models";
-import { claudeBinary, environment, textJob } from "./worker";
+import { claudeBinary, environment, textJob, type TextVia } from "./worker";
+import { codexTextPath } from "./codex";
 
 export interface FinishPlan {
   /** The main checkout's current branch: the local branch the task lands on. */
@@ -244,24 +246,72 @@ export async function pushTask(worktree: string, plan: FinishPlan, source = "HEA
  * when the local branch has commits of its own). With none: merges the task branch. git refuses rather than overwrite uncommitted
  * files; then this throws, and with a remote the work is already safe there. Returns what it did.
  */
-export async function updateLocal(repo: string, branch: string, plan: FinishPlan): Promise<string> {
+export async function updateLocal(repo: string, branch: string, plan: FinishPlan, notes?: string[],
+  delivery?: { head: string; checkedTarget?: string }): Promise<string> {
   if ((await git(repo, ["rev-parse", "--abbrev-ref", "HEAD"])) !== plan.target) throw new Error(`The main checkout moved off ${plan.target}.`);
   const from = plan.remote ? `${plan.remote}/${plan.remoteBranch}` : branch;
   if (plan.remote) await git(repo, ["fetch", "-q", plan.remote, plan.remoteBranch!]);
-  if (await ok(git(repo, ["merge-base", "--is-ancestor", from, "HEAD"]))) return `${plan.target} already has it.`;
-  const ff = await ok(git(repo, ["merge-base", "--is-ancestor", "HEAD", from]));
+  const source = delivery?.head ?? from;
+  const [head, tip] = (await git(repo, ["rev-parse", "HEAD", `${source}^{commit}`])).split(/\r?\n/);
+  if (await ok(git(repo, ["merge-base", "--is-ancestor", tip, head]))) return `${plan.target} already has it.`;
+  const ff = await ok(git(repo, ["merge-base", "--is-ancestor", head, tip]));
+  const checkedTarget = delivery?.checkedTarget;
+  if (checkedTarget && head !== checkedTarget && !ff)
+    throw new Error(`${plan.target} advanced independently after acceptance checks. Finish again to integrate and check the new target.`);
   // With a remote, the local branch follows it (a fast-forward when it can). With none, a merge commit records the task, as before.
   const how = !plan.remote ? ["--no-ff", "--no-edit"] : ff ? ["--ff-only"] : ["--no-edit"];
   // The owner's own merge in progress: git would refuse ours, and the abort below would throw away their resolved files.
   if (await ok(git(repo, ["rev-parse", "-q", "--verify", "MERGE_HEAD"]))) {
     throw new Error(`Could not update ${plan.target} in the main checkout from ${from}: a merge is already in progress there. Finish it (or abort it) yourself, then pull.`);
   }
+  // With a checked local delivery, prepare a normal merge for the hooks, then install a commit whose tree is fixed.
+  const verifyTree = !!checkedTarget && !plan.remote;
+  const tree = verifyTree ? await git(repo, ["rev-parse", `${tip}^{tree}`]) : "";
+  const sourceName = plan.remote ? `remote-tracking branch '${from}'` : `branch '${from}'`;
+  const subject = from === tip ? [] : ["-m", `Merge ${sourceName}${["main", "master"].includes(plan.target) ? "" : ` into ${plan.target}`}`];
+  const sameTarget = async () => await git(repo, ["symbolic-ref", "--quiet", "HEAD"]).catch(() => "") === `refs/heads/${plan.target}`
+    && await git(repo, ["rev-parse", "HEAD"]) === head;
+  const merge = async () => {
+    try {
+      await git(repo, ["-c", "core.quotePath=false", "merge", "--no-overwrite-ignore", ...how, ...(verifyTree ? ["--no-commit"] : []), ...subject, tip], { LC_ALL: "C" });
+      if (verifyTree && await ok(git(repo, ["rev-parse", "-q", "--verify", "MERGE_HEAD"]))) {
+        const mergeMessage = await git(repo, ["rev-parse", "--path-format=absolute", "--git-path", "MERGE_MSG"]);
+        const hookEnv = { GIT_EDITOR: ":" };
+        await git(repo, ["hook", "run", "--ignore-missing", "pre-merge-commit"], hookEnv);
+        await git(repo, ["hook", "run", "--ignore-missing", "prepare-commit-msg", "--", mergeMessage, "merge"], hookEnv);
+        await git(repo, ["hook", "run", "--ignore-missing", "commit-msg", "--", mergeMessage], hookEnv);
+        if (!await sameTarget())
+          throw new Error(`${plan.target} changed during Finish. Finish again to integrate and check the new target.`);
+        if (await git(repo, ["write-tree"]) !== tree)
+          throw new Error("The staged merge differs from the checked candidate. Finish requires an exact checked tree.");
+        const sign = await git(repo, ["config", "--type=bool", "--get", "commit.gpgSign"]).catch(() => "");
+        const mergeCommit = await git(repo, ["commit-tree", tree, "-p", head, "-p", tip, "-F", mergeMessage, ...(sign === "true" ? ["-S"] : [])]);
+        if (!await sameTarget()) throw new Error(`${plan.target} changed while preparing the checked merge.`);
+        await git(repo, ["merge", "--abort"]);
+        if (await git(repo, ["symbolic-ref", "--quiet", "HEAD"]) !== `refs/heads/${plan.target}`)
+          throw new Error(`The main checkout moved off ${plan.target}.`);
+        await git(repo, ["merge", "--ff-only", "--no-overwrite-ignore", mergeCommit], { LC_ALL: "C" });
+      }
+    }
+    catch (err) {
+      if (await git(repo, ["rev-parse", "-q", "--verify", "MERGE_HEAD"]).catch(() => "") === tip && (!verifyTree || await sameTarget()))
+        await git(repo, ["merge", "--abort"]);
+      throw err;
+    }
+  };
   try {
-    await git(repo, ["merge", ...how, from]);
+    try { await merge(); }
+    catch (err) {
+      const saved = await retryMatchingUntracked(repo, tip, err as Error, async () => {
+        if (!await sameTarget() || await gitOperationUnderWay(repo, true))
+          throw new Error("The main checkout changed during Finish.");
+        await merge();
+      });
+      notes?.push(`Matching untracked originals preserved in ${saved}.`);
+    }
   } catch (e) {
-    await git(repo, ["merge", "--abort"]).catch(() => undefined);
-    const { overlap } = await overlapWith(repo, "", branch, plan.target).catch(() => ({ overlap: [] as string[] }));
-    const why = overlap.length ? `it has uncommitted changes to ${overlap.join(", ")}` : (e as Error).message.split("\n").slice(0, 4).join(" ");
+    const { overlap } = await overlapWith(repo, "", delivery?.head ?? branch, plan.target).catch(() => ({ overlap: [] as string[] }));
+    const why = (e as Error).message.includes("untracked") || !overlap.length ? (e as Error).message : `it has uncommitted changes to ${overlap.join(", ")}`;
     throw new Error(`Could not update ${plan.target} in the main checkout from ${from}: ${why}.`);
   }
   return ff ? `${plan.target} fast-forwarded to ${from}.` : `Merged ${from} into ${plan.target}.`;
@@ -318,12 +368,21 @@ export function headlessClaude(worktree: string, configDir: string, sessionId: s
   });
 }
 
-/** Writes the commit message with a quick tool-free Claude call; the title if that fails. onFallback: why the title was used (F103's log). */
+/**
+ * Writes the commit message with a quick tool-free call; the title if that fails. onFallback: why the title was used (F103's log).
+ * via (28 November 2026, card 59eb1b): Finish's pick runs it on Codex (the CLI's path) or Grok or Antigravity ({ acp }), as worker.ts
+ * textJob takes it; nothing is Claude, as before. configDir is then that account's folder ("" for Codex and Antigravity's shared sign-in).
+ * An empty model on Codex means no Luna is listed and none was picked, so the title is used.
+ */
 export async function writeCommitMessage(dir: string, configDir: string | undefined, title: string, prompt: string, diff: string, signal: AbortSignal, model = "haiku", effort?: string,
-  onFallback?: (why: string, error?: unknown) => void): Promise<string> {
-  if (configDir === undefined) { onFallback?.("No signed-in Claude account can write the commit message, so the card's title is used."); return fallbackMessage(title); }
+  onFallback?: (why: string, error?: unknown) => void, via?: TextVia | "codex"): Promise<string> {
+  const on = typeof via === "object" ? (via.acp === "grok" ? "Grok" : "Antigravity") : via ? "Codex" : "Claude";
+  if (configDir === undefined) { onFallback?.(`No signed-in ${on} account can write the commit message, so the card's title is used.`); return fallbackMessage(title); }
+  if (typeof via === "string" && !model) { onFallback?.("Codex lists no Luna model and none was picked for the commit message, so the card's title is used."); return fallbackMessage(title); }
   try {
-    const r = await textJob(dir, model, configDir, commitMessagePrompt(title, prompt, diff), COMMIT_MESSAGE_SCHEMA, signal, effort);
+    // "codex": the configured Codex (codex.ts codexTextPath), looked up here so a Codex that cannot run falls back to the title.
+    const route = via === "codex" ? codexTextPath() : via;
+    const r = await textJob(dir, model, configDir, commitMessagePrompt(title, prompt, diff), COMMIT_MESSAGE_SCHEMA, signal, effort, route);
     const m = typeof r.value?.message === "string" ? r.value.message.trim() : "";
     if (!m) onFallback?.("The commit message call returned no message, so the card's title is used.");
     return m || fallbackMessage(title);
@@ -541,8 +600,10 @@ export async function updateConfirmedCheckout(worktree: string, refWorktree: str
 // what landed. A closed tab, a Stop that was sent or a quiet 15 seconds is no proof of that (12 November 2026, cards 4fa8cf and d99db8:
 // a merged card's folder stayed in use by helpers its session had started). Each writer has an owner, taken from the board's own
 // records and never from a process's name: this card, another card, or nobody the board knows. Finish waits for this card's own to
-// close, and closes nothing that is another's. Whatever is left when the wait ends, the worktree stays whole, the work stays where
-// it landed, and the card says what kept its folder (CleanupRecord); Finish again then retries the cleanup and nothing else.
+// close. On Windows it then ends whatever else still has the folder open, another card's session or one no card holds included
+// (Board.endHolders, holders.ts; the user, 28 November 2026), except what holders.ts spares: the VS Code window, an app with a window,
+// Codex's shared server. Whatever is left when the wait ends, the worktree stays whole, the work stays where it landed, and the card
+// says what kept its folder (CleanupRecord); Finish again then retries the cleanup and nothing else.
 
 /** One thing that may still write in a card's worktree, as the board's records have it. */
 export interface Writer {
@@ -587,8 +648,8 @@ export function releaseVerdict(writers: Writer[], card: string, waitedMs?: numbe
   }
   if (!mine.length) return { ready: true };
   if (waitedMs === undefined) return { wait: true };
-  const after = `after ${Math.round(waitedMs / 1000)} seconds`, open = mine.filter((w) => w.state === "open"), unsure = mine.filter((w) => w.state === "unknown");
-  return { holders: mine, refuse: [open.length ? `${named(open)} had not ended ${after}.` : "", unsure.length ? `Whether ${named(unsure)} ended could not be told ${open.length ? "either" : after} (its process id is in use and its start time cannot be read).` : "",
+  const secs = Math.round(waitedMs / 1000), after = secs ? ` after ${secs} seconds` : "", open = mine.filter((w) => w.state === "open"), unsure = mine.filter((w) => w.state === "unknown");
+  return { holders: mine, refuse: [open.length ? `${named(open)} had not ended${after}.` : "", unsure.length ? `Whether ${named(unsure)} ended could not be told${open.length ? " either" : after} (its process id is in use and its start time cannot be read).` : "",
     "Nothing else was stopped: close it, or wait for it to end."].filter(Boolean).join(" ") };
 }
 
@@ -745,8 +806,36 @@ export function vaultHelperMissing(dest: Pick<VaultDestination, "command">): str
   // Windows starts a program or a batch file and nothing else; a script of another kind (.ps1, .js) would leave its terminal open with an
   // error until the limit, and read as a timeout. Elsewhere the file must be executable.
   if (process.platform === "win32") { if (!/\.(exe|com|cmd|bat)$/i.test(dest.command)) return `its helper ${dest.command} is not a program Windows can start (.exe, .com, .cmd or .bat)`; }
-  else { try { fs.accessSync(dest.command, fs.constants.X_OK); } catch { return `its helper ${dest.command} is not executable`; } }
+  else {
+    try { fs.accessSync(dest.command, fs.constants.X_OK); } catch { return `its helper ${dest.command} is not executable`; }
+    // A script whose interpreter is missing gets exit 1 from VS Code's terminal, the same as a refusal (F125), so it is caught here.
+    const why = interpreterMissing(dest.command);
+    if (why) return `its helper ${dest.command} could not be started (${why})`;
+  }
   return undefined;
+}
+
+/** For a "#!" script: why the program its first line names cannot run, or undefined. Reads that line only and runs nothing. */
+function interpreterMissing(file: string): string | undefined {
+  const buf = Buffer.alloc(256); // the kernel reads no more of a "#!" line than this
+  let n = 0;
+  try { const fd = fs.openSync(file, "r"); try { n = fs.readSync(fd, buf, 0, buf.length, 0); } finally { fs.closeSync(fd); } } catch { return undefined; }
+  const line = buf.toString("latin1", 0, n).split("\n")[0];
+  if (!line.startsWith("#!")) return undefined;
+  if (line.endsWith("\r")) return "its first line ends in a Windows line ending, which the system reads as part of the interpreter's name";
+  const [interp, ...rest] = line.slice(2).trim().split(/[ \t]+/);
+  if (!interp) return "its first line starts with #! and names no interpreter";
+  const program = (p: string) => { try { if (!fs.statSync(p).isFile()) return "is not a file"; fs.accessSync(p, fs.constants.X_OK); return undefined; } catch (e) { return (e as NodeJS.ErrnoException).code === "ENOENT" ? "is not installed" : "is not executable"; } };
+  const bad = program(interp);
+  if (bad) return `its first line names the interpreter ${interp}, which ${bad}`;
+  if (path.basename(interp) !== "env") return undefined;
+  // env finds its program on PATH; the helper gets this window's own (vaultHelperEnv). Only "env name" and "env -S name" are read:
+  // other options can take a value (-u NAME, -C dir), so nothing after them is taken for the program.
+  const name = rest[0] === "-S" ? rest[1] : rest[0];
+  if (!name || name.startsWith("-") || name.includes("=")) return undefined;
+  if (name.includes("/")) { const b = program(name); return b && `its first line runs ${name} through ${interp}, and ${name} ${b}`; }
+  const dirs = (process.env.PATH ?? "").split(path.delimiter).filter(Boolean);
+  return dirs.some((d) => !program(path.join(d, name))) ? undefined : `its first line runs ${name} through ${interp}, and ${name} is not on this window's PATH`;
 }
 
 /** What a finished helper run means. Only the helper's own exit says uploaded or refused; a run ended from outside is not known. */

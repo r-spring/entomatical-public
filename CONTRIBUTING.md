@@ -6,7 +6,7 @@ The [code of conduct](https://github.com/r-spring/entomatical-public/blob/main/C
 
 ## Work on a branch
 
-Use a source checkout of [r-spring/wyarden](https://github.com/r-spring/entomatical-public). Start a branch from its current `main`; keep unrelated changes out of your pull request. If using Git worktrees, give each task its own worktree and preserve other contributors' edits.
+Use a source checkout of [r-spring/entomatical-public](https://github.com/r-spring/entomatical-public). Start a branch from its current `main`; keep unrelated changes out of your pull request. If using Git worktrees, give each task its own worktree and preserve other contributors' edits.
 
 Describe the trigger, current behavior and intended result. A bug report should include the extension version, operating system, editor version, relevant provider/CLI version and a minimal reproduction. Use a disposable example repository rather than a live project or work board.
 

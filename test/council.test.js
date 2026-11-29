@@ -242,9 +242,11 @@ async function governedRoot(f, limits = LIMITS, council = f.ref, allowed = ["pro
   const m = f.board.add("Project", "Ship the export feature.", "acct", undefined, "haiku", "low", undefined, { orchestrator: { caps: { ...o.DEFAULT_CAPS }, opened: 0 }, headless: true });
   await f.board.startHeadless(m);
   event(f.board, m.id, { hook_event_name: "SessionStart", session_id: m.sessionId });
-  f.board.update(m, { plan: { steps: 2, points: 1, caps: { ...o.DEFAULT_CAPS } } });
+  fs.writeFileSync(f.board.planFile(m), "## Steps\n- Implement export\n");
+  assert.equal((await request(f.board, { op: "plan", by: m.id, session: m.sessionId })).ok, true);
   f.board.govern(m, { limits, allowed, defaultChild: allowed[0], ...(council ? { council } : {}) }, f.pin, f.pinCouncil);
-  await f.board.approvePlan(m);
+  await f.board.approvePlan(m, { preview: m.plan.preview });
+  fs.unlinkSync(f.board.planFile(m));
   await f.board.ensureWorktree(m);
   return m;
 }

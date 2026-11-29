@@ -7,8 +7,8 @@ Plan this task. A plan of two or more steps becomes an Entomatical plan file, an
    - Its rules ("Writing a workflow plan file"): {{guide}}
    - Name checks only by their names in {{checks}}. When a step needs a check that is not there, say so in your reply instead of inventing one.
    - Each step's worker cannot ask questions: put everything it needs in its `goal`.
-   - A step too large for one session may open its own cards: give it `"mayOpen": true` and say in its `goal` how to split the work. Every other step opens none.
-   - When the task is one the user will repeat with different inputs, declare those inputs as `vars` (see the rules); such a plan stays listed in Run a plan… after it finishes.
+   - In a v1 plan, a step too large for one session may open its own cards: give it `"mayOpen": true` and say in its `goal` how to split the work. List each governed v2 assignment as its own step; governed steps open no cards.
+   - For repeatable tasks, use `vars` for v1 or typed `inputs` and `"reusable": true` for v2. A reusable plan stays listed in Run a plan… after it finishes.
 4. Entomatical saves the file in the main checkout's `workflows/` folder with today's date in front of its name (`YYYY-MM-DD-<short-kebab-name>.plan.json`), so Run a plan… lists it at once, newest first. Do not add the date yourself, do not run its steps, and do not commit a copy of it on your branch.
 5. End your last reply with the full path the file was saved to.
 

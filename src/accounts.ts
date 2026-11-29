@@ -11,7 +11,10 @@ import { ACCOUNTS_ROOT, sameFolder, Usage, accountFolders, accountStatuses, auth
 import { queryUsage } from "./usage";
 import { recordUsage } from "./usage-history";
 import { discoverAntigravityModels } from "./acp";
+import { discoverClaudeModels } from "./claude-models";
+import { claudeListedModels } from "./models";
 import { CODEX_DIR, codexCommand, codexStatus, codexUsage, discoverCodex } from "./codex";
+import { claudeBinary } from "./worker";
 import { Recent, antigravityRecent, antigravitySignIn, grokRecent, grokSignIn } from "./providerUsage";
 
 /** The latest reading, kept in the account's history too (usage-history.ts) so a task's cost can be worked out later. */
@@ -37,6 +40,15 @@ export async function rescan(refreshUsage = false, oneAtATime = false) {
   // F88: what the shared Antigravity sign-in has, for the new-task form's model menu, only once Antigravity was connected here; a
   // short name runs the newest id it lists (F92).
   await Promise.all([discoverAccounts(oneAtATime, expected()), discoverCodex(), ...(state?.get<boolean>("antigravityAccount", false) ? [discoverAntigravityModels()] : [])]);
+  // Claude's models are asked of the claude binary too (28 November 2026): the IDE's account folder first, then the others. Nobody
+  // waits for it (a slow binary must not hold up the account list): the board redraws when the list changed. No answer keeps the
+  // last list (the one kept from the last session, or the four short names) and never fails the scan.
+  void (async () => {
+    try {
+      const before = JSON.stringify(claudeListedModels());
+      if (JSON.stringify(await discoverClaudeModels(claudeModelFolders(), state)) !== before) changed.fire();
+    } catch { /* the last list stays */ }
+  })();
   // A signed-in folder that belongs to no email yet (logged in outside Entomatical) is bound to the email it holds now, so a later
   // login of another account into it is caught.
   const unbound = accountStatuses().filter((s) => s.loggedIn && s.email && !meantFor(s.configDir, expected()));
@@ -164,11 +176,21 @@ function providerInfo(key: string, read: () => { signedIn?: boolean; email?: str
 
 /** The IDE setting is the source of truth, including changes made outside Entomatical. */
 type EnvEntry = { name: string; value: string };
-const ideEnv = (): EnvEntry[] => vscode.workspace.getConfiguration("claudeCode").get<EnvEntry[]>("environmentVariables", []);
+// A hand-edited setting can hold anything: a bad entry is skipped, so it cannot stop activation.
+const ideEnv = (): EnvEntry[] => {
+  const v = vscode.workspace.getConfiguration("claudeCode").get<unknown>("environmentVariables", []);
+  return Array.isArray(v) ? v.filter((e): e is EnvEntry => typeof e?.name === "string" && typeof e?.value === "string") : [];
+};
 export function activeConfigDir(): string {
   const configured = ideEnv().filter((e) => e.name.toUpperCase() === "CLAUDE_CONFIG_DIR" && path.isAbsolute(e.value)).pop()?.value;
   const dir = configured ?? process.env.CLAUDE_CONFIG_DIR ?? "";
   return sameFolder(dir, "") ? "" : dir;
+}
+
+/** The Claude account folders to ask for the binary's model list, the IDE's own first (claude-models.ts stops at the first that answers). */
+export function claudeModelFolders(): string[] {
+  const active = activeConfigDir();
+  return [active, ...accountFolders().filter((dir) => !sameFolder(dir, active))];
 }
 
 /** Select a previously signed-in folder through Claude Code's native environment setting. */
@@ -182,7 +204,8 @@ export async function useAccount(dir: unknown): Promise<void> {
     throw new Error("VS Code inherited another CLAUDE_CONFIG_DIR. Restart VS Code without that variable to select the main account.");
   }
   const config = vscode.workspace.getConfiguration("claudeCode");
-  const env = ideEnv().filter((e) => e.name.toUpperCase() !== "CLAUDE_CONFIG_DIR");
+  const raw = config.get<unknown>("environmentVariables", []); // the user's other entries are kept as they are, even malformed ones
+  const env: unknown[] = (Array.isArray(raw) ? raw : []).filter((e) => !(typeof e?.name === "string" && e.name.toUpperCase() === "CLAUDE_CONFIG_DIR"));
   if (configDir) env.push({ name: "CLAUDE_CONFIG_DIR", value: configDir });
   await config.update("environmentVariables", env, vscode.ConfigurationTarget.Global);
   await rescan();
@@ -239,7 +262,7 @@ export async function logIn(dir: unknown, knownEmail?: string): Promise<void> {
   }
   const term = vscode.window.createTerminal({
     name: `Log in ${email || label(configDir)}`,
-    shellPath: "claude",
+    shellPath: claudeBinary(),
     shellArgs: ["auth", "login", ...(email ? ["--email", email] : [])],
     cwd: os.homedir(),
     env: claudeAccountEnv(configDir),
@@ -296,7 +319,7 @@ export async function logOut(dir: unknown): Promise<void> {
   const env = { ...process.env };
   delete env.CLAUDE_CONFIG_DIR;
   if (configDir) env.CLAUDE_CONFIG_DIR = configDir;
-  await promisify(execFile)("claude", ["auth", "logout"], { env, timeout: 30_000, windowsHide: true });
+  await promisify(execFile)(claudeBinary(), ["auth", "logout"], { env, timeout: 30_000, windowsHide: true });
   forgetAuthStatus(configDir);
   fs.rmSync(path.join(USAGE_DIR, `${usageKey(configDir)}.json`), { force: true });
   await rescan();

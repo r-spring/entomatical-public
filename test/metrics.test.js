@@ -4,8 +4,8 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
-const { summarizeStream, UsageCollector } = require('../out/metrics');
-const { subagents } = require('../out/sessions');
+const { summarizeStream, UsageCollector, agentTranscripts } = require('../out/metrics');
+const { subagents, readPass, perPass } = require('../out/sessions');
 const usage = (n) => ({ opus: { inputTokens: n, outputTokens: n, cacheReadInputTokens: n, cacheCreationInputTokens: n } });
 const records = (...rows) => rows.map((r, i) => ({ producer: 'a', sequence: i, at: i + 1, ...r }));
 const start = {kind:'start', resumed:false};
@@ -83,6 +83,9 @@ test('transcript fallback deduplicates request ids, counts input/cache only and 
  const c=new UsageCollector({dir,events:()=>[],transcriptOf:()=>file});
  const m=c.session({id:'t',sessionId:'s',status:'review'});
  assert.equal(m.tokens.input,15);assert.equal(m.tokens.output,0);assert.equal(m.total,undefined);assert.equal(m.complete,false);
+ // A pass that read the transcript keeps its rows; the pass after the card is gone drops them and the card's diagnostics.
+ c.sweep(new Set(['t']));assert.ok(c.cursors.has(file));
+ c.sweep(new Set());assert.equal(c.cursors.size,0);assert.ok(![...c.known.values()].some(d=>d.taskId==='t'));
 });
 test('subagent observation reads nested transcripts incrementally and records the reported model',t=>{
  const dir=temp(t),file=path.join(dir,'s','subagents','nested','agent-a.jsonl');fs.mkdirSync(path.dirname(file),{recursive:true});
@@ -90,6 +93,44 @@ test('subagent observation reads nested transcripts incrementally and records th
  fs.writeFileSync(file,line(row));let a=subagents(path.join(dir,'s.jsonl'))[0];assert.equal(a.model,'claude-test');assert.equal(a.steps,1);
  fs.appendFileSync(file,line(row));assert.equal(subagents(path.join(dir,'s.jsonl'))[0].steps,1);
  fs.appendFileSync(file,line({type:'assistant',message:{stop_reason:'end_turn',content:[{type:'text',text:'Done'}]}}));assert.equal(subagents(path.join(dir,'s.jsonl'))[0].done,true);
+});
+// The extension host's profiles of 25 November 2026 (181 cards): the board's redraw and tick asked the same files about every card
+// several times, and the host froze for seconds. Inside a read pass each is asked once.
+test('a read pass answers each key once and a pass inside a pass joins it; outside a pass every call reads', () => {
+ let reads=0;const read=perPass(key=>{reads++;if(key==='bad')throw new Error('unreadable');return key+reads;});
+ assert.equal(read('a'),'a1');assert.equal(read('a'),'a2');
+ readPass(()=>{
+  assert.equal(read('a'),'a3');assert.equal(read('a'),'a3');assert.equal(read('b'),'b4');
+  readPass(()=>assert.equal(read('a'),'a3'));
+  assert.equal(read('a'),'a3'); // the inner pass did not end the outer one
+  assert.throws(()=>read('bad'),/unreadable/);assert.throws(()=>read('bad'),/unreadable/); // a failed read is asked again
+ });
+ assert.equal(reads,6);assert.equal(read('a'),'a7');
+ // An answer of undefined is kept too, and a pass that throws still ends.
+ let asked=0;const nothing=perPass(()=>{asked++;return undefined;});
+ assert.throws(()=>readPass(()=>{nothing('x');nothing('x');throw new Error('stop');}),/stop/);
+ assert.equal(asked,1);nothing('x');nothing('x');assert.equal(asked,3);
+});
+test('inside a read pass the stream folder is listed once for every card, and a session\'s worker folder once per reader',t=>{
+ const dir=temp(t),metrics=path.join(dir,'metrics'),transcript=path.join(dir,'s.jsonl'),workers=path.join(dir,'s','subagents');
+ fs.mkdirSync(metrics);fs.mkdirSync(workers,{recursive:true});fs.writeFileSync(transcript,'');
+ const worker=line({type:'assistant',message:{model:'claude-test',content:[]}});
+ fs.writeFileSync(path.join(workers,'agent-a.jsonl'),worker);
+ for(const id of ['one','two'])fs.writeFileSync(path.join(metrics,id+'.a.jsonl'),records(start,result(10)).map(line).join(''));
+ const c=new UsageCollector({dir,events:()=>[],transcriptOf:()=>transcript});
+ const cards=[{id:'1',sessionId:'one',status:'done'},{id:'2',sessionId:'two',status:'done'}];
+ const listed=[],real=fs.readdirSync;
+ t.mock.method(fs,'readdirSync',(folder,...rest)=>{listed.push(String(folder));return real.call(fs,folder,...rest);});
+ const count=folder=>listed.filter(f=>f===folder).length;
+ const ask=()=>{
+  for(const card of cards)assert.equal(c.session(card).total,40);
+  for(let i=0;i<2;i++){assert.equal(subagents(transcript).length,1);assert.equal(agentTranscripts(transcript).length,1);}
+ };
+ ask();assert.equal(count(metrics),2);assert.equal(count(workers),4);
+ listed.length=0;readPass(ask);assert.equal(count(metrics),1);assert.equal(count(workers),2);
+ // A worker that starts later is seen by the next pass.
+ fs.writeFileSync(path.join(workers,'agent-b.jsonl'),worker);
+ readPass(()=>{assert.equal(subagents(transcript).length,2);assert.equal(agentTranscripts(transcript).length,2);});
 });
 test('wrapper passes streams unchanged and records only usage metadata across reset and resume', t=>{
  const wrapper=path.join(__dirname,'../wrapper',process.platform==='win32'?'entomatical-claude.exe':'entomatical-claude.js');

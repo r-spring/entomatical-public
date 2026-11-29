@@ -1,0 +1,24 @@
+{
+  "source": "Authored, 27 November 2026 (not a real call): Improve prompt's answer to the changed draft 'Fix Retry checks on Windows and on Linux' after a Done when was accepted for the Windows-only draft. It rewords the evidence of one accepted condition, drops the other and proposes a new goal, so the host's safeguards are exercised.",
+  "response": {
+    "version": 1,
+    "status": "ready",
+    "outcome": { "goal": "Retry checks works on Windows and on Linux.", "deliverable": "", "beneficiary": "" },
+    "context": { "facts": [], "identifiers": ["Retry checks"], "sources": [], "dependencies": [] },
+    "success": { "criteria": [] },
+    "requirements": [
+      { "text": "Fix Retry checks on Windows and on Linux.", "provenance": "user", "strength": "mandatory", "rationale": "" }
+    ],
+    "permissions": { "authorized": [], "confirm": [], "prohibited": [] },
+    "unresolved": [],
+    "conflicts": [],
+    "done": {
+      "goal": "Retry checks works on Windows and on Linux.",
+      "conditions": [
+        { "text": "On Windows, Retry checks on a card whose checks failed starts a new check run", "evidence": "A retry on the Windows machine.", "check": "", "basis": "accepted", "note": "" },
+        { "text": "On Linux, Retry checks on a card whose checks failed starts a new check run", "evidence": "To collect: the new run folder under .entomatical/checks/<card id> from a retry on the Linux machine.", "check": "", "basis": "proposed", "note": "" },
+        { "text": "The check regression tests pass", "evidence": "review-regressions exits 0; it runs test/checks.test.js.", "check": "review-regressions", "basis": "proposed", "note": "" }
+      ]
+    }
+  }
+}

@@ -208,7 +208,7 @@ function compare(board) {
       sessions: m.reduce((a, x) => a + x.total.sessions, 0), sessionsMeasured: m.reduce((a, x) => a + x.total.measured, 0), sessionsPartial: m.reduce((a, x) => a + x.total.partial, 0),
       sessionsUnknown: m.reduce((a, x) => a + x.total.unknown.length, 0), runsFullyMeasured: full.length, runsWithPartial: full.filter((x) => x.total.partial > 0).length,
       medianTokensPerRun: median(full.map((x) => x.total.total ?? 0)),
-      // Cache reads dominate totals and are priced and counted differently by each provider (efficiency.ts "fresh"): shown apart.
+      // Cache reads dominate totals and are priced and counted differently by each provider: shown apart.
       medianFreshTokensPerRun: median(full.map((x) => x.total.tokens ? x.total.tokens.input + x.total.tokens.cacheWrite + x.total.tokens.output : 0)), tokensPerAcceptedRun: fullAcc.length ? Math.round(sum(full) / fullAcc.length) : null,
       tokensPerAcceptedBasis: `${full.length} fully measured runs, ${fullAcc.length} of them accepted`,
       medianMinutesToAccepted: ((v) => (v === null ? null : v / 60000))(median(acc.map((x) => x.time.toAcceptedMs).filter((v) => typeof v === "number"))), acceptedWithTime: acc.filter((x) => typeof x.time.toAcceptedMs === "number").length,

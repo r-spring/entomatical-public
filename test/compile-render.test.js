@@ -171,7 +171,7 @@ test("XML escapes embedded delimiters and the markdown fence outruns any backtic
 });
 
 test("compilePrompt and COMPILE_INSTRUCTION keep the document's commitments", () => {
-  assert.equal(compile.COMPILE_PROMPT_VERSION, "compile-2026-11-25-c4");
+  assert.equal(compile.COMPILE_PROMPT_VERSION, "compile-2026-11-29-c5");
   const head = `${compile.COMPILE_INSTRUCTION}\n\nEXECUTOR:\n${compile.DEFAULT_EXECUTOR}\n\nORIGINAL REQUEST:\nD\n\nCONFIRMED CLARIFICATION DECISIONS:\n`;
   assert.equal(compile.compilePrompt("D", "A"), `${head}A`);
   assert.equal(compile.compilePrompt("D", ""), `${head}None`);

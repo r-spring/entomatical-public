@@ -14,26 +14,26 @@ import { activeConfigDir, accountRows, externalProviderAccounts, addAccount, pic
 import { restoreClaudeModels, syncModels } from "./model-sync";
 import type { ModelProvider } from "./models";
 import { CODEX_HOOK, WSL_NOT_ANSWERING, awaitCodexWsl, bundledCodex, codexAccounts, codexChoice, codexCommand, codexModels, codexTextPath, codexVersion, codexWsl, findCodexWsl, findCodexWslLater, hookConfig, placeCodexHook, setCodexBinary, toCodexPath, useCodexWsl } from "./codex";
-import { codexSelfTest, finishTest, panelTest, runSelfTests, selfTest } from "./selftest";
+import { codexSelfTest, finishTest, panelTest, providerPanelTest, runSelfTests, selfTest } from "./selftest";
 import { DEFAULT_DIR, otherAccountDirs, sameFolder, transitionNote, sessionTitle } from "./sessions";
 import { checkWorkspace, setWorkspaceRepo, unmovedDataFolder } from "./workspace";
-import { completionRule, generateText, helperPolicy, renameSavedSession, reviewRules, withRule } from "./text-actions";
-import { refinementContext } from "./refine-context";
-import { HelperTabs, helperTitle, improveView, refineView, reviewView, usageNote, type HelperKind } from "./helper-tab";
+import { offerSetup, setUpWorkspace } from "./workspace-setup";
+import { completionRule, generateText, helperPolicy, renameSavedSession, reviewRules, withRule, type DoneInput, type DoneProposal } from "./text-actions";
+import { newExecutorLine, refinementContext } from "./refine-context";
+import { HelperTabs, helperTitle, improveView, refineView, usageNote, type HelperKind } from "./helper-tab";
 import { recordDecision } from "./helper-receipt";
-import { canReview, cardWork, FINISH_REVIEW_INTERRUPTED, findingsText, gatherWork, isTop, recoverReview, REVIEW_INTERRUPTED, reviewInput, reviewMarkdown, reviewPrompt, reviewWork, reviewerModel, worktreeSnapshot, writeReview, type DoneReview } from "./done-review";
+import { canReview, cardWork, doneRecord, withDoneRecord, FINISH_REVIEW_INTERRUPTED, findingsText, gatherWork, isTop, recoverReview, REVIEW_INTERRUPTED, reviewInput, reviewMarkdown, reviewPrompt, reviewWork, reviewerModel, worktreeSnapshot, writeReview, type DoneReview } from "./done-review";
 import type { TextVia } from "./worker";
 import { readOnlyUri, registerReadOnlyDocs } from "./readonly-docs";
 import { projectContext, projectInventory } from "./jobs";
 import { lintProposal, lintText } from "./prompt-lint";
 import { compileDraft, saveCandidate, loadCandidate, markCandidate, improveRequest, staleReasons, newSpec, addRevision, readSpec, recordSpec, specSummary, controlsOf } from "./compile";
-import { reviewImprovements } from "./prompt-review";
 import { taskCost } from "./usage-history";
 import { interactive } from "./workflow";
 import { dictate as dictateVoice, dictateStream, type Voice } from "./voice";
-import { migrateSpeechSettings, registerSpeechSettings, setSpeechProvider, setWhisperModel, speechOptions, speechSnapshot } from "./speech-settings";
+import { migrateSpeechSettings, registerSpeechSettings, speechOptions, speechSetupProblem } from "./speech-settings";
 import { Ledger } from "./ledger";
-import { cardSummary as efficiencySummary, modelEfficiency } from "./efficiency";
+import { cardSummary as efficiencySummary } from "./efficiency";
 import { watchReloadRequests } from "./reload-request";
 import { quietStartup } from "./startup";
 import { toStart, waitReason } from "./queue";
@@ -41,22 +41,25 @@ import { asanaSnapshot, commentOnFinish, linkAsana, pickAsanaLink, registerAsana
 import type { AsanaSelection } from "./asana-board";
 import { appendOnFinish, contextSource, linkObsidian, obsidianSnapshot, pickObsidianLink, registerObsidian } from "./obsidian-board";
 import { limitToCatalogue, readCatalogue } from "./checks";
-import { battleRun, capsFrom, masterPrompt } from "./orchestrator";
+import { battleRun, capsFrom, masterPrompt, panelListenNote } from "./orchestrator";
 import { autoFinish } from "./auto-finish";
 import { ensureOperatorToken } from "./operator";
 import { hostClock } from "./local-time";
 import { describePlanFile, findPlanFiles, loadPlanFile, planPreview, planningPrompt, type FoundPlan } from "./plan";
 import { applyPlanSetup } from "./plan-setup";
 import { detectHandoff, handoffDir, handoffPrompt, listHandoffs } from "./handoffs";
-import { CLAUDE_FAMILIES, claudeModelId, modelLabel, newestOf, parseModel, shortNames, tryResolve } from "./models";
-import { battleFallbackTitle, battleLineup, battlePrompt, contestantsFrom, inCardTerminal } from "./battle";
+import { attachmentText, saveAttachments } from "./attachments";
+import { claudeChoices, claudeLabel, claudeListedModels, claudeModelOk, modelLabel, shortNames, tryResolve } from "./models";
+import { type BattleEntry, battleFallbackTitle, battleLineup, battlePrompt, contestantsFrom, inCardTerminal } from "./battle";
 import { arenaBoards, arenaCards, arenaRuns, callOff, endProcesses, leftovers, listProcesses, stopArena, sweepArena, warnArena, type Stopped, type Warned } from "./arena";
-import { PICKS_KEY, cleanPick, readPicks, type ActionKey, type ActionPicks } from "./action-picks";
+import { HELPER_EFFORT_ORDER, PICKS_KEY, applyPick, cleanPick, readPicks, type ActionKey, type ActionPick, type ActionPicks } from "./action-picks";
 import { antigravityChoices } from "./acp";
 import { PROFILE_FILE, catalog as profileCatalog, pin as pinProfile } from "./profiles";
 import { COUNCIL_FILE, councilCatalog, pinCouncil } from "./council";
 import { logFile, logInterrupted, setSink, startRun, summary, wasLogged, type RunLog } from "./error-log";
 import { HeadlessActivity } from "./headless-activity";
+import * as http from "http";
+import { ANTIGRAVITY_EXTENSION, antigravityPanel, manifestPanel, type PanelHost, type ProviderPanel } from "./providerPanel";
 // The board's own quota rules (media/usage.js, shipped in the package), so the Switch account list reads a reset or old reading the same way.
 const { usageLine } = require(path.join(__dirname, "..", "media", "usage.js")) as { usageLine: (usage: unknown, now?: number, plan?: string) => string };
 
@@ -90,6 +93,64 @@ export function codexPanelStarter(hook: string): Board["startCodexPanel"] {
 }
 
 const report = (p: Promise<unknown>) => p.catch((e) => vscode.window.showErrorMessage(`Entomatical: ${e instanceof Error ? e.message : String(e)}`));
+
+// ---- Provider panels (F131, providerPanel.ts): the extension a Grok or Antigravity card's conversation opens in. ----
+
+/** The Claude Code extension, whose panel Claude cards open in by default. */
+const CLAUDE_EXTENSION = "anthropic.claude-code";
+
+/** What the panel adapters need from VS Code. The POST goes to the Antigravity extension's own server on this machine, nowhere else. */
+const panelHost: PanelHost = {
+  installed: (id) => { try { return !!vscode.extensions.getExtension(id); } catch { return false; } }, // a host without the extensions API has none
+  activate: async (id) => { const e = vscode.extensions.getExtension(id); return e ? (e.isActive ? e.exports : await e.activate()) : undefined; },
+  command: (id, ...args) => Promise.resolve(vscode.commands.executeCommand(id, ...args)),
+  fileUri: (file) => vscode.Uri.file(file).toString(),
+  copy: (text) => Promise.resolve(vscode.env.clipboard.writeText(text)),
+  tell: (message) => void vscode.window.showInformationMessage(message),
+  post: (url, headers, body) => new Promise((resolve, reject) => {
+    const request = http.request(url, { method: "POST", agent: false, timeout: 5000, headers: { ...headers, "Content-Length": Buffer.byteLength(body) } }, (res) => {
+      let text = "";
+      res.setEncoding("utf8");
+      res.on("data", (chunk: string) => { text += chunk; });
+      res.on("end", () => resolve({ status: res.statusCode ?? 0, text }));
+      res.on("error", reject);
+    });
+    request.on("timeout", () => request.destroy(new Error("Antigravity's server did not answer in 5 s.")));
+    request.on("error", reject);
+    request.end(body);
+  }),
+};
+
+type Panels = { key: string; antigravity?: ProviderPanel; grok?: ProviderPanel; grokProblem?: string };
+let panels: Panels | undefined;
+/**
+ * The panels this window has: Antigravity's when its extension is installed; Grok's only when entomatical.grokExtension names the
+ * folder of an extension that is installed here (there is no official Grok extension, so none is assumed). Made again when the
+ * setting or the installed extensions change.
+ */
+function providerPanels(): Panels {
+  try {
+    const grokPath = vscode.workspace.getConfiguration("entomatical").get<string>("grokExtension", "").trim();
+    const antigravity = !!vscode.extensions.getExtension(ANTIGRAVITY_EXTENSION);
+    const key = `${grokPath}|${antigravity}|${vscode.extensions.all.length}`;
+    if (panels?.key === key) return panels;
+    const grok = grokPath ? manifestPanel(grokPath, panelHost) : undefined;
+    return panels = { key, antigravity: antigravity ? antigravityPanel(panelHost) : undefined,
+      grok: typeof grok === "object" ? grok : undefined, grokProblem: typeof grok === "string" ? grok : undefined };
+  } catch { return { key: "" }; } // a host without the extensions API (a test's stand-in): no panels
+}
+/** Whether Start opens a provider's ordinary cards in its panel: Antigravity unless entomatical.antigravityStart says terminal; Grok when an extension is named. */
+function providerPanelStarts(provider: "grok" | "antigravity"): boolean {
+  if (!providerPanels()[provider]) return false;
+  return provider === "grok" || vscode.workspace.getConfiguration("entomatical").get<string>("antigravityStart", "panel") === "panel";
+}
+/** Says once per value why the extension entomatical.grokExtension names cannot be used; Grok cards then keep their terminal. */
+let grokProblemTold: string | undefined;
+function tellGrokProblem() {
+  const problem = providerPanels().grokProblem;
+  if (problem && problem !== grokProblemTold) void vscode.window.showWarningMessage(`Entomatical: entomatical.grokExtension cannot be used, so Grok cards run in their card's terminal: ${problem}.`);
+  grokProblemTold = problem;
+}
 
 export async function activate(context: vscode.ExtensionContext) {
   personalProfiles = context.globalStorageUri ? path.join(context.globalStorageUri.fsPath, PROFILE_FILE) : ""; // test hosts may omit it
@@ -152,6 +213,8 @@ export async function activate(context: vscode.ExtensionContext) {
   // Claude's stream names the 5-hour limit only now and then, so the ledger's window asks every account's CLI (no tokens used).
   context.subscriptions.push(ledger.whileOwned(15 * 60_000, () => report(rescan(true, true))));
   const repo = repoRoot();
+  context.subscriptions.push(vscode.commands.registerCommand("entomatical.setUpWorkspace", () => report(setUpWorkspace())));
+  if (!repo) offerSetup(setupMissing); // F126: one click instead of setting it up by hand and reloading
   const board = repo ? new Board(repo, path.join(context.extensionPath, "hook", "hook.js"), placeFiles ? undefined : path.join(repo, ".entomatical", "hook-dev"), false) : undefined; // dev hosts keep their hooks in the scratch repo
   if (board) context.subscriptions.push(headlessActivity = new HeadlessActivity(board));
   // Strict-route probe (strict-claude.ts): development hosts only, read at activation (reload the window after changing it).
@@ -171,6 +234,19 @@ export async function activate(context: vscode.ExtensionContext) {
     } else board.boardCli = path.join(context.extensionPath, "tools", "board.js"); // a dev host never replaces the placed copy (F87)
     // Codex's editor needs the Codex extension; without it, Codex tasks stay in a terminal.
     board.codexEditor = () => vscode.workspace.getConfiguration("entomatical").get<string>("codexStart", "editor") === "editor" && !!vscode.extensions.getExtension("openai.chatgpt");
+    // F131: an ordinary Antigravity card opens in the Antigravity extension's panel while that extension is installed, and a Grok card
+    // in the extension entomatical.grokExtension names; without one, each keeps its card terminal.
+    board.providerPanel = (provider) => providerPanels()[provider];
+    board.providerPanelStart = providerPanelStarts;
+    tellGrokProblem();
+    context.subscriptions.push(
+      vscode.workspace.onDidChangeConfiguration((e) => {
+        if (!e.affectsConfiguration("entomatical.grokExtension") && !e.affectsConfiguration("entomatical.antigravityStart")) return;
+        tellGrokProblem();
+        board.refresh();
+      }),
+      // ?.: a test's stand-in for vscode.extensions has getExtension only.
+      vscode.extensions.onDidChange?.(() => { tellGrokProblem(); board.refresh(); }) ?? { dispose() { /* nothing to listen to */ } });
     board.panelHook = placeFiles ? CODEX_HOOK : board.hookScript;
     board.startCodexPanel = codexPanelStarter(board.panelHook);
     board.stopCodexPanel = async (threadId) => { await vscode.commands.executeCommand("entomatical.codexPanelStop", threadId); };
@@ -185,13 +261,15 @@ export async function activate(context: vscode.ExtensionContext) {
     );
     // The orchestrator (F69 to F76): its settings, the brief at a fixed path, the run's notifications, and what the inbox needs from here.
     board.orchestratorEnabled = () => vscode.workspace.getConfiguration("entomatical").get<boolean>("orchestrator.enabled", true);
-    board.deliverEveryTurns = () => vscode.workspace.getConfiguration("entomatical").get<number>("deliver.everyTurns", 3);
+    board.deliverEveryTurns = () => count(vscode.workspace.getConfiguration("entomatical").get<number>("deliver.everyTurns", 3), 3);
     // FR2: the vault helpers, from the user's own user settings only. A value a workspace or folder sets (a file in a repo) is not read:
     // it names a program Finish runs.
     board.vaultOf = () => vscode.workspace.getConfiguration("entomatical").inspect("finish.vaults")?.globalValue;
     board.capsOf = () => capsFrom(vscode.workspace.getConfiguration("entomatical").get("orchestrator.caps"));
     if (placeFiles) placeCodexHook(path.join(context.extensionPath, "docs", "orchestrator", "BRIEF.md"), board.briefPath); else board.briefPath = path.join(context.extensionPath, "docs", "orchestrator", "BRIEF.md");
     if (placeFiles) placeCodexHook(path.join(context.extensionPath, "docs", "orchestrator", "WATCHER.md"), board.watcherPath); else board.watcherPath = path.join(context.extensionPath, "docs", "orchestrator", "WATCHER.md");
+    // F129: the handoff format guide at a fixed path, so Write handoff and runContext can name it to a card in any repository.
+    if (placeFiles) placeCodexHook(path.join(context.extensionPath, "docs", "agents", "HANDOFF-FORMAT.md"), board.handoffGuidePath); else board.handoffGuidePath = path.join(context.extensionPath, "docs", "agents", "HANDOFF-FORMAT.md");
     board.maxRunning = maxRunning;
     board.ruleWriter = (prompt, account) => prepareRule(board, prompt, account ?? "", true);
     board.doneReviewer = (task, opts) => runDoneReview(board, task, opts);
@@ -292,10 +370,10 @@ export async function activate(context: vscode.ExtensionContext) {
   }
   registerAsana(context, board, () => boardView.repost());
   registerObsidian(context, board, () => boardView.repost());
-  for (const type of ["rename", "generateTitle", "subtask", "followUp", "switchAccount", "asana", "obsidian", "done", "reopen", "finish", "merge", "discard", "delete", "pauseRun", "resumeRun", "stopRun", "archiveRun", "makeOrchestrator"]) {
-    context.subscriptions.push(vscode.commands.registerCommand(`entomatical.task.${type}`, (data: { taskId?: string } | undefined) => {
+  for (const type of ["rename", "generateTitle", "subtask", "followUp", "writeHandoff", "switchAccount", "asana", "obsidian", "done", "reopen", "finish", "merge", "discard", "delete", "pauseRun", "resumeRun", "stopRun", "archiveRun", "makeOrchestrator"]) {
+    context.subscriptions.push(vscode.commands.registerCommand(`entomatical.task.${type}`, (data: { taskId?: string; webview?: string } | undefined) => {
       if (!data?.taskId || !board?.get(data.taskId)) return;
-      if (type === "subtask" || type === "followUp") boardView.cardAction(type, data.taskId);
+      if (type === "subtask" || type === "followUp") boardView.cardAction(type, data.taskId, data.webview);
       else void report(handle(board, { type, id: data.taskId }));
     }));
   }
@@ -306,10 +384,6 @@ export async function activate(context: vscode.ExtensionContext) {
     vscode.window.registerWebviewPanelSerializer(BoardView.tabType, boardView),
     vscode.commands.registerCommand("entomatical.openBoardTab", () => boardView.openTab()),
     registerReadOnlyDocs(), // Show changes and Open in editor (src/readonly-docs.ts)
-    // Review prompt moved out of the board's buttons (the user, 4 November 2026, Q4): the palette runs it on the new-task box, a draft
-    // box's context menu on that box. The board does the rest, as the tickbox used to.
-    vscode.commands.registerCommand("entomatical.reviewPrompt", (arg?: { draftTarget?: string }) =>
-      boardView.cardAction("reviewPrompt", typeof arg?.draftTarget === "string" ? arg.draftTarget : "new")),
   );
 
   context.subscriptions.push(onAccountsChanged(() => board?.refresh()));
@@ -348,7 +422,7 @@ export async function activate(context: vscode.ExtensionContext) {
 
   const mode = context.extensionMode;
   if (board && mode !== undefined && (mode === vscode.ExtensionMode.Development || mode === vscode.ExtensionMode.Test)) {
-    void report(runSelfTests(board, { selftest: selfTest, "selftest-panel": panelTest, "selftest-codex": codexSelfTest, "selftest-finish": finishTest }));
+    void report(runSelfTests(board, { selftest: selfTest, "selftest-panel": panelTest, "selftest-provider-panel": providerPanelTest, "selftest-codex": codexSelfTest, "selftest-finish": finishTest }));
   }
 }
 
@@ -463,7 +537,7 @@ export function deactivate() {
   for (const c of reviews.values()) c.abort(REVIEW_INTERRUPTED);
   return endDictation();
 }
-// Refine draft, Improve prompt, Review prompt and Review (F97) each show in their own editor tab (src/helper-tab.ts). Made on first use;
+// Refine draft, Improve prompt and Review (F97) each show in their own editor tab (src/helper-tab.ts). Made on first use;
 // the board view sets the extension's folder it needs.
 let helperTabs: HelperTabs | undefined, helperTabsUri: vscode.Uri | undefined;
 let headlessActivity: HeadlessActivity | undefined;
@@ -538,12 +612,17 @@ class BoardView implements vscode.WebviewViewProvider, vscode.WebviewPanelSerial
   private view?: vscode.WebviewView;
   private panel?: vscode.WebviewPanel;
   private posts = new Set<{ send: (message: object) => void; visible: () => boolean }>();
-  // A card's context menu came from the tab when the tab is focused, else from the sidebar.
-  cardAction(type: string, id: string) { void (this.panel?.active ? this.panel.webview : this.view?.webview ?? this.panel?.webview)?.postMessage({ cardAction: { type, id } }); }
+  // `source`: the `webview` field VS Code adds to webview/context args (the view id or panel type the menu opened in).
+  // Without it: the tab when focused, else the sidebar.
+  cardAction(type: string, id: string, source?: string) {
+    const tab = source ? source === BoardView.tabType : this.panel?.active;
+    void (tab && this.panel ? this.panel.webview : this.view?.webview ?? this.panel?.webview)?.postMessage({ cardAction: { type, id } });
+  }
   hasTab() { return !!this.panel; }
   // Board changes, the 15 s tick and account or setting changes ask for a rebuild: a burst gets at most one per 500 ms, none while no
   // board webview is visible, and one when a board webview shows again. A webview's own message (a click, a reload) builds at once.
-  private readonly refresh = coalesce(() => { const message = this.boardMessage(); for (const post of this.posts) post.send(message); }, 500,
+  // board.pass: one read pass for the whole build (sessions.ts readPass). ?.: the tests' stand-in boards have none.
+  private readonly refresh = coalesce(() => { const message = this.board?.pass?.(() => this.boardMessage()) ?? this.boardMessage(); for (const post of this.posts) post.send(message); }, 500,
     () => [...this.posts].some((p) => p.visible()));
   repost() { this.refresh.request(); }
   constructor(private readonly extensionUri: vscode.Uri, private readonly board: Board | undefined) {
@@ -582,7 +661,6 @@ class BoardView implements vscode.WebviewViewProvider, vscode.WebviewPanelSerial
   /** The board webview's message. A board change builds it once and sends it to every board webview (repost, audit finding 13). */
   private boardMessage() {
     const board = this.board;
-    // Built first: Model efficiency (F93) groups the same measurements the cards show.
     let owner: boolean | undefined; // asked once, and only when a card could be reviewed: isOwner writes owner.json
     const cards = board ? board.tasks.map((t) => { const refusal = canReview(t, board.tasks); return { ...t, spec: undefined, specSummary: t.spec ? specSummary(t.spec) : undefined, profileBlocked: t.profile ? board.profileProblem?.(t) : undefined, governed: undefined, governedView: board.governedViewOf?.(t), prompts: board.prompts(t), subagents: board.subagentsOf(t), reply: board.lastReply(t), measurement: board.metrics.session(t), cost: taskCost(t.usageRuns), waiting: board.waitingToStart(t) || undefined, readiness: board.readinessOf(t), queueWait: queueWait(board, t),
                 doing: board.doingOf(t), timeline: board.timelineOf(t), run: board.runSummaryOf(t), controllerTitle: (t.watchedBy || t.openedBy) ? board.get((t.watchedBy || t.openedBy)!)?.title : undefined,
@@ -593,19 +671,27 @@ class BoardView implements vscode.WebviewViewProvider, vscode.WebviewPanelSerial
                 // reviewBlocked: why Send answers is off on an Unsure review the card cannot be reviewed again with now (it went back to Running, say).
                 reviewable: !refusal && (owner ??= board.isOwner()), reviewBlocked: t.doneReview?.verdict === "unsure" ? refusal : undefined,
                 reviewFindings: t.doneReview ? findingsText(t.doneReview) : undefined,
+                // Plan "Redesign Done when", step 3: each Done when condition's evidence and who or what gave it. ?.: the tests' stand-in boards.
+                evidence: board.evidenceOf?.(t),
                 finalReply: t.orchestrator ? board.finalReply(t) : undefined,
                 notInMain: board.notInMainOf(t), // commits and uncommitted work not in the main folder yet, read by the board's tick
                 // F108: countsWork, the card's line shows; delivers, the board also delivers it every few turns and at Review. ?.: the tests' stand-in boards have neither.
                 countsWork: board.countsWork?.(t) || undefined, delivers: board.deliverable?.(t) || undefined,
+                // F41: its session is a live, idle Claude Code background session: the card shows Resume in place of Open. ?.: as above.
+                idleBackground: board.idleBackground?.(t) || undefined,
+                // F131: a follow-up from the board reaches this card's conversation in its extension panel. ?.: as above.
+                panelFollowUp: board.panelTakesFollowUp?.(t) || undefined,
+                // F136: Hand Back shows on a card the user took over by resuming it, in the window that owns the board. ?.: as above.
+                canHandBack: board.canHandBack?.(t) && (owner ??= board.isOwner()) || undefined,
                 planReady: t.planFile && fs.existsSync(path.join(board.repo, t.planFile)) || undefined }; }) : []; // F99: Run this plan now, until it is archived or deleted
     const asana = asanaSnapshot();
     return {
       accountRows: accountRows(),
       ...hostClock(),
       autoStart: vscode.workspace.getConfiguration("entomatical").get<boolean>("autoStart", true), // off: the Haiku title tickbox has nothing to do
+      cards: cardParts(), // F130: which optional parts each card draws
       activeAccount: claudeDefaultName(),
       dictation: WIN || LINUX ? "Dictate into this box using the selected speech provider" : false,
-      speech: speechSnapshot(),
       dictationNeedsAccount: false,
       contextSource: contextSource(),
       asana: asana && { project: asana.project, generation: asana.generation, projectName: asana.projectName, error: asana.error, truncated: asana.truncated,
@@ -615,7 +701,6 @@ class BoardView implements vscode.WebviewViewProvider, vscode.WebviewPanelSerial
       ...(board
         ? {
             tasks: cards,
-            modelEfficiency: modelEfficiency(cards), // F93: the same measurements as the cards, grouped by model
             orchestratorEnabled: board.orchestratorEnabled(),
             // Battle Royale's button shows only with its setting on: the contestants' count and whether the arena is cleared word its popup.
             battleRoyale: (({ enabled, contestants, clearArena }) => enabled ? { size: contestants.length, clearArena } : undefined)(battleSettings()),
@@ -631,15 +716,26 @@ class BoardView implements vscode.WebviewViewProvider, vscode.WebviewPanelSerial
             profiles: profileView(board), // phase 2: absent until a profile file exists
             councils: councilView(board), // phase 5: absent until workflows/councils.json exists
             externalProviders: Object.fromEntries(externalProviderAccounts().map((a) => [a.name, a.provider])),
+            // F131: the providers whose ordinary cards open in an extension panel in this window, each with that panel's name; the
+            // form then leaves Card terminal free for them, and a queued card offers Start terminal beside Start.
+            providerPanels: Object.fromEntries((["grok", "antigravity"] as const).filter((p) => providerPanelStarts(p)).map((p) => [p, providerPanels()[p]!.name])),
             // What each Grok or Antigravity account's agent last advertised: the board has no fixed list of their models. Absent until a session of it opened.
             acpCatalogs: acpCatalogsOf(board),
             // A Codex account's model and effort menus list what the CLI offers it.
             // Every model the CLI lists, each with its name and version ("Astra 6.2") for the task and plan menus (the user, 23 November 2026).
             codex: { accounts: codexAccounts().map((a) => a.name), models: codexModels().map((m) => ({ ...m, label: modelLabel("codex", m.model) })),
-              // The newest id of each name, for the helper picks (Review, Improve): one entry per name, labelled with its version.
-              short: shortNames("codex", codexModels().map((m) => m.model)).map((n) => ({ ...n, label: modelLabel("codex", n.id) })) },
-            // Claude's four, each with the version it runs now ("Fable 5.2").
-            claudeModels: CLAUDE_FAMILIES.map((f) => [f, modelLabel("claude", claudeModelId(f))]),
+              // The newest id of each name: what a short name on an older card or pick runs now, and Plan first's Astra.
+              // Codex's hidden models are listed (models, last, marked hidden) but no short name runs one (28 November 2026).
+              short: shortNames("codex", codexModels().filter((m) => !m.hidden).map((m) => m.model)).map((n) => ({ ...n, label: modelLabel("codex", n.id) })) },
+            // Every model the claude binary lists (28 November 2026): its four short names, each with the version it runs now
+            // ("Fable 5.2"), then its other versions by exact id ("Opus 4.8"). claudeEfforts: the effort levels each one lists.
+            claudeModels: claudeChoices().map((c) => [c.value, c.label]),
+            claudeEfforts: Object.fromEntries(claudeChoices().map((c) => [c.value, c.efforts])),
+            claudeListed: claudeListedModels().length > 0, // whether the binary has answered: only then is a saved pick it does not list dropped
+            // Each listed id's menu value: a pick saved by its exact id is shown on its short name once that name runs it (after a model sync).
+            claudeIds: Object.fromEntries(claudeChoices().map((c) => [c.id, c.value])),
+            // Every id `grok models` lists for each Grok profile, for a terminal card's model menu; a profile not asked yet is absent.
+            grokModels: board.grokModelIds?.() ?? {},
             // Each account's default model by name, for "Default: Fable 5.2"; an account whose default is unknown is absent.
             defaultModels: board.defaultModels?.() ?? {},
             // F88: every model `agy models` lists for a terminal card (acp.ts antigravityChoices).
@@ -649,7 +745,7 @@ class BoardView implements vscode.WebviewViewProvider, vscode.WebviewPanelSerial
             // F102: each helper button's right-click pick; an action left out runs on its defaults.
             actionPicks,
           }
-        : { tasks: [], live: [], own: [], accounts: [], codex: { accounts: [], models: [] }, error: `Entomatical needs a saved workspace with a git repository folder. ${setupMissing.join(" ")} Then reload the window.` }),
+        : { tasks: [], live: [], own: [], accounts: [], codex: { accounts: [], models: [] }, setup: true, error: `Entomatical needs a saved workspace with a git repository folder. ${setupMissing.join(" ")} Set up does it and reopens the window.` }),
     };
   }
 
@@ -692,7 +788,7 @@ class BoardView implements vscode.WebviewViewProvider, vscode.WebviewPanelSerial
       terminals?.onData((event) => void webview.postMessage({ type: "terminalData", ...event })),
       terminals?.onState((event) => void webview.postMessage({ type: "terminalState", ...event })),
       board?.onCardFocus?.((event) => void webview.postMessage({ type: "terminalFocus", ...event })),
-      vscode.workspace.onDidChangeConfiguration((e) => { if (e.affectsConfiguration("claudeCode.environmentVariables") || e.affectsConfiguration("entomatical.speech") || e.affectsConfiguration("entomatical.autoStart") || e.affectsConfiguration("entomatical.battleRoyale")) tick(); })];
+      vscode.workspace.onDidChangeConfiguration((e) => { if (e.affectsConfiguration("claudeCode.environmentVariables") || e.affectsConfiguration("entomatical.autoStart") || e.affectsConfiguration("entomatical.battleRoyale") || e.affectsConfiguration("entomatical.cards")) tick(); })];
     host.onDidDispose(() => clearInterval(usageTimer));
     host.onDidDispose(() => {
       helperTabs?.releaseBoard(boardKey);
@@ -709,6 +805,7 @@ class BoardView implements vscode.WebviewViewProvider, vscode.WebviewPanelSerial
     let startingPlan = false;
     webview.onDidReceiveMessage(async (m) => {
       if (startingPlan && (m.type === "cancelPlan" || m.type === "runPlan" || m.type === "loadHandoff")) return;
+      if (m.type === "setUpWorkspace") return void vscode.commands.executeCommand("entomatical.setUpWorkspace"); // F126
       if (m.type === "loadHandoff") {
         // Load handoff (F101): pick a handoff doc and put its text, under a marker line naming it, in the prompt box. It starts nothing.
         if (!board) return;
@@ -718,6 +815,22 @@ class BoardView implements vscode.WebviewViewProvider, vscode.WebviewPanelSerial
         try { text = fs.readFileSync(file, "utf8"); }
         catch (e) { void vscode.window.showErrorMessage(`Load handoff could not read ${file}: ${(e as Error).message}`); return; }
         void webview.postMessage({ insertPrompt: handoffPrompt(file, text) });
+        return;
+      }
+      if (m.type === "attach" || m.type === "attachData") {
+        // Attach (F127): the paperclip picks files and uses them where they are; an image or a copied file pasted into a prompt box
+        // arrives as bytes and is saved under the board folder (src/attachments.ts). Either way the board gets one line per file to
+        // put in the box the request came from. It starts nothing.
+        if (!board || typeof m.target !== "string") return;
+        try {
+          let files: string[], notes: string[] = [];
+          if (m.type === "attach") {
+            const picked = await vscode.window.showOpenDialog({ canSelectMany: true, canSelectFiles: true, canSelectFolders: false, openLabel: "Attach", title: "Attach files to the prompt", defaultUri: vscode.Uri.file(board.repo) });
+            files = (picked ?? []).map((u) => u.fsPath);
+          } else ({ files, notes } = saveAttachments(board.dir, m.files, m.tooLarge));
+          if (notes.length) void vscode.window.showWarningMessage(`Entomatical: ${notes.join(" ")}`);
+          if (files.length) void webview.postMessage({ attached: { target: m.target, text: attachmentText(files) } });
+        } catch (e) { void vscode.window.showErrorMessage(`Entomatical: could not attach: ${e instanceof Error ? e.message : String(e)}`); }
         return;
       }
       if (m.type === "terminalAttach" || m.type === "terminalInput" || m.type === "terminalResize") {
@@ -734,14 +847,6 @@ class BoardView implements vscode.WebviewViewProvider, vscode.WebviewPanelSerial
           else void vscode.window.showErrorMessage(`Entomatical terminal: ${error}`);
         }
         return;
-      }
-      if (m.type === "parakeetTools" || m.type === "speechSettings" || m.type === "speechLocal" || m.type === "speechKey" || m.type === "speechProvider" || m.type === "speechModel") {
-        try {
-          if (m.type === "speechProvider") await setSpeechProvider(m.provider);
-          else if (m.type === "speechModel") await setWhisperModel(m.model);
-          else await vscode.commands.executeCommand(m.type === "parakeetTools" ? "entomatical.parakeetTools" : m.type === "speechSettings" ? "entomatical.speechSettings" : m.type === "speechLocal" ? "entomatical.configureLocalSpeech" : "entomatical.setSpeechApiKey");
-        } catch (e) { void vscode.window.showErrorMessage(`Entomatical: ${e instanceof Error ? e.message : String(e)}`); }
-        post(); return;
       }
       if (m.type === "syncModels") {
         const provider = m.provider as ModelProvider;
@@ -786,6 +891,8 @@ class BoardView implements vscode.WebviewViewProvider, vscode.WebviewPanelSerial
       if (m.type === "cancelHelper") { helpers.get(m.requestId)?.abort(); return; }
       if (m.type === "showHelper") { if (typeof m.requestId === "string") helperTabs?.show(m.requestId); return; }
       if (m.type === "helperDecision") {
+        // Apply pins the proposal's Done when with its prompt, Restore and Remove Done when unpin it: only a pinned one can reach a card.
+        if (board && typeof m.requestId === "string" && (m.action === "apply" || m.action === "restore" || m.action === "unpin")) markDoneBinding(board.dir, m.requestId, { applied: m.action === "apply" });
         const file = typeof m.requestId === "string" ? receipts.get(m.requestId)?.file : undefined;
         if (file && (m.action === "apply" || m.action === "keep" || m.action === "restore")) recordDecision(file, m.action);
         return;
@@ -798,7 +905,7 @@ class BoardView implements vscode.WebviewViewProvider, vscode.WebviewPanelSerial
           typeof m.title === "string" ? m.title : "Your draft ↔ proposal", { preview: true });
         return;
       }
-      // the user, 4 Nov 2026: Refine draft, Improve prompt and Review prompt run visibly, each in its own editor tab beside the board, which
+      // the user, 4 Nov 2026: Refine draft and Improve prompt run visibly, each in its own editor tab beside the board, which
       // stays usable meanwhile. The tab streams each model's thinking and answer. Results still go back to the board's draft box below.
       const helperTab = (kind: HelperKind, controller: AbortController, detail: string) => {
         const target = typeof m.id === "string" && m.id ? m.id : "new";
@@ -844,14 +951,20 @@ class BoardView implements vscode.WebviewViewProvider, vscode.WebviewPanelSerial
           fs.mkdirSync(dir); // a repeated request cannot overwrite an earlier run
           const result = await generateText(dir, "refine", draftText, configDir, model,
             typeof m.answers === "string" ? m.answers : "", controller.signal, effort, via, fallback, context, tab,
-            executorLine(board, m), handoff ? { path: handoff.path, text: handoff.text } : undefined);
+            executorLine(board, m), handoff ? { path: handoff.path, text: handoff.text } : undefined, doneInputOf(board, m));
           if (result.note) { useFallbackAccount(result.configDir ?? "", configDir, result.note); tab.line(result.note); }
           if (result.receipt) receipts.set(m.requestId, { kind: "refine", file: result.receipt });
           const lint = result.value.kind === "revision" ? lintProposal(handoff ? handoff.text : draftText, result.value.revision, inventory) : [];
           const view = refineView(result.value, target);
           const used = usageNote(result.usage);
-          tab.finish({ ...view, notes: [...(handoff ? [`Task prompt for a new session, from the handoff ${handoff.path}.`] : []), ...lint.map((f) => `Check: ${f.message} (${f.text})`), ...view.notes, ...(used ? [used] : [])] }, result.model);
-          void webview.postMessage({ refinement: { requestId: m.requestId, target, original: m.draft, ...result.value, lint, model: result.model, effort, ...(handoff ? { handoff: handoff.name } : {}) } });
+          // The Done when is saved with the text it was written for: the revision, or the draft itself when it is already clear.
+          const done = result.value.done as DoneProposal | undefined;
+          const pinText = result.value.kind === "revision" ? result.value.revision as string : result.value.kind === "unchanged" && !handoff ? boxText : undefined;
+          const doneBindable = !!done && pinText !== undefined && keepDoneBinding(board.dir, m.requestId, { helper: "refine", target, text: pinText, done, model: result.model }, tab.line);
+          tab.finish({ ...view, notes: [...(handoff ? [`Task prompt for a new session, from the handoff ${handoff.path}.`] : []), ...lint.map((f) => `Check: ${f.message} (${f.text})`), ...view.notes,
+            ...doneNotes(done, result.doneError), ...(used ? [used] : [])], ...donePreview(done, target, result.doneError) }, result.model);
+          void webview.postMessage({ refinement: { requestId: m.requestId, target, original: m.draft, ...result.value, lint, model: result.model, effort, ...(handoff ? { handoff: handoff.name } : {}),
+            ...(done ? { doneBindable } : {}), ...(result.doneError ? { doneError: result.doneError } : {}) } });
         } catch (e) {
           // The board and the tab say the same thing (F19-7 in session 3482f4's review).
           const message = timedOut ? "Stopped after ten minutes without an answer." : e instanceof Error ? e.message : String(e);
@@ -880,7 +993,7 @@ class BoardView implements vscode.WebviewViewProvider, vscode.WebviewPanelSerial
           const inventory = projectInventory(board.repo); // read before the call, not after minutes of waiting
           const result = await compileDraft(dir, typeof m.draft === "string" ? m.draft : "", typeof m.answers === "string" ? m.answers : "",
             configDir, model, effort, controller.signal, fallback, via,
-            { executor: executorLine(board, m), context: refinementContext(board.repo) }, tab);
+            { executor: executorLine(board, m), context: refinementContext(board.repo), done: doneInputOf(board, m) }, tab);
           if (result.note) { useFallbackAccount(result.configDir ?? "", configDir, result.note); tab.line(result.note); }
           receipts.set(m.requestId, { kind: "improve", file: result.receipt });
           // Saved for Add task or Send to bind (phase 1): the controls are the form's for a new task, the card's own for a follow-up.
@@ -890,38 +1003,16 @@ class BoardView implements vscode.WebviewViewProvider, vscode.WebviewPanelSerial
           catch (e) { tab.line(`The improved specification could not be saved, so Add task will send the text without it: ${e instanceof Error ? e.message : String(e)}`); }
           const lint = result.rendered ? lintProposal(typeof m.draft === "string" ? m.draft : "", result.rendered.text, inventory, result.record) : [];
           const improved = improveView({ ...result, lint }, target), used = usageNote(result.usage);
-          tab.finish({ ...improved, notes: [...improved.notes, ...(used ? [used] : [])] }, result.model);
+          // Saved apart from the specification: the Done when stays bound when a setting changes, since it does not depend on the settings.
+          const doneBindable = !!result.done && !!result.rendered && !result.oversize
+            && keepDoneBinding(board.dir, m.requestId, { helper: "improve", target, text: result.rendered.text, done: result.done, model: result.model }, tab.line);
+          tab.finish({ ...improved, notes: [...improved.notes, ...doneNotes(result.done, result.doneError), ...(used ? [used] : [])], ...donePreview(result.done, target, result.doneError) }, result.model);
           void webview.postMessage({ compilation: { requestId: m.requestId, target, original: m.draft, status: result.record.status, record: result.record,
             rendered: result.rendered, conflicts: result.record.conflicts, dropped: result.dropped, sourceOnly: result.sourceOnly, quarantined: result.quarantined,
-            oversize: result.oversize, lint, tally: result.tally, model: result.model, effort, promptVersion: result.promptVersion, controls, bindable } });
+            oversize: result.oversize, lint, tally: result.tally, model: result.model, effort, promptVersion: result.promptVersion, controls, bindable,
+            ...(result.done ? { done: result.done, doneBindable } : {}), ...(result.doneError ? { doneError: result.doneError } : {}) } });
         } catch (e) {
           const message = timedOut ? "Stopped after ten minutes without an answer." : e instanceof Error ? e.message : String(e);
-          tab.fail(message, controller.signal.aborted && !timedOut);
-          void webview.postMessage({ compilation: { requestId: m.requestId, target, error: message } });
-        }
-        finally { clearTimeout(timer); helpers.delete(m.requestId); allHelpers.delete(controller); }
-        return;
-      }
-      if (m.type === "reviewPrompt") {
-        // Review prompt: Terra and Sol (max) each improve the draft, then Astra (ultra) reviews their attempts. The review goes back to the
-        // webview only, for reading; nothing is applied to the task box.
-        if (!board || typeof m.requestId !== "string" || helpers.has(m.requestId)) return;
-        const controller = new AbortController(); helpers.set(m.requestId, controller); allHelpers.set(controller, helperCard(m));
-        let timedOut = false;
-        const timer = setTimeout(() => { timedOut = true; controller.abort(); }, 1_800_000); // two max-effort improvements, then an ultra-effort review: tens of minutes on a long draft
-        const target = m.id || "new";
-        const tab = helperTab("review", controller, "Terra and Sol at max effort, then Astra at ultra effort · Codex");
-        try {
-          if (!codexAccounts().length) throw new Error("Review prompt needs a signed-in Codex account.");
-          const result = await reviewImprovements(path.join(board.dir, "helpers", crypto.randomUUID()), typeof m.draft === "string" ? m.draft : "",
-            typeof m.answers === "string" ? m.answers : "", { path: codexTextPath(), models: codexModels() }, controller.signal,
-            (stage) => { tab.stage(stage); void webview.postMessage({ compilationStage: { requestId: m.requestId, target, stage } }); },
-            { executor: executorLine(board, m), context: refinementContext(board.repo) }, tab.output);
-          tab.finish(reviewView(result), result.review?.model);
-          void webview.postMessage({ compilation: { requestId: m.requestId, target, original: m.draft, ...result } });
-        } catch (e) {
-          // The board and the tab say the same thing (item 3 of session 3482f4's second review).
-          const message = timedOut ? "Stopped after thirty minutes without a review." : e instanceof Error ? e.message : String(e);
           tab.fail(message, controller.signal.aborted && !timedOut);
           void webview.postMessage({ compilation: { requestId: m.requestId, target, error: message } });
         }
@@ -1033,7 +1124,9 @@ class BoardView implements vscode.WebviewViewProvider, vscode.WebviewPanelSerial
 }
 
 /** entomatical.maxRunning: how many cards may be in Running before held cards wait (0: no limit). Manual Start ignores it. */
-const maxRunning = () => Math.max(0, vscode.workspace.getConfiguration("entomatical").get<number>("maxRunning", 0));
+const maxRunning = () => count(vscode.workspace.getConfiguration("entomatical").get<number>("maxRunning", 0), 0);
+/** A count setting as typed by hand in settings.json ("x", -1, 2.5): the default unless it is a whole number of 0 or more. */
+const count = (v: unknown, fallback: number) => Number.isSafeInteger(v) && (v as number) >= 0 ? v as number : fallback;
 /** What a queued, unstarted ordinary card waits for (queue.ts), for its card. */
 function queueWait(board: Board, t: import("./board").Task) {
   if (t.status !== "queued" || t.sessionId) return undefined;
@@ -1073,8 +1166,8 @@ async function startHeld(board: Board) {
 interface NewCard {
   title: string; prompt: string; account: string; parentId: string; model: string; effort: string; completion: import("./board").Task["completion"];
   step: Parameters<Board["add"]>[7] & object;
-  /** Name the untitled card with this model and effort before it starts. */
-  name?: HelperPick;
+  /** Name the untitled card before it starts, on the Title pick (F53, F102) or its defaults. */
+  name?: boolean;
   asana?: AsanaSelection; obsidian?: string;
 }
 /**
@@ -1165,7 +1258,7 @@ async function prepareAddedCard(board: Board, added: import("./board").Task, c: 
   if (blocked) { void vscode.window.showWarningMessage(`Entomatical: the card was added but not started. ${blocked}`); return; }
   if (autoStart && c.name) {
     naming.add(added.id);
-    try { await autoTitle(board, added, c.name); } finally { naming.delete(added.id); }
+    try { await autoTitle(board, added, actionPicks.title); } finally { naming.delete(added.id); }
   }
   // Plan first (F99): the card is sent the planning prompt, shown in full in the form's preview and as the card's prompt #1. After
   // naming, so Haiku names the task and not the template. add() keeps planFirst only for an attended Claude or Codex card; a Codex
@@ -1213,6 +1306,13 @@ function callOffArena(from?: number) {
   warned = undefined;
   callOff(w);
 }
+/** F130 (the user, 27 November 2026): the parts of a card that are drawn only when their entomatical.cards setting is on: the token
+ *  counts, the prompts, and each collapsible. Every one is off by default; media/board.js draws a part only when it is named here. */
+const CARD_PARTS = ["tokenCounts", "prompts", "sessionDetails", "timeline", "runReport", "subagents", "review", "ruleComparison", "checkFailure", "blockedProfile", "planProfileReasons", "improveHeldBack"] as const;
+function cardParts() {
+  const c = vscode.workspace.getConfiguration("entomatical");
+  return Object.fromEntries(CARD_PARTS.filter((part) => c.get<boolean>(`cards.${part}`, false) === true).map((part) => [part, true]));
+}
 /** The entomatical.battleRoyale settings (the user, 17 November 2026): off by default, which hides the button and refuses every battle. */
 function battleSettings() {
   const c = vscode.workspace.getConfiguration("entomatical");
@@ -1227,8 +1327,19 @@ function battleCheck(board: Board, m: Record<string, unknown>) {
   if (typeof m.profile === "string" && m.profile && m.profile !== "provider-defaults") throw new Error("Battle Royale runs each provider with its own configuration, so it cannot run a capability profile. Choose Provider defaults.");
   if (!battleSettings().enabled) throw new Error("Battle Royale is off. Turn it on in Settings: Entomatical › Battle Royale: Enabled.");
   board.mustOwn();
-  return battleLineup(board.accountList(), typeof m.account === "string" ? m.account : "", codexModels(), battleSettings().contestants); // refuses with fewer than two
+  // F105: each contestant's card goes through board.add's own checks on a copy of the board (its batch), so nothing is made or saved;
+  // a refused one is skipped and named like a missing account, before anything is warned, stopped or made.
+  const refused = (entry: BattleEntry) => {
+    try { board.add("", m.prompt as string, entry.account, typeof m.parentId === "string" ? m.parentId : "", entry.model ?? "", entry.effort ?? "", undefined, battleStep(board, m, "check"), [...board.tasks]); return undefined; }
+    catch (e) { return (e instanceof Error ? e.message : String(e)).replace(/\.$/, ""); }
+  };
+  return battleLineup(board.accountList(), typeof m.account === "string" ? m.account : "", codexModels(), battleSettings().contestants, refused); // refuses with fewer than two
 }
+/** With the Orchestrator tickbox (a47807): the battle's orchestrators, approved with the board's caps. */
+const battleOrchestrator = (board: Board, m: Record<string, unknown>) => (m.mayOpen ?? m.orchestrator) === true && board.orchestratorEnabled();
+/** What every battle card is added with: its card terminal, permission bypass, the battle id, and the run when it is an orchestrator. */
+const battleStep = (board: Board, m: Record<string, unknown>, battle: string, battleBase?: string) =>
+  ({ permission: "bypass", cardTerminal: true, battle, ...(battleBase ? { battleBase } : {}), ...(battleOrchestrator(board, m) ? battleRun(board.capsOf()) : {}) }) as NewCard["step"];
 /**
  * The popup's messages before `battle` (each with the fields of `create`). battlePrepare checks, finds the targets and lists the
  * processes, and changes nothing: { battleReady: { cards, runs, skipped, processes } }, skipped being the boards another window owns.
@@ -1309,7 +1420,7 @@ async function handle(board: Board | undefined, m: Record<string, unknown>, reco
   if (!board) return;
   if (m.type === "create") {
     if (!text(m.prompt).trim()) throw new Error("A task needs a prompt.");
-    board.mustOwn(); // before the Fable rule's long call: add() would refuse only after it
+    board.mustOwn();
     const account = text(m.account), parentId = text(m.parentId), profileRef = text(m.profile);
     const boundContext = typeof m.createId === "string" || m.profileRevision !== undefined;
     const readContext = () => {
@@ -1324,20 +1435,26 @@ async function handle(board: Board | undefined, m: Record<string, unknown>, reco
         throw new CreateContextError("profile", `Choose a capability profile for the draft. ${e instanceof Error ? e.message : String(e)}`);
       }
     };
-    // The model and effort picked on the toggles' drop-downs (the user, 13 November 2026); anything else is the default.
-    const titlePick = helperPick(m.titleModel, m.titleEffort, TITLE_DEFAULT), rulePick = helperPick(m.ruleModel, m.ruleEffort, RULE_DEFAULT);
-    if (boundContext && m.autoRule === true) readContext();
-    const { prompt, completion } = m.autoRule === true ? await prepareRule(board, text(m.prompt), account, (m.mayOpen ?? m.orchestrator) === true && board.orchestratorEnabled(), rulePick) : { prompt: text(m.prompt), completion: undefined };
-    // Rule generation can outlive the selection. Recheck and pin the displayed revision before any card is added.
+    // The Title pick is an F102 pick (actionPicks.title; the user, 28 November 2026): the form sends no model for it.
+    // A Done when applied with the draft is the card's one completion record. No model writes one at Add task (the Done When toggle
+    // was removed on 28 November 2026, plan "Redesign Done when" step 4; a message that still carries its fields is read without them):
+    // a draft no helper shaped, or one whose binding is refused, goes as written.
+    const done = boundDone(board, m, text(m.prompt));
+    const { prompt, completion } = done ?? { prompt: text(m.prompt), completion: undefined };
+    // Pin the displayed profile revision before any card is added.
     const profile = readContext();
     // The Orchestrator tickbox (F69, F71): the card gets the brief first in its message and may open cards of its own. A Claude or
     // Codex one runs in its card terminal, where the user sees it and the board types its notices (the user, 18 November 2026); Board.add
     // gives it that terminal and keeps a Grok or Antigravity one headless.
     const orchestrator = (m.mayOpen ?? m.orchestrator) === true && board.orchestratorEnabled();
+    // F132 (the user, 27 November 2026): Panel or Terminal beside Allow delegation. Panel is for a Claude account (Board.add drops it
+    // elsewhere): the card has no card terminal and starts in the Claude Code panel, where its first message tells it how to hear the
+    // board's notices (Board.startInPanel).
+    const inPanel = orchestrator && m.openIn === "panel";
     // Plan first (F78): the first turn runs in Claude's plan mode, or on Codex's Astra at ultra effort; add() drops it for a Grok,
     // Antigravity or headless card.
     const spec = boundSpec(board, m, text(m.prompt), "new");
-    const step = { ...(spec ? { spec } : {}), ...(profile ? { profile } : {}), ...(text(m.permission) ? { permission: text(m.permission) } : orchestrator ? { permission: "bypass" } : {}), ...(orchestrator ? { orchestrator: { caps: board.capsOf(), opened: 0 } } : {}),
+    const step = { ...(orchestrator || completion ? { reviewPromptText: text(m.prompt) } : {}), ...(spec ? { spec } : {}), ...(profile ? { profile } : {}), ...(text(m.permission) ? { permission: text(m.permission) } : orchestrator ? { permission: "bypass" } : {}), ...(orchestrator ? { orchestrator: { caps: board.capsOf(), opened: 0, ...(inPanel ? { panel: true as const } : {}) } } : {}),
       ...(m.planFirst === true ? { planFirst: true } : {}), ...(m.cardTerminal === true && !orchestrator ? { cardTerminal: true } : {}) };
     // the user, 30 October 2026: an untitled task is named before it starts (Haiku, or Luna for Codex, at low effort), so the session
     // carries the title from its first message (--name, or the Codex thread's name). A failed naming keeps the prompt's first line.
@@ -1345,17 +1462,21 @@ async function handle(board: Board | undefined, m: Record<string, unknown>, reco
     // One request id binds one card: claimed before the first await, so a second Add of the same box finds it used; released if no card was added.
     const bound = spec ? improveRequest(m.helpers)! : undefined;
     if (bound) markCandidate(board.dir, bound, "");
+    if (done) markDoneBinding(board.dir, done.requestId, { usedBy: "" });
     const choice = text(m.asana);
     const asana = choice ? { choice, project: text(m.asanaProject), generation: typeof m.asanaGeneration === "number" ? m.asanaGeneration : 0 } : undefined;
     try {
       return await addCard(board, { title: text(m.title), prompt: orchestrator ? masterPrompt(readBrief(board.briefPath), prompt) : prompt, account, parentId,
-        model: text(m.model), effort: text(m.effort), completion, step, name: m.autoTitle !== false && !text(m.title).trim() ? titlePick : undefined, asana, obsidian: text(m.obsidian) }, recordPrompt);
-    } finally { if (bound) markCandidate(board.dir, bound, board.tasks.find((t) => t.spec?.specId === spec!.specId)?.id); }
+        model: text(m.model), effort: text(m.effort), completion, step, name: m.autoTitle !== false && !text(m.title).trim(), asana, obsidian: text(m.obsidian) }, recordPrompt);
+    } finally {
+      if (bound) markCandidate(board.dir, bound, board.tasks.find((t) => t.spec?.specId === spec!.specId)?.id);
+      if (done) markDoneBinding(board.dir, done.requestId, { usedBy: board.tasks.find((t) => t.completion?.from?.requestId === done.requestId)?.id });
+    }
   }
   // Battle Royale (battle.ts, the user, 14 November 2026): one prompt starts a card per contestant (entomatical.battleRoyale.contestants;
   // by default one per provider, each on its top model at its top effort),
   // in its card terminal with permission bypass, so it runs with no input. The form's account, model, effort, permission, Plan first, Card
-  // terminal, Asana and Obsidian are ignored; its parent, Haiku title, Done when and Orchestrator (a47807) are honoured. First the arena is
+  // terminal, Asana and Obsidian are ignored; its parent, Haiku title, applied Done when and Orchestrator (a47807) are honoured. First the arena is
   // cleared (src/arena.ts): the rest of the warning's 30 seconds (a warning goes out now if the popup sent none), then every card and run
   // of every board this window owns is stopped and parked, leftover processes are ended, and one message says what was done.
   if (m.type === "battle") {
@@ -1365,22 +1486,24 @@ async function handle(board: Board | undefined, m: Record<string, unknown>, reco
     try { check = battleCheck(board, m); } catch (e) { callOffArena(); throw e; }
     const { lineup, skipped } = check;
     if (skipped.length) void vscode.window.showWarningMessage(`Entomatical: Battle Royale runs without ${skipped.map((s) => `${s.label} (${s.reason})`).join(", ")}.`);
-    const titlePick = helperPick(m.titleModel, m.titleEffort, TITLE_DEFAULT), rulePick = helperPick(m.ruleModel, m.ruleEffort, RULE_DEFAULT);
     const first = lineup[0], firstTask = { account: first.account, provider: first.provider === "claude" ? undefined : first.provider } as import("./board").Task;
     const autoStart = vscode.workspace.getConfiguration("entomatical").get<boolean>("autoStart", true);
+    // An applied draft's Done when goes to every contestant, the same record and the same block in each prompt; nothing writes another.
+    const done = boundDone(board, m, text(m.prompt), "the battle's cards were");
+    if (done) markDoneBinding(board.dir, done.requestId, { usedBy: "" });
     battling = true;
     try {
       // With battleRoyale.clearArena off nothing is warned, waited for, stopped or swept: the contestants join the cards already running.
       const arena = battleSettings().clearArena ? arenaOf(board) : undefined;
       const warning = arena && (warned ??= { ...warnArena(arena.owned, arenaBusy, Date.now()), from: 0 });
-      // The Done when and the title are written while the cards get their 30 seconds, and are done before anything is stopped (the sweep
-      // must not meet their calls). A failure there, or a call-off meanwhile, refuses the battle: the warning is called off.
+      // The title is written while the cards get their 30 seconds, and is done before anything is stopped (the sweep
+      // must not meet its call). A failure there, or a call-off meanwhile, refuses the battle: the warning is called off.
       const ready = (async () => {
-        // One Done when for every card, written once on the user's prompt.
-        const { prompt, completion } = m.autoRule === true ? await prepareRule(board, text(m.prompt), first.account, false, rulePick) : { prompt: text(m.prompt), completion: undefined };
+        // One Done when for every card: the one applied with the user's draft, or none.
+        const { prompt, completion } = done ?? { prompt: text(m.prompt), completion: undefined };
         // The task is named once, from the user's prompt as typed, before any card exists; each card's title then ends in its provider.
         const title = text(m.title).trim()
-          || (autoStart && m.autoTitle !== false ? await titleFor(board, { ...firstTask, prompt: text(m.prompt) }, titlePick) : undefined)
+          || (autoStart && m.autoTitle !== false ? await titleFor(board, { ...firstTask, prompt: text(m.prompt) }, actionPicks.title) : undefined)
           || battleFallbackTitle(text(m.prompt));
         return { prompt, completion, title };
       })();
@@ -1402,24 +1525,33 @@ async function handle(board: Board | undefined, m: Record<string, unknown>, reco
       }
       const { prompt, completion, title } = prepared;
       const battle = crypto.randomBytes(4).toString("hex");
+      const battleBase = await board.battleStart(text(m.parentId));
       // With the Orchestrator tickbox (a47807, the user, 14 November 2026): each card is an orchestrator that still runs in its card terminal,
       // its run approved from the start with the board's caps (nobody approves a plan in a battle), the brief first in its message and the
       // Battle Royale line kept; the cards it opens run in card terminals too (board.ts, inCardTerminal).
-      const orchestrator = (m.mayOpen ?? m.orchestrator) === true && board.orchestratorEnabled();
+      const orchestrator = battleOrchestrator(board, m);
       const brief = orchestrator ? readBrief(board.briefPath) : "";
       const ids: string[] = [];
       for (const entry of lineup) {
         try {
           const id = await addCard(board, { title: `${title} · ${entry.label}`, prompt: orchestrator ? masterPrompt(brief, battlePrompt(prompt, lineup.length - 1)) : battlePrompt(prompt, lineup.length - 1), account: entry.account, parentId: text(m.parentId), model: entry.model ?? "",
-            effort: entry.effort ?? "", completion: completion && structuredClone(completion), step: { permission: "bypass", cardTerminal: true, battle, ...(orchestrator ? battleRun(board.capsOf()) : {}) } }, recordPrompt);
+            effort: entry.effort ?? "", completion: completion && structuredClone(completion), step: { ...battleStep(board, m, battle, battleBase), ...(orchestrator ? { reviewPromptText: text(m.prompt) } : {}) } }, recordPrompt);
           ids.push(id);
         } catch (e) {
           // The cards already made stay; the next provider still gets its card.
           void vscode.window.showWarningMessage(`Entomatical: Battle Royale made no ${entry.label} card. ${e instanceof Error ? e.message : String(e)}`);
         }
       }
+      // A card refused only now (battleCheck passed it) can leave one contestant: that card is stopped and deleted, nothing else.
+      if (ids.length < 2) {
+        const left = ids.flatMap((id) => { const t = board.get(id); if (!t) return []; try { board.remove(t); return []; } catch (e) { return [`${t.title}: ${e instanceof Error ? e.message : String(e)}`]; } });
+        throw new Error(`Battle Royale needs at least two contestants, and ${ids.length ? `only one card was made, ${left.length ? `and it could not be deleted (${left.join("; ")})` : "so it was stopped and deleted"}` : "no card was made"}.`);
+      }
       return ids;
-    } finally { battling = false; }
+    } finally {
+      battling = false;
+      if (done) markDoneBinding(board.dir, done.requestId, { usedBy: board.tasks.find((t) => t.completion?.from?.requestId === done.requestId)?.id });
+    }
   }
   // Archived runs (F75): by archive key, not by card, since their cards are off the board.
   if (m.type === "restoreRun") {
@@ -1496,15 +1628,19 @@ async function handle(board: Board | undefined, m: Record<string, unknown>, reco
       if (task.status === "running" || task.status === "needs-input") throw new Error("Wait until the session is idle before generating its title.");
       const previous = task.title;
       const dir = path.join(board.dir, "helpers", crypto.randomUUID());
-      // Haiku is a Claude model: a Codex task's title is written with the Claude IDE default account. A Grok or Antigravity task's
-      // title is written on its own account with the agent's default model (run 0db6d1).
+      // With no Title pick, exactly as before: Haiku is a Claude model, so a Codex task's title is written with the Claude IDE default
+      // account, at the CLI's own effort; a Grok or Antigravity task's title on its own account with the agent's default model (run
+      // 0db6d1). With a Title pick (F53; the user, 28 November 2026, card 59eb1b: all four providers): its account, model and effort (titleRun).
       const acp = acpAccountOf(board, task.account);
-      const configDir = acp ? acp.configDir : task.provider ? activeConfigDir() : board.configDirOf(task);
-      const progressTitle = acp ? `Entomatical: generating title on ${acp.name}` : "Entomatical: generating title with Haiku";
+      const run = actionPicks.title ? titleRun(board, task, actionPicks.title) : undefined;
+      const configDir = run ? run.route.configDir : acp ? acp.configDir : task.provider ? activeConfigDir() : board.configDirOf(task);
+      const progressTitle = run ? (run.kind === "grok" || run.kind === "antigravity" ? `Entomatical: generating title on ${run.says}` : `Entomatical: generating title with ${run.says}`)
+        : acp ? `Entomatical: generating title on ${acp.name}` : "Entomatical: generating title with Haiku";
       const result = await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: progressTitle, cancellable: true }, async (_progress, token) => {
         const controller = new AbortController(); const cancel = token.onCancellationRequested(() => controller.abort());
         const timer = setTimeout(() => controller.abort(), 120_000);
-        try { return await generateText(dir, "title", `${task.prompt.slice(0, 5000)}\nLatest activity: ${(board.lastReply(task) || "").slice(0, 800)}`, configDir, acp ? "" : "haiku", "", controller.signal, undefined, acp?.via, acp ? [] : otherAccountDirs(configDir)); }
+        try { return await generateText(dir, "title", `${task.prompt.slice(0, 5000)}\nLatest activity: ${(board.lastReply(task) || "").slice(0, 800)}`, configDir, run ? run.model : acp ? "" : "haiku", "", controller.signal, run ? run.effort || undefined : undefined,
+          run ? run.route.via : acp?.via, run ? run.route.fallback : acp ? [] : otherAccountDirs(configDir)); }
         finally { clearTimeout(timer); cancel.dispose(); }
       });
       if (result.note) useFallbackAccount(result.configDir ?? "", configDir, result.note);
@@ -1520,6 +1656,45 @@ async function handle(board: Board | undefined, m: Record<string, unknown>, reco
       break;
     case "checksFix":
       await sendOrPaste(board, task, board.fixPrompt(task));
+      break;
+    // Plan "Redesign Done when", step 3: the card's Done when, edited on the card, and the user's evidence for one condition.
+    case "editDoneWhen":
+      board.editDoneWhen(task, text(m.text));
+      break;
+    case "confirmCondition": case "attachEvidence": {
+      board.mustOwn(); // before the dialog
+      const condition = text(m.text);
+      let note: string | undefined;
+      if (m.type === "attachEvidence") {
+        const picked = await vscode.window.showOpenDialog({ canSelectMany: false, openLabel: "Attach as evidence", title: `Evidence for: ${condition}`,
+          ...(task.worktree ? { defaultUri: vscode.Uri.file(task.worktree) } : {}) });
+        const file = picked?.[0]?.fsPath;
+        if (!file) return;
+        const rel = task.worktree ? path.relative(task.worktree, file) : "";
+        note = `File: ${rel && !rel.startsWith("..") && !path.isAbsolute(rel) ? rel.split(path.sep).join("/") : file}`;
+      } else note = await vscode.window.showInputBox({ title: `Confirm: ${condition}`, prompt: "What shows it is met: what you ran or saw, a file or a link. Saved with your name and the current commit.", ignoreFocusOut: true });
+      if (note === undefined) return;
+      await board.confirmCondition(task, condition, note);
+      break;
+    }
+    case "clearConfirmation":
+      board.clearConfirmation(task, text(m.text));
+      break;
+    case "openCheckLog": {
+      // The host builds the path: the card's latest run folder under .entomatical/checks/<id>, and the command's index there.
+      const i = Number(m.index), run = task.checks?.run;
+      if (!run || !Number.isInteger(i) || i < 0 || path.dirname(run) !== path.join(board.dir, "checks", task.id)) throw new Error("This card has no check log to open.");
+      const file = path.join(run, `check-${i}.log`);
+      if (!fs.existsSync(file)) throw new Error("That check wrote no log.");
+      await vscode.window.showTextDocument(await vscode.workspace.openTextDocument(vscode.Uri.file(file)), { preview: true });
+      break;
+    }
+    case "writeHandoff":
+      // F129: one follow-up asking the session for a handoff doc by the placed guide, in the main checkout's docs/handoffs/.
+      board.mustOwn();
+      if (task.status === "done") throw new Error("This card is Done: its session has ended, so it has nothing to hand off.");
+      if (await sendOrPaste(board, task, board.writeHandoffText(), "the handoff request") === "sent")
+        void vscode.window.showInformationMessage(`Entomatical: asked "${task.title}" to write a handoff doc in ${handoffDir(board.repo)}.`);
       break;
     // The Review button (F97): the reviewer reads the card's work against its Done when; Accept prompt sends what it wrote.
     case "reviewWork": {
@@ -1601,7 +1776,11 @@ async function handle(board: Board | undefined, m: Record<string, unknown>, reco
         else board.update(task, { title: title.trim(), named: true });
         return;
       }
-      if (found && !chain.includes(process.pid)) throw new Error("This session runs in another window. Rename it there; Entomatical will pick up its new name.");
+      if (found && !chain.includes(process.pid)) {
+        // F41: a background session is in no window. Once Resume or Switch account has continued it on the board, Rename works.
+        const background = board.backgroundRefusal?.(task); // ?.: the stand-in boards of older handler tests lack it; Board always has it
+        throw new Error(background ? `${background} Then rename it.` : "This session runs in another window. Rename it there; Entomatical will pick up its new name.");
+      }
       if (!found) await board.openInPanel(task, panelHistoryDir());
       await vscode.commands.executeCommand("claude-vscode.primaryEditor.open", task.sessionId);
       await vscode.commands.executeCommand("claude-vscode.renameSessionTab");
@@ -1625,9 +1804,13 @@ async function handle(board: Board | undefined, m: Record<string, unknown>, reco
       // Only an ordinary card opens the provider's own terminal; a headless, orchestrator or worker card runs unattended below (runHeadlessAcp).
       // A battle's orchestrator and the cards it opens run in their terminals too (a47807).
       if (["grok", "antigravity"].includes(String(task.provider)) && (m.type === "startTerminal" || !(task.headless || task.orchestrator) || inCardTerminal(task))) {
-        if (task.sessionId || (task as typeof task & { cardTerminalStarted?: boolean }).cardTerminalStarted) {
+        // F131: Start opens an ordinary card in its provider's extension panel where that is this window's default; Start terminal never does.
+        // ?.: the stand-in boards of older handler tests lack it; Board always has it.
+        if (m.type !== "startTerminal" && board.startsInProviderPanel?.(task)) { await board.startInProviderPanel(task); started(); break; }
+        if (task.sessionId || task.providerPanel || (task as typeof task & { cardTerminalStarted?: boolean }).cardTerminalStarted) {
           const hadTerminal = (task as typeof task & { cardTerminalStarted?: boolean }).cardTerminalStarted;
           const detail = [task.sessionId ? "The earlier ACP conversation and its recorded history remain available; the terminal does not resume it." : "",
+            task.providerPanel ? `The conversation in ${task.providerPanel.name} stays there; the terminal does not continue it, and the card stops following it.` : "",
             hadTerminal ? "The previous terminal output will be replaced. Entomatical cannot verify whether the provider saved that conversation." : "",
             "This starts a new conversation."].filter(Boolean).join("\n\n");
           const choice = await vscode.window.showWarningMessage(`Start a new terminal conversation for "${task.title}"?`,
@@ -1644,33 +1827,44 @@ async function handle(board: Board | undefined, m: Record<string, unknown>, reco
       // An orchestrator with a card terminal (Claude or Codex, 18 November 2026) starts in it below; a Codex one saved without stays headless.
       if (task.headless || (task.orchestrator && task.provider && !task.cardTerminal && !inCardTerminal(task))) { await board.startHeadless(task); break; } // Board.startHeadless writes the receipt, as for every board-internal start
       // Codex runs in a terminal only; so does a step that asks the owner to authenticate (never the panel's unattended first turn), and
-      // an orchestrator: the board can type its notices into a terminal, never into the panel (Board.canDeliver).
-      if (task.provider !== "codex" && !task.cardTerminal && !task.orchestrator && !(task.workflow && interactive(task.workflow)) && await usePanel()) await board.startInPanel(task);
-      else (await board.start(task))?.show(true); // a Codex task in editor mode has no terminal
+      // an orchestrator: the board can type its notices into a terminal, never into the panel (Board.canDeliver). One the user chose the
+      // panel for (F132) starts there and hears its notices through board.js listen. Where there is no panel to use (usePanel: Use
+      // Terminal Instead, no Claude Code extension) it is a terminal orchestrator after all: it gets its card terminal back before it
+      // starts, so the card says where it is.
+      const wantsPanel = task.provider !== "codex" && !task.cardTerminal && !!task.orchestrator && board.orchestratorInPanel(task); // a card with a card terminal is not asked
+      if (task.provider !== "codex" && !task.cardTerminal && (!task.orchestrator || wantsPanel) && !(task.workflow && interactive(task.workflow)) && await usePanel()) await board.startInPanel(task);
+      else {
+        if (wantsPanel) board.setOrchestratorPanel(task, false);
+        (await board.start(task))?.show(true); // a Codex task in editor mode has no terminal
+      }
       started();
       break;
     case "open": {
       const term = board.terminal(task);
       const found = task.sessionId ? board.external.get(task.sessionId) : undefined;
-      if (task.headless && !task.takenOver && task.sessionId) await headlessActivity!.open(task);
+      if (task.providerPanel && !task.cardTerminalStarted) await board.openProviderPanel(task); // F131: its conversation in the extension's panel
+      else if (task.headless && !task.takenOver && task.sessionId) await headlessActivity!.open(task);
       else if (term) term.show();
       else if (task.codexEditor) await board.openInCodex(task);
       else if (found) await openFound(found.pid, task.sessionId!);
-      else if (wrapperIsOn() && board.canResumeInPanel(task) && !task.orchestrator) await board.openInPanel(task, panelHistoryDir()); // an orchestrator's session belongs in a terminal (Resume)
+      else if (wrapperIsOn() && board.canResumeInPanel(task) && (!task.orchestrator || board.orchestratorInPanel(task))) await board.openInPanel(task, panelHistoryDir()); // an orchestrator's session belongs in a terminal (Resume), unless the user chose the panel for it (F132)
       else vscode.window.showInformationMessage("Entomatical: no live session for this task. Use Resume.");
       break;
     }
     case "send":
+      // A follow-up never changes the card's completion record: a Done when proposed in its box is shown there and goes no further.
       if (text(m.text).trim()) {
         const improved = Array.isArray(m.helpers) && m.helpers.length ? improveRequest(m.helpers) : undefined, current = improved ? readSpec(task.spec) : undefined; // an unreadable specification refuses before sending
         const followSpec = improved ? boundSpec(board, m, text(m.text), task.id, task) : undefined;
         if (followSpec) markCandidate(board.dir, improved!, task.id); // before the send's first await: one request id binds one card
         try {
-          if (["grok", "antigravity"].includes(String(task.provider))) await board.followUpHeadless(task, text(m.text));
+          if (task.providerPanel && !task.cardTerminalStarted) await board.sendToProviderPanel(task, text(m.text)); // F131: typed into its conversation in the panel
+          else if (["grok", "antigravity"].includes(String(task.provider))) await board.followUpHeadless(task, text(m.text));
           else await board.send(task, text(m.text), true, "confirm-submit");
         } catch (e) { if (followSpec) markCandidate(board.dir, improved!, undefined); throw e; }
         // A follow-up after a Done verdict is the main sign of a false Done (review report section 5): recorded once on its receipt.
         const now = board.get(task.id) ?? task, r = now.doneReview;
+        board.recordDeveloperFollowUp?.(now, text(m.text));
         if (r?.verdict === "done" && !r.workedAfter) { recordDecision(r.receipt, "worked-after-done"); board.update(now, { doneReview: { ...r, workedAfter: true } }); }
         // the user's own follow-up resets the automatic rounds (AUTO_ROUNDS), as a manual Review and Accept do; sendBack's prompts do not come here.
         if (now.autoRounds || now.mergeRetries) board.update(now, { autoRounds: 0, mergeRetries: 0 });
@@ -1687,6 +1881,10 @@ async function handle(board: Board | undefined, m: Record<string, unknown>, reco
     case "stop":
       board.stop(task);
       break;
+    case "handBack":
+      // F136: a card the user took over goes back to the board; its idle session, if still open, is ended first (Board.handBack).
+      await board.handBack(task);
+      break;
     case "resume": {
       if (task.spec) readSpec(task.spec); // an unreadable specification refuses the resume before any effect
       profileFirst(board, task); // before a headless card is converted to a taken-over one
@@ -1695,7 +1893,7 @@ async function handle(board: Board | undefined, m: Record<string, unknown>, reco
         if (!task.cardTerminalStarted) throw new Error("Use Follow-up on this card to continue its conversation.");
         board.mustOwn();
         await board.startCardTerminal(task, true);
-      } else if (await resumeTask(board, task) !== "continued") break;
+      } else if (await resumeTask(board, task, m.openIn === "panel" || m.openIn === "terminal" ? m.openIn : undefined) !== "continued") break; // F132: the pick beside Resume
       const now = board.get(task.id) ?? task;
       if (now.spec) recordSpec(board, now, "resume");
       break;
@@ -1750,14 +1948,20 @@ async function handle(board: Board | undefined, m: Record<string, unknown>, reco
       const running = board.own().includes(task.id);
       // The CLI lists the board's own terminals in `external` too, so only a session the board did not start is "elsewhere". A Claude
       // panel of this window is a child of this extension host: the board ends it itself and resumes the task on the new account
-      // (the user, 30 October 2026); another window's session is still refused.
+      // (the user, 30 October 2026); another window's session is still refused. A background session (Claude Code's daemon hosts it,
+      // no window does) is ended by the board too, and so are the background sessions this card started, which move with it
+      // (F41, the user, 26 November 2026).
       const live = !running && task.sessionId ? board.external.get(task.sessionId) : undefined;
-      const panelHere = !!live?.pid && (await ancestors(live.pid)).includes(process.pid);
-      if (live && !panelHere) throw new Error("This session is open in another window. Close it there, then switch.");
+      const background = !running ? board.background(task) : undefined;
+      const panelHere = !background && !!live?.pid && (await ancestors(live.pid)).includes(process.pid);
+      if (live && !panelHere && !background) throw new Error("This session is open in another window. Close it there, then switch.");
+      const started = board.backgroundToMove(task, pick.account.name); // its refusals too, before the confirmation
       const other = (pick.account.provider ?? "") !== (task.provider ?? "");
-      if (running || panelHere || fresh) {
+      if (running || panelHere || background || started.length || fresh) {
         const to = pick.account.provider ? ({ codex: "Codex", grok: "Grok", antigravity: "Antigravity" } as Record<string, string>)[pick.account.provider] : "Claude";
         const detail = [running && "Its running session is stopped first.", panelHere && "Its session in the Claude panel is ended first, and the task reopens there on the new account.",
+          background && "Its background session is stopped first, and the task resumes on the new account.",
+          started.length && `${started.length} background session${started.length === 1 ? "" : "s"} it started will be stopped and moved to the new account too. Press Resume on a moved card to continue it.`,
           fresh && `${other ? `${to} cannot continue this conversation` : "This account cannot continue the saved conversation"}, so a new ${to} session starts in the same worktree with the task's prompt. The work so far stays in the worktree, and the new session is told to check it first.`,
           other && `The model and effort go back to ${to}'s defaults unless ${to} offers the same ones.`].filter(Boolean).join(" ");
         const button = fresh ? "Start new session" : "Stop and switch";
@@ -1768,6 +1972,17 @@ async function handle(board: Board | undefined, m: Record<string, unknown>, reco
       if (running || panelHere) {
         if (running) board.stop(task); else board.killSession(task);
         if (!await board.ended(task)) throw new Error("The session did not end within 10 seconds. Stop it, then switch again.");
+      }
+      if (background) {
+        const [still] = await board.endBackground(task, [background]);
+        if (still) throw new Error(still.unread ? `${board.backgroundLeft(still)} Stop it in Claude Code, then switch again.` : "The session did not end within 10 seconds. Stop it, then switch again.");
+      }
+      // The background sessions it started: ended and moved before the card itself. The board does not start them again (the user,
+      // 26 November 2026); the moved cards are returned, so a Resume of each would go here.
+      try { await board.endAndMoveBackground(task, started, pick.account.name); } catch (e) {
+        // Nothing was moved, but this card's own session was ended above: say so, and that it has not changed account.
+        if (!(running || panelHere) || !(e instanceof Error)) throw e;
+        throw new Error(`${e.message} "${task.title}" itself was stopped and is still on ${task.account ?? "its account"}: press Resume to continue it there.`);
       }
       // An ended panel session's tab only reveals itself when reopened, so it goes; also when the session had died before (its tab may linger).
       if (panelHere || (task.panel && !running)) {
@@ -1828,8 +2043,12 @@ async function handle(board: Board | undefined, m: Record<string, unknown>, reco
               task.obsidian ? `Append up to 3,000 characters of the session's last reply to the Obsidian note "${task.obsidian.note}".` : "",
             ];
             // the user, 6 November 2026: Finish deals with the card in whatever state it was left; work already merged only loses its worktree.
-            // 7 November: work under way is refused before this dialog (board.busyWith), so nothing here is stopped mid-turn.
-            const stop = !state.open ? "" : state.asking ? "Close this task's session, which is waiting on a prompt (the prompt goes unanswered), and wait for its process to end."
+            // 28 November ("stop it and finish"): the card's own work under way (board.ownWork) is named here and stopped only once
+            // this dialog is confirmed; the live cards of its run were refused before it.
+            const work = state.stops?.length ? `Stop this task's work under way (${state.stops.join("; ")})` : "";
+            const stop = work ? (!state.open ? `${work}.` : state.asking ? `${work}, close its session, which is waiting on a prompt (the prompt goes unanswered), and wait for its process to end.`
+              : `${work}, close its session and wait for its process to end.`)
+              : !state.open ? "" : state.asking ? "Close this task's session, which is waiting on a prompt (the prompt goes unanswered), and wait for its process to end."
               : "Close this task's session tab and wait for its process to end.";
             let steps: string[];
             if (!plan) steps = [stop, `Its branch ${task.branch} no longer exists, so there is nothing to merge.`, "Delete what is left of its worktree folder and move the card to Done.", ...reported];
@@ -1872,7 +2091,9 @@ async function handle(board: Board | undefined, m: Record<string, unknown>, reco
               + (plan?.remote && !state.cleanupOnly ? ` If ${plan.remote} does not accept it, this task's session is asked whether to fix the cause.` : "")
               + (plan?.vault && !state.cleanupOnly ? ` The upload is the exception: if it does not finish (a timeout, a refusal, a closed terminal), ${plan.target} stays merged here, the card says the upload is pending, and "Entomatical: Upload to Vault" tries it again.` : "")];
             const yes = "Finish";
-            const title = `Finish "${task.title}"?`;
+            const title = task.battle && !state.cleanupOnly && plan
+              ? `Select "${task.title}" as the Battle Royale winner and finish it?`
+              : `Finish "${task.title}"?`;
             if ((await vscode.window.showWarningMessage(title, { modal: true, detail: lines.join("\n") }, yes)) !== yes) return false;
             return plan?.vault && !state.cleanupOnly ? { upload: true } : true; // FR2: the vault and its command were among the steps he just read
           }, (text) => progress.report({ message: text }), async (t) => { await closeClaudeTab(board, t); }, undefined, { pick: actionPicks.finish, ...(task.governed ? { authorize: governedAuthorization } : {}) }));
@@ -1921,19 +2142,16 @@ async function handle(board: Board | undefined, m: Record<string, unknown>, reco
       board.checks.stop(task);
       board.update(task, { cancelled: true, held: undefined, status: "review" }, undefined, true);
       break;
-    case "approvePlan":
-      if (m.caps && typeof m.caps === "object") {
-        const values = m.caps as Record<string, unknown>;
-        for (const key of ["open", "total", "depth", "pending", "watchers", "perWatcher"]) if ((values[key] !== undefined || ["open", "total", "depth"].includes(key)) && (!Number.isInteger(values[key]) || Number(values[key]) < 1 || (key === "depth" && Number(values[key]) > 8))) throw new Error("Run limits must be positive integers; depth is at most 8.");
-        if (task.plan) board.update(task, { plan: { ...task.plan, caps: capsFrom({ ...task.orchestrator?.caps, ...task.plan.caps, ...values }) } });
-      }
-      // Phase 3: a governed run is the user's choice in this row; its limits have no defaults (O2) and its profiles are pinned now.
-      if (m.governed !== undefined && m.governed !== null) {
-        if (m.pressureWatchers === true) throw new Error("Pressure watchers are not supported in governed runs (phase 3); untick one of them.");
-        board.govern(task, m.governed, (id) => pinProfile(profileFiles(board), id), (ref) => pinCouncil(councilFile(board), ref, (id) => pinProfile(profileFiles(board), id)));
-      }
-      await board.approvePlan(task, { pressureWatchers: m.pressureWatchers === true });
+    case "previewPlanLimits":
+      board.previewPlanLimits(task, m.preview, m.caps);
       break;
+    case "approvePlan": {
+      if (m.caps !== undefined) throw new Error("Review the updated limits before approving the plan.");
+      // Phase 3: a governed run is the user's choice in this row; its limits have no defaults (O2) and its profiles are pinned now.
+      const govern = m.governed == null ? undefined : () => board.govern(task, m.governed, (id) => pinProfile(profileFiles(board), id), (ref) => pinCouncil(councilFile(board), ref, (id) => pinProfile(profileFiles(board), id)));
+      await board.approvePlan(task, { preview: m.preview, pressureWatchers: m.pressureWatchers === true, govern });
+      break;
+    }
     case "editPlan":
       await vscode.window.showTextDocument(await vscode.workspace.openTextDocument(vscode.Uri.file(board.planFile(task))), { preview: false });
       break;
@@ -1984,7 +2202,7 @@ async function handle(board: Board | undefined, m: Record<string, unknown>, reco
       const detail = [task.branch && await board.hasUncommitted(task) && `Its worktree has uncommitted or untracked changes. "Delete card and worktree" throws them away; "Delete card, keep worktree" leaves them in ${task.worktree}.`].filter(Boolean).join("\n\n") || undefined;
       const ok = await vscode.window.showWarningMessage(`Delete "${task.title}" from the board?`, { modal: true, detail }, ...choices);
       if (!ok) break;
-      if (ok === "Delete card and worktree") await board.finish(task, "discard");
+      if (ok === "Delete card and worktree") { board.assertRemovable(task); await board.finish(task, "discard"); } // a refusal after the discard would leave the card with nothing behind it
       board.remove(task);
       break;
     }
@@ -2064,17 +2282,15 @@ function claudeDefaultName(): string | undefined {
 
 /** Each Grok or Antigravity account's last advertised model and effort choices, as [id, label] pairs, for the new-task form's menus. */
 function acpCatalogsOf(board: Board) {
-  const out: Record<string, { at: string; models: [string, string][]; newest: [string, string][]; efforts: [string, string][]; ask: string | null }> = {};
+  const out: Record<string, { at: string; models: [string, string][]; efforts: [string, string][]; ask: string | null }> = {};
   for (const a of board.accountList()) {
     if (!isAcpProvider(a.provider)) continue;
     const seen = board.acpCatalog(a);
     if (!seen) continue;
     const pairs = (category: string): [string, string][] => seen.options.find((o) => o.category === category)?.values.map((v): [string, string] => [v.value, v.name]) ?? [];
     // ask: the advertised mode an unattended Ask card runs in, or null when the account advertises none (Ask is refused there).
-    // newest: the helper picks' list (Review, Improve): the newest version of each name, and ids of no known shape as they are (F123).
-    const models = pairs("model"), ids = models.map(([v]) => v);
-    const newest = models.filter(([v]) => { const p = parseModel(a.provider!, v); return !p?.version.length || newestOf(a.provider!, p.family, ids) === v; });
-    out[a.name] = { at: seen.at, models, newest, efforts: pairs("thought_level"), ask: board.acpAskMode(a) ?? null };
+    // models: every model it advertised, for the task and plan menus and for the helper picks (Review, Improve) alike (28 November 2026).
+    out[a.name] = { at: seen.at, models: pairs("model"), efforts: pairs("thought_level"), ask: board.acpAskMode(a) ?? null };
   }
   return out;
 }
@@ -2097,30 +2313,119 @@ function executorLine(board: Board, m: Record<string, unknown>): string {
     return `The next message to the live ${task.provider === "codex" ? "Codex CLI" : task.provider === "grok" ? "Grok CLI" : task.provider === "antigravity" ? "Antigravity CLI" : "Claude Code"} session${task.model ? ` (${task.model})` : ""} of the task "${task.title}". `
       + "That session already has the task's prompt, its worktree and the conversation so far: keep references to them as written, do not list them as unresolved, and keep the message as short as the request.";
   }
-  const model = typeof m.model === "string" && m.model ? ` (${m.model})` : "";
   const acp = board.accountList?.().find((a) => a.name === m.account && isAcpProvider(a.provider));
-  if (acp) return `A new ${acp.provider === "grok" ? "Grok" : "Antigravity"} CLI session${model} working in its own git worktree of the user's repository. It can ask the user while it works in its terminal; an orchestrated or plan worker runs unattended and cannot.`;
-  return codexAccounts().some((a) => a.name === m.account)
-    ? `A new Codex CLI session${model} working in its own git worktree of the user's repository. Its first turn runs unattended and cannot ask the user anything until it ends, so a must-ask matter means finishing the unaffected work and ending the turn with the question.`
-    : `A new Claude Code session${model} working in its own git worktree of the user's repository. It can ask the user while it works.`;
+  const provider = acp?.provider ?? (codexAccounts().some((a) => a.name === m.account) ? "codex" : "claude");
+  return newExecutorLine(provider, typeof m.model === "string" ? m.model : undefined);
 }
-
-/** The Claude models and efforts a title or Done when may run on, picked on the add-task toggles' drop-downs (the user, 13 November 2026). */
-const HELPER_MODELS = ["haiku", "opus", "fable"], HELPER_EFFORTS = ["low", "medium", "high", "xhigh", "max"];
-const TITLE_DEFAULT = { model: "haiku", effort: "low" }, RULE_DEFAULT = { model: "fable", effort: "high" };
-type HelperPick = typeof TITLE_DEFAULT;
-/** A model and effort from the form, each one only from the lists above; anything else is the default. */
-function helperPick(model: unknown, effort: unknown, fallback: HelperPick): HelperPick {
-  return { model: HELPER_MODELS.includes(model as string) ? model as string : fallback.model, effort: HELPER_EFFORTS.includes(effort as string) ? effort as string : fallback.effort };
-}
-/** "Fable 5.2": the helper's model with the version it runs now. */
-function helperName(model: string) { return modelLabel("claude", claudeModelId(model)); }
 
 /**
- * Before a new card exists, Fable at high effort, or the model and effort picked on the form, writes its completion rule
- * (text-actions.ts completionRule). A rule that cannot be written leaves the task without one and says why; Cancel puts the text back in the form.
+ * What Refine draft and Improve prompt propose a Done when from, in their own call (plan "Redesign Done when", step 1): the repository's
+ * check catalogue and the Done when already accepted for the draft or card. Use the saved host binding named by the webview,
+ * the card's completion record on a follow-up, or the inline draft conditions sent by older views.
  */
-async function prepareRule(board: Board, prompt: string, account: string, commands: boolean, pick: HelperPick = RULE_DEFAULT) {
+function doneInputOf(board: Board, m: Record<string, unknown>): DoneInput {
+  let accepted = m.acceptedDone as DoneInput["accepted"];
+  if (typeof m.id === "string" && m.id) {
+    const completion = board.get(m.id)?.completion;
+    accepted = completion?.conditions?.length ? { goal: completion.goal ?? "", conditions: completion.conditions } : undefined;
+  } else if (typeof m.acceptedDoneRequestId === "string") {
+    const binding = loadDoneBinding(board.dir, m.acceptedDoneRequestId);
+    if (!binding || binding.target !== "new" || !binding.applied || binding.usedBy !== undefined)
+      throw new Error("The applied Done when could not be loaded. Restore its draft or remove it explicitly before asking for a replacement.");
+    accepted = binding.done;
+  }
+  try { return { catalogue: readCatalogue(board.repo), accepted }; }
+  catch (e) { return { catalogueError: `workflows/checks.json could not be read (${e instanceof Error ? e.message : String(e)}), so name no check`, accepted }; }
+}
+/** The proposed Done when as result notes in the helper tab: each condition with its evidence, and a suggested check or what to collect. */
+function doneNotes(done: DoneProposal | undefined, error?: string): string[] {
+  if (!done) return error ? [`No Done when was proposed: ${error}`] : [];
+  return [`Done when, proposed (not applied): ${done.goal}`,
+    ...done.conditions.map((c, i) => `${i + 1}. ${c.text} Evidence: ${(c.evidence || "not stated").replace(/[.\s]+$/, "")}. ${c.check ? `Suggested check: ${c.check} (not run).` : "Evidence still to collect."}`
+      + `${c.basis === "proposed" ? "" : ` (${c.basis})`}${c.note ? ` Note: ${c.note}` : ""}`),
+    ...(done.proposedGoal ? [`The accepted goal is kept; the helper proposed: ${done.proposedGoal}`] : []),
+    ...(done.restored.length ? [`Accepted conditions the helper left out, kept: ${done.restored.join(" · ")}`] : []),
+    ...(done.refusedChecks.length ? [`Not in workflows/checks.json, so not suggested: ${done.refusedChecks.join(" · ")}`] : [])];
+}
+
+/** The same proposal for the helper tab's list (helper-tab.ts ResultView.done); nothing when the call proposed none. */
+function donePreview(done: DoneProposal | undefined, target: string, error?: string) {
+  if (!done) return {};
+  return { done: { goal: done.goal, conditions: done.conditions.map(({ text, evidence, check, basis, note }) => ({ text, evidence, check, basis, note })), lines: doneNotes(done, error).slice(0, done.conditions.length + 1),
+    where: target === "new" ? "Apply on the board pins this Done when with the prompt; Add task then saves it on the card and sends it to the session." : "Shown only: a follow-up does not change the card's Done when." } };
+}
+
+/**
+ * A helper's proposed Done when with the exact text it was written for (plan "Redesign Done when", step 2). The host keeps it under the
+ * request id, for Refine and Improve alike, so the criteria that reach a card are the host's own copy and never the webview's: the board
+ * sends only the request id of the Done when it shows as applied. applied: the user's Apply (cleared by Restore and Remove Done when);
+ * usedBy: the card it went to ("" while that card is being added), since one proposal binds one Add task or one battle.
+ */
+interface DoneBinding { version: 1; helper: "refine" | "improve"; target: string; text: string; done: DoneProposal; model: string; at: string; applied?: boolean; usedBy?: string; usedAt?: string }
+const doneBindingFile = (boardDir: string, requestId: string) => path.join(boardDir, "helpers", "done-bindings", `${crypto.createHash("sha256").update(requestId).digest("hex")}.json`);
+function loadDoneBinding(boardDir: string, requestId: unknown): DoneBinding | undefined {
+  if (typeof requestId !== "string" || !requestId) return undefined;
+  try { return JSON.parse(fs.readFileSync(doneBindingFile(boardDir, requestId), "utf8")); } catch { return undefined; }
+}
+/** Save the proposal and prune old bindings that no applied draft can use. */
+function keepDoneBinding(boardDir: string, requestId: string, b: Pick<DoneBinding, "helper" | "target" | "text" | "done" | "model">, say: (text: string) => void): boolean {
+  try {
+    const file = doneBindingFile(boardDir, requestId), dir = path.dirname(file);
+    fs.mkdirSync(dir, { recursive: true });
+    for (const f of fs.readdirSync(dir)) try {
+      const candidate = path.join(dir, f);
+      if (Date.now() - fs.statSync(candidate).mtimeMs <= 30 * 24 * 3600_000) continue;
+      const binding = JSON.parse(fs.readFileSync(candidate, "utf8")) as DoneBinding;
+      if (!binding.applied || binding.usedBy !== undefined) fs.rmSync(candidate);
+    } catch { /* in use, unreadable or gone */ }
+    fs.writeFileSync(file, JSON.stringify({ version: 1, ...b, at: new Date().toISOString() } satisfies DoneBinding));
+    return true;
+  } catch (e) { say(`The proposed Done when could not be saved: ${e instanceof Error ? e.message : String(e)}. Run the helper again to apply it with the draft.`); return false; }
+}
+/** applied: Apply, Restore or Remove Done when. usedBy: the card ("" while it is added); undefined releases it after a failed add. */
+function markDoneBinding(boardDir: string, requestId: string, patch: { applied: boolean } | { usedBy: string | undefined }) {
+  const b = loadDoneBinding(boardDir, requestId);
+  if (!b) return;
+  const { usedBy: _was, usedAt: _at, ...rest } = b;
+  const next: DoneBinding = "applied" in patch ? { ...b, applied: patch.applied } : patch.usedBy === undefined ? rest : { ...rest, usedBy: patch.usedBy, usedAt: new Date().toISOString() };
+  try { fs.writeFileSync(doneBindingFile(boardDir, requestId), JSON.stringify(next)); } catch { /* the next Add task finds it as it was */ }
+}
+/**
+ * The completion record for a new card whose draft has an applied Done when (m.done.requestId, set by the board's Apply), with the first
+ * working prompt that carries the same criteria. Undefined for a raw draft: Add task is then the direct start it always was. An outdated
+ * binding is refused, never installed: one that is missing, was proposed for another box (a follow-up's), was not applied or was restored,
+ * already went to a card, or whose text is no longer the text sent. Then the text goes as written and a warning asks for a refreshed
+ * proposal. No model is called here, and none after a refusal (namesDone): the criteria were written in the helper's own call.
+ */
+const namesDone = (m: Record<string, unknown>) => { const id = (m.done as { requestId?: unknown } | undefined)?.requestId; return typeof id === "string" && id ? id : undefined; };
+function boundDone(board: Board, m: Record<string, unknown>, sent: string, what = "the card was") {
+  const requestId = namesDone(m);
+  if (!requestId) return undefined;
+  const b = loadDoneBinding(board.dir, requestId);
+  let why = !b || b.version !== 1 ? "its saved proposal is missing" : b.target !== "new" ? "it was proposed for another box" : !b.applied ? "it is not applied to this draft"
+    : b.usedBy !== undefined ? `it already went to ${b.usedBy ? `card ${b.usedBy}` : "a card being added"}` : b.text !== sent ? "the text changed after Apply" : "";
+  if (b && !why) try {
+    const completion = doneRecord(b.done, { helper: b.helper, requestId, at: b.at }, b.model);
+    return { requestId, completion, prompt: withDoneRecord(sent, completion) };
+  } catch (e) { why = e instanceof Error ? e.message : String(e); }
+  void vscode.window.showWarningMessage(`Entomatical: ${what} added with the text as written, without the Done when shown with the draft: ${why}. Refine or improve the draft again for a refreshed Done when.`);
+  return undefined;
+}
+
+/** "Fable 5.2", "Opus 4.8": the helper's model with the version it runs now. */
+function helperName(model: string) { return claudeLabel(model); }
+type HelperKindOf = "claude" | "codex" | "grok" | "antigravity";
+const helperKindOf = (provider: unknown): HelperKindOf => (provider === "codex" || provider === "grok" || provider === "antigravity" ? provider : "claude");
+/** The rule writer's model and effort. */
+const RULE_DEFAULT = { model: "fable", effort: "high" };
+
+/**
+ * Before a card that an orchestrator opens with `board.js add --autoRule` exists (board.ruleWriter), Fable at high effort writes its
+ * completion rule (text-actions.ts completionRule). A rule that cannot be written leaves the task without one and says why. The new-task
+ * form no longer calls this (28 November 2026): its Done when comes from Refine draft or Improve prompt (boundDone).
+ */
+async function prepareRule(board: Board, prompt: string, account: string, commands: boolean) {
+  const pick = RULE_DEFAULT;
   // Fable is a Claude model: a Codex task's rule is written on the Claude IDE default account, as Generate title does. A Grok or
   // Antigravity task's rule is written on its own account with the agent's default model (run 0db6d1), whatever was picked.
   const acp = acpAccountOf(board, account);
@@ -2278,30 +2583,47 @@ async function workSummary(board: Board, task: import("./board").Task) {
 }
 
 /**
- * Names a new untitled task before its first start: Haiku at low effort (or the model and effort picked on the form) for a Claude task,
- * the newest Luna model at low effort for a Codex one. The board keeps the prompt's first line as the title when the helper fails or
- * takes longer than 45 s; the task starts either way.
+ * Where and on what a title is written (F53; the user, 28 November 2026, card 59eb1b: all four providers): the Title pick's account while
+ * it is on the board, else the task's own; the pick's model and effort where they were picked for that account's provider (applyPick),
+ * else Haiku at low on Claude, the newest Luna at low on Codex, the agent's default on Grok or Antigravity (run 0db6d1). The call goes
+ * through helperRoute. Throws when Codex lists no Luna and nothing it lists was picked.
  */
-async function autoTitle(board: Board, task: import("./board").Task, pick: HelperPick = TITLE_DEFAULT) {
+function titleRun(board: Board, task: Pick<import("./board").Task, "account" | "provider">, pick?: ActionPick) {
+  const named = pick?.account ? board.accountList?.().find((a) => a.name === pick.account) : undefined;
+  const account = named ? named.name : task.account;
+  const acp = acpAccountOf(board, account);
+  const kind: HelperKindOf = acp ? acp.provider : helperKindOf(named ? named.provider : task.provider);
+  const run = applyPick(kind, pick, () => kind === "claude" ? { model: "haiku", effort: "low" } : kind === "codex" ? { model: lunaModel(), effort: "low" } : { model: "", effort: "" }, codexModels());
+  const route = helperRoute(board, account, kind === "claude" ? undefined : kind);
+  const namer = acp ? (run.model ? `${acp.name} (${run.model})` : acp.name) : kind === "codex" ? (run.picked ? modelLabel("codex", run.model) : "Luna") : helperName(run.model);
+  // The effort is named for Claude, as before, and for a Codex or agent pick.
+  const says = run.effort && (kind === "claude" || run.picked) ? `${namer} at ${run.effort} effort` : namer;
+  return { kind, account, route, model: run.model, effort: run.effort, namer, says };
+}
+
+/**
+ * Names a new untitled task before its first start, on the Title pick or its defaults (titleRun). The board keeps the prompt's first line
+ * as the title when the helper fails or takes longer than 45 s; the task starts either way.
+ */
+async function autoTitle(board: Board, task: import("./board").Task, pick?: ActionPick) {
   const title = await titleFor(board, task, pick);
   const current = board.get(task.id);
   if (title !== undefined && current && !current.named) board.update(current, { title, named: true }); // a Rename meanwhile wins
 }
 
-/** The title a helper writes for a task's prompt on the task's account (autoTitle), or undefined after a warning when it fails. */
-async function titleFor(board: Board, task: import("./board").Task, pick: HelperPick): Promise<string | undefined> {
-  // A Grok or Antigravity task is named on its own account with the agent's default model and effort (run 0db6d1).
-  const codex = task.provider === "codex", acp = acpAccountOf(board, task.account);
-  const namer = codex ? "Luna" : acp ? acp.name : helperName(pick.model);
-  const status = vscode.window.setStatusBarMessage?.(`Entomatical: naming the task with ${codex || acp ? namer : `${namer} at ${pick.effort} effort`}…`);
+/** The title a helper writes for a task's prompt (titleRun), or undefined after a warning when it fails. */
+async function titleFor(board: Board, task: import("./board").Task, pick?: ActionPick): Promise<string | undefined> {
+  let run: ReturnType<typeof titleRun> | undefined, failed: unknown;
+  try { run = titleRun(board, task, pick); } catch (e) { failed = e; }
+  const namer = run?.namer ?? "Luna"; // only Codex's default (the newest Luna) can be missing
+  const status = vscode.window.setStatusBarMessage?.(`Entomatical: naming the task with ${run?.says ?? namer}…`);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 45_000);
   try {
+    if (!run) throw failed;
     const dir = path.join(board.dir, "helpers", crypto.randomUUID());
-    const configDir = codex ? "" : acp ? acp.configDir : board.configDirOf(task);
-    const model = codex ? lunaModel() : acp ? "" : pick.model;
-    const result = await generateText(dir, "title", task.prompt.slice(0, 5000), configDir, model, "", controller.signal, acp ? undefined : codex ? "low" : pick.effort,
-      codex ? codexTextPath() : acp?.via, codex || acp ? [] : otherAccountDirs(configDir));
+    const { configDir, via, fallback } = run.route;
+    const result = await generateText(dir, "title", task.prompt.slice(0, 5000), configDir, run.model, "", controller.signal, run.effort || undefined, via, fallback);
     if (result.note) useFallbackAccount(result.configDir ?? "", configDir, result.note);
     return result.value.title;
   } catch (e) {
@@ -2312,7 +2634,7 @@ async function titleFor(board: Board, task: import("./board").Task, pick: Helper
 
 /** The newest Luna model the signed-in Codex CLI offers (gpt-6-luna over gpt-5.6-luna on 30 October 2026), versions compared as numbers (fix 11). */
 function lunaModel(): string {
-  const found = tryResolve("codex", "luna", codexModels().map((m) => m.model));
+  const found = tryResolve("codex", "luna", codexModels().filter((m) => !m.hidden).map((m) => m.model)); // never a hidden model
   if (!found) throw new Error("The signed-in Codex CLI did not advertise a Luna model.");
   return found;
 }
@@ -2507,7 +2829,7 @@ const naming = new Set<string>();
 
 /** Keep repeated clicks from dispatching a second continuation while the first is being acknowledged. */
 const resuming = new Set<string>();
-async function resumeTask(board: Board, task: Task): Promise<"pending" | "opened" | "start" | "continued"> {
+async function resumeTask(board: Board, task: Task, openIn?: "panel" | "terminal"): Promise<"pending" | "opened" | "start" | "continued"> {
   if (resuming.has(task.id)) return "pending";
   board.mustOwn();
   resuming.add(task.id); board.refresh();
@@ -2517,26 +2839,51 @@ async function resumeTask(board: Board, task: Task): Promise<"pending" | "opened
       await handle(board, { type: "start", id: task.id }); // Start owns the first turn's launch receipt.
       return "start";
     }
-    const found = task.sessionId ? board.external.get(task.sessionId) : undefined;
+    let found = task.sessionId ? board.external.get(task.sessionId) : undefined;
     const busy = found?.status === "busy", waiting = found?.status === "waiting";
     if (busy || waiting || board.waitingToStart(task) || task.status === "needs-input" || task.status === "running" && board.live().includes(task.id)) {
       if (busy || waiting) board.update(task, { status: waiting ? "needs-input" : "running", interrupted: undefined });
       await handle(board, { type: "open", id: task.id });
       return "opened";
     }
+    // F41 (the user, 26 November 2026): a live, idle background session is held by no window (Claude Code's daemon hosts it), so
+    // "Resume it there" named a window that does not exist. The board ends it, as Switch account does, and continues its
+    // conversation below as for a found session that has ended: in a board terminal, or in the panel when it is on. One that
+    // does not end throws the reason. A session in another window or terminal is not ended: it keeps the refusals below.
+    // F132: Panel or Terminal, picked beside Resume on an orchestrator's card; with no pick the card stays where it is. A card that
+    // goes to the panel while the panel is off is refused here, before a session is ended or the card is changed.
+    // Where it resumes with no pick: the panel when the user chose it, or when its session is live there now (F117).
+    const chosen = !!task.orchestrator && board.orchestratorInPanel(task);
+    const here = chosen || (!!task.orchestrator && !!found && !board.terminal(task) && !task.cardTerminal);
+    const moves = !!openIn && !!task.orchestrator && here !== (openIn === "panel");
+    if (moves && !board.panelChoice(task)) throw new Error("Only an orchestrator you added on a Claude account can move between the panel and a terminal.");
+    if (moves && board.terminal(task)) throw new Error("This card's session is still open in its terminal. Stop it, then Resume in the panel.");
+    if (!!task.orchestrator && (openIn ? openIn === "panel" : chosen) && !wrapperIsOn() && !board.terminal(task))
+      throw new Error("This orchestrator opens in the Claude Code panel, and the panel is off. Turn it on (Entomatical: Open Tasks in Claude Code Panel), or choose Terminal beside Resume.");
+    if (await board.endBackgroundToResume(task)) found = undefined;
     if (task.headless && !task.takenOver) board.update(task, { headless: undefined, takenOver: true });
+    // Claude ignores initialPrompt on an already-open tab, and one conversation must not run twice. End only this window's idle session.
+    const endFound = async () => {
+      if (!found) return;
+      if (!(await ancestors(found.pid)).includes(process.pid)) throw new Error("This session is open in another window. Resume it there.");
+      board.killSession(task);
+      if (!await board.ended(task)) throw new Error("The idle session did not close. Open it to check before resuming.");
+      found = undefined;
+    };
+    if (moves) {
+      await endFound(); // before the card changes: a refusal leaves it as it was
+      if (openIn === "terminal") await closeClaudeTab(board, task);
+      board.setOrchestratorPanel(task, openIn === "panel");
+    }
     // An orchestrator resumes in a board terminal, where the board can type its notices (Board.canDeliver); the panel takes none. One
-    // whose session is live in the panel now (Make orchestrator on a panel card, F117) stays there.
-    const panel = !board.terminal(task) && !task.cardTerminal && !(task.orchestrator && !found) && wrapperIsOn() && board.canResumeInPanel(task) ? async () => {
-      // Claude ignores initialPrompt on an already-open tab. End only this window's idle session and reopen its saved conversation.
-      if (found) {
-        if (!(await ancestors(found.pid)).includes(process.pid)) throw new Error("This session is open in another window. Resume it there.");
-        board.killSession(task);
-        if (!await board.ended(task)) throw new Error("The idle session did not close. Open it to check before resuming.");
-      }
+    // whose session is live in the panel now (Make orchestrator on a panel card, F117) stays there, and so does one the user chose the
+    // panel for (F132): its Resume prompt says how to hear the notices again, since the listener ended with the old session.
+    const inPanel = !!task.orchestrator && board.orchestratorInPanel(task);
+    const panel = !board.terminal(task) && !task.cardTerminal && !(task.orchestrator && !inPanel && !found) && wrapperIsOn() && board.canResumeInPanel(task) ? async () => {
+      await endFound();
       const tabs = await closeClaudeTab(board, task);
       if (tabs > 1) throw new Error("More than one Claude tab matches this card. Close its old tab, then Resume.");
-      await board.openInPanel(task, panelHistoryDir(), "Resume.");
+      await board.openInPanel(task, panelHistoryDir(), task.orchestrator ? `Resume. ${panelListenNote(board.boardCli)}` : "Resume.");
     } : undefined;
     await board.continueTask(task, panel);
     return "continued";
@@ -2554,6 +2901,7 @@ async function sendOrPaste(board: Board, task: Task, prompt: string, what = "the
   await vscode.env.clipboard.writeText(prompt);
   if (task.sessionId && wrapperIsOn() && board.canResumeInPanel(task) && task.panel) await board.openInPanel(task, panelHistoryDir());
   else if (task.codexEditor && task.sessionId) await board.resume(task);
+  else if (task.providerPanel && !task.cardTerminalStarted) await board.openProviderPanel(task).catch(() => undefined); // F131: the extension panel the board cannot type into
   void vscode.window.showInformationMessage(`Entomatical: ${what} for "${task.title}" is on the clipboard. Paste it into its session.`);
   return "copied";
 }
@@ -2566,6 +2914,7 @@ async function sendOrPaste(board: Board, task: Task, prompt: string, what = "the
  */
 async function askCard(board: Board, task: Task, prompt: string): Promise<void> {
   board.mustOwn();
+  if (task.providerPanel && !task.cardTerminalStarted) { await board.sendToProviderPanel(task, prompt); return; } // F131: throws for a panel the board cannot type into
   if (!task.sessionId) throw new Error("it has no session");
   if (task.provider === "grok" || task.provider === "antigravity" || (task.headless && !task.takenOver)) { await board.followUpHeadless(task, prompt); return; }
   if (board.terminal(task)) { await board.send(task, prompt); return; }
@@ -2610,23 +2959,20 @@ async function setPanel(on: boolean) {
   await state.update("panelDeclined", !on);
 }
 
-/** True when tasks should open in a Claude Code panel. Asks once. */
+/**
+ * True when Claude tasks open in a Claude Code panel. F131 (the user, 27 November 2026): the panel is the default wherever the Claude
+ * Code extension is installed, so the first Start turns it on and says what it set; it asked "Open Entomatical tasks in the Claude
+ * Code panel?" before. 'Entomatical: Use Terminal Instead' is the way back (panelDeclined). The terminal, without asking, where there
+ * is no panel to use: no Claude Code extension, no placed wrapper, or a development host that places no files (its wrapper is set by
+ * hand, see devWrapper, so a check never changes that profile's setting by itself).
+ */
 async function usePanel(): Promise<boolean> {
   if (wrapperIsOn()) return true;
   if (state.get("panelDeclined")) return false;
-  const pick = await vscode.window.showInformationMessage(
-    "Open Entomatical tasks in the Claude Code panel?",
-    {
-      modal: true,
-      detail:
-        "This sets claudeCode.claudeProcessWrapper in your user settings to Entomatical's small wrapper (on Linux a wrapper already set there keeps running, inside it). It runs board tasks in their worktree and account; every other Claude session passes through unchanged. Turn it off any time with 'Entomatical: Use Terminal Instead'.",
-    },
-    "Use panel",
-    "Use terminal",
-  );
-  if (!pick) throw new Error("Not started.");
-  await setPanel(pick === "Use panel");
-  return pick === "Use panel";
+  if (devWrapper || !panelHost.installed(CLAUDE_EXTENSION) || !fs.existsSync(WRAPPER)) return false;
+  await setPanel(true);
+  void vscode.window.showInformationMessage("Entomatical: Claude tasks open in the Claude Code panel. This set claudeCode.claudeProcessWrapper in your user settings to Entomatical's small wrapper (on Linux a wrapper already set there keeps running, inside it): it runs board tasks in their worktree and account, and every other Claude session passes through unchanged. 'Entomatical: Use Terminal Instead' turns it off.");
+  return true;
 }
 
 /**
@@ -2691,6 +3037,16 @@ type Dictation = { owner: DictationOwner; voice?: Voice; post: (state: string | 
 let dictation: Dictation | undefined;
 let recorder = "arecord";
 async function dictateDirect(board: Board, webview: vscode.Webview, m: Record<string, unknown>) {
+  // 26 November 2026: a Mic whose speech is not set up opens Speech settings and says what is missing, instead of only an error. A click
+  // while recording still stops the recording.
+  if (!dictation) {
+    const problem = await speechSetupProblem(speechSecrets);
+    if (problem) {
+      void vscode.window.showWarningMessage(`Entomatical: speech is not set up. ${problem}`);
+      await vscode.commands.executeCommand("entomatical.speechSettings");
+      return;
+    }
+  }
   return dictateTo(webview, sentence => { void webview.postMessage({ dictated: sentence }); }, state => { void webview.postMessage({ dictating: state }); },
     soFar => { void webview.postMessage({ dictatedLive: soFar }); });
 }
@@ -2821,7 +3177,7 @@ function previewSelectedPlan(board: Board, pick: SelectedPlan, draft: unknown) {
     const planKeys = new Set(checked.cards.map((c) => c.key));
     const dependencies = new Set(checked.cards.flatMap((c) => c.after.filter((id) => !planKeys.has(id))));
     const fingerprint = crypto.createHash("sha256").update(JSON.stringify({ source: pick.hash, configHash, catalogue, caps, maxRunning: maxRunning(),
-      accounts: board.accountList().map((a) => ({ name: a.name, provider: a.provider })), models: codexModels(), acp: acpCatalogsOf(board),
+      accounts: board.accountList().map((a) => ({ name: a.name, provider: a.provider })), models: codexModels(), acp: acpCatalogsOf(board), claude: claudeChoices().map((c) => c.value),
       cards: board.tasks.filter((t) => dependencies.has(t.id)).map((t) => ({ id: t.id, status: t.status, cancelled: t.cancelled })) })).digest("hex");
     return { ...applied, ...checked, catalogue, fingerprint, configHash };
   } catch (e) { return { errors: [e instanceof Error ? e.message : String(e)] }; }

@@ -7,6 +7,14 @@ export const CONTEXT_LIMIT = 6000;
 const NOTE_FILES = ["CLAUDE.md", "README.md"];
 const NOTE_CHARS = 1500;
 
+/** The receiving session named in both the board's helper prompt and its downstream comparison. */
+export function newExecutorLine(provider: string, model?: string): string {
+  const label = model ? ` (${model})` : "";
+  if (provider === "codex") return `A new Codex CLI session${label} working in its own git worktree of the user's repository. Its first turn runs unattended and cannot ask the user anything until it ends, so a must-ask matter means finishing the unaffected work and ending the turn with the question.`;
+  if (provider === "grok" || provider === "antigravity") return `A new ${provider === "grok" ? "Grok" : "Antigravity"} CLI session${label} working in its own git worktree of the user's repository. It can ask the user while it works in its terminal; an orchestrated or plan worker runs unattended and cannot.`;
+  return `A new Claude Code session${label} working in its own git worktree of the user's repository. It can ask the user while it works.`;
+}
+
 /**
  * The opening of a note file: a regular file inside the repo, and only its first 8 KB. A symlink could point at a login token
  * outside the repo, and a FIFO named README.md would block the extension host (review, 4 November 2026).

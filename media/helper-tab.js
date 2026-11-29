@@ -1,4 +1,4 @@
-// The helper tab (src/helper-tab.ts) for Refine draft, Improve prompt and Review prompt. DOM calls only, no innerHTML, so draft and
+// The helper tab (src/helper-tab.ts) for Refine draft, Improve prompt and a card's Review. DOM calls only, no innerHTML, so draft and
 // model text are never parsed as HTML. It shows one run: its status and clock, each model's thinking and answer as they stream in,
 // the activity lines, what was sent, and the result. Nothing is applied from here; the board keeps Apply and the answer boxes.
 const vscode = acquireVsCodeApi();
@@ -66,8 +66,15 @@ function paintLive() {
 function paintResult() {
   if (run.status === "running") return result.replaceChildren(el("p", { className: "muted", textContent: "Waiting for the result…" }));
   if (run.status !== "done") return result.replaceChildren(el("p", { role: "alert", textContent: run.error || "No result." }));
-  result.replaceChildren(el("pre", { className: "helper-text", textContent: run.result.text }),
-    ...run.result.notes.map((n) => el("p", { className: "muted", textContent: n })));
+  // The Done when the same call proposed (plan "Redesign Done when", step 2): a preview. Apply on the board pins it with the prompt.
+  const d = run.result.done;
+  const done = d ? el("section", { ariaLabel: "Proposed Done when" }, el("h4", { textContent: "Done when (proposed, not applied)" }), el("p", { textContent: `Goal: ${d.goal}` }),
+    el("ol", {}, ...d.conditions.map((c) => el("li", {}, c.text, el("div", { className: "muted",
+      textContent: [c.evidence ? `Evidence: ${c.evidence}` : "", c.check ? `Suggested check: ${c.check} (not run)` : "Evidence still to collect",
+        c.basis === "accepted" ? "kept from the Done when you applied" : c.basis === "stated" ? "from your request" : "", c.note ? `Note: ${c.note}` : ""].filter(Boolean).join(" · ") })))),
+    el("p", { className: "muted", textContent: d.where })) : null;
+  result.replaceChildren(el("pre", { className: "helper-text", textContent: run.result.text }), ...(done ? [done] : []),
+    ...run.result.notes.filter((n) => !d?.lines.includes(n)).map((n) => el("p", { className: "muted", textContent: n })));
 }
 function paint() {
   if (!run) return;

@@ -96,15 +96,61 @@ function makeWorkdir(caseObj, dir) {
     fs.writeFileSync(file, content);
   }
   const git = (...args) => {
-    const r = spawnSync("git", args, { cwd: dir, encoding: "utf8", windowsHide: true });
+    // Paired runs of the same fixture must start at the same commit even on different days.
+    const r = spawnSync("git", args, { cwd: dir, encoding: "utf8", windowsHide: true,
+      env: { ...process.env, GIT_AUTHOR_DATE: "2000-01-01T00:00:00Z", GIT_COMMITTER_DATE: "2000-01-01T00:00:00Z" } });
     if (r.status !== 0) throw new Error(`git ${args.join(" ")} failed in ${dir}: ${r.stderr || r.stdout}`);
     return r.stdout;
   };
   git("init", "-q");
+  git("config", "core.autocrlf", "false");
   git("add", "-A");
   git("-c", "user.name=entomatical-eval", "-c", "user.email=eval@localhost", "-c", "commit.gpgsign=false", "commit", "-q", "-m", `fixture ${caseObj.id}`);
   return git("rev-parse", "HEAD").trim();
 }
+
+/** Resolve named trial routes against the current catalogue before running any arm. */
+async function trialRoutes(routes, binary, configDir = "") {
+  for (const r of routes) {
+    if (!["claude", "codex"].includes(r?.provider) || !r.model || !r.effort) throw new Error("Each trial route needs a provider (claude or codex), model and effort.");
+  }
+  if (routes.some(r => r.provider === "claude")) {
+    const { CLAUDE_FAMILIES, isExactModel, newestOf } = requireOut("models");
+    const { discoverClaudeModels } = requireOut("claude-models");
+    const catalogue = await discoverClaudeModels([configDir]);
+    routes = routes.map(r => {
+      if (r.provider !== "claude") return r;
+      const requested = CLAUDE_FAMILIES.includes(r.model) ? newestOf("claude", r.model, catalogue.map(m => m.id)) : r.model;
+      const entry = requested && isExactModel("claude", requested) && (catalogue.find(m => m.id === requested)
+        ?? catalogue.find(m => sameClaudeId(m.id, requested)));
+      if (!entry) throw new Error(`Claude Code did not advertise the requested model ${r.model}.`);
+      if (!entry.efforts.includes(r.effort))
+        throw new Error(`${entry.id} does not offer ${r.effort} effort (offered: ${entry.efforts.join(", ") || "none"}).`);
+      return { ...r, model: entry.id };
+    });
+  }
+  if (!routes.some(r => r.provider === "codex")) return { routes };
+  const codex = requireOut("codex");
+  if (binary) codex.setCodexBinary(/[/\\]/.test(binary) ? path.resolve(binary) : binary);
+  await codex.discoverCodex();
+  const status = codex.codexStatus();
+  if (status?.error) throw new Error(`Codex model discovery failed: ${status.error}`);
+  if (!status?.loggedIn) throw new Error("The Codex CLI did not report a signed-in account.");
+  const { resolveModel, isExactModel } = requireOut("models"), { HELPER_EFFORT_ORDER } = requireOut("action-picks");
+  const visible = status.models.filter(m => !m.hidden).map(m => m.model), hidden = status.models.filter(m => m.hidden).map(m => m.model);
+  return { codexPath: codex.codexBinary(), routes: routes.map(r => {
+    if (r.provider !== "codex") return r;
+    if (r.model !== "newest-astra" && isExactModel("codex", r.model) && ![...visible, ...hidden].includes(r.model)) throw new Error(`Codex did not advertise the requested model ${r.model}.`);
+    let model;
+    try { model = resolveModel("codex", r.model === "newest-astra" ? "astra" : r.model, visible, hidden); }
+    catch (e) { if (r.model === "newest-astra") throw new Error("Codex CLI did not advertise an astra model."); throw e; }
+    const offered = status.models.find(m => m.model === model).efforts;
+    const effort = r.effort === "highest" ? [...offered].sort((a, b) => HELPER_EFFORT_ORDER.indexOf(b) - HELPER_EFFORT_ORDER.indexOf(a))[0] : r.effort;
+    if (!effort || !offered.includes(effort)) throw new Error(`${model} does not offer ${r.effort} effort (offered: ${offered.join(", ")}).`);
+    return { ...r, model, effort };
+  }) };
+}
+
 
 /** `git status --porcelain` of a working dir (empty string = nothing changed), or null if git fails. */
 function gitStatus(dir) {
@@ -135,11 +181,11 @@ function copyTree(from, to) {
 }
 
 const sum = (t) => t.input + t.cacheRead + t.cacheWrite + t.output;
+const count = (v) => typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : undefined;
 /** The repo's token unit (src/metrics.ts): input + cacheRead + cacheWrite + output, from the CLI's own result record. */
 function tokensFromUsage(usage) {
   if (!usage || typeof usage !== "object") return undefined;
-  const n = (v) => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : undefined);
-  const t = { input: n(usage.input_tokens), cacheRead: n(usage.cache_read_input_tokens), cacheWrite: n(usage.cache_creation_input_tokens), output: n(usage.output_tokens) };
+  const t = { input: count(usage.input_tokens), cacheRead: count(usage.cache_read_input_tokens ?? 0), cacheWrite: count(usage.cache_creation_input_tokens ?? 0), output: count(usage.output_tokens) };
   if (Object.values(t).some(v => v === undefined)) return undefined;
   return t;
 }
@@ -160,10 +206,19 @@ function tokensFromModelUsage(modelUsage) {
  * requested family and it must appear in modelUsage; otherwise a sole modelUsage key of that family; otherwise unknown.
  * Delegation (subagents) is reported, not accepted. Never throws: the receipt records the outcome and the grader excludes.
  */
-function observeModel(events, requestedFamily) {
+const claudeIdentity = (id) => String(id ?? "").trim().toLowerCase();
+const releaseDateSuffix = /-\d{8}$/;
+function sameClaudeId(left, right) {
+  const a = claudeIdentity(left), b = claudeIdentity(right);
+  // CLI telemetry can spell an advertised dated ID without the release date. Two different explicit dates are different picks.
+  return a === b || (releaseDateSuffix.test(a) !== releaseDateSuffix.test(b) && a.replace(releaseDateSuffix, "") === b.replace(releaseDateSuffix, ""));
+}
+function observeModel(events, requestedModel) {
   const raw = events.findLast(e => e?.type === "result");
   if (!raw) return { observedModel: null, method: "no-result", accepted: false, reason: "no result record" };
-  const family = (model, name) => new RegExp(`^claude-(?:[0-9]+(?:-[0-9]+)*-)?${name}(?:-|$)`).test(String(model).toLowerCase());
+  const expected = claudeIdentity(requestedModel);
+  const sameModel = (model) => expected.startsWith("claude-") ? sameClaudeId(model, expected)
+    : requireOut("models").CLAUDE_FAMILIES.includes(expected) && new RegExp(`^claude-(?:[0-9]+(?:-[0-9]+)*-)?${expected}(?:-|$)`).test(claudeIdentity(model));
   const models = Object.keys(raw.modelUsage || {});
   const assistants = events.filter(e => e?.type === "assistant" && !e.error);
   if (raw.subagent_stats?.spawned > 0 || assistants.some(e => e.parent_tool_use_id != null)) {
@@ -175,11 +230,11 @@ function observeModel(events, requestedFamily) {
   }
   const observed = [...new Set(main.map(e => e.message?.model).filter(m => typeof m === "string"))];
   if (observed.length) {
-    if (observed.length !== 1 || !family(observed[0], requestedFamily)) return { observedModel: observed.join(","), method: "assistant-model", accepted: false, reason: `answered with ${observed.join(", ")}, not ${requestedFamily}` };
-    if (!models.includes(observed[0])) return { observedModel: observed[0], method: "assistant-model", accepted: false, reason: "answer model missing from modelUsage" };
+    if (observed.length !== 1 || !sameModel(observed[0])) return { observedModel: observed.join(","), method: "assistant-model", accepted: false, reason: `answered with ${observed.join(", ")}, not ${requestedModel}` };
+    if (!models.some(model => sameClaudeId(model, observed[0]))) return { observedModel: observed[0], method: "assistant-model", accepted: false, reason: "answer model missing from modelUsage" };
     return { observedModel: observed[0], method: "assistant-model", accepted: true };
   }
-  if (models.length === 1 && family(models[0], requestedFamily)) return { observedModel: models[0], method: "sole-usage-model", accepted: true };
+  if (models.length === 1 && sameModel(models[0])) return { observedModel: models[0], method: "sole-usage-model", accepted: true };
   return { observedModel: null, method: "unknown", accepted: false, reason: "no assistant model and no sole usage model of the requested family" };
 }
 
@@ -203,10 +258,10 @@ function streamFacts(events) {
   // candidates: sentences ending in "?" anywhere, outside code and quotes. A candidate is not proof the required question was asked.
   const questions = questionCandidates(resultText).length;
   // repairs (tool errors plus extra writes) is no longer reported: the two are different things, and extra writes are activity.
-  return { resultText, questions, questionsAtLineEnd: resultText.split(/\r?\n/).map(l => l.trim()).filter(l => l.endsWith("?")).length,
+  return { resultText, completed: !!raw, questions, questionsAtLineEnd: resultText.split(/\r?\n/).map(l => l.trim()).filter(l => l.endsWith("?")).length,
     toolErrors: toolErrors.length, rewrites, writes,
     usage: tokensFromUsage(raw?.usage), modelUsage: tokensFromModelUsage(raw?.modelUsage),
-    totalTokens: tokensFromUsage(raw?.usage) ? sum(tokensFromUsage(raw.usage)) : null,
+    totalTokens: tokensFromUsage(raw?.usage) ? sum(tokensFromUsage(raw.usage)) : null, costUsd: count(raw?.total_cost_usd) ?? null,
     elapsedMs: typeof raw?.duration_ms === "number" ? raw.duration_ms : null,
     numTurns: typeof raw?.num_turns === "number" ? raw.num_turns : null,
     resultSubtype: raw?.subtype ?? null, resultIsError: raw?.is_error === true };
@@ -224,7 +279,7 @@ function codexExecArgs(model, effort) {
 /** The same facts streamFacts gives for Claude, from Codex exec's JSON lines: final answer, question candidates, failed commands,
  *  extra edits to one file, and usage. Lines that are not JSON are skipped. */
 function codexFacts(stdout) {
-  let resultText = "", usage = null, failed = false;
+  let resultText = "", usage = null, completed = false, failed = false;
   const toolErrors = [], writes = {};
   for (const line of String(stdout).split("\n")) {
     let e; try { e = JSON.parse(line); } catch { continue; }
@@ -232,13 +287,13 @@ function codexFacts(stdout) {
     if (e.type === "item.completed" && item?.type === "agent_message" && typeof item.text === "string") resultText = item.text;
     if (e.type === "item.completed" && item?.type === "command_execution" && typeof item.exit_code === "number" && item.exit_code !== 0) toolErrors.push(item.id ?? null);
     if (e.type === "item.completed" && item?.type === "file_change") for (const c of item.changes || []) { const f = String(c.path || "(unknown)").replace(/\\/g, "/"); writes[f] = (writes[f] || 0) + 1; }
-    if (e.type === "turn.completed") usage = e.usage ?? null;
-    if (e.type === "turn.failed") failed = true;
+    if (e.type === "turn.completed") { completed = true; usage = e.usage ?? null; }
+    if (e.type === "turn.failed") { failed = true; usage = e.usage ?? usage; }
   }
-  const n = (k) => (usage && typeof usage[k] === "number" ? usage[k] : 0);
-  return { resultText, questions: questionCandidates(resultText).length, questionsAtLineEnd: resultText.split(/\r?\n/).map((l) => l.trim()).filter((l) => l.endsWith("?")).length,
+  const input = count(usage?.input_tokens), output = count(usage?.output_tokens);
+  return { resultText, completed, questions: questionCandidates(resultText).length, questionsAtLineEnd: resultText.split(/\r?\n/).map((l) => l.trim()).filter((l) => l.endsWith("?")).length,
     toolErrors: toolErrors.length, rewrites: Object.values(writes).reduce((a, c) => a + Math.max(0, c - 1), 0), writes, usage,
-    totalTokens: usage ? n("input_tokens") + n("output_tokens") : null, elapsedMs: null, numTurns: null, resultSubtype: failed ? "turn.failed" : null, resultIsError: failed };
+    totalTokens: input !== undefined && output !== undefined ? input + output : null, elapsedMs: null, numTurns: null, resultSubtype: failed ? "turn.failed" : null, resultIsError: failed };
 }
 
 /** Sentences ending in "?" outside fenced or inline code and outside quotation marks: candidates for a question to the user. */
@@ -248,6 +303,6 @@ function questionCandidates(text) {
   return prose.split(/(?<=[.!?][*_)\]']*)\s+|\r?\n/).map(s => s.trim().replace(/^[-*>#\s]+/, "").replace(/[*_)\]']+$/, "")).filter(s => s.endsWith("?") && /[A-Za-z]/.test(s));
 }
 
-module.exports = { ROOT, REPO, OUT, CASES_DIR, PROPERTIES, CHECK_KINDS, sha256, readJson, saveJson, requireOut, optionalOut, loadManifest, loadCases, questionCandidates, codexExecArgs, codexFacts,
+module.exports = { ROOT, REPO, OUT, CASES_DIR, PROPERTIES, CHECK_KINDS, sha256, readJson, saveJson, requireOut, optionalOut, loadManifest, loadCases, questionCandidates, codexExecArgs, codexFacts, trialRoutes,
   casesHash, fileHash, shortRecord, renderAll, environment, claudeBinary, claudeArgs, safeRelative, makeWorkdir, gitStatus, listFiles, copyTree,
   tokensFromUsage, tokensFromModelUsage, observeModel, streamFacts, sum };

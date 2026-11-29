@@ -370,6 +370,29 @@ test("a rollout read incrementally: prompts, turns, an escalated command waiting
   assert.equal(c.readRollout(file).exchanges.at(-1).text, "after damage");
 });
 
+test("inside a read pass a rollout is looked at once; outside one, at every call", (t) => {
+  // A redraw asks about each Codex card's rollout several times: those looks alone were 15 % of the extension host's freezes in its
+  // profiles of 25 November 2026 (sessions.ts readPass).
+  const { readPass } = require("../out/sessions.js");
+  const file = rolloutPath("01a177b8-1536-79a0-8e24-9548b05a9250");
+  write(file, [meta("01a177b8-1536-79a0-8e24-9548b05a9250", "/w"), ev("task_started", { turn_id: "t1" }), user("First.")]);
+  let looks = 0;
+  const real = fs.statSync;
+  t.mock.method(fs, "statSync", (target, ...rest) => { if (String(target) === file) looks++; return real.call(fs, target, ...rest); });
+  assert.equal(c.readRollout(file).exchanges.length, 1);
+  assert.equal(c.readRollout(file).exchanges.length, 1);
+  assert.equal(looks, 2);
+  readPass(() => {
+    assert.equal(c.readRollout(file).exchanges.length, 1);
+    append(file, [user("Second, written while the pass ran.")]);
+    assert.equal(c.readRollout(file).exchanges.length, 1); // the pass keeps its first look
+    assert.equal(c.readRollout(file).exchanges.length, 1);
+  });
+  assert.equal(looks, 3);
+  assert.equal(c.readRollout(file).exchanges.length, 2); // the next look sees what was appended
+  assert.equal(looks, 4);
+});
+
 test("terminal facts describe historical rows independently of a running turn or an older final answer", () => {
   const thread = "01a1e990-8db4-7df2-b076-3ac5fe53f2cc", file = rolloutPath(thread);
   const a = "01a1e990-8dce-7510-859c-441594127688", b = "01a1e995-2839-73e1-a896-d56ac1e63357";
@@ -794,12 +817,16 @@ test("two Codex TUIs keep their threads under reversed scans and interleaved wri
   assert.deepEqual(signals, []);
 });
 
-test("discovery reads the account and every visible model through the app-server, ignoring server-initiated messages", async () => withFake(async () => {
+test("discovery reads the account and every model, the hidden ones last and marked, through the app-server, ignoring server-initiated messages", async () => withFake(async () => {
   await c.discoverCodex();
   assert.deepEqual(c.codexStatus(), { loggedIn: true, email: "user@example.test", plan: "pro", models: [
     { model: "gpt-a", efforts: ["medium", "ultra"], defaultEffort: "medium", isDefault: true }, // model/list marks Codex's default (17 November 2026)
     { model: "gpt-b", efforts: ["low", "high"], defaultEffort: "low" },
+    { model: "gpt-hidden", efforts: ["low"], defaultEffort: undefined, hidden: true }, // asked with includeHidden (28 November 2026: "list the hidden ones too")
   ] });
+  assert.deepEqual(c.codexHiddenIds(), ["gpt-hidden"]);
+  assert.equal(c.codexEffortOk("gpt-hidden", "low"), true, "a hidden model named exactly offers its own levels");
+  assert.equal(c.codexEffortOk(undefined, "low"), true, "gpt-b lists low");
   assert.deepEqual(c.codexAccounts(), [{ name: "Codex · user@example.test", configDir: "", provider: "codex" }]);
   assert.equal(c.codexEffortOk("gpt-a", "ultra"), true);
   assert.equal(c.codexDefaultModel(), "gpt-a", "a card on Default model runs this id");
@@ -813,6 +840,29 @@ test("discovery reads the account and every visible model through the app-server
   assert.match(c.codexStatus().error, /unknown method account\/read/);
   assert.equal(c.codexAccounts().length, 1);
 }));
+
+test("discovery: a CLI that refuses includeHidden is asked plainly, so its models are still listed", async () => {
+  process.env.FAKE_CODEX_NO_INCLUDE_HIDDEN = "1";
+  try {
+    await withFake(() => c.discoverCodex());
+    assert.deepEqual(c.codexStatus().models.map((m) => m.model), ["gpt-a", "gpt-b"]);
+    assert.equal(c.codexStatus().error, undefined);
+  } finally { delete process.env.FAKE_CODEX_NO_INCLUDE_HIDDEN; }
+  const asked = [];
+  await c.listModels(async (method, params) => { asked.push(params); return { data: [{ model: "gpt-a" }], nextCursor: asked.length < 2 ? "p2" : null }; });
+  assert.deepEqual(asked, [{ includeHidden: true }, { includeHidden: true, cursor: "p2" }], "includeHidden on every page");
+});
+
+test("applyPick: an exact hidden Codex id is run as picked; a short name never reaches a hidden one (28 November 2026)", () => {
+  const { applyPick } = require("../out/action-picks.js");
+  const models = [{ model: "gpt-6.2-astra", efforts: ["medium", "high"] }, { model: "gpt-6.2-sol", efforts: ["low", "high"] },
+    { model: "gpt-9-sol", efforts: ["low", "max"], hidden: true }, { model: "gpt-reserve", efforts: ["low", "medium", "high", "xhigh", "max"], hidden: true }];
+  const base = () => ({ model: "gpt-6.2-astra", effort: "high" });
+  assert.deepEqual(applyPick("codex", { provider: "codex", model: "gpt-reserve", effort: "max" }, base, models), { model: "gpt-reserve", effort: "max", picked: true });
+  assert.deepEqual(applyPick("codex", { provider: "codex", model: "gpt-9-sol" }, base, models), { model: "gpt-9-sol", effort: "max", picked: true }, "its highest when none is picked");
+  assert.deepEqual(applyPick("codex", { provider: "codex", model: "sol", effort: "low" }, base, models), { model: "gpt-6.2-sol", effort: "low", picked: true }, "sol: the newest visible Sol");
+  assert.deepEqual(applyPick("codex", { provider: "codex", model: "reserve" }, base, models), { model: "gpt-6.2-astra", effort: "high", picked: false }, "no short name names a hidden model");
+});
 
 test("discovery: signed out lists no account; a missing CLI lists no Codex at all", async () => {
   process.env.FAKE_CODEX_LOGGED_OUT = "1";

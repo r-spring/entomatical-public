@@ -291,7 +291,8 @@
             "items": {
               "required": [
                 "contract"
-              ]
+              ],
+              "properties": { "mayOpen": { "const": false } }
             }
           }
         },
@@ -429,7 +430,7 @@
           "type": "boolean"
         },
         "mayOpen": {
-          "description": "true: this step may open its own cards with board.js add, as a coordinator added with --may-open may (F119). Its cards count against the run's caps; one waits in Queued while the run's open slots are full. The step merges and marks Done each card it accepts, then runs board.js ready; the board accepts the step only when every card it opened is Done or cancelled. Leave it out for a step one session can do.",
+          "description": "v1 only: true lets this step open its own cards with board.js add, as a coordinator added with --may-open may (F119). Its cards count against the run's caps; one waits in Queued while the run's open slots are full. The step merges and marks Done each card it accepts, then runs board.js ready; the board accepts the step only when every card it opened is Done or cancelled. Leave it out for a step one session can do.",
           "type": "boolean"
         },
         "each": {

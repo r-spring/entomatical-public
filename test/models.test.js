@@ -57,6 +57,20 @@ test("Codex's hidden models never match, and an unknown name lists the short nam
   assert.throws(() => m.resolveModel("codex", "sol", []), /Unknown model sol\. Valid: none listed yet\./);
 });
 
+test("Codex's hidden models (28 November 2026): an exact hidden id runs as named; a short name or another version never reaches one", () => {
+  const hidden = ["gpt-9-sol", "gpt-reserve", "codex-auto-review"];
+  for (const offered of [CODEX, [...CODEX, ...hidden]]) { // whether or not the caller's list holds them
+    assert.equal(m.resolveModel("codex", "gpt-9-sol", offered, hidden), "gpt-9-sol", "an exact hidden id is that model");
+    assert.equal(m.resolveModel("codex", "gpt-reserve", offered, hidden), "gpt-reserve");
+    assert.equal(m.resolveModel("codex", "codex-auto-review", offered, hidden), "codex-auto-review");
+    assert.equal(m.resolveModel("codex", "sol", offered, hidden), "gpt-6.1-sol", "sol never resolves to the newer hidden gpt-9-sol");
+    assert.equal(m.resolveModel("codex", "gpt-8-sol", offered, hidden), "gpt-6.1-sol", "nor does an unlisted version of its family");
+    assert.equal(m.tryResolve("codex", "sol", offered, hidden), "gpt-6.1-sol");
+    assert.throws(() => m.resolveModel("codex", "reserve", offered, hidden), /Unknown model reserve\. Valid: sol, astra, terra, luna/);
+  }
+  assert.equal(m.tryResolve("codex", "sol", [], hidden), undefined, "only a hidden Sol listed: sol runs none");
+});
+
 test("Grok: grok and build", () => {
   assert.equal(m.resolveModel("grok", "grok", GROK), "grok-4.7");
   assert.equal(m.resolveModel("grok", "build", GROK), "grok-4.7-build-fast");

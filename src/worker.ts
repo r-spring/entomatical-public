@@ -8,10 +8,11 @@ import { execFile, spawn } from "child_process";
 import { readJson, saveJson, type Receipt } from "./jobs";
 import { codexHomeIn, toWsl, wslCommand, WSL_PREFIX } from "./wsl";
 import { acpModelChoice, startAcp, type AcpProvider } from "./acp";
-import { claudeModelId, exactModel, newestOf } from "./models";
+import { claudeModelId, exactModel, isExactModel, newestOf, parseModel } from "./models";
 import { isTempRoot, makeTemp, tempRoot, workspaceRepo } from "./workspace";
 
-export type TextModel = "haiku" | "sonnet" | "fable" | "opus";
+/** A Claude short name (haiku, sonnet, fable, opus), or an exact id the claude binary lists (claude-opus-4-8; models.ts claudeChoices). */
+export type TextModel = string;
 export type TextEffort = "low" | "medium" | "high" | "xhigh" | "max";
 /** The four providers a helper call (title, completion rule, Refine, Improve) can run on. */
 export type HelperProvider = "claude" | "codex" | AcpProvider;
@@ -86,6 +87,10 @@ export function parseClaudeResponse(parsed: any, member: string, requestedModel 
   const value = raw.structured_output ?? (typeof raw.result === "string" ? JSON.parse(raw.result) : undefined);
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Claude returned no structured answer; inspect its saved provider output.");
   const models = Object.keys(raw.modelUsage || {});
+  // A helper picked by an exact id (claude-opus-4-8, 28 November 2026): the answer must be of its family here, and that very id below.
+  const exact = isExactModel("claude", member) ? member.toLowerCase() : undefined;
+  if (exact) member = parseModel("claude", exact)!.family;
+  const undated = (id: string) => id.toLowerCase().replace(/-\d{8}$/, ""); // claude-haiku-4-5-20251001 names the same model as claude-haiku-4-5
   const family = (model: string, name: string) => new RegExp(`^claude-(?:[0-9]+(?:-[0-9]+)*-)?${name}(?:-|$)`).test(model.toLowerCase());
   const assistants = events.filter(event => event?.type === "assistant" && !event.error);
   if (raw.subagent_stats?.spawned > 0 || assistants.some(event => event.parent_tool_use_id != null)) {
@@ -116,7 +121,7 @@ export function parseClaudeResponse(parsed: any, member: string, requestedModel 
     }
     actual = matched[0]; method = "main-usage-match";
   }
-  if (requestedModel !== member && actual !== requestedModel) throw new Error(`Claude answered with ${actual}; this goal is pinned to ${requestedModel}.`);
+  if (exact ? undated(actual) !== undated(exact) : requestedModel !== member && actual !== requestedModel) throw new Error(`Claude answered with ${actual}; this ${exact ? "call" : "goal"} is pinned to ${exact ?? requestedModel}.`);
   return { value, model: actual, usage: { usage: raw.usage, modelUsage: raw.modelUsage, totalCostUsd: raw.total_cost_usd,
     attribution: { method, primaryModel: actual, auxiliaryModels: models.filter(model => model !== actual) } } };
 }
@@ -628,7 +633,8 @@ export async function textJob(dir: string, model: string, configDir: string, pro
   try { return await run(model); }
   catch (e) {
     // the user, 29 Oct 2026: once Fable's limit is reached everywhere, work carries on with Opus and below. Same effort: Opus takes max too.
-    if (codexPath || model !== "fable" || !(e as { allLimited?: boolean }).allLimited) throw e;
+    // Any Fable version: the short name, or an older one picked by its exact id.
+    if (codexPath || parseModel("claude", model)?.family !== "fable" || !(e as { allLimited?: boolean }).allLimited) throw e;
     onOutput?.("Every signed-in Claude account hit its Fable limit; asking Opus instead.");
     const earlier = (e as { attempts?: HelperAttempt[] }).attempts ?? [];
     const result = await run("opus").catch((err) => { throw Object.assign(err, { attempts: [...earlier, ...((err as { attempts?: HelperAttempt[] }).attempts ?? [])] }); });

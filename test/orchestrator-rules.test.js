@@ -91,7 +91,7 @@ test("validateRequest: the fixed schema, unknown fields, caps and enums", () => 
   assert.equal(bad({ v: 1, op: "add", by: "aaaaaa", title: "t", prompt: "x".repeat(24_001) }), "prompt is longer than 24000 characters");
   assert.equal(bad({ v: 1, op: "add", by: "aaaaaa", title: "t", prompt: "p", start: "later" }), "start must be auto or manual");
   assert.equal(bad({ v: 1, op: "add", by: "aaaaaa", title: "t", prompt: "p", after: ["nope"] }), "after must be a list of card ids");
-  assert.equal(bad({ v: 1, op: "add", by: "aaaaaa", title: "t", prompt: "p", completion: { commands: "npm test" } }), "completion needs commands: up to ten strings");
+  assert.equal(bad({ v: 1, op: "add", by: "aaaaaa", title: "t", prompt: "p", completion: { commands: "npm test" } }), "completion.commands must be an array of up to ten strings of at most 400 characters");
   assert.equal(bad({ v: 1, op: "send", by: "aaaaaa", id: "bbbbbb" }), "send needs text");
   assert.equal(bad({ v: 1, op: "send", by: "aaaaaa", id: "zz", text: "t" }), "id is not a card id");
   assert.equal(bad({ v: 1, op: "note", by: "aaaaaa", text: "  " }), "note needs text");
@@ -237,6 +237,8 @@ test("prompts: the opened-by line, the master's first message, and the plan summ
   assert.deepEqual(o.planSummary("# Plan\n\n## Steps\n\n1. Scout\n2. Check F14\n- [x] done already\n- Notes\n\n## Budget\n\n- 10 pp\n"), { steps: 3, points: 6 });
   assert.deepEqual(o.planSummary("intro\n- one\n- two\n"), { steps: 2, points: 4 });
   assert.deepEqual(o.planSummary("nothing here"), { steps: 0, points: 0 });
+  // a later heading naming cards, steps or a plan after the steps ends them instead of wiping them (card 1a3337's "## Cards" table)
+  assert.deepEqual(o.planSummary("# Orchestration\n\n## Steps\n- One\n- Two\n\n## Cards\n\n| Step | Card |\n| --- | --- |\n| 1 | |\n\n## Plan notes\n- not a step\n"), { steps: 2, points: 4 });
   // the 'lists no steps' refusal ends with an example list that planSummary accepts
   const src = require("node:fs").readFileSync(require("node:path").join(__dirname, "..", "src", "board.ts"), "utf8");
   const m = /lists no steps \(a list under a Steps heading\)\. Example:\\n(## Steps(?:\\n- [^"\\]+)+)"/.exec(src);
@@ -480,4 +482,20 @@ test("archiveSet: the master and its run; a card left on the board under one of 
   const { cards, outside } = o.archiveSet(tasks[0], tasks);
   assert.deepEqual(cards.map((t) => t.id), ["aaaaaa", "b00001", "c00001"]);
   assert.deepEqual(outside.map((t) => t.id), ["e00001", "f00001"]);
+});
+
+test("F132: the note that tells an orchestrator in the panel how to hear its notices; Allow delegation on a panel card carries it", () => {
+  const cli = "C:\\Users\\someone\\.entomatical\\board.js";
+  const note = o.panelListenNote(cli);
+  assert.ok(note.includes(`\`node "${cli}" listen\``), "the board's command, its path absolute and quoted");
+  assert.match(note, /^You run in the Claude Code panel, where the board cannot type to you\./);
+  assert.match(note, /with the Monitor tool \(timeout_ms 1800000\)/);
+  assert.match(note, /When the Monitor expires, start it again\.$/);
+  // The saved first prompt is the same for the panel and a terminal: the note is added when the card starts in the panel (Board.startInPanel).
+  assert.equal(o.masterPrompt("# Brief\n", "Run the sweep."), "You are an orchestrator card on the Entomatical. The brief below says what you may do and how; your card id is in $ENTOMATICAL_TASK.\n\n# Brief\n\n---\n\nYour task:\n\nRun the sweep.");
+  // Allow delegation on a card that is in the panel: the note replaces the line about board.js receive.
+  const plain = o.assignedPrompt("# Brief\n", "abc123"), inPanel = o.assignedPrompt("# Brief\n", "abc123", note);
+  assert.match(plain, /Your task stays what it was\. A panel session can collect its queued messages with board\.js receive\.\n\n# Brief$/);
+  assert.ok(inPanel.endsWith(`Your task stays what it was. ${note}\n\n# Brief`));
+  assert.doesNotMatch(inPanel, /collect its queued messages/);
 });

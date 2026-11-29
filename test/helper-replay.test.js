@@ -93,3 +93,40 @@ test("the outcome report matches legacy prompt hashes and groups them by source,
     assert.deepEqual(Object.keys(g), ["raw", "improve, applied as is", "refine, edited after"]);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
+
+test("cost per pass uses identical cost and outcome coverage, including measured helper retries", () => {
+  const { summary } = require("../tools/prompt-outcomes");
+  const { helperReceiptCost } = require("../out/efficiency");
+  const cost = helperReceiptCost({ attempts: [{ usage: { input_tokens: 20, output_tokens: 1 } }, { usage: { input_tokens: 10, output_tokens: 2 } }] });
+  assert.deepEqual(cost, { attempts: 2, measured: 2, knownTokens: 33 });
+  const passed = { source: "raw", status: "done", checks: "complete", outcome: "passed", helperTokens: 0 };
+  const g = summary([{ ...passed, tokens: 100 }, { ...passed, tokens: null }, { ...passed, tokens: 12, helperTokens: null }]).raw;
+  assert.deepEqual([g.perPassed, g.measuredPasses, g.costMeasured, g.passed], [100, 1, 1, 3]);
+  assert.equal(summary([{ ...passed, tokens: 100, helperTokens: cost.knownTokens }]).raw.perPassed, 133);
+  assert.deepEqual(helperReceiptCost({ attempts: [{ usage: null }, { usage: { input_tokens: 0, output_tokens: 0 } }] }), { attempts: 2, measured: 1, knownTokens: 0 });
+});
+
+test("board outcomes count unique helper retries and follow-ups across stored path conventions", t => {
+  const { join, summary } = require("../tools/prompt-outcomes");
+  const root = tmp(), receipt = "helpers/one/refine-receipt.json", followUp = "helpers/two/compile-receipt.json";
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const ids = ["first", "second", "third"];
+  write(path.join(root, "tasks.json"), ids.map(id => ({ id, status: "done", checks: { status: "complete" } })));
+  for (const id of ids) write(path.join(root, "measurements", id + ".json"), { source: "fixture", tokens: { input: 99, output: 1 } });
+  const usage = n => ({ usage: { input_tokens: n, output_tokens: 1 } });
+  write(path.join(root, receipt), { attempts: [usage(10), usage(20)] });
+  write(path.join(root, followUp), { attempts: [usage(2)] });
+  const event = (event, task, source, file) => ({ event, task, source, helpers: file ? [{ kind: source, receipt: file }] : [] });
+  const history = [event("create", "first", "refine", receipt), event("follow-up", "first", "refine", receipt.replaceAll("/", "\\")),
+    event("follow-up", "first", "improve", followUp), event("create", "second", "raw"), event("create", "third", "raw")];
+  const store = () => write(path.join(root, "provenance.jsonl"), history.map(e => JSON.stringify(e)).join("\n") + "\n");
+  store();
+  const before = join(root).rows;
+  assert.deepEqual(before.map(r => [r.followUps, r.helperTokens]), [[2, 35], [0, 0], [0, 0]]);
+  assert.equal(summary(before)["refine, applied as is"].perPassed, 135);
+  history.push(event("follow-up", "second", "refine", "./" + receipt));
+  store();
+  const after = join(root).rows;
+  assert.deepEqual(after.map(r => r.helperTokens), [null, null, 0], "a shared receipt is unattributable for both owners");
+  assert.deepEqual([summary(after).raw.measuredPasses, summary(after).raw.perPassed], [1, 100]);
+});

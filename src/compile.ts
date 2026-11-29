@@ -10,6 +10,7 @@ import * as fs from "fs";
 import * as crypto from "crypto";
 import { saveJson } from "./jobs";
 import { textJob, viaProvider, type HelperOutput, type TextVia } from "./worker";
+import { claudeModelOk } from "./models";
 import { openReceipt } from "./helper-receipt";
 import { ANSWERS_LIMIT, DRAFT_LIMIT, oversize } from "./limits";
 
@@ -28,8 +29,9 @@ export function numberFreshRecord(value: any): any {
 }
 import { TASK_RECORD_SCHEMA, validTaskRecord, executorView, quarantined, quarantineProblems, type TaskRecord, type ExecutorView, type ExecutorStatement, type Quarantined } from "./task-record";
 import { inline, preservationCheck, structuralEditingCheck } from "./compile-check";
+import { DONE_PROPOSAL_VERSION, DONE_SCHEMA, cleanDoneInput, doneInstruction, doneMaterial, replayDoneInput, settleDone, validDone, checkDoneCarryLimit, type DoneInput, type DoneProposal } from "./text-actions";
 
-export const COMPILE_PROMPT_VERSION = "compile-2026-11-25-c4";
+export const COMPILE_PROMPT_VERSION = "compile-2026-11-29-c5";
 
 /** The document's candidate instruction (lines 133-164), adapted only for approach B; the diff is recorded in
  *  the compile instruction contract. */
@@ -108,12 +110,28 @@ For a resolved or explicitly deferred task, return only the task record in the
 designated fields. Do not include the interview, a change log, or a claim that
 this format is proven superior.`;
 
-/** Who will read the prompt, and the read-only project context (src/refine-context.ts), both worked out by the host. */
-export interface CompileExtra { executor?: string; context?: string }
+/** Who will read the prompt, and the read-only project context (src/refine-context.ts), both worked out by the host. done: the same call
+ *  also proposes the task's Done when (text-actions.ts DONE_INSTRUCTION, plan "Redesign Done when" step 1); without it the packet and
+ *  schema are the frozen ones. */
+export interface CompileExtra { executor?: string; context?: string; done?: DoneInput }
 export const DEFAULT_EXECUTOR = "A Claude Code, Codex, Grok or Antigravity CLI session working in its own git worktree of the user's repository.";
 export function compilePrompt(draft: string, answers: string, extra: CompileExtra = {}): string {
-  return `${COMPILE_INSTRUCTION}\n\nEXECUTOR:\n${extra.executor || DEFAULT_EXECUTOR}\n\nORIGINAL REQUEST:\n${draft}\n\nCONFIRMED CLARIFICATION DECISIONS:\n${answers || "None"}`
-    + (extra.context ? `\n\nPROJECT CONTEXT:\n${extra.context}` : "");
+  return `${COMPILE_INSTRUCTION}${extra.done ? `\n\n${doneInstruction("improve")}` : ""}\n\nEXECUTOR:\n${extra.executor || DEFAULT_EXECUTOR}\n\nORIGINAL REQUEST:\n${draft}\n\nCONFIRMED CLARIFICATION DECISIONS:\n${answers || "None"}`
+    + (extra.context ? `\n\nPROJECT CONTEXT:\n${extra.context}` : "") + (extra.done ? `\n\n${doneMaterial(extra.done).join("\n\n")}` : "");
+}
+/** The compile schema with done beside the task record; validTaskRecord rebuilds only the record's own fields, so done never enters it. */
+export const COMPILE_DONE_SCHEMA = { ...TASK_RECORD_SCHEMA, properties: { ...TASK_RECORD_SCHEMA.properties, done: DONE_SCHEMA }, required: [...TASK_RECORD_SCHEMA.required, "done"] };
+/**
+ * Improve's Done when, tied to the record (reuse of its structured success criteria): a condition that restates an acceptance criterion the
+ * executor gets names its id, and each such criterion the helper left out is added as stated, its evidence still to collect, so the user's
+ * own checks are never missing from the proposal. Assumed criteria are not added: they are quarantined from the prompt as well.
+ */
+export function linkDone(done: DoneProposal, record: TaskRecord): DoneProposal {
+  const criteria = executorView(record).success.criteria, key = (s: string) => squash(s).toLowerCase();
+  const conditions = done.conditions.map((c) => { const a = criteria.find((x) => key(x.text) === key(c.text)); return a ? { ...c, criterion: a.id, ...(c.basis === "proposed" ? { basis: "stated" as const } : {}) } : c; });
+  for (const a of criteria) if (!conditions.some((c) => c.criterion === a.id))
+    conditions.push({ text: oneLine(a.text), evidence: "", check: "", basis: "stated", proof: "collect", note: "", criterion: a.id });
+  return { ...done, conditions, completion: { ...done.completion, doneWhen: conditions.map((c) => (/[.!?]$/.test(c.text) ? c.text : `${c.text}.`)).join(" ") } };
 }
 
 // ---- line builders shared by the XML, Markdown and prose forms (contract, "Renderer line formats") ----
@@ -255,6 +273,8 @@ export interface CompileResult {
   /** Set when the rendered prompt is longer than DRAFT_LIMIT: applied, it could not be refined, improved or given a completion rule
    *  (c6a3bbbf rendered 26,408 characters). The text is kept whole; the board must not offer Apply. */
   oversize?: { chars: number; limit: number };
+  /** The Done when proposed in the same call (extra.done), or why there is none. Absent from older results. */
+  done?: DoneProposal; doneError?: string;
 }
 /**
  * What a reader needs to judge a record at a glance, and to compare models. requirements and criteria count what the executor gets;
@@ -271,7 +291,7 @@ export function tally(record: TaskRecord): Tally {
 
 // Same checks as the refinement helper (src/text-actions.ts refinementModel), which is not exported.
 function compileModel(model: unknown, effort: unknown) {
-  if (typeof model !== "string" || !["opus", "sonnet", "haiku", "fable"].includes(model)) throw new Error("Select a model before improving a prompt.");
+  if (typeof model !== "string" || !claudeModelOk(model)) throw new Error("Select a model before improving a prompt.");
   if (typeof effort !== "string" || !["low", "medium", "high", "xhigh", "max"].includes(effort)) throw new Error("Select an effort before improving a prompt.");
 }
 const squash = (s: string) => s.replace(/\s+/g, " ").trim();
@@ -279,7 +299,7 @@ const squash = (s: string) => s.replace(/\s+/g, " ").trim();
 /**
  * fallbackConfigDirs: other signed-in Claude accounts to use when configDir's account hits a usage limit.
  * codexPath: run on the Codex CLI instead (the user, 3 Nov 2026). Its model and effort were already checked against what the Codex CLI
- * offers (text-actions.ts helperPolicy, or prompt-review.ts), so only Claude names are checked here; Codex has one account, no fallback.
+ * offers (text-actions.ts helperPolicy), so only Claude names are checked here; Codex has one account, no fallback.
  * extra: the executor line and the project context (compilePrompt). The receipt is written once the outcome is known, failures included,
  * so receipts can be counted per model.
  * progress: the exact input sent (prompt) and the call's live output (line), for the helper tab (src/helper-tab.ts).
@@ -290,18 +310,30 @@ export async function compileDraft(dir: string, draft: string, answers: string, 
   if (!codexPath) compileModel(model, effort);
   // Grok and Antigravity ({ acp }): an empty model or effort keeps the agent's default; a named one is checked against what it advertises.
   else if (typeof codexPath === "string" && (!model || !effort)) throw new Error("Select a Codex model and effort before improving a prompt.");
+  if (extra.done) extra = { ...extra, done: cleanDoneInput(extra.done) }; // a malformed accepted Done when throws here, before any call
   const input = compilePrompt(draft, answers, extra);
   const receipt = path.join(dir, "compile-receipt.json");
   // Written as pending before the model is called (4 November 2026 review, item 1.2), so a crash leaves the exact input behind.
   const entry = openReceipt(receipt, { kind: "improve", promptVersion: COMPILE_PROMPT_VERSION, input, draft, answers, executor: extra.executor ?? DEFAULT_EXECUTOR,
+    ...(extra.done ? { doneVersion: DONE_PROPOSAL_VERSION, doneCatalogue: Object.keys(extra.done.catalogue ?? {}), doneAccepted: extra.done.accepted ?? null, doneInput: replayDoneInput(extra.done) } : {}),
     context: extra.context ?? "", schemaFile: "text.schema.json", provider: viaProvider(codexPath), requestedModel: model, requestedEffort: effort, outcome: "error" });
   try {
     progress?.prompt?.(input);
-    const result = await textJob(dir, model, configDir, input, TASK_RECORD_SCHEMA, signal, effort, codexPath, codexPath ? [] : fallbackConfigDirs, progress?.line);
+    const result = await textJob(dir, model, configDir, input, extra.done ? COMPILE_DONE_SCHEMA : TASK_RECORD_SCHEMA, signal, effort, codexPath, codexPath ? [] : fallbackConfigDirs, progress?.line);
     // Codex exec reports no model of its own, so its name is the one requested.
     entry.set({ observedModel: result.model, modelSource: typeof codexPath === "string" ? "requested" : "observed", usage: result.usage, elapsedMs: result.elapsedMs, outcome: "invalid-record",
       attempts: result.attempts ?? [], callDurationMs: result.durationMs ?? null, recoveredSavedOutput: !!result.recoveredSavedOutput });
     const record = validTaskRecord(numberFreshRecord(result.value));
+    // Done when: withheld for an unfinished record (its contradiction comes first); a malformed one is reported, the record still stands.
+    let settled = settleDone(result.value?.done, extra.done, record.status !== "ready", (done) => linkDone(done, record));
+    // The ready record can already specify authoritative criteria even if the model's separate proposal was malformed.
+    if (record.status === "ready" && extra.done && !settled.done && (executorView(record).success.criteria.length || extra.done.accepted?.conditions.length)) {
+      const done = linkDone(validDone({ goal: record.outcome.goal, conditions: [] }, extra.done), record);
+      checkDoneCarryLimit(done, "The merged Done when", "Shorten or combine related conditions in the draft, then improve it again.");
+      settled = { done };
+    }
+    const done = settled.done;
+    if (extra.done) entry.set({ doneOutcome: done ? { conditions: done.conditions.length, checks: done.checks, refusedChecks: done.refusedChecks, restored: done.restored } : settled.doneError ? { error: settled.doneError } : "withheld" });
     // The request filed as its own "source" makes the executor read it twice, once as reference material: drop it.
     record.context.sources = record.context.sources.filter((d) => squash(d.content) !== squash(draft));
     const rendered = record.status === "ready" ? renderExecutionPrompt(record) : undefined;
@@ -316,7 +348,8 @@ export async function compileDraft(dir: string, draft: string, answers: string, 
     if (check && !check.ok) throw new Error(`The rendered prompt did not preserve the task record (missing: ${check.missing.join("; ") || "none"}; extra: ${check.extra.join("; ") || "none"}); the draft is unchanged.`);
     entry.done();
     return { record, rendered, model: result.model, usage: result.usage, elapsedMs: result.elapsedMs, promptVersion: COMPILE_PROMPT_VERSION, receipt, dropped,
-      configDir: result.configDir, note: result.note, tally: counts, quarantined: held, sourceOnly, ...(rendered && oversize(rendered.text) ? { oversize: oversize(rendered.text) } : {}) };
+      configDir: result.configDir, note: result.note, tally: counts, quarantined: held, sourceOnly, ...(rendered && oversize(rendered.text) ? { oversize: oversize(rendered.text) } : {}),
+      ...(done ? { done } : {}), ...(settled.doneError ? { doneError: settled.doneError } : {}) };
   } catch (e) {
     entry.failed(e, signal.aborted);
     throw e;
@@ -344,6 +377,8 @@ export interface ImproveCandidate {
   promptVersion: string; rendererVersion: string; improvedBy: string; receipt: string;
   /** The card it was bound to ("" while Add task is still adding it) and when: one request id binds one card. */
   usedBy?: string; usedAt?: string;
+  /** The Done when the same call proposed, kept with the prompt it was written for. Absent from older candidates, which stay readable. */
+  done?: DoneProposal;
 }
 export interface SpecRevision {
   revision: number; kind: "create" | "follow-up"; at: string;
@@ -379,7 +414,7 @@ export function saveCandidate(boardDir: string, requestId: string, target: strin
   if (!result.rendered || result.oversize) return undefined;
   const c: ImproveCandidate = { version: 1, target, at: new Date().toISOString(), draft, answers, inputSha256: sha256(JSON.stringify([draft, answers])), controls,
     record: result.record, format: result.rendered.format, text: result.rendered.text, outputSha256: sha256(result.rendered.text),
-    promptVersion: result.promptVersion, rendererVersion: RENDERER_VERSION, improvedBy: result.model, receipt: path.relative(boardDir, result.receipt) };
+    promptVersion: result.promptVersion, rendererVersion: RENDERER_VERSION, improvedBy: result.model, receipt: path.relative(boardDir, result.receipt), ...(result.done ? { done: result.done } : {}) };
   const file = candidateFile(boardDir, requestId);
   fs.mkdirSync(path.dirname(file), { recursive: true });
   saveJson(file, c);

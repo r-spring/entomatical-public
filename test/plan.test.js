@@ -356,6 +356,10 @@ test('setup receipt retains a changed original plan instead of archiving or comm
 test("v2 approval detects drift and creates idempotent governed assignments with durable resource admission", async () => {
   const { board, repo, file } = fixture(), raw = governedPlan();
   fs.writeFileSync(file, JSON.stringify(raw));
+  const cannotDelegate = structuredClone(raw);
+  cannotDelegate.steps[0].mayOpen = true;
+  assert.throws(() => board.previewPlan(cannotDelegate, file), /Step "assess".*"mayOpen": true is only supported in v1/);
+  assert.equal(board.tasks.length, 0);
   const approval = board.previewPlan(raw, file);
   fs.writeFileSync(path.join(repo, "a.txt"), "changed");
   await assert.rejects(board.runPlan(raw, file, {}, approval), /source a.txt changed/);
@@ -378,6 +382,11 @@ test("v2 approval detects drift and creates idempotent governed assignments with
   assert.equal(second.steps[0].workflow.attempt, undefined);
   fs.writeFileSync(path.join(repo, "workflows", "checks.json"), JSON.stringify({ ...CATALOGUE, unit: { run: "different" } }));
   assert.throws(() => board.gate(result.steps[0]), /Check unit changed/);
+  const previouslyApproved = result.card.planRun.approval;
+  previouslyApproved.manifest.cards[0].step.mayOpen = true;
+  previouslyApproved.hash = require("../out/plan-contract.js").digest(previouslyApproved.manifest);
+  assert.throws(() => board.gate(result.steps[0]), /unsupported "mayOpen": true.*approve a new run/);
+  assert.doesNotMatch(P.stepPrompt(raw, [{ ...previouslyApproved.manifest.cards[0], after: [] }], 0, result.card.id, CATALOGUE), /You may open your own cards/);
 });
 
 test("v2 gates bind action and evidence, stay queued before approval and cannot replay an ended attempt", async () => {
@@ -385,13 +394,33 @@ test("v2 gates bind action and evidence, stay queued before approval and cannot 
   raw.steps[0].contract.gate = { action: "Inspect candidate", target: "router serial ABC", candidate: "commit-123", evidence: ["a.txt"] };
   fs.writeFileSync(file, JSON.stringify(raw));
   board.startHeadless = async (t) => { await board.ensureWorktree(t); board.gate(t); };
-  const { steps: [step] } = await board.runPlan(raw, file, {}, board.previewPlan(raw, file));
+  const { card, steps: [step] } = await board.runPlan(raw, file, {}, board.previewPlan(raw, file));
   assert.equal(step.held, true);
   assert.equal(step.workflow.attempt, undefined);
+  assert.match(board.readinessOf(step).text, /Awaiting scope review/);
+  const original = card.planRun.approval;
+  const legacy = structuredClone(original);
+  legacy.manifest.cards[0].step.mayOpen = true;
+  legacy.hash = require("../out/plan-contract.js").digest(legacy.manifest);
+  card.planRun.approval = legacy;
+  const refusal = /Governed step "assess".*unsupported "mayOpen": true.*approve a new run/;
+  const blocked = board.readinessOf(step);
+  assert.equal(blocked.state, "blocked");
+  assert.match(blocked.text, refusal);
+  assert.equal(board.startWait(step), blocked.text);
+  assert.throws(() => board.approveScope(step), refusal);
+  await assert.rejects(board.start(step), refusal);
+  assert.equal(step.workflow.attempt, undefined);
+  card.planRun.approval = original;
   board.approveScope(step);
   board.gate(step);
   const W = require("../out/workflow.js"), restored = new W.WorkflowStore(board.workflow.dir);
   assert.equal(restored.approval(step.workflow.scope).used.length, 1);
+  card.planRun.approval = legacy;
+  assert.equal(board.readinessOf(step).state, "attempt");
+  const closed = { ...step, workflow: { ...step.workflow, outcome: "accepted", receipt: "accepted-receipt" } };
+  assert.deepEqual(board.readinessOf(closed), { state: "closed", text: "Accepted · receipt accepted-receipt" });
+  card.planRun.approval = original;
   W.mark(step, restored, "ended");
   assert.throws(() => board.gate(step), /no replay/);
   step.workflow.scope.operations = ["Reboot instead"];
@@ -415,7 +444,7 @@ test("v2 reload keeps manifest, assignment ownership and uncertain leases; non-r
   assert.equal(result.steps[0].assignment.key, "assess");
   assert.deepEqual(result.card.governed.leases.find((l) => l.card === steps[0].id), lease);
   assert.equal(restored.workflow.claims()[0].task, steps[0].id);
-  assert.throws(() => restored.gate(result.steps[0]), /earlier window/);
+  assert.throws(() => restored.gate(result.steps[0]), /earlier board owner dispatched this attempt.*no replay/);
   result.card.governed.leases = []; // Even after the ordinary execution reservation expires, a possibly delivered action is not replayed.
   assert.throws(() => restored.gate(result.steps[0]), /earlier board owner.*no replay/);
 });
@@ -708,7 +737,7 @@ test("F99 planningPrompt: the shipped PLANNER.md gets absolute paths, and the ta
   // the user, 14 November 2026: one step needs no file, and inputs the user varies are vars.
   assert.match(preview, /If the approved plan is a single step, write no plan file: carry that step out yourself in this session/);
   assert.match(preview, /With two or more steps, do not do the work itself\./);
-  assert.match(preview, /declare those inputs as `vars`.*stays listed in Run a plan… after it finishes/);
+  assert.match(preview, /`vars` for v1 or typed `inputs` and `"reusable": true` for v2.*stays listed in Run a plan… after it finishes/);
   const task = "Split the parser into two files.\nKeep $1 and {{guide}} as typed.";
   const sent = P.planningPrompt(template, paths, `  ${task}\n`);
   assert.ok(sent.endsWith(task), "the task is last, as typed");
@@ -725,7 +754,7 @@ test("Plan first on Codex: the shipped PLANNER-CODEX.md asks to wait for approva
   assert.match(preview, /Codex has no plan mode here/);
   assert.doesNotMatch(preview, /Write tool/); // Codex has none
   assert.match(preview, /If the approved plan is a single step, write no plan file: carry that step out yourself in this session/);
-  assert.match(preview, /declare those inputs as `vars`/);
+  assert.match(preview, /`vars` for v1 or typed `inputs` and `"reusable": true` for v2/);
 });
 
 test("a merge conflict merges nothing and names the files; an interrupted step is resumed once; Pause run holds the board's judgement until Resume run", async () => {
@@ -760,7 +789,7 @@ test("a reviewed plan: the plan card is the reviewer, started with the brief and
   const first = fs.readFileSync(path.join(board.dir, "launch", `${card.id}.prompt.txt`), "utf8");
   assert.match(first, /A step's allowed files apply to its worker\.[\s\S]*fix the integration failure on the plan branch/);
   assert.match(first, /Only after the required reviewer checks pass on the current commit, run `node ~\/.entomatical\/board\.js ready`/);
-  assert.match(first, /^Your Entomatical card is [0-9a-f]{6} \(Plan: Tidy\)[^\n]*\n\n# Plan reviewer brief\r?\n/); // the board's identity line, then the brief
+  assert.match(first, /^Your Entomatical card is [0-9a-f]{6} \(Plan: Tidy\)[^\n]*\n\nWhen you delegate, write each child's Done when as an outcome[^\n]*\n\n# Plan reviewer brief\r?\n/); // the board's identity line, its note on delegating (every orchestrator card gets it), then the brief
   assert.match(first, new RegExp(`Repository: ${repo.replace(/[\\^$.*+?()[\]{}|]/g, "\\$&")}\\.`));
   assert.match(first, new RegExp(`- ${fix.id}  "Fix the text"  checks: unit\\n- [0-9a-f]{6}  "Describe it"  checks: lint  waits for: ${fix.id}`));
   event(board, card.id, { hook_event_name: "SessionStart", session_id: card.sessionId });
@@ -888,6 +917,39 @@ test("a failed verdict holds a workflow step and does not merge it", async () =>
   assert.equal(work.status, "review");
   assert.equal(fs.existsSync(path.join(card.worktree, "change.txt")), false);
   assert.equal(card.deliveryReady, undefined);
+});
+
+test("a judge skips a checked step that is not judgeReady and takes the ready one", async () => {
+  const { board, file } = fixture();
+  const raw = plan({ judge: "sonnet" }, [
+    { id: "c", title: "C", goal: "g", checks: ["unit"], judge: true },
+    { id: "b", title: "B", goal: "g", checks: ["unit"], judge: true }]);
+  const { card, steps: [c, b] } = await board.runPlan(raw, file);
+  for (const t of [c, b]) Object.assign(t, { status: "review", checks: { status: "complete", run: "log" } });
+  b.judgeReady = true; // C's process has not exited, so only B is ready
+  const asked = [];
+  board.requestJudgment = async (t) => { asked.push(t.id); };
+  board.scheduleJudgments(card);
+  assert.deepEqual(asked, [b.id]);
+});
+
+test("a judge reply with two verdict lines holds the step without a verdict", async () => {
+  const { board, file } = fixture();
+  const raw = plan({ judge: "sonnet" }, [{ id: "fix", title: "Fix", goal: "g", checks: ["unit"], judge: true }]);
+  const { card, steps: [work] } = await board.runPlan(raw, file);
+  const judge = board.tasks.find((t) => t.openedBy === card.id && t.role === "judge");
+  running(board, work); fs.writeFileSync(path.join(work.worktree, "change.txt"), "work\n"); settle(board, work);
+  await finishChecks(board, work, { status: "complete", run: "check-log" });
+  await until("judge wakes", () => !!judge.sessionId, 30000);
+  running(board, judge);
+  terminals.find((x) => x.options.name === `En ${judge.id}` && !x.exitStatus).exit(0);
+  event(board, judge.id, { hook_event_name: "Stop", last_assistant_message: `Draft:\nverdict: pass for child ${work.id}\nFinal:\nverdict: fail for child ${work.id}` });
+  board.syncStatus(judge.id);
+  await until("the ambiguous verdict holds work", () => !!work.stepHold);
+  assert.equal(work.judged, undefined);
+  assert.match(work.stepHold, /no valid verdict/);
+  assert.match(board.receiveMessages(card.id).join("\n"), /2 verdict lines/);
+  assert.equal(fs.existsSync(path.join(card.worktree, "change.txt")), false);
 });
 
 test("a scribe cannot merge a document outside the approved allowlist", async () => {
@@ -1084,6 +1146,20 @@ test("plan validation uses each card's provider, model effort and permission, in
   assert.match(errorsOf(inherited, rules).join(" "), /Step "a" "model"/);
 });
 
+test("a plan resolves accounts as the board does: 'codex' is the first Codex account, a label only case tells apart is refused, a model picks the runtime", () => {
+  const codex = (name) => ({ name, provider: "codex", models: [{ id: "gpt-test", efforts: ["low"] }], permissions: ["auto"] });
+  const claude = (name) => ({ name, provider: "claude", models: RULES.models.map((id) => ({ id, efforts: RULES.efforts })), permissions: RULES.permissions });
+  const profiles = [claude("acct"), codex("Codex · one"), codex("Codex · two"), claude("Dup"), claude("dup"), codex("me@x"), claude("me@x")];
+  const rules = { ...RULES, profiles, defaultAccount: "acct", runtimeOf: (m) => (m.startsWith("gpt-") ? "codex" : "claude") };
+  const step = (extra) => plan({}, [{ id: "a", title: "A", goal: "g", checks: ["unit"], ...extra }]);
+  assert.deepEqual(errorsOf(step({ account: "codex", model: "gpt-test" }), rules), []);
+  assert.equal(P.pickAccount(profiles, "codex").name, "Codex · one");
+  assert.match(errorsOf(step({ account: "DUP" }), rules).join(" "), /DUP is not an available, unambiguous/);
+  assert.throws(() => P.pickAccount(profiles, "DUP"), /ambiguous/);
+  assert.deepEqual(errorsOf(step({ account: "me@x", model: "gpt-test" }), rules), [], "the model's runtime picks the Codex me@x");
+  assert.deepEqual(errorsOf(step({ account: "me@x", model: "sonnet" }), rules), []);
+});
+
 test("workflow run creates Codex steps with a separately selected Claude reviewer and refuses external workers before card creation", async () => {
   const { board, file } = fixture();
   board.accountList = () => [{ name: "acct", configDir: path.join(home, "acct") }, { name: "Codex · test", provider: "codex", configDir: "" }, { name: "Grok · Work", provider: "grok", configDir: "grok" }];
@@ -1142,6 +1218,45 @@ test("checks-only plans merge the checked commit and hold changes made while mer
   assert.equal(work.status, "review");
   assert.notEqual(fs.readFileSync(path.join(card.worktree, "a.txt"), "utf8"), "unchecked after checks\n");
   assert.equal(fs.readFileSync(path.join(work.worktree, "a.txt"), "utf8"), "unchecked after checks\n");
+});
+
+// Plan "Redesign Done when", step 3: a checks-only plan's own merge goes through the Done when evidence gate.
+test("Done when evidence: a checks-only plan holds a step whose condition's check is stale or missing, and merges it once the check passed for that condition", async () => {
+  const { board, file } = fixture();
+  const { card, steps: [work] } = await board.runPlan(plan({}, [{ id: "fix", title: "Fix", goal: "g", checks: ["unit"] }]), file);
+  const text = "a.txt says fixed";
+  board.update(work, { completion: { ...work.completion, doneWhen: `1. ${text}`, conditions: [{ text, evidence: "", check: "unit", basis: "delegated" }] } });
+  assert.deepEqual(work.completion.commands, ["npm test"]);
+  /** A finished run as the runner leaves it: which command answers which condition (as worded then), and that command's exit code. */
+  const finished = (n, conditions) => {
+    const dir = path.join(board.dir, "checks", work.id, String(n));
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "job.json"), JSON.stringify({ commands: ["npm test"], revision: work.checks.revision, at: "now", clean: true, ...(conditions ? { conditions } : {}) }));
+    fs.writeFileSync(path.join(dir, "check-0.json"), JSON.stringify({ command: "npm test", exitCode: 0 }));
+    board.recordChecks(work, { status: "complete", run: dir, revision: work.checks.revision, clean: true });
+  };
+  running(board, work);
+  fs.writeFileSync(path.join(work.worktree, "a.txt"), "fixed\n"); sh(work.worktree, "commit", "-qam", "fix");
+  settle(board, work);
+  // Stale: the check passed for the condition as it was worded when it ran.
+  await until("checks started", () => work.checks?.status === "running");
+  finished(1, [{ text: "a.txt says fixed somewhere", check: "unit", command: "npm test" }]);
+  await until("the stale step held", () => !!work.stepHold);
+  assert.match(work.stepHold, /^Done when evidence is not current: 1\. a\.txt says fixed: Stale \(The condition changed after check unit ran/);
+  assert.deepEqual([work.status, fs.readFileSync(path.join(card.worktree, "a.txt"), "utf8")], ["review", "one\n"], "nothing merged");
+  // Missing: a passing run that did not cover the condition.
+  running(board, work); settle(board, work);
+  await until("checks started again", () => work.checks?.status === "running");
+  finished(2);
+  await until("the uncovered step held", () => !!work.stepHold);
+  assert.match(work.stepHold, /1\. a\.txt says fixed: Needs evidence \(The last check run did not include check unit/);
+  assert.equal(fs.readFileSync(path.join(card.worktree, "a.txt"), "utf8"), "one\n");
+  // Passed for this condition on the checked commit: merged into the plan's branch and Done.
+  running(board, work); settle(board, work);
+  await until("checks started a third time", () => work.checks?.status === "running");
+  finished(3, [{ text, check: "unit", command: "npm test" }]);
+  await until("the merge", () => work.status === "done");
+  assert.equal(fs.readFileSync(path.join(card.worktree, "a.txt"), "utf8"), "fixed\n");
 });
 
 test("a real passing check that rewrites a tracked file is held and keeps its output", async () => {

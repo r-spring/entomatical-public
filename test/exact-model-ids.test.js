@@ -74,6 +74,30 @@ test("Codex: -m is always an exact id; a card on Default model runs the id model
   assert.deepEqual(argv({ ...sol, model: "gpt-6.1-sol" }).slice(0, 2), ["-m", "gpt-6.1-sol"], "a full id (an older card's) passes before any list");
 });
 
+test("Codex's hidden models (28 November 2026): a card on an exact hidden id stores and runs it; sol and an unlisted version never do", () => {
+  const board = codexBoard();
+  board.codexModelIds = () => ["gpt-6.2-sol", "gpt-6.1-sol"];
+  board.codexHiddenIds = () => ["gpt-9-sol", "gpt-reserve"];
+  board.codexDefaultId = () => "gpt-6.2-sol";
+  const argv = (task) => board.codexArgsFor(task, false);
+  const reserve = board.add("Reserve", "Go", "Codex · t@t", undefined, "gpt-reserve");
+  assert.equal(reserve.model, "gpt-reserve", "the card stores the exact hidden id");
+  assert.deepEqual(argv(reserve).slice(0, 2), ["-m", "gpt-reserve"], "and launches with it");
+  const nine = board.add("Nine", "Go", "Codex · t@t", undefined, "gpt-9-sol");
+  assert.equal(nine.model, "gpt-9-sol");
+  assert.equal(board.modelOf(nine), undefined, "Session details: the card's own id is what it runs");
+  assert.deepEqual(argv(nine).slice(0, 2), ["-m", "gpt-9-sol"]);
+  const sol = board.add("Sol", "Go", "Codex · t@t", undefined, "sol");
+  assert.equal(board.modelOf(sol), "gpt-6.2-sol", "sol names the newest visible Sol, not the hidden gpt-9-sol");
+  assert.deepEqual(argv(sol).slice(0, 2), ["-m", "gpt-6.2-sol"]);
+  assert.deepEqual(argv(board.add("Old", "Go", "Codex · t@t", undefined, "gpt-8-sol")).slice(0, 2), ["-m", "gpt-6.2-sol"], "an unlisted version runs the newest visible one");
+  assert.throws(() => board.add("Reserve", "Go", "Codex · t@t", undefined, "reserve"), /Unknown model reserve/, "a hidden id is never reached by a short name");
+  board.publishCapabilities();
+  const codex = JSON.parse(fs.readFileSync(path.join(board.dir, "capabilities.json"), "utf8")).models.filter((x) => x.runtime === "codex");
+  assert.deepEqual(codex.map((x) => [x.id, x.newest ?? x.hidden ?? null]),
+    [["sol", "gpt-6.2-sol"], ["gpt-6.2-sol", null], ["gpt-6.1-sol", null], ["gpt-9-sol", true], ["gpt-reserve", true]], "board.js models: the hidden ones last, marked");
+});
+
 test("Grok: `grok models` names the default; --model takes only an exact id", () => {
   // grok 1.0.77's `grok models`, 17 November 2026 (this machine, signed out).
   const text = "You are not authenticated.\n\nDefault model: grok-4.7\n\nAvailable models:\n  * grok-4.7 (default)\n  - grok-4.7-build-fast\n  - grok-4.6\n  - grok-4.5\n";

@@ -7,7 +7,6 @@
 //   node ledger.js calls <session> [n]                          the call lines, all or prompt n's, as JSON lines
 //   node ledger.js summary <session>                            the efficiency summary (F77) and a per-prompt table
 //   node ledger.js compare --since 2026-11-01 [--cwd text]      sessions grouped by model: median calls/prompt, mean context, tail
-//   node ledger.js compare --board <repo>/.entomatical           Done cards grouped by model: passed/attempts, tokens per passed task
 // <session> may be a unique prefix of the session id.
 const fs = require("fs");
 const os = require("os");
@@ -103,17 +102,8 @@ if (cmd === "sessions") {
     + ` (after the first ${e.tailFrom === "stop" ? "Stop" : "prompt; no Stop event found"})${checks ? ` · checks ${checks}` : ""}`);
   console.log(["prompt", "calls", "mean ctx", "output", "tail", "tools"].join("\t"));
   for (const r of e.rows) console.log([`#${r.n}`, r.calls, kilo(r.meanContext), kilo(r.output), r.tail ? "yes" : "", Object.entries(r.tools).sort((x, y) => y[1] - x[1]).map(([k, v]) => `${k}×${v}`).join(" ")].join("\t"));
-} else if (cmd === "compare" && process.argv.includes("--board")) {
-  const { kilo, modelEfficiency } = efficiencyModule();
-  const dir = flag("--board");
-  if (!dir) fail("--board needs a folder, for example --board <repo>/.entomatical");
-  const rows = modelEfficiency(boardCards(dir));
-  if (!rows.length) { console.log("no Done cards on this board"); process.exit(0); }
-  const k = (x) => (x === undefined ? "-" : kilo(x));
-  console.log(["provider", "model", "passed", "tokens/passed", "without cache reads", "median follow-ups", "note"].join("\t"));
-  for (const r of rows) console.log([r.provider, r.model, `${r.passed}/${r.attempts} passed`, k(r.perPassed), k(r.freshPerPassed),
-    r.medianFollowUps ?? "-", r.fewCards ? "too few to compare" : ""].join("\t").trimEnd());
 } else if (cmd === "compare") {
+  // compare --board (Done cards by model, tokens per passed task) was removed with the board's Model efficiency, 26 November 2026.
   const { kilo, median, mainModel } = efficiencyModule();
   const since = flag("--since"), cwd = flag("--cwd");
   if (!since) fail("compare needs --since <date>, for example --since 2026-11-01");
@@ -132,24 +122,9 @@ if (cmd === "sessions") {
     console.log([m, list.length, median(list.map((e) => e.perPrompt)), kilo(calls ? ctx / calls : 0), `${Math.round(median(list.map((e) => e.tail)) * 100)}%`].join("\t"));
   }
 } else {
-  process.stdout.write(fs.readFileSync(__filename, "utf8").split("\n").slice(1, 11).map((l) => l.replace(/^\/\/ ?/, "")).join("\n") + "\n");
+  process.stdout.write(fs.readFileSync(__filename, "utf8").split("\n").slice(1, 10).map((l) => l.replace(/^\/\/ ?/, "")).join("\n") + "\n");
 }
 
-/** A board folder's cards (tasks.json: an array, or an older { tasks } object), each with its measurement from
- *  measurements/<id>.json attached; a missing or unreadable file leaves the card unmeasured. */
-function boardCards(dir) {
-  let raw;
-  try { raw = fs.readFileSync(path.join(dir, "tasks.json"), "utf8"); } catch { fail(`no tasks.json in ${dir}`); }
-  let tasks;
-  try { tasks = JSON.parse(raw); } catch (err) { fail(`cannot read ${path.join(dir, "tasks.json")}: ${err.message}`); }
-  tasks = Array.isArray(tasks) ? tasks : (tasks && tasks.tasks) || [];
-  return tasks.filter((t) => t && typeof t === "object").map((t) => {
-    let measurement;
-    try { measurement = JSON.parse(fs.readFileSync(path.join(dir, "measurements", `${t.id}.json`), "utf8")); } catch { /* unmeasured */ }
-    const ok = measurement && measurement.tokens && measurement.models && typeof measurement.models === "object";
-    return { ...t, measurement: ok ? measurement : undefined };
-  });
-}
 /** A session's id from a unique prefix. */
 function sessionId(prefix) {
   if (!prefix) fail("name a session id (or a unique prefix)");

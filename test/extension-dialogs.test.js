@@ -5,7 +5,7 @@ const fs = require("node:fs");
 const Module = require("node:module");
 
 function fixture({ uncommitted = false, parentCommits = 0, answer, provider, namedThread = true, tabOpen = false } = {}) {
-  const warnings = [], finished = [], removed = [], information = [], names = [], reopened = [], terminalsStarted = [];
+  const warnings = [], finished = [], removed = [], information = [], names = [], reopened = [], terminalsStarted = [], deleteSteps = [];
   const accountCalls = [];
   const inputs = [], updates = [], commands = [];
   const accountActions = Object.fromEntries(["addGrokAccount", "grokLogIn", "openGrok", "removeGrokAccount", "addAntigravityAccount", "antigravityLogIn", "openAntigravity", "hideAntigravityAccount"]
@@ -52,10 +52,11 @@ function fixture({ uncommitted = false, parentCommits = 0, answer, provider, nam
     parentCommits: async () => parentCommits,
     finalReply: () => undefined,
     startCardTerminal: async t => { terminalsStarted.push(t.id); },
-    finish: async (t, how) => { finished.push(how); },
-    remove: t => { removed.push(t.id); },
+    assertRemovable: t => { deleteSteps.push(["validate", t.id]); },
+    finish: async (t, how) => { deleteSteps.push([how, t.id]); finished.push(how); },
+    remove: t => { deleteSteps.push(["remove", t.id]); removed.push(t.id); },
   };
-  return { run: type => extension.exports.handleForTest(board, { type, id: task.id }), accountMessage: m => extension.exports.handleForTest(undefined, m), accountCalls, warnings, finished, removed, information, names, reopened, terminalsStarted, task, board, inputs, updates, commands };
+  return { run: type => extension.exports.handleForTest(board, { type, id: task.id }), accountMessage: m => extension.exports.handleForTest(undefined, m), accountCalls, warnings, finished, removed, information, names, reopened, terminalsStarted, task, board, inputs, updates, commands, deleteSteps };
 }
 
 test("account messages dispatch to their own provider, and never fall through to Claude", async () => {
@@ -77,6 +78,7 @@ test("Delete warns that removing the worktree throws away its uncommitted work, 
   assert.match(f.warnings[0].detail, /"Delete card and worktree" throws them away/);
   assert.deepEqual(f.finished, ["discard"]);
   assert.deepEqual(f.removed, ["t1"]);
+  assert.deepEqual(f.deleteSteps, [["validate", "t1"], ["discard", "t1"], ["remove", "t1"]]);
 });
 
 test("Delete of a clean worktree adds no warning", async () => {

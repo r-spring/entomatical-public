@@ -21,14 +21,15 @@ test('cancelled or oversized helper requests never launch inference',async()=>{
  const fs=require('node:fs'),os=require('node:os'),path=require('node:path');const dir=fs.mkdtempSync(path.join(os.tmpdir(),'ab-helper-'));
  try{await assert.rejects(generateText(dir,'refine','Review only.','','sonnet','',c.signal,'medium'),/cancelled/);}finally{fs.rmSync(dir,{recursive:true,force:true});}
 });
-test('task menu contributions share the card and draft contexts across both board views',()=>{
+test('task menu contributions share the card context across both board views, and a draft box adds none',()=>{
  const p=require('../package.json');
  for(const menu of p.contributes.menus['webview/context']) {
   assert.ok(p.contributes.commands.some(c=>c.command===menu.command));
-  // Task commands on a card; Review prompt (experimental, 4 November 2026) on a draft box. Sidebar view and editor tab both (F68).
-  assert.match(menu.when,menu.command==='entomatical.reviewPrompt'?/webviewId =~ \/\^entomatical\\.board\/.*webviewSection == 'draft'/:/webviewId =~ \/\^entomatical\\.board\/.*webviewSection == 'entomaticalTask'/);
+  // Task commands on a card, in the sidebar view and the editor tab both (F68). The draft box's Review prompt was removed on 26 November 2026.
+  assert.match(menu.when,/webviewId =~ \/\^entomatical\\.board\/.*webviewSection == 'entomaticalTask'/);
   for(const id of ['entomatical.board','entomatical.boardTab']) assert.ok(new RegExp(menu.when.match(/=~ \/(.*?)\/ /)[1]).test(id));
  }
+ assert.ok(!p.contributes.commands.some(c=>c.command==='entomatical.reviewPrompt'));
 });
 
 // The Refine prompt revised after the 4 November 2026 two-model review (consensus items 9-12, 16-18, 41).
@@ -46,7 +47,7 @@ test('docs/refinement-prompt.md quotes the handoff-mode packet exactly as the co
  const block = /### Exact handoff application prompt[\s\S]*?```text\n([\s\S]*?)\n```/.exec(read('docs/refinement-prompt.md'))[1];
  assert.equal(block, handoffRefinePrompt({ path: '[handoff path]', text: '[handoff]' }, '[answers]', '[context]', '[receiving session]', '[today]'));
  assert.ok(!/\.[A-Z]/.test(HANDOFF_REFINE_INSTRUCTION.replace(/e\.g\.|i\.e\./g, '')), 'no sentence runs into the next without a space');
- assert.equal(HANDOFF_REFINE_PROMPT_VERSION, 'refine-handoff-2026-11-25');
+ assert.equal(HANDOFF_REFINE_PROMPT_VERSION, 'refine-handoff-2026-11-29');
  assert.notEqual(HANDOFF_REFINE_PROMPT_VERSION, REFINE_PROMPT_VERSION);
 });
 test('the handoff packet: HANDOFF in tags in place of DRAFT, after TODAY and HANDOFF PATH, receiving session and context only when given, a closing line', () => {
