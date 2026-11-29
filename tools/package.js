@@ -21,7 +21,7 @@
 const fs = require("fs");
 const path = require("path");
 const { spawnSync } = require("child_process");
-const { inspect, report, EXES } = require("./vsix-check.js");
+const { compiledRuntime, inspect, report, EXES } = require("./vsix-check.js");
 
 const ROOT = path.resolve(__dirname, "..");
 /** The vsce the install scripts in package.json already use; kept in one place. */
@@ -42,6 +42,13 @@ function parseArgs(argv) {
 
 /** Where a package lands, relative to the repo root; the only output path there is. */
 function artifact(os) { return path.join("dist", `entomatical-${os}.vsix`); }
+
+/** tsc leaves output for removed sources on disk. Only include JavaScript this project emits. */
+function runtimeIgnore(base, root) {
+  const files = [...compiledRuntime(root).keys()].sort();
+  const rules = files.map(file => "!" + file.replace(/([*?\[\]{}()!+@|])/g, "\\$1"));
+  return base.replace(/^!out\/\*\.js\r?$/m, () => rules.join("\n"));
+}
 
 /**
  * The Linux ignore file: the shared .vscodeignore without the lines that let the native Windows binaries through. vsce applies
@@ -81,7 +88,7 @@ function main(argv) {
   }
   const args = ["--yes", VSCE, "package", "--target", o.os === "windows" ? "win32-x64" : "linux-x64", "--out", o.out];
   const ignore = path.join("dist", `.vscodeignore.${o.os}`);
-  const base = fs.readFileSync(path.join(ROOT, ".vscodeignore"), "utf8");
+  const base = runtimeIgnore(fs.readFileSync(path.join(ROOT, ".vscodeignore"), "utf8"), ROOT);
   fs.writeFileSync(path.join(ROOT, ignore), o.os === "linux" ? linuxIgnore(base) : windowsIgnore(base));
   args.push("--ignoreFile", ignore);
   run("npx", args);
@@ -95,4 +102,4 @@ function main(argv) {
 if (require.main === module) {
   try { process.exit(main(process.argv.slice(2))); } catch (e) { console.error(`package: ${e instanceof Error ? e.message : e}`); process.exit(1); }
 }
-module.exports = { parseArgs, artifact, linuxIgnore, windowsIgnore, VSCE };
+module.exports = { parseArgs, artifact, runtimeIgnore, linuxIgnore, windowsIgnore, VSCE };

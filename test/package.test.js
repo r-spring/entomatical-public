@@ -146,6 +146,18 @@ test("vsix-check names missing, stale and extra modules from incomplete staging"
   ]);
 });
 
+test("both packagers select current compiler output with a retired module still on disk", (t) => {
+  const retired = path.join(root, "out", "retired.js");
+  fs.writeFileSync(retired, "// left by an earlier build");
+  t.after(() => fs.unlinkSync(retired));
+  const base = pkg.runtimeIgnore("**\r\n!out/*.js\r\n!media/**\r\n", root);
+  for (const platformIgnore of [pkg.linuxIgnore, pkg.windowsIgnore]) {
+    const rules = platformIgnore(base).split(/\r?\n/).filter(line => line.startsWith("!out/"));
+    assert.deepEqual(rules, ["!out/extension.js", "!out/model-sync.js", "!out/plan-setup.js"]);
+  }
+  assert.equal(fs.readFileSync(retired, "utf8"), "// left by an earlier build");
+});
+
 test("vsix-check compares both planner briefs, installed dependencies and Windows wrapper bytes", () => {
   const stale = ["docs/orchestrator/PLANNER.md", "docs/orchestrator/PLANNER-CODEX.md", "node_modules/@xterm/xterm/lib/xterm.js",
     check.TERMINAL_NATIVE.windows[0], ...check.EXES].map((rel) => `extension/${rel}`);

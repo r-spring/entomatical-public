@@ -260,4 +260,4 @@ function main(argv) {
 }
 
 if (require.main === module) process.exit(main(process.argv.slice(2)));
-module.exports = { entries, read, mirrored, inspect, report, EXES, MIRRORED, REQUIRED, TERMINAL_SHARED, NATIVE_NOTICES, TERMINAL_NATIVE, FORBIDDEN_PREFIXES, FORBIDDEN_NAMES };
+module.exports = { entries, read, mirrored, compiledRuntime, inspect, report, EXES, MIRRORED, REQUIRED, TERMINAL_SHARED, NATIVE_NOTICES, TERMINAL_NATIVE, FORBIDDEN_PREFIXES, FORBIDDEN_NAMES };

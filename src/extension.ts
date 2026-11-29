@@ -3033,20 +3033,10 @@ async function openFound(pid: number, sessionId: string) {
 // The provider is explicit; failures never switch services or accounts silently.
 let speechSecrets: vscode.SecretStorage;
 type DictationOwner = vscode.Webview | vscode.Terminal;
-type Dictation = { owner: DictationOwner; voice?: Voice; post: (state: string | false) => void; stopping?: boolean; cancelled?: boolean };
+type Dictation = { owner: DictationOwner; voice?: Voice; post?: (state: string | false) => void; stopping?: boolean; cancelled?: boolean };
 let dictation: Dictation | undefined;
 let recorder = "arecord";
 async function dictateDirect(board: Board, webview: vscode.Webview, m: Record<string, unknown>) {
-  // 26 November 2026: a Mic whose speech is not set up opens Speech settings and says what is missing, instead of only an error. A click
-  // while recording still stops the recording.
-  if (!dictation) {
-    const problem = await speechSetupProblem(speechSecrets);
-    if (problem) {
-      void vscode.window.showWarningMessage(`Entomatical: speech is not set up. ${problem}`);
-      await vscode.commands.executeCommand("entomatical.speechSettings");
-      return;
-    }
-  }
   return dictateTo(webview, sentence => { void webview.postMessage({ dictated: sentence }); }, state => { void webview.postMessage({ dictating: state }); },
     soFar => { void webview.postMessage({ dictatedLive: soFar }); });
 }
@@ -3084,29 +3074,40 @@ async function dictateTerminal() {
 
 function stopDictation(d: Dictation) {
   if (d.cancelled || d.stopping || !d.voice) return;
-  d.stopping = true; d.post("stopping"); return d.voice.stop();
+  d.stopping = true; d.post?.("stopping"); return d.voice.stop();
 }
 
 /** `partial` (the board's boxes only) gets Parakeet's live text; a terminal cannot replace what was pasted, so it gets the final text alone. */
 async function dictateTo(owner: DictationOwner, text: (sentence: string) => void, post: (state: string | false) => void, partial?: (soFar: string) => void) {
   if (dictation) return stopDictation(dictation);
-  const d: Dictation = dictation = { owner, post };
+  // Closing this surface must cancel even the first settings lookup.
+  const d: Dictation = dictation = { owner };
   const active = () => dictation === d && !d.cancelled;
-  d.post("starting");
   try {
+    if ("postMessage" in owner) {
+      const problem = await speechSetupProblem(speechSecrets);
+      if (!active()) return;
+      if (problem) {
+        void vscode.window.showWarningMessage(`Entomatical: speech is not set up. ${problem}`);
+        await vscode.commands.executeCommand("entomatical.speechSettings");
+        return;
+      }
+    }
+    d.post = post; // Only clear the indicator once this request has shown it.
+    post("starting");
     const options = await speechOptions(speechSecrets);
     if (!active()) return;
     const events = { text: (sentence: string) => { if (active()) text(sentence); },
       partial: partial && ((soFar: string) => { if (active()) partial(soFar); }),
-      recording: () => { if (active()) d.post("recording"); },
-      transcribing: () => { if (active()) { d.stopping = true; d.post("stopping"); } },
+      recording: () => { if (active()) post("recording"); },
+      transcribing: () => { if (active()) { d.stopping = true; post("stopping"); } },
       error: (message: string) => { if (active()) void vscode.window.showErrorMessage(`Entomatical: ${message}`); } };
     d.voice = options.provider === "local" ? dictateStream(options, events, recorder) : dictateVoice(options, events, recorder);
     await d.voice.closed;
   } catch (error) {
     if (active()) throw error;
   } finally {
-    if (dictation === d) { dictation = undefined; if (!d.cancelled) d.post(false); }
+    if (dictation === d) { dictation = undefined; if (!d.cancelled) d.post?.(false); }
   }
 }
 
@@ -3117,7 +3118,7 @@ function endDictation(disposedOwner?: DictationOwner) {
   d.cancelled = true;
   if (d.voice) d.voice.cancel(); // Keep the microphone reserved until voice.closed.
   else dictation = undefined; // Still loading settings. No recording to release.
-  if (!disposedOwner) d.post(false);
+  if (!disposedOwner) d.post?.(false);
   return d.voice?.closed;
 }
 

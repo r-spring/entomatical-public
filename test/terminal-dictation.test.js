@@ -204,15 +204,55 @@ test('late settings failure from a closed board leaves its replacement recording
   const f = fixture('parakeet', { selection: () => rejectSettings ? { provider: 'parakeet' }
     : new Promise((_, reject) => { rejectSettings = reject; }) });
   const targets = surfaces(f, t), first = targets.editor.toggle();
+  await new Promise(setImmediate);
+  assert.equal(typeof rejectSettings, 'function');
   targets.editor.close();
   const next = targets.sidebar.toggle();
   await new Promise(setImmediate);
+  assert.deepEqual(f.calls, ['parakeet']);
   rejectSettings(new Error('stale settings failure')); await first;
   await targets.sidebar.toggle(); await next;
   assert.deepEqual(f.calls, ['parakeet']);
   assert.deepEqual(targets.editor.text(), []);
   assert.deepEqual(targets.sidebar.text(), ['hello']);
 });
+
+test('the first sidebar Mic click records when the editor closes immediately after its own click', async t => {
+  const f = fixture(), targets = surfaces(f, t);
+  const first = targets.editor.toggle();
+  targets.editor.close();
+  const next = targets.sidebar.toggle();
+  await new Promise(setImmediate);
+  assert.deepEqual(targets.sidebar.messages, [{ dictating: 'starting' }, { dictating: 'recording' }]);
+  await targets.sidebar.toggle();
+  await Promise.all([first, next]);
+  assert.deepEqual(f.calls, ['parakeet']);
+  assert.deepEqual(targets.sidebar.text(), ['hello']);
+  assert.deepEqual(targets.editor.messages, []);
+});
+
+for (const problem of [undefined, 'Choose a Parakeet model.']) {
+  test(`closing the editor during speech setup lets the sidebar record even if the old settings are ${problem ? 'invalid' : 'valid'}`, async t => {
+    let finishSetup;
+    const f = fixture('parakeet', { setupProblem() {
+      if (finishSetup) return;
+      return new Promise(resolve => { finishSetup = resolve; });
+    } });
+    const targets = surfaces(f, t), first = targets.editor.toggle();
+    targets.editor.close();
+    const next = targets.sidebar.toggle();
+    await new Promise(setImmediate);
+    assert.deepEqual(f.calls, ['parakeet']);
+    finishSetup(problem);
+    await first;
+    assert.equal(f.stops, 0);
+    assert.deepEqual(f.warnings, []);
+    assert.deepEqual(f.executed, []);
+    await targets.sidebar.toggle(); await next;
+    assert.deepEqual(targets.sidebar.text(), ['hello']);
+    assert.deepEqual(targets.editor.messages, []);
+  });
+}
 
 test('missing terminal or invalid speech settings fails before recording', async () => {
   const f = fixture(); f.vscode.window.activeTerminal = undefined;

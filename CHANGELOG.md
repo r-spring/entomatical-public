@@ -2,6 +2,13 @@
 
 Source changes are listed below. Check [GitHub Releases](https://github.com/r-spring/entomatical-public/releases) for published releases and any attached packages.
 
+## 0.8.30
+
+### Fixed
+
+- Closing the board editor while Mic checks speech settings now cancels that request. The first Mic click in the sidebar starts recording, and a late settings result from the closed editor can no longer interrupt it or open Speech Settings.
+- Linux and Windows packages now include only JavaScript emitted by the current TypeScript project, even when an earlier build left retired modules in the output directory.
+
 ## 0.8.29
 
 ### Changed

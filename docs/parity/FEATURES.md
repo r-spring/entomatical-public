@@ -712,7 +712,7 @@ The checker compares board text with this registry and helper-tab text. It repor
 ## F128 Settings gear; speech settings in Settings; the Mic opens them when speech is not set up
 - windows: todo (inherited project status)
 - linux: todo (inherited project status)
-- what: The settings gear opens editor settings. The microphone opens speech setup when it needs configuration.
+- what: The settings gear opens editor settings. The microphone opens speech setup when it needs configuration. Closing a board during setup cancels its request so another board can record on the first click.
 
 ## F129 A finished handoff leaves Load handoff; Write handoff asks a card for one
 - windows: todo (inherited project status)
