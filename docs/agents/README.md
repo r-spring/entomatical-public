@@ -57,7 +57,7 @@ Rules the schema cannot show, all checked by the board before it makes any card:
 - In v1, `"mayOpen": true` on a step lets that step open its own cards with `board.js add` (F119). The step accepts its children before `board.js ready`. Each child counts against the same run limits, including when it uses a different provider. In v2, list each governed assignment as a separate step.
 - The worker cannot ask questions. Put everything in `goal` (or a `source` file), say what to reply in `reply`.
 
-Examples that pass, in `docs/agents/examples/`: `example.plan.json`, `parity-sweep.plan.json`, `research-write.plan.json`, `test-fix.plan.json`. Copy one into `workflows/` to run it.
+Examples that pass, in `docs/agents/examples/`: `example.plan.json`, `parity-sweep.plan.json`, `research-write.plan.json`, `test-fix.plan.json`. Use version 1 for ordinary plans. For an explicitly governed run, see [the version 2 evidence example](examples/governed-evidence.plan.json). Copy a plan into `workflows/` to run it.
 
 Use `board.js add --json` to read the allocation receipt, including its `id`, `started` and `launchState`. The default output keeps its card-id format for scripts. A `dispatched` launch has a recorded terminal dispatch. A `confirmed` session has reported a matching card-level `SessionStart`. `show <id>` reads subsequent launch state and shows the assigned controller and grouping parent. `waiting`, `queued`, `failed` and `exited-unconfirmed` distinguish work still to start from a launch that needs attention.
 
@@ -97,7 +97,10 @@ is refused: "ORCHESTRATION.md lists no steps (a list under a Steps heading)". Th
 
 ## `board.js` verbs
 
-Read verbs need no rights. Write verbs drop a request in `.entomatical/inbox/` and wait up to 20 s; a refusal prints `refused: <why>`
+Direct sends have high priority. Check `receive` between work steps and when `wait` or `listen` reports a waiting message. A wake carries the instruction to check. The inbox holds the text until your session collects it or the board delivers it to your idle card. Ordinary child status notices keep their usual schedule. The board supplies messaging tools to managed Codex app-server sessions, Claude launches with a bound session, and Grok/Antigravity ACP sessions that allow them. The CLI works in existing bound sessions too.
+
+Read verbs need no rights. Write verbs drop a request in `.entomatical/inbox/` and wait for the answer, `add` up to 90 s and every other verb up to 20 s;
+with no answer by then the request is withdrawn. Repeating the same add from the same session reads the original request's answer. Once you have read it, another add creates new work. A refusal prints `refused: <why>`
 and exits 1. Write verbs other than `send`, `receive`, `rebind`, `screen`, `type`, `turn-done`, `submit`, `readiness` need a card with delegation rights, and every write needs your own bound session.
 
 | Verb | Flags | Example |
@@ -113,7 +116,8 @@ and exits 1. Write verbs other than `send`, `receive`, `rebind`, `screen`, `type
 | `events` | `<id\|self>`, `--from N` | `board.js events self --from 40` |
 | `add` | `--title T` and `--prompt-file F` (or `--prompt T`); `--parent id`, `--account A`, `--runtime claude\|codex\|grok\|antigravity`, `--model M`, `--effort E`, `--permission P`, `--rule-file F.json` or `--autoRule`, `--after a,b`, `--start auto\|manual`, `--json`, `--may-open` (or `--orchestrator`), `--role judge\|scribe\|research`, `--judge`, `--watch id,id` | `board.js add --title "Fix parser" --prompt-file p.md --runtime codex --model gpt-6.1-sol --rule-file rule.json` |
 | `send` | `<id>` `--text-file F` or `--text T` | `board.js send 744cc3 --text "Step 2 is merged."` |
-| `receive` | — | `board.js receive` |
+| `receive` | Collect your card's pending messages, direct messages first. Safe to call during a turn. | `board.js receive` |
+| `mcp` | Start the card's stdio MCP server. `board_send({id, text})` and `board_receive({})` use the same inbox as the CLI. | `board.js mcp` |
 | `stop` / `resume` / `done` / `cancel` / `adopt` | `<id>` | `board.js done 5c41bc` |
 | `claim` | `<id>` `--reason T`; the card's holders finished (see below) | `board.js claim 5b3cc6 --reason "run 9126b7 is done; I cancel its leftover"` |
 | `claim-tree` | `<root>` `--reason T`; every open card a finished or idle run left behind | `board.js claim-tree 9126b7 --reason "superseded by this run"` |
@@ -137,7 +141,7 @@ and exits 1. Write verbs other than `send`, `receive`, `rebind`, `screen`, `type
 | `reload-windows` | — (reloads every Entomatical window and ends their sessions; only when told to) | `board.js reload-windows` |
 
 A `--rule-file` holds `{ "commands": ["test"], "doneWhen": "…", "goal": "…" }`; each command must be a `workflows/checks.json` name
-or its exact `run` text.
+or its exact `run` text. The assigning card chooses per child. It can omit both `--rule-file` and `--autoRule` when a person will judge the result.
 
 Use `conditions` to link individual outcomes to the checks that establish them. For example,
 `{ "commands": [], "conditions": [{ "text": "Parser handles empty input", "check": "test", "evidence": "The empty-input test passes" }] }`.
@@ -154,6 +158,8 @@ Use `--after <child>` for the next step. It waits for the accepted work to reach
 ## Models, effort and permissions
 
 Use only what `board.js models` and `board.js accounts` print. **Never invent a model name.**
+
+For a SuperGrok parity run, refresh Accounts and check the selected profile’s weekly usage is under 90%. Grok Build shares that allowance with other Grok products. `board.js accounts --json` includes `weeklyQuota.percentUsed`, `readAt`, and the provider’s `resetsAt` when available. Use a fresh reading taken after the last reset. Grok’s signed-in `/usage` dashboard also reports this meter. A five-hour reading is inapplicable to SuperGrok. [Grok usage limits](https://docs.x.ai/grok/faq#how-do-supergroks-weekly-usage-limits-work)
 
 | Runtime | Models | Effort | Permission |
 |---|---|---|---|
@@ -178,14 +184,18 @@ default to Bypass; a Grok or Antigravity child given a mode it lacks gets `ask`,
 
 the user may tick **Governed run** when he approves a root's plan. Then, and only for that run:
 
+The root needs an automatic check on the integrated result before approval. In the root card's **Done when**, choose **Edit** and append `[check: name]` to a condition using a name from `workflows/checks.json`. **Run checks** runs those commands on the run branch before a final council or Finish.
+
+A visible root session holds its active slot between turns. With one active slot, a child can run after the root session ends. Allow another slot if the root must stay open.
+
 - **Limits he typed** (there are no defaults): active executions (root, coordinators, workers and judges together), direct active
   children per card, delegation depth. A card runs only while it holds an execution lease; the lease is released when its session has
-  ended, not when its column says Review. End your turn while you wait for children: a live session keeps its lease.
+  ended. A Review card can still have a live session.
 - **Profiles**: `board.js capabilities` lists only the profiles you may delegate (`governed.delegate`), `--profile REF` the full pinned
   manifest. `add` takes `--profile REF` (omitted: your default child profile; no default is refused), `--assignment-file F.json`
   (required: `{ "key", "outcome", "owns"?, "acceptance"?, "evidence"?, "returns"? }`) and, with `--may-open`, `--delegate-file F.json`
   (`{ "allowed"?, "defaultChild"?, "depth"? }`, a subset of yours and shallower). Your own profile does not bound what you delegate;
-  the user's allowance does. A request never changes the run's limits or profiles (`plan` with caps or policy is refused).
+  the user's allowance does. Approve names any default worker or council reviewer whose selected tools the board cannot enforce in the background. An unused profile can stay in the allowance. A request never changes the run's limits or profiles (`plan` with caps or policy is refused).
 - **Same key, same card**: an `add` with an assignment key you already used returns that card; another payload under it is refused.
 - **Submissions**: a child commits, then `board.js submit`; the board checks the clean HEAD and base, records the files git says changed
   and tells you. You accept with `board.js done <id>` only while that submission is still its HEAD. Claimed checks stay claims.
@@ -208,6 +218,7 @@ the user may tick **Governed run** when he approves a root's plan. Then, and onl
   round limit and unavailable-member rule is chosen there, nothing has a default). The root convenes a checkpoint with `board.js council
   convene plan|milestone|final`: the board freezes one package (spec, configuration and council revisions, candidate commit and tree,
   target, checks) and starts one read-only judge card per member on exactly its saved account, model and effort, under the run's leases.
+  A member waiting for a slot keeps its attempt and time allowance. Its clock starts when the board dispatches it. A retry has its own clock.
   It refuses while the evidence is unknown (no clean candidate, checks not passed at it). An unavailable member is recorded, never
   replaced. Members end with one JSON judgment (pass, changes-required or unable-to-assess; scores never decide). Dispose of every
   material finding with `board.js council reconcile <checkpoint> --file F.json`: confirmed, disproved (with evidence), outside-scope
@@ -245,6 +256,7 @@ in `.entomatical/transfers.jsonl` (`events <id>` prints the card's records after
 | `Not an orchestrator` | Check your card’s role against the [write permissions for board.js verbs](#boardjs-verbs). Ask the user or the card’s assigned controller to perform a restricted operation. |
 | `Not bound: …` | Run `board.js` inside the card's own session. After a takeover: `rebind --session <current id>`. |
 | `Rate: at most one request per second` | board.js retries once; space your calls. |
+| `Watched cards are not finished` | Accept each finished card or use `board.js transfer <id> --to <root> --reason "what remains"` to return unfinished work, then retry `ready`. |
 | `Plan not approved` | Run `plan`, end your turn, wait for the user. |
 | `Run paused…` | the user's Resume run continues it; open nothing meanwhile. |
 | `open cap (N)` / `total cap` / `depth cap` | Finish or cancel cards first; a bigger cap needs a new `plan`. |
@@ -263,7 +275,8 @@ in `.entomatical/transfers.jsonl` (`events <id>` prints the card's records after
 | `Acceptance checks have not passed` / `A passing judge verdict is required` | Read `show <id>`, `send` a fix, wait. |
 | `Orchestrator must declare ready first` / `Descendants are not finished` | The child coordinator must finish its cards and run `ready`. |
 | `ORCHESTRATION.md lists no steps…` | See the planSummary rules above. |
-| `No answer from the board in 20 s` | No VS Code window owns this repo; tell the user. |
+| `No answer from the board in <N> s. It may be busy …` | Run `list --mine`; if the card exists do not add again; if no window owns the board tell the user. |
+| `Request … is <N> s old, older than its sender waits; nothing was done. Send it again.` | Send it again. |
 | Plan file: `Unknown field "x"…`, `… names no checks…`, `… is not a signed-in account`, `… "model" must be one of …` | Fix the file; the board lists every problem at once. |
 
 ## Governed plan files (v2)
@@ -273,19 +286,19 @@ when `review` is `model`. `execution` supplies the existing governed run's
 `limits: {active, directChildren, depth}`, `allowed` profile references and
 `defaultChild`. Choosing `provider-defaults` is explicit; strict profiles retain
 their existing fail-closed provider-route checks. The reviewer uses the same
-pinned default capability profile, with its separately chosen permission.
+pinned default capability profile, with its separately chosen permission. The preview names each worker or reviewer that cannot start with the chosen profile.
 
 Every step needs a `contract` with `reads`, `writes`, `artifacts`, `acceptance`
-and `resources` arrays. Reads name existing repository files whose bytes are
-pinned at preview. Writes are exact paths or directory prefixes, without globs.
+and `resources` arrays. Reads name existing repository files. Preview hashes their bytes. Run saves matching copies in the board's `plan-inputs` directory and gives each worker the location. Subsequent project edits leave the approved copies available, including binary and untracked files. For an older run, the board can recover missing bytes from the matching working file or original Git commit. If neither matches, the card names the file and the SHA-256 it needs. Writes are exact paths or directory prefixes, without globs.
 Artifacts must be committed files within writes. A dependent step can read its
 predecessor's artifacts through the accepted submission; do not list a future
 output as an existing read input. Only the listed read inputs are pinned; these
 lists do not restrict what the provider can read.
 
 The preview approval binds the expanded cards, typed input values, check
-definitions, source hashes and pinned governance. Run refuses drift. Replaying
+definitions, source hashes and pinned governance. The first Run refuses changes since preview. Replaying
 the same approval returns the same assignments, without dispatching again.
+Set `deliveryChecks` to a nonempty list of catalogue check names, or select checks on the steps. In the second case the board runs the distinct step checks again on the integrated commit. The preview lists the final commands. Checks-reviewed plans run them after the last accepted integration. Model-reviewed plans can request them with `board.js ready`. Finish needs the passing receipt for the current, clean plan branch.
 `inputs` replaces v1 `vars`: each definition has `type: "text" | "list"`, a
 `required` boolean and an optional `default`. List defaults and answers are JSON
 arrays; `each` preserves spaces and commas within their items. The `reusable`
@@ -294,9 +307,7 @@ flag is independent of whether the plan has inputs. V1 splitting stays unchanged
 An optional `contract.gate` names `action`, stable `target`, exact `candidate`
 and existing `evidence` paths. **Approve scope** binds those values and the
 evidence hashes to one step and one dispatch. This is an operator decision,
-not device authentication or evidence of a hardware-key touch. An ended gated
-attempt cannot be resumed as another dispatch. After an ownership change, a v2
-attempt must be reconciled and its result recorded before another launch.
+not device authentication or evidence of a hardware-key touch. A normal turn end leaves the attempt open for follow-up or **Record result**. The editor window that owns the board can continue the confirmed provider conversation with the same attempt, resource claims and approved action. A closed result, an unconfirmed launch, or an interrupted gated action whose outcome is unknown needs operator review before another dispatch.
 
 Use resource names such as `named:router-wireless-window` only where serialization
 is needed. The existing workflow store claims them exclusively across plans and

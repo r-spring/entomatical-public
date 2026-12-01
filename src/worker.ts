@@ -513,7 +513,7 @@ async function call(job: Job, dir: string, model: string, prompt: string, schema
     const env = { ...process.env };
     for (const k of Object.keys(env)) if (["ENTOMATICAL_SESSION", "CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID"].includes(k.toUpperCase())) delete env[k];
     let answer = "", stopReason: string | undefined;
-    const sent = `${prompt}\n\nReply with only one JSON object, and no other text, that matches this JSON Schema:\n${JSON.stringify(schema)}`;
+    const sent = `Reply with only one JSON object, and no other text, that matches this JSON Schema:\n${JSON.stringify(schema)}\n\n${prompt}`;
     let session: ReturnType<typeof startAcp> | undefined, onAbort = () => {};
     // A helper uses no tools. Refusing permission requests is not enough: an agent may run a tool its own settings preapprove, so any
     // reported tool call ends the turn and fails the helper.
@@ -676,6 +676,9 @@ export function failureReadout(log: string): { lines: string[]; tail: string } {
   };
 }
 
+// The running check command's pid when it has its own process group (Linux, with a limit): a SIGTERM to the worker's group misses it.
+let groupPid: number | undefined;
+
 export async function runChecks(jobFile: string) {
   const dir = path.dirname(jobFile);
   // limitsMs: each command's time limit (auto-finish, checks.ts checkLimitsMs); a command past it is killed and fails the run.
@@ -699,12 +702,13 @@ export async function runChecks(jobFile: string) {
           ? spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", job.commands[i]], { cwd: job.cwd, env, windowsHide: true, stdio: ["ignore", log, log] })
           : spawn("/bin/sh", ["-c", job.commands[i]], { cwd: job.cwd, env, stdio: ["ignore", log, log], detached: !!limit });
         fs.closeSync(log);
+        if (limit && process.platform !== "win32") groupPid = child.pid;
         const timer = limit ? setTimeout(() => {
           timedOut = true;
           if (process.platform === "win32") execFile("taskkill", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true }, (err) => { if (err) child.kill(); });
           else try { process.kill(-child.pid!, "SIGKILL"); } catch { child.kill("SIGKILL"); }
         }, limit) : undefined;
-        child.once("error", (e) => { clearTimeout(timer); reject(e); }); child.once("close", (c) => { clearTimeout(timer); resolve(c); });
+        child.once("error", (e) => { clearTimeout(timer); reject(e); }); child.once("close", (c) => { clearTimeout(timer); groupPid = undefined; resolve(c); });
       });
       saveJson(path.join(dir, `check-${i}.json`), { command: job.commands[i], exitCode: code, at: new Date().toISOString(), ...(timedOut ? { timedOut: true } : {}) });
       if (code !== 0 || timedOut) {
@@ -719,4 +723,8 @@ export async function runChecks(jobFile: string) {
   finally { clearInterval(heartbeat); saveJson(file, receipt); }
 }
 
-if (require.main === module) void runChecks(process.argv[2]).catch(e => { console.error(e); process.exitCode = 1; });
+if (require.main === module) {
+  // Only as its own process: in-process (auto-finish) a handler that exits would end the extension host.
+  process.once("SIGTERM", () => { try { if (groupPid) process.kill(-groupPid, "SIGKILL"); } catch { /* already gone */ } process.exit(143); });
+  void runChecks(process.argv[2]).catch(e => { console.error(e); process.exitCode = 1; });
+}

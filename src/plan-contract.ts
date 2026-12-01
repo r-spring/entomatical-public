@@ -3,6 +3,8 @@
 import * as crypto from "crypto";
 import * as fs from "fs";
 import * as path from "path";
+import { execFileSync } from "child_process";
+import { writeFileAtomic } from "./sessions";
 import type { PlanFile, PlanCard } from "./plan";
 import type { Catalogue } from "./checks";
 import type { Governance } from "./orchestrator";
@@ -62,15 +64,53 @@ export interface Manifest {
 }
 export interface PlanApproval { id: string; hash: string; manifest: Manifest }
 /** Never follow a source symlink outside the repository or accept a missing input as an approved value. */
-export function sourceHash(repo: string, rel: string): string {
+function sourceBytes(repo: string, rel: string): Buffer {
   if (!safePath(rel)) throw new Error(`Unsafe plan source: ${rel}`);
   const root = fs.realpathSync(repo), real = fs.realpathSync(path.join(repo, rel));
   if (!real.startsWith(root + path.sep) || !fs.statSync(real).isFile()) throw new Error(`Plan source is not a file in the repository: ${rel}`);
-  return crypto.createHash("sha256").update(fs.readFileSync(real)).digest("hex");
+  return fs.readFileSync(real);
+}
+const bytesHash = (bytes: Buffer) => crypto.createHash("sha256").update(bytes).digest("hex");
+export const sourceHash = (repo: string, rel: string) => bytesHash(sourceBytes(repo, rel));
+
+/** Keep the approved bytes outside the mutable project. Older runs can recover a matching copy from their original commit. */
+export function retainPlanInputs(repo: string, directory: string, m: Manifest): void {
+  const directories = new Set([path.dirname(path.dirname(directory))]); // the board's existing storage directory
+  function ensureDirectory(dir: string) {
+    if (directories.has(dir)) return;
+    ensureDirectory(path.dirname(dir));
+    const entry = fs.lstatSync(dir, { throwIfNoEntry: false });
+    if (entry && !entry.isDirectory()) throw new Error(`The saved plan input directory is not an ordinary directory: ${dir}`);
+    if (!entry) fs.mkdirSync(dir, { recursive: true });
+    directories.add(dir);
+  }
+  for (const [name, hash] of Object.entries(m.sources)) {
+    if (!safePath(name) || !/^[0-9a-f]{64}$/.test(hash)) throw new Error("Invalid approved plan input.");
+    const target = path.join(directory, name);
+    ensureDirectory(path.dirname(target));
+    const entry = fs.lstatSync(target, { throwIfNoEntry: false });
+    if (entry) {
+      if (!entry.isFile() || sourceHash(directory, name) !== hash) throw new Error(`The saved copy of plan input ${name} differs from its approved hash. Restore that copy before continuing.`);
+      continue;
+    }
+    let bytes: Buffer | undefined;
+    try { bytes = sourceBytes(repo, name); } catch { /* a file from an older run may have moved */ }
+    if (!bytes || bytesHash(bytes) !== hash) {
+      const commit = m.governance.target?.sha;
+      if (commit && /^[0-9a-f]{40,64}$/.test(commit)) {
+        try {
+          const object = `${commit}:${name}`, size = Number(execFileSync("git", ["cat-file", "-s", object], { cwd: repo, stdio: ["ignore", "pipe", "ignore"] }));
+          bytes = execFileSync("git", ["cat-file", "blob", object], { cwd: repo, maxBuffer: size + 1, stdio: ["ignore", "pipe", "ignore"] });
+        } catch { /* a previously uncommitted input might exist only in its original working copy */ }
+      }
+    }
+    if (!bytes || bytesHash(bytes) !== hash) throw new Error(`Cannot recover the approved bytes of plan input ${name}. Restore the file with SHA-256 ${hash} to continue this run.`);
+    writeFileAtomic(target, bytes, true);
+  }
 }
 export function manifest(repo: string, file: string, plan: PlanFile, cards: PlanCard[], catalogue: Catalogue | undefined, governance: Governance): Manifest {
   const names = [...new Set(cards.flatMap(({ step: s }) => [...(s.source ? [s.source] : []), ...(s.contract?.reads ?? []), ...(s.contract?.gate?.evidence ?? [])]))].sort();
-  const checks = Object.fromEntries([...new Set(cards.flatMap((c) => c.step.checks ?? []))].sort().map((n) => [n, catalogue![n]]));
+  const checks = Object.fromEntries([...new Set([...cards.flatMap((c) => c.step.checks ?? []), ...(plan.deliveryChecks ?? [])])].sort().map((n) => [n, catalogue![n]]));
   return { plan, cards, checks, sources: Object.fromEntries(names.map((n) => [n, sourceHash(repo, n)])), file,
     fileHash: crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex"), governance };
 }

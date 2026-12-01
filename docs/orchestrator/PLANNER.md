@@ -3,7 +3,7 @@ Plan this task. A plan of two or more steps becomes an Entomatical plan file, an
 1. Read what you need in this repository to plan it well. You are in plan mode: propose the plan and ask for approval before you write anything.
 2. If the approved plan is a single step, write no plan file: carry that step out yourself in this session, now that it is approved. Stop here.
 3. With two or more steps, do not do the work itself. After the plan is approved, write ONE file with the Write tool (not Bash or PowerShell): `workflows/<short-kebab-name>.plan.json`.
-   - Its format: {{schema}}
+   - Its format: {{schema}}. Use version 1 unless the operator requests governed execution (version 2)
    - Its rules ("Writing a workflow plan file"): {{guide}}
    - Name checks only by their names in {{checks}}. When a step needs a check that is not there, say so in your reply instead of inventing one.
    - Each step's worker cannot ask questions: put everything it needs in its `goal`.

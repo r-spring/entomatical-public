@@ -26,6 +26,7 @@
 //   node ~/.entomatical/board.js capabilities --profile REF   governed run: the full pinned manifest of one profile you may delegate
 //   Models: Claude opus, sonnet, haiku, fable each run the fixed full id in src/models.ts CLAUDE_MODEL_IDS; another version the claude binary lists runs by its full id (`models` lists them), and any other Claude full id runs its family's current one. For Codex sol, terra, luna, astra; Grok grok, build; and Antigravity's from models, a short name always runs the newest version of that model, and a full id of any version runs the newest too. `models` lists each name with the id it runs now (--effort: Codex efforts, or the agent's thought levels).
 //   node ~/.entomatical/board.js send <id> --text-file F | --text T
+//   node ~/.entomatical/board.js mcp                           stdio MCP tools board_send and board_receive for this card
 //   node ~/.entomatical/board.js stop|resume|done|cancel|adopt <id>
 //   node ~/.entomatical/board.js claim <id> --reason "<text>"   take control of a card whose holders have finished (owner done, cancelled or idle 30 min, the card not live)
 //   node ~/.entomatical/board.js claim-tree <root> --reason "<text>"   claim every open card a finished or idle run left behind; live cards stay and are listed
@@ -50,7 +51,8 @@
 // the user's own terminal (no ENTOMATICAL_TASK; F95, src/operator.ts): with ENTOMATICAL_OPERATOR_TOKEN, or --operator to read
 // ~/.entomatical/operator-token, stop|resume|done|cancel|send|transfer|approve|deny act as the card's buttons do (handoff: transfer's old name). The request carries an
 // HMAC of the token, never the token. Kept out of the help text on purpose: it is not for agents.
-// Write verbs drop a request in <repo>/.entomatical/inbox/<nonce>.json and wait up to 20 s for inbox/done/<nonce>.json (spec 4.1).
+// Write verbs drop a request in <repo>/.entomatical/inbox/<nonce>.json and wait for inbox/done/<nonce>.json (spec 4.1): `add` up to 90 s,
+// every other verb up to 20 s. A client that gives up removes its request, so nothing it no longer waits for starts later.
 "use strict";
 const fs = require("fs");
 const path = require("path");
@@ -82,7 +84,7 @@ function findRepo(cwd, env = process.env) {
 const readTasks = (repo) => { try { return JSON.parse(fs.readFileSync(path.join(repo, ".entomatical", "tasks.json"), "utf8")); } catch { return []; } };
 // Opening a conversation URI carries the Codex thread across to the editor, but not the first app-server's task env.
 // The owner rechecks an inferred card against the caller's thread before consuming its mail.
-function receiveCardId(repo, env) {
+function messagingCardId(repo, env) {
   if (env.ENTOMATICAL_TASK !== undefined || !env.CODEX_THREAD_ID) return env.ENTOMATICAL_TASK ?? null;
   if (env.ENTOMATICAL_RUNTIME ? env.ENTOMATICAL_RUNTIME !== "codex" : env.CLAUDE_CODE_SESSION_ID) return null;
   const tasks = readTasks(repo);
@@ -267,7 +269,9 @@ function listLines(repo, keep, all) {
 }
 
 /** A card's waits share observed states, so completion between separate CLI calls cannot disappear into the next baseline. */
-async function waitFor(repo, keep, timeoutMs, once, write, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), observationFile) {
+async function waitFor(repo, keep, timeoutMs, once, write, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), observationFile, priority) {
+  const waiting = priority?.();
+  if (waiting) { write(waiting.hint + "\n"); return 0; }
   const initial = readStatus(repo);
   let { offset } = initial;
   const settled = (r) => ["review", "needs-input", "done"].includes(r.status);
@@ -301,10 +305,12 @@ async function waitFor(repo, keep, timeoutMs, once, write, sleep = (ms) => new P
   const dir = path.join(repo, ".entomatical");
   let poke = false;
   let watcher;
-  try { watcher = fs.watch(dir, (_e, f) => { if (f === "status.jsonl") poke = true; }); watcher.on("error", () => {}); } catch { /* the poll still runs */ }
+  try { watcher = fs.watch(dir, (_e, f) => { if (f === "status.jsonl" || priority && f === "notifications.json") poke = true; }); watcher.on("error", () => {}); } catch { /* the poll still runs */ }
   const end = Date.now() + timeoutMs;
   try {
     for (;;) {
+      const mail = priority?.();
+      if (mail) { write(mail.hint + "\n"); return 0; }
       const { records, offset: next } = readStatus(repo, offset);
       if (next < seenAt) { offset = 0; } // truncated by a new owner: its first lines are the whole board, not changes
       const changed = changedSinceSeen(records);
@@ -352,6 +358,14 @@ const sessionOf = (env) => env.ENTOMATICAL_RUNTIME === "claude" ? env.CLAUDE_COD
   : ["grok", "antigravity"].includes(env.ENTOMATICAL_RUNTIME) ? env.ENTOMATICAL_SESSION
   : env.CODEX_THREAD_ID || env.CLAUDE_CODE_SESSION_ID || env.ENTOMATICAL_SESSION;
 
+function priorityMail(dir, session) {
+  if (!session) return;
+  try {
+    const mail = JSON.parse(fs.readFileSync(path.join(dir, "priority.json"), "utf8"));
+    if (mail.session === (typeof session === "function" ? session() : session) && typeof mail.key === "string" && typeof mail.hint === "string") return mail;
+  } catch { /* no pending steer for this session */ }
+}
+
 /**
  * F132: this card's notices, for a session the board cannot type into (an orchestrator in the Claude Code panel). The session runs it
  * under Claude Code's Monitor tool, where every printed line is an event that wakes it. Each poll it says "listening" in
@@ -394,14 +408,17 @@ async function listen(repo, env, write, sleep = (ms) => new Promise((r) => setTi
   if (another(before) && Date.now() - before.at < LISTEN_FRESH_MS) for (let waited = 0; waited < WAIT_POLL_MS + 500; waited += 100) await sleep(100);
   // What a killed listener had taken but perhaps not printed is printed again, in its place.
   for (const f of names().filter((n) => n.endsWith(".txt.printing"))) try { fs.renameSync(path.join(dir, f), path.join(dir, f.slice(0, -9))); } catch { /* the board took it back to the inbox */ }
-  let poke = false, watcher;
-  try { watcher = fs.watch(dir, (_e, f) => { if (f && NOTICE_FILE.test(f)) poke = true; }); watcher.on("error", () => {}); } catch { /* the poll still runs */ }
+  let poke = false, watcher, lastPriority;
+  try { watcher = fs.watch(dir, (_e, f) => { if (f === "priority.json" || f && NOTICE_FILE.test(f)) poke = true; }); watcher.on("error", () => {}); } catch { /* the poll still runs */ }
   try {
     for (;;) {
       const now = marked();
       if (another(now) && now.started > started) return 0; // a newer listener is the card's now
       beat();
       poke = false;
+      const mail = priorityMail(dir, sessionOf(env));
+      if (mail && mail.key !== lastPriority) await write(mail.hint + "\n");
+      lastPriority = mail?.key;
       for (const f of names().filter((n) => NOTICE_FILE.test(n)).sort()) {
         const file = path.join(dir, f), taken = `${file}.printing`;
         let text;
@@ -420,19 +437,48 @@ async function listen(repo, env, write, sleep = (ms) => new Promise((r) => setTi
 async function request(repo, body, env, timeoutMs = 20_000, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), token) {
   const inbox = path.join(repo, ".entomatical", "inbox");
   fs.mkdirSync(path.join(inbox, "done"), { recursive: true });
-  const nonce = `${Date.now().toString(36)}-${crypto.randomBytes(4).toString("hex")}`;
+  let nonce = `${Date.now().toString(36)}-${crypto.randomBytes(4).toString("hex")}`;
   const session = sessionOf(env);
   // Phase 3: a host that speaks protocol 3 gets it named, so a governed run can refuse older clients; an older host never sees the field.
   let hostProtocol = 0; try { hostProtocol = Number(JSON.parse(fs.readFileSync(path.join(repo, ".entomatical", "capabilities.json"), "utf8")).protocolVersion) || 0; } catch { /* none yet */ }
   let req = { v: 1, by: env.ENTOMATICAL_TASK ?? null, session: session || null, at: new Date().toISOString(), ...(hostProtocol >= 3 && !token ? { protocol: PROTOCOL_VERSION } : {}), ...body };
   if (token) { req = { v: 1, by: "operator", session: null, at: new Date().toISOString(), ...body }; req = { ...req, mac: operatorMac(token, nonce, req) }; }
-  const file = path.join(inbox, `${nonce}.json`), tmp = `${file}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(req, null, 2)); fs.renameSync(tmp, file);
-  const done = path.join(inbox, "done", `${nonce}.json`);
-  for (const end = Date.now() + timeoutMs; Date.now() < end; await sleep(200)) {
-    if (fs.existsSync(done)) { try { return JSON.parse(fs.readFileSync(done, "utf8")); } catch { /* mid-write */ } }
+  // An add can outlive its sender. Keep the same journal nonce and envelope until that caller reads its answer.
+  let pending;
+  if (body.op === "add" && !token) {
+    const key = crypto.createHash("sha256").update(JSON.stringify([req.by, req.session, body])).digest("hex");
+    const dir = path.join(inbox, "pending-adds", key);
+    fs.mkdirSync(dir, { recursive: true });
+    // One slot per acknowledged repetition. Concurrent retries share an immutable nonce and can acknowledge only their own slot.
+    const generation = fs.readdirSync(dir).reduce((n, file) => /^\d+\.ack$/.test(file) ? Math.max(n, parseInt(file, 10) + 1) : n, 0);
+    const slot = path.join(dir, String(generation)), fresh = path.join(dir, nonce);
+    pending = slot + ".ack";
+    fs.writeFileSync(fresh, JSON.stringify({ nonce, at: req.at, protocol: req.protocol }), { flag: "wx", mode: 0o600 });
+    try { fs.linkSync(fresh, slot); }
+    catch (e) {
+      if (e.code !== "EEXIST") throw e;
+      const prior = JSON.parse(fs.readFileSync(slot, "utf8"));
+      if (!/^[a-z0-9]+-[0-9a-f]{8}$/.test(prior.nonce) || !Number.isFinite(Date.parse(prior.at)))
+        throw new Error("The unfinished add has an unreadable request record. Check board.js list --mine before retrying.");
+      nonce = prior.nonce;
+      req = { v: 1, by: req.by, session: req.session, at: prior.at, ...(prior.protocol ? { protocol: prior.protocol } : {}), ...body };
+    } finally { fs.rmSync(fresh, { force: true }); }
   }
-  return { error: "No answer from the board in 20 s. Is a VS Code window open on this repo and owning the board?" };
+  const file = path.join(inbox, `${nonce}.json`), tmp = `${file}.${crypto.randomUUID()}.tmp`;
+  const done = path.join(inbox, "done", `${nonce}.json`);
+  if (!fs.existsSync(done)) {
+    fs.writeFileSync(tmp, JSON.stringify(req, null, 2)); fs.renameSync(tmp, file);
+  }
+  for (const end = Date.now() + timeoutMs; Date.now() < end; await sleep(200)) {
+    if (fs.existsSync(done)) {
+      let answer;
+      try { answer = JSON.parse(fs.readFileSync(done, "utf8")); } catch { continue; }
+      if (pending) fs.closeSync(fs.openSync(pending, "a", 0o600));
+      return answer;
+    }
+  }
+  fs.rmSync(file, { force: true }); // nobody waits for it now: not started later (the board's 2-minute limit covers a killed client)
+  return { error: `No answer from the board in ${Math.round(timeoutMs / 1000)} s. It may be busy with another request, or no VS Code window owns this repo's board. The request may still have been carried out: check with board.js list --mine (or show <id>) before you send it again.` };
 }
 async function writeVerb(argv, repo, env, timeoutMs, home) {
   const verb = argv[0];
@@ -495,10 +541,7 @@ async function writeVerb(argv, repo, env, timeoutMs, home) {
       body = argv[1] === "self" ? { op: "finish", self: true } : { op: "finish", id: resolveId(argv[1], env) };
       break;
     case "ready": body = { op: verb }; break;
-    case "receive":
-      body = { op: verb, by: receiveCardId(repo, env) };
-      if (body.by && env.ENTOMATICAL_TASK === undefined) body.inferredEditor = true;
-      break;
+    case "receive": body = { op: verb }; break;
     case "council": {
       const action = argv[1], cp = argv[2];
       if (!["convene", "reconcile", "retry", "show"].includes(action)) throw new Error("council needs convene, reconcile, retry or show.");
@@ -514,14 +557,89 @@ async function writeVerb(argv, repo, env, timeoutMs, home) {
     case "plan": body = { op: "plan", ...(opt(argv, "--caps-file") ? { caps: JSON.parse(fs.readFileSync(opt(argv, "--caps-file"), "utf8")) } : {}), ...(opt(argv, "--policy-file") ? { policy: JSON.parse(fs.readFileSync(opt(argv, "--policy-file"), "utf8")) } : {}) }; break;
     default: throw new Error(`Unknown verb ${verb}.`);
   }
+  return submitRequest(repo, body, env, timeoutMs, token);
+}
+
+async function submitRequest(repo, body, env, timeoutMs, token) {
+  if (!token && (body.op === "send" || body.op === "receive") && env.ENTOMATICAL_TASK === undefined) {
+    body.by = messagingCardId(repo, env);
+    if (body.by) body.inferredEditor = true;
+  }
   // The host explicitly rejected a rate-limited request before acting, so it is safe to retry (up to 3 times, 1 to 1.5 s apart with
   // jitter, so parallel callers do not collide again). Never retry a timeout or a launch error, which may already have allocated a card.
+  timeoutMs ??= body.op === "add" ? 90_000 : 20_000; // add waits for pre-flight, the rule writer and the launch
   let result = await request(repo, body, env, timeoutMs, undefined, token);
   for (let n = 0; n < 3 && result.error === "Rate: at most one request per second"; n++) {
     await new Promise((resolve) => setTimeout(resolve, 1000 + Math.random() * 500));
     result = await request(repo, body, env, timeoutMs, undefined, token);
   }
   return result;
+}
+
+/** Card-scoped MCP over stdio. Both tools use the CLI's owner-validated, journaled request path. */
+async function messagingServer(repo, io) {
+  const env = io.env, me = messagingCardId(repo, env), launch = env.ENTOMATICAL_MCP_LAUNCH;
+  if (!ID.test(me ?? "") || !(launch || sessionOf(env))) throw new Error("Board messaging tools need a bound card session.");
+  const session = () => {
+    if (!launch) return env.ENTOMATICAL_SESSION || sessionOf(env);
+    const task = readTasks(repo).find(t => t.id === me);
+    if (task?.provider === "codex" && task.codexMessaging?.launch === launch && task.codexMessaging.threadId === task.sessionId
+      && !task.cancelled && task.status !== "done" && !task.controller && !task.orchestrator?.session && !task.council && task.profile?.mode !== "strict") return task.sessionId;
+  };
+  const dir = path.join(repo, ".entomatical", "notices", me);
+  const send = msg => io.write(JSON.stringify({ jsonrpc: "2.0", ...msg }) + "\n");
+  const schema = properties => ({ type: "object", properties, required: Object.keys(properties), additionalProperties: false });
+  const tools = [
+    { name: "board_send", description: "Send a high-priority message to a board card on any provider.", inputSchema: schema({ id: { type: "string", pattern: ID.source }, text: { type: "string", minLength: 1, maxLength: 24000 } }) },
+    { name: "board_receive", description: "Read this card's inbox during work. Direct messages come first.", inputSchema: schema({}) },
+  ];
+  let initialized = false, ready = false, lastKey, logPriority = true;
+  const logs = ["debug", "info", "notice", "warning", "error", "critical", "alert", "emergency"];
+  const wake = setInterval(() => {
+    if (!ready || !logPriority) return;
+    const mail = priorityMail(dir, session);
+    if (mail && mail.key !== lastKey) send({ method: "notifications/message", params: { level: "warning", logger: "entomatical", data: mail.hint } });
+    lastKey = mail?.key;
+  }, 1000);
+  wake.unref();
+  const lines = require("node:readline").createInterface({ input: io.input ?? process.stdin, crlfDelay: Infinity });
+  try {
+    for await (const line of lines) {
+      let msg;
+      try { msg = JSON.parse(line); } catch { send({ id: null, error: { code: -32700, message: "Invalid JSON" } }); continue; }
+      const id = msg?.id, method = msg?.method, params = msg?.params;
+      const error = (code, message) => send({ id: id ?? null, error: { code, message } });
+      if (msg?.jsonrpc !== "2.0" || typeof method !== "string") { error(-32600, "Invalid request"); continue; }
+      if (id === undefined) { if (method === "notifications/initialized" && initialized) ready = true; continue; }
+      if (method === "initialize") {
+        initialized = true;
+        send({ id, result: { protocolVersion: "2025-06-18", capabilities: { tools: {}, logging: {} }, serverInfo: { name: "entomatical-board", version: "1" } } });
+      } else if (method === "ping") send({ id, result: {} });
+      else if (!ready) error(-32600, "Initialize the messaging session first");
+      else if (method === "tools/list") send({ id, result: { tools } });
+      else if (method === "logging/setLevel") {
+        if (!logs.includes(params?.level)) { error(-32602, "Invalid log level"); continue; }
+        logPriority = logs.indexOf(params.level) <= logs.indexOf("warning");
+        send({ id, result: {} });
+      } else if (method === "tools/call") {
+        const args = params?.arguments ?? {};
+        if (typeof args !== "object" || Array.isArray(args)) { error(-32602, "Invalid tool arguments"); continue; }
+        const keys = Object.keys(args);
+        const sending = params?.name === "board_send";
+        if (sending ? keys.length !== 2 || typeof args.id !== "string" || !ID.test(args.id) || typeof args.text !== "string" || !args.text.trim() || args.text.length > 24000
+          : params?.name !== "board_receive" || keys.length) { error(-32602, "Unknown tool or invalid arguments"); continue; }
+        try {
+          const body = sending ? { op: "send", id: args.id, text: args.text } : { op: "receive" };
+          const bound = session();
+          if (!bound) throw new Error("This messaging server is no longer bound to the card's session.");
+          const caller = env.ENTOMATICAL_TASK ? { ...env, CLAUDE_CODE_SESSION_ID: undefined, CODEX_THREAD_ID: undefined, ENTOMATICAL_SESSION: bound } : env;
+          const reply = await submitRequest(repo, body, caller, io.timeoutMs);
+          send({ id, result: { isError: !!reply.error, content: [{ type: "text", text: reply.error ?? (sending ? reply.note : JSON.stringify(reply.messages ?? [])) }] } });
+        } catch (e) { send({ id, result: { isError: true, content: [{ type: "text", text: e.message }] } }); }
+      } else error(-32601, "Unknown method");
+    }
+  } finally { clearInterval(wake); lines.close(); }
+  return 0;
 }
 
 // ---- Phase 3: governed runs (src/orchestrator.ts governedRootOf, allowanceOf; the host writes .entomatical/governed/<root>.json) ----
@@ -586,7 +704,7 @@ function reloadWindows(io) {
 async function main(argv, io = { cwd: process.cwd(), env: process.env, write: (s) => process.stdout.write(s), written: (s) => new Promise((done, fail) => process.stdout.write(s, (e) => (e ? fail(e) : done()))) }) {
   const verb = argv[0];
   if (verb === "reload-windows") return reloadWindows(io);
-  const read = ["list", "show", "wait", "watch", "listen", "events", "models", "accounts", "capabilities", "overview"], write = ["add", "send", "receive", "stop", "resume", "done", "cancel", "adopt", "rebind", "ready", "note", "plan", "discard", "switch", "finish", "screen", "type",
+  const read = ["list", "show", "wait", "watch", "listen", "mcp", "events", "models", "accounts", "capabilities", "overview"], write = ["add", "send", "receive", "stop", "resume", "done", "cancel", "adopt", "rebind", "ready", "note", "plan", "discard", "switch", "finish", "screen", "type",
     "claim", "claim-tree", "request-takeover", "transfer", "handoff", "turn-done", "submit", "integrate", "readiness", "council"];
   if (!verb || flag(argv, "--help") || !(read.includes(verb) || write.includes(verb) || OPERATOR_VERBS.includes(verb))) {
     io.write(fs.readFileSync(__filename, "utf8").split("\n").filter((l) => l.startsWith("//   ")).map((l) => l.slice(5)).join("\n") + "\n");
@@ -596,13 +714,19 @@ async function main(argv, io = { cwd: process.cwd(), env: process.env, write: (s
   if (!repo) throw new Error("No Entomatical here: set ENTOMATICAL_REPO or run inside a repo with .entomatical/tasks.json.");
   const now = Date.now();
   switch (verb) {
+    case "mcp": return messagingServer(repo, io);
     case "overview": return overview(repo, argv, io);
     case "models": case "accounts": case "capabilities": {
       const c = capabilities(repo), rows = c[verb];
       if (verb === "capabilities" && opt(argv, "--profile")) { io.write(JSON.stringify(profileManifest(repo, io.env, opt(argv, "--profile")), null, 2) + "\n"); return 0; }
       if (verb === "capabilities") { io.write(JSON.stringify({ ...c, cliProtocolVersion: PROTOCOL_VERSION, ...profileCatalog(repo, io.env) }, null, 2) + "\n"); return 0; }
       if (flag(argv, "--json")) io.write(JSON.stringify({ ...c, cliProtocolVersion: PROTOCOL_VERSION }, null, 2) + "\n");
-      else io.write((rows || []).map((r) => `${r.runtime}  ${r.id || r.name}${r.newest ? ` → ${r.newest}` : ""}${r.hidden ? "  (hidden)" : ""}${r.aliases?.length ? `  aliases: ${r.aliases.join(", ")}` : ""}${r.lastSeen ? `  ${r.account}, last seen ${r.lastSeen}` : ""}`).join("\n") + "\n");
+      else io.write((rows || []).map((r) => {
+        const q = r.weeklyQuota;
+        const quota = verb !== "accounts" || !q ? "" : Date.parse(q.resetsAt) <= now
+          ? "  weekly reset passed, refresh Accounts" : `  weekly ${q.percentUsed}% used (read ${q.readAt}${q.resetsAt ? `, resets ${q.resetsAt}` : ""})`;
+        return `${r.runtime}  ${r.id || r.name}${r.newest ? ` → ${r.newest}` : ""}${r.hidden ? "  (hidden)" : ""}${r.aliases?.length ? `  aliases: ${r.aliases.join(", ")}` : ""}${r.lastSeen ? `  ${r.account}, last seen ${r.lastSeen}` : ""}${quota}`;
+      }).join("\n") + "\n");
       return 0;
     }
     case "list": {
@@ -622,8 +746,12 @@ async function main(argv, io = { cwd: process.cwd(), env: process.env, write: (s
       const lines = [...text.split("\n").filter(Boolean), ...transfers].slice(from);
       io.write(lines.length ? lines.join("\n") + "\n" : "No events.\n"); return 0;
     }
-    case "wait": return waitFor(repo, filterFor(argv, io.env, readTasks(repo)), (Number(opt(argv, "--timeout") ?? 600) || 600) * 1000, true, io.write, undefined,
-      ID.test(io.env.ENTOMATICAL_TASK || "") ? path.join(repo, ".entomatical", "wait", `${io.env.ENTOMATICAL_TASK}.json`) : undefined);
+    case "wait": {
+      const me = io.env.ENTOMATICAL_TASK;
+      return waitFor(repo, filterFor(argv, io.env, readTasks(repo)), (Number(opt(argv, "--timeout") ?? 600) || 600) * 1000, true, io.write, undefined,
+        ID.test(me || "") ? path.join(repo, ".entomatical", "wait", `${me}.json`) : undefined,
+        ID.test(me || "") ? () => priorityMail(path.join(repo, ".entomatical", "notices", me), sessionOf(io.env)) : undefined);
+    }
     case "watch": return waitFor(repo, filterFor(argv, io.env, readTasks(repo)), Infinity, false, io.write);
     case "listen":
       // `written` resolves once the text has left this process and rejects when it could not: a closed pipe is then that failed write,

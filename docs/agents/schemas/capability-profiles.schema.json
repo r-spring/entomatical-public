@@ -67,7 +67,7 @@
             }
           }
         },
-        "credentials": { "type": "array", "items": { "type": "string", "pattern": "^(account|env):[\\w.@-]{1,128}$" } }
+        "credentials": { "type": "array", "items": { "type": "string", "pattern": "^(account:[\\w.@+ ·:()-]{1,128}|env:[A-Z_][A-Z0-9_]{0,127})$", "not": { "pattern": "sk-|ghp_|gho_|github_pat_|xox[abpr]-|AKIA|AIza|eyJ|[A-Za-z0-9_-]{32}" } } }
       }
     }
   }

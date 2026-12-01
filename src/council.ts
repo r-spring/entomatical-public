@@ -177,6 +177,7 @@ export const makePackage = (c: PackageContent): ReviewPackage => ({ ...c, id: sh
 /** The facts a fixed package needs before it can be reviewed at all; a review whose evidence is unknown cannot pass, so it is not started. */
 export function packageGaps(c: PackageContent): string[] {
   const out: string[] = [];
+  if (!c.requirements.some(r => r.text.trim())) out.push("the package has no readable requirements");
   if (c.checkpoint !== "plan") {
     if (!c.candidate) out.push("there is no clean candidate commit (a dirty tree is never a review identity)");
     const k = c.checks;
@@ -199,6 +200,9 @@ export function memberPrompt(pkg: ReviewPackage, member: Member, round: number, 
     ...checks.commands.map((command, i) => `- ${command}\n  Exit record: ${path.join(dir, `check-${i}.json`)}\n  Output: ${path.join(dir, `check-${i}.log`)}`),
     "A readable zero-byte output file means the command printed nothing. Verify the exit code in its exit record.",
   ].join("\n") : "";
+  const example = (blocked: boolean) => JSON.stringify({ package: pkg.id, member: member.key, verdict: blocked ? "unable-to-assess" : "pass",
+    criteria: pkg.rubric.criteria.map(c => ({ id: c.id, assessment: blocked ? "unknown" : "met" })), score: null, findings: [],
+    missingEvidence: blocked ? ["The candidate's recorded check output could not be read."] : [] });
   return `You are council member ${member.key}, round ${round}, checkpoint ${pkg.checkpoint} of governed run ${pkg.run}. Review package ${pkg.id} (the full package is at ${file}).
 Review independently and read-only: do not modify, create or commit files, open cards, delegate, or run board.js. Other members review the same package; you will not see their judgments.
 ${cand}
@@ -207,8 +211,12 @@ Acceptance:\n${pkg.acceptance.map((a) => `- ${a.id}: ${a.text}`).join("\n") || "
 Checks: ${checks ? `${checks.status} at ${checks.revision ?? "?"}\n${evidence || checks.commands.join("; ")}` : "none"}
 ${pkg.previous ? `Previous round ${pkg.previous.round} (${pkg.previous.outcome}); the root's dispositions are in the package file.\n` : ""}Criteria:\n${crit}\nSeverities:\n${sev}
 End your reply with exactly one JSON block in a \`\`\`json fence, nothing after it:
-{"package":"${pkg.id}","member":"${member.key}","verdict":"pass" | "changes-required" | "unable-to-assess","criteria":[{"id":"<criterion id>","assessment":"met" | "not-met" | "unknown","note":"..."}],"score":<0-10 or null>,"findings":[{"id":"F1","severity":"<severity id>","text":"...","requirements":["R-01"],"acceptance":["A-01"],"evidence":"<file:line, command or commit>"}],"missingEvidence":["what you needed and could not see"]}
-Assess every criterion. Unknown evidence is "unknown", never "met". changes-required names at least one material finding; pass leaves no criterion not-met and no material finding.`;
+Passing example
+${example(false)}
+Blocked example
+${example(true)}
+For a failed criterion use not-met. For changes-required, include a material finding with its own id, rubric severity, text, applicable requirement and acceptance IDs, and specific evidence. A score may be null or a number from 0 to 10.
+Use the exact criterion IDs above. Leave missingEvidence empty when the evidence is sufficient. A nonempty list or an unknown assessment makes the round unable to assess. Name the specific missing evidence when that is the result. changes-required names at least one material finding; pass leaves no criterion not-met and no material finding.`;
 }
 
 // ---- member judgments ----
@@ -231,6 +239,8 @@ export function validJudgment(raw: unknown, pkg: ReviewPackage, member: string):
   if (o.score !== null && o.score !== undefined && (typeof o.score !== "number" || !Number.isFinite(o.score) || o.score < 0 || o.score > 10)) throw new Error("score must be a number from 0 to 10, or null");
   const criteria = Array.isArray(o.criteria) ? o.criteria.map((c, i) => { const x = only(c, ["id", "assessment", "note"], `criteria[${i}]`); if (!["met", "not-met", "unknown"].includes(x.assessment as string)) throw new Error(`criteria[${i}].assessment must be met, not-met or unknown`); return { id: String(x.id), assessment: x.assessment as Judgment["criteria"][number]["assessment"], ...(typeof x.note === "string" ? { note: x.note.slice(0, 1000) } : {}) }; }) : undefined;
   if (!criteria) throw new Error("criteria must be a list");
+  if (criteria.some(c => !pkg.rubric.criteria.some(expected => expected.id === c.id)) || new Set(criteria.map(c => c.id)).size !== criteria.length)
+    throw new Error("criteria must use each rubric ID at most once and may only name IDs in the package");
   // A criterion the member left out is unknown, never met.
   for (const c of pkg.rubric.criteria) if (!criteria.some((x) => x.id === c.id)) criteria.push({ id: c.id, assessment: "unknown", note: "not assessed" });
   const sevs = new Map(pkg.rubric.severities.map((s) => [s.id, s.material]));
@@ -244,7 +254,9 @@ export function validJudgment(raw: unknown, pkg: ReviewPackage, member: string):
     const ids = (k: string) => x[k] === undefined ? undefined : Array.isArray(x[k]) && (x[k] as unknown[]).every((y) => typeof y === "string" && y.length <= 40) ? (x[k] as string[]).slice(0, 20) : (() => { throw new Error(`findings[${i}].${k} must be a list of ids`); })();
     return { id: x.id, severity: x.severity as string, text: text(x.text, 2000, `findings[${i}].text`), ...(ids("requirements") ? { requirements: ids("requirements") } : {}), ...(ids("acceptance") ? { acceptance: ids("acceptance") } : {}), ...(typeof x.evidence === "string" ? { evidence: x.evidence.slice(0, 500) } : {}) };
   });
-  const missingEvidence = Array.isArray(o.missingEvidence) ? o.missingEvidence.filter((x): x is string => typeof x === "string").map((x) => x.slice(0, 500)).slice(0, 20) : [];
+  if (!Array.isArray(o.missingEvidence) || o.missingEvidence.length > 20 || !o.missingEvidence.every(x => typeof x === "string" && x.trim() && x.length <= 500))
+    throw new Error("missingEvidence must be a list of up to 20 specific evidence gaps of up to 500 characters each");
+  const missingEvidence: string[] = o.missingEvidence;
   const material = findings.filter((f) => sevs.get(f.severity));
   if (o.verdict === "changes-required" && !material.length) throw new Error("changes-required must name at least one material finding");
   if (o.verdict === "pass" && (material.length || criteria.some((c) => c.assessment === "not-met"))) throw new Error("a pass cannot carry a material finding or a criterion not met");
@@ -258,7 +270,7 @@ export interface MemberRun { key: string; account: string; provider?: string; mo
 export type DispositionKind = "confirmed" | "disproved" | "outside-scope" | "unresolved";
 export interface Disposition { finding: string; disposition: DispositionKind; evidence?: string; rationale?: string; by: string; at: string }
 export type Outcome = "reviewing" | "reconciliation" | "passed" | "changes-required" | "unable-to-assess";
-export interface Round { n: number; checkpoint: Checkpoint; package: string; /** sha of the package content without `previous`: the work under review. */ subject?: string; file: string; at: string; deadline: string; members: MemberRun[]; dispositions: Disposition[]; outcome?: { state: Outcome; reasons: string[]; degraded?: boolean; dissent: string[]; at: string }; decision?: { kind: "waiver"; by: "user"; reason: string; at: string } }
+export interface Round { n: number; checkpoint: Checkpoint; package: string; /** sha of the package content without `previous`: the work under review. */ subject?: string; file: string; at: string; /** Older boards stored a round-wide deadline. */ deadline?: string; members: MemberRun[]; dispositions: Disposition[]; outcome?: { state: Outcome; reasons: string[]; degraded?: boolean; dissent: string[]; at: string }; decision?: { kind: "waiver"; by: "user"; reason: string; at: string } }
 export interface CouncilRun { snapshot: CouncilSnapshot; rounds: Round[] }
 
 const SETTLED: MemberState[] = ["returned", "invalid", "unavailable"];

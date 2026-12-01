@@ -430,7 +430,7 @@ export async function codexSelfTest(board: Board) {
   const until = async (ok: () => unknown, ms: number) => { for (const end = Date.now() + ms; Date.now() < end; await sleep(500)) if (ok()) return true; return false; };
   const notes: string[] = [];
   const sub = board.onStatus((e) => notes.push(`${e.task.id}:${e.from}>${e.to}`));
-  // These checks drive the terminal flow (follow-ups, Esc, resume in a terminal), whatever entomatical.codexStart says.
+  // These checks drive the terminal flow (follow-ups, Esc, resume in a terminal), even with the Codex extension installed.
   const editorMode = board.codexEditor;
   board.codexEditor = () => false;
   try {

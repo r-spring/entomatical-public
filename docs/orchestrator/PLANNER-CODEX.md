@@ -3,7 +3,7 @@ Plan this task. A plan of two or more steps becomes an Entomatical plan file, an
 1. Read what you need in this repository to plan it well. Codex has no plan mode here, so change no file yet: propose the plan in your reply, ask the user to approve it, and stop there until the user answers.
 2. If the approved plan is a single step, write no plan file: carry that step out yourself in this session, now that it is approved. Stop here.
 3. With two or more steps, do not do the work itself. After the plan is approved, write ONE file, `{{workflows}}/<short-kebab-name>.plan.json`, by that full path: the main checkout's `workflows/` folder, not your worktree.
-   - Its format: {{schema}}
+   - Its format: {{schema}}. Use version 1 unless the operator requests governed execution (version 2)
    - Its rules ("Writing a workflow plan file"): {{guide}}
    - Name checks only by their names in {{checks}}. When a step needs a check that is not there, say so in your reply instead of inventing one.
    - Each step's worker cannot ask questions: put everything it needs in its `goal`.

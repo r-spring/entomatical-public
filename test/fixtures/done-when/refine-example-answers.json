@@ -1,4 +1,0 @@
-{
-  "source": "The clarification answers sent with refine-example: the question of refine-clarification with its suggested answer, in the board format Q: / A:.",
-  "response": "Q: What goes wrong with Retry checks on Windows? Say where you use it, what you expect to happen, and what happens instead, with any error text.\nA: Nothing beyond the draft. Reproduce the Retry checks failure on Windows first, tell me which failure you found, then fix that one; if nothing reproduces, ask me instead of guessing."
-}

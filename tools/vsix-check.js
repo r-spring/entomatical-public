@@ -34,7 +34,7 @@ const PANEL_WRAPPER = "wrapper/entomatical-claude.js";
 /** Source files (or folders, recursive) that must be in every package, byte for byte. */
 const MIRRORED_DIRS = ["media", "hook", "licenses", "docs/agents"];
 const MIRRORED = [...MIRRORED_DIRS, "workflows/checks.json", "workflows/README.md", "docs/orchestrator/BRIEF.md", "docs/orchestrator/REVIEWER.md", "docs/orchestrator/WATCHER.md",
-  "docs/orchestrator/PLANNER.md", "docs/orchestrator/PLANNER-CODEX.md", PANEL_WRAPPER, "tools/board.js", "tools/prune-codex-helpers.py", "tools/finish-linux-helpers.py", "tools/folder-holders.ps1", "tools/ledger.js", "tools/codex-panel-bridge.cjs", "tools/codex-panel-patch.cjs",
+  "docs/orchestrator/PLANNER.md", "docs/orchestrator/PLANNER-CODEX.md", PANEL_WRAPPER, "wrapper/entomatical-codex.js", "wrapper/entomatical-grok.js", "tools/board.js", "tools/prune-codex-helpers.py", "tools/finish-linux-helpers.py", "tools/folder-holders.ps1", "tools/ledger.js", "tools/codex-panel-bridge.cjs",
   "THIRD_PARTY_NOTICES.md", "LICENSE", "CHANGELOG.md", "CONTRIBUTING.md", "SECURITY.md", "docs/ledger.md", "docs/refinement-prompt.md", "docs/parakeet-cli.md", "docs/user-guide.md", "docs/getting-started.md", "docs/development.md"];
 // workflows stays a runtime prefix, so a packaged archive plan shows as unexpected.
 const RUNTIME_PREFIXES = [...MIRRORED_DIRS, "workflows", "docs/orchestrator", "tools", "out", "wrapper", "node_modules"].map((dir) => `extension/${dir}/`);
@@ -54,8 +54,8 @@ const TERMINAL_SHARED = [
  */
 const NATIVE_NOTICES = { "node_modules/node-addon-api/LICENSE.md": "89024017b88a9f2b763f79b941a4f2db3b4428edfcacdc0b23866b2da633ad0c" };
 const TERMINAL_NATIVE = {
-  windows: ["win32-x64", "win32-arm64"].flatMap((arch) => ["conpty.node", "conpty_console_list.node", "conpty/conpty.dll", "conpty/OpenConsole.exe"].map((f) => `node_modules/node-pty/prebuilds/${arch}/${f}`)),
-  linux: ["linux-x64", "linux-arm64"].map((arch) => `node_modules/node-pty/prebuilds/${arch}/pty.node`),
+  windows: ["win32-x64"].flatMap((arch) => ["conpty.node", "conpty_console_list.node", "conpty/conpty.dll", "conpty/OpenConsole.exe"].map((f) => `node_modules/node-pty/prebuilds/${arch}/${f}`)),
+  linux: ["linux-x64"].map((arch) => `node_modules/node-pty/prebuilds/${arch}/pty.node`),
 };
 /** Never in a package: generated, private or development-only paths. */
 const FORBIDDEN_PREFIXES = ["extension/node_modules/", "extension/src/", "extension/test/", "extension/eval/", "extension/dist/", "extension/docs/evidence/",

@@ -140,13 +140,13 @@ function syncChoices() {
   orchestrator.label.title = ORCHESTRATOR_TIP;
   // F132: the panel is Claude's, so the choice is offered only for an orchestrator on a Claude account; hidden, it sends Terminal.
   openInBox.hidden = !orchestrator.box.checked || codex || !!acp || !!selectedPlan || state.orchestratorEnabled === false;
-  // F131: where this window opens the provider's cards in an extension panel (state.providerPanels: Antigravity's extension, or the one
-  // entomatical.grokExtension names), Card terminal is a free choice for them too: ticked keeps the card in its terminal.
+  // F131: where this window opens the provider's cards in an extension panel (state.providerPanels: Antigravity's extension, or Grok's
+  // through the Grok relay), Card terminal is a free choice for them too: ticked keeps the card in its terminal.
   const providerPanel = acp && !unattended ? state.providerPanels?.[acp] : undefined;
-  const termOnly = !!acp && !unattended && !providerPanel;
+  const termOnly = acp === "grok" && !unattended && !providerPanel;
   if (termOnly && !cardTerminal.box.disabled) { cardTerminal.box.dataset.was = String(cardTerminal.box.checked); cardTerminal.box.checked = true; cardTerminal.box.disabled = true; }
   else if (!termOnly && cardTerminal.box.disabled) { cardTerminal.box.checked = cardTerminal.box.dataset.was === "true"; cardTerminal.box.disabled = false; }
-  cardTerminal.label.title = termOnly ? "Grok and Antigravity always run in the card's terminal." : providerPanel ? `Run this task in a terminal inside its card instead of ${providerPanel}.` : CARD_TERMINAL_TIP;
+  cardTerminal.label.title = termOnly ? "Grok runs in the card's terminal." : providerPanel ? `Run this task in a terminal inside its card instead of ${providerPanel}.` : acp === "antigravity" && !unattended ? "Run agy inside the card. Leave unchecked to open agy in an editor tab." : CARD_TERMINAL_TIP;
   syncPlanPrompt();
 }
 // Beside Add task: Haiku names the task. A task's Done when comes from Refine draft or Improve prompt, applied with the draft (below);
@@ -224,6 +224,19 @@ function carryDraftPicks() {
     send("setActionPick", { action, pick });
   }
 }
+// F140 (the user, 29 November 2026): once, on the host's first state, the model, effort and permission menus take the picks of the last
+// Add task in this workspace (state.lastUsed; none with entomatical.newTask.rememberLastUsed off), and the account menu its account
+// (render). An unsent draft keeps its own picks.
+let lastUsedApplied = false;
+function startOnLastUsed() {
+  if (lastUsedApplied) return;
+  lastUsedApplied = true;
+  const used = state.lastUsed;
+  if (!used || promptBox.value.trim() || selectedPlan) return;
+  if (draftAccount !== null) draftAccount = undefined;
+  delete accountBox.dataset.names; // render picks the account again
+  for (const [box, value] of [[modelBox, used.model], [effortBox, used.effort], [permissionBox, used.permission]]) { box.dataset.want = value || ""; delete box.dataset.choices; }
+}
 // The Orchestrator tickbox (F69): the card gets the brief in its first message and may open cards of its own; a Claude one runs in a board terminal, the others headless. Never remembered: it is unticked after Add task.
 const ORCHESTRATOR_TIP = "After plan approval this card can open and manage child cards on any supported provider within the run limits.";
 const orchestrator = toggle("orchestrator", "Allow delegation", ORCHESTRATOR_TIP);
@@ -265,7 +278,7 @@ function syncPlanPrompt() {
   if (planPromptBox.value !== text) { planPromptBox.value = text; planPromptBox.rows = Math.min(24, text.split("\n").length + 2); }
 }
 // Card terminal (F89): the Claude or Codex session runs in a terminal on its card. Its parent cards can read it and type in it, and are
-// told when you type there. Grok and Antigravity always run there, so the box is ticked and greyed for them.
+// told when you type there. Grok without a provider panel always runs there.
 const CARD_TERMINAL_TIP = "Run this task in a terminal inside its card instead of a VS Code terminal or the Claude panel. Its parent card (and theirs) can read that terminal and type into it, and is told when you type there.";
 const cardTerminal = toggle("cardTerminal", "Card terminal", CARD_TERMINAL_TIP);
 // Capability profile (phase 2, src/profiles.ts): shown only once a profile file exists. Provider defaults is its own explicit choice; a
@@ -391,6 +404,8 @@ const submitTask = (type) => {
   if (type === "create") {
     fields.createId = latestCreate = newRequestId();
     fields.profileRevision = shownProfile()?.revision;
+    // F140: the picks, not what a fixed menu shows (Plan first on Codex); the host keeps them for the next form in this workspace.
+    fields.lastUsed = { model: modelBox.dataset.want || "", effort: effortBox.dataset.want || "", permission: permissionBox.dataset.want || "" };
   } else {
     battleSubmitted = helpers;
     send(type, fields);
@@ -654,7 +669,7 @@ const accountsBox = el("details", { className: "accounts", open: true, ontoggle(
   renderAccounts();
 } }, accountSummary,
   el("p", { className: "muted", textContent: "IDE default applies to new Claude chats in all VS Code windows. Existing sessions keep their accounts. Codex accounts are picked per task." }),
-  el("p", { className: "muted", textContent: "Grok and Antigravity rows show what their CLIs record on this computer. Neither reports plan limits." }), accountList,
+  accountList,
   el("div", { className: "row" }, addAccount, refreshAccounts, "Refresh sign-ins and usage. Usage also updates after sign-in."), syncRow);
 let switchingAccount;
 const loginOpen = new Set();
@@ -671,6 +686,8 @@ function accountWindows(u, plan) {
   const windows = [];
   if (fiveHourShown(plan, u)) windows.push([300, u, "fiveHour"]);
   windows.push([7 * 1440, u, "week"]);
+  // Per-model weekly limits (Fable): the fourth item is the model's name; each has its own reading time.
+  for (const s of u?.scoped || []) windows.push([7 * 1440, { at: s.at, w: s.pct, wResets: s.resets }, "w", s.name]);
   return windows;
 }
 // tail: the reading's age, on the same line as the last window's reset (the user, 3 November 2026); tip says how it updates.
@@ -685,6 +702,10 @@ function quota(label, u, key, tail = "", tip = "") {
 
 /** Token counts as 950, 12.3k, 4.5M (F93). */
 function tokensShort(x) { return x >= 999_950 ? `${Math.round(x / 1e5) / 10}M` : x >= 1000 ? `${Math.round(x / 100) / 10}k` : String(Math.round(x)); }
+function grokWeeklyReading(row) {
+  const q = row.weeklyQuota;
+  return q && { at: Date.parse(q.readAt), week: q.percentUsed, weekResets: Date.parse(q.resetsAt) / 1000 };
+}
 function renderAccounts() {
   const focused = accountList.contains(document.activeElement) ? document.activeElement : undefined;
   const focusKey = focused?.dataset.focusKey;
@@ -697,12 +718,16 @@ function renderAccounts() {
   if (accountsBox.open !== want) accountsBox.open = accountsKnownOpen = want;
   // Collapsed, the summary still shows each signed-in account's usage, the one thing needed while tasks run.
   const chip = (r) => {
-    if (r.provider === "grok" || r.provider === "antigravity") // F93: no plan limits from either CLI, so the chip shows the day's tokens
+    if (r.provider === "grok") {
+      const reading = usageWindow(grokWeeklyReading(r), "week");
+      return el("span", { className: "usage-chip", textContent: `${r.email || r.folder}: weekly ${reading.value === undefined ? reading.text : `${Math.round(reading.value)}%`}`, title: "Grok weekly usage" });
+    }
+    if (r.provider === "antigravity")
       return el("span", { className: "usage-chip", textContent: `${r.email || r.folder}: 24 h ${tokensShort(r.recent?.day || 0)} tokens`,
-        title: r.provider === "grok" ? "Grok" : "Antigravity: conversations active in the last 24 hours" });
-    const parts = accountWindows(r.usage, r.plan).flatMap(([minutes, reading, key]) => {
+        title: "Antigravity: conversations active in the last 24 hours" });
+    const parts = accountWindows(r.usage, r.plan).flatMap(([minutes, reading, key, model]) => {
       const { value } = usageWindow(reading, key);
-      return value === undefined ? [] : [`${windowShort(minutes)} ${Math.round(value)}%`];
+      return value === undefined ? [] : [`${model || windowShort(minutes)} ${Math.round(value)}%`];
     }).join(" · ");
     return el("span", { className: "usage-chip", textContent: `${r.email || r.folder}: ${parts || "usage not reported"}`, title: r.provider === "codex" ? "Codex" : "Claude" });
   };
@@ -722,11 +747,13 @@ function renderAccounts() {
       return el("div", { className: "account" },
         el("div", { className: "account-who" }, el("span", { className: "provider", textContent: name }), ` · ${signed}`),
         el("div", { className: "muted", textContent: where }),
+        grok && r.loggedIn ? quota("Weekly limit", grokWeeklyReading(r), "week", r.weeklyQuota ? `Reported ${stamp(r.weeklyQuota.readAt)}` : "", "Usage shared across Grok products, including Build.") : null,
+        grok && r.usageError ? el("div", { className: "warning", textContent: r.usageError }) : null,
         rc ? el("div", { className: "usage", textContent: grok
           ? `This computer: 24 h ${tokensShort(rc.day)} tokens (${tokensShort(rc.dayOutput)} output) · 7 days ${tokensShort(rc.week)} (${tokensShort(rc.weekOutput)} output)`
           : `This computer, conversations active in the last 24 h: ${tokensShort(rc.day)} tokens (${tokensShort(rc.dayOutput)} output) · 7 days ${tokensShort(rc.week)} (${tokensShort(rc.weekOutput)} output)`,
-          title: grok ? "Every Grok session of this profile on this computer, from its usage.json, by each turn's end. Grok reports no plan limits."
-            : "Each Antigravity conversation's whole total, counted when it last changed: Antigravity records no time per call. Antigravity reports no plan limits." }) : null,
+          title: grok ? "Tokens from this profile's local sessions, counted when each turn ended."
+            : "Each Antigravity conversation's whole total, counted when it last changed. Antigravity records no time per call." }) : null,
         el("div", { className: "row" }, act(r.loggedIn ? "Sign in again" : "Sign in", "accountLogin"), act(`Open ${name}`, "accountOpen"),
           !grok || r.removable ? act(grok ? "Remove" : "Hide", "accountRemove", grok ? "Move this profile and its history to the trash" : "Hide this row without changing the Google sign-in") : null));
     }
@@ -766,8 +793,8 @@ function renderAccounts() {
         r.configDir && !r.provider && !r.active ? act("Remove", "accountRemove", "Move this account folder to the trash") : null)); // not ~/.claude, Codex or the IDE default
     login.ontoggle = () => { if (login.open) loginOpen.add(r.configDir); else loginOpen.delete(r.configDir); };
     login.firstChild.dataset.focusKey = `${r.configDir}:manage`;
-    const quotas = windows.map(([minutes, reading, key], i) =>
-      quota(windowLabel(minutes), reading, key, i === windows.length - 1 ? age : "", tip));
+    const quotas = windows.map(([minutes, reading, key, model], i) =>
+      quota(model ? `${model} weekly limit` : windowLabel(minutes), reading, key, i === windows.length - 1 ? age : "", tip));
     const status = quotas.at(-1)?.querySelector(".usage-age")
       || el("div", { className: "muted usage-age", textContent: "Usage not available yet. Select Refresh to request it." });
     // Keep the disclosure beside the final reset/age, without a separate empty controls row.
@@ -1029,6 +1056,13 @@ const decide = (requestId, action) => { if (requestId) send("helperDecision", { 
 const answerText = (r, boxes) => r.questions.map((q, i) => `${q.question}\n${boxes[i].value.trim() || "Unanswered; preserve ambiguity."}`).join("\n\n");
 function requestRefinement(target, answers = "", boxes) {
   const prev = refinements.get(target);
+  if (answers && prev?.kind !== "questions") return;
+  if (answers && (draftValue(target) !== prev.original || pinMoved(prev, target))) {
+    prev.notice = draftValue(target) !== prev.original
+      ? "Your draft changed after these questions were asked. Refine the current draft before using answers."
+      : PIN_MOVED;
+    saveDrafts(); refreshRefinement(target); return;
+  }
   const original = answers ? prev.original : draftValue(target);
   const selection = answers ? prev.selection : refinementSelection();
   if (!original.trim() || !validRefinementSelection(selection)) return;
@@ -1122,9 +1156,9 @@ function refinementSection(target) {
     controls.append(el("p", { role: "alert", textContent: r.error }), button("Dismiss", () => { clearRefinement(target); saveDrafts(); refreshRefinement(target); }));
     return controls;
   }
+  if (r.notice) controls.append(el("p", { role: "alert", textContent: r.notice }));
   if (r.handoff) controls.append(el("p", { className: "muted", textContent: `Handoff mode: a task prompt for a new session, written from ${r.handoff}. Apply replaces the handoff in the box.` }));
   if (r.kind === "questions") {
-    if (r.notice) controls.append(el("p", { role: "alert", textContent: r.notice }));
     const boxes = r.questions.map((q, i) => {
       // Pre-filled with the helper's suggested answer until you edit it; clearing the box means no answer.
       const box = el("textarea", { rows: 2, value: r.answerDrafts?.[i] ?? q.suggested ?? "", ariaLabel: q.question });
@@ -1149,8 +1183,9 @@ function refinementSection(target) {
     // What Apply leaves in the box: the revision, or the draft itself when only its Done when is applied (an already clear draft).
     const appliedText = r.kind === "revision" ? r.revision : r.original;
     const applyNow = () => {
-      if (draftValue(target) !== r.original) { r.error = "Your draft changed. Refine it again to avoid overwriting your edits."; saveDrafts(); refreshRefinement(target); return; }
-      if (pinMoved(r, target)) { r.error = PIN_MOVED; saveDrafts(); refreshRefinement(target); return; }
+      if (draftValue(target) !== r.original) { r.notice = "Your draft changed. Refine it again to avoid overwriting your edits."; saveDrafts(); refreshRefinement(target); return; }
+      if (pinMoved(r, target)) { r.notice = PIN_MOVED; saveDrafts(); refreshRefinement(target); return; }
+      r.notice = undefined;
       r.applied = true; pinDone(r, "refine", target, appliedText); decide(r.requestId, "apply"); setDraft(target, appliedText);
     };
     if (r.kind === "revision") {
@@ -1172,6 +1207,8 @@ function refinementSection(target) {
       // Advisory checks from the host (src/prompt-lint.ts): missing files or scripts, leaked helper paths, a much longer text.
       for (const f of r.lint || []) controls.append(el("p", { className: "muted", textContent: `Check: ${f.message} (${f.text})` }));
     }
+    if (r.answers) controls.append(el("details", {}, el("summary", { textContent: "Answers sent to Refine draft" }),
+      el("textarea", { readOnly: true, rows: 4, value: r.answers, ariaLabel: "Answers sent to Refine draft" })));
     controls.append(...doneProposalView(r, target));
     return controls;
   }
@@ -1448,6 +1485,7 @@ const HAND_BACK_TIP = "Give this card back to the board. Its open session is clo
 const REVIEW_TIP = "Review this card's work against its Done when, on Fable or Astra at medium effort. Uses account usage.";
 const FINISH_TIP = "Close the session, commit, merge with the remote's latest, push, update the local branch, then delete the worktree. Stops the card's own work if it is still running, never another card's. Shows the plan first; stops and keeps the worktree if a step fails, and if the remote (GitHub) does not accept it, asks the task's session whether to fix the cause.";
 function canFollowUp(t) {
+  if (t?.codexPanelControls) return t.status !== "needs-input" && t.status !== "done";
   // F131: a card whose conversation runs in an extension panel takes a follow-up there, running or at rest, while the board can type
   // into that panel (the host's panelFollowUp: Antigravity's, not a panel known only by its manifest).
   if (t?.providerPanel && !t.cardTerminalStarted) return !!t.panelFollowUp;
@@ -1474,31 +1512,31 @@ function card(t) {
   // F131: the card's conversation runs in an extension panel (Task.providerPanel), not in a terminal.
   const inPanel = isAcpTask(t) && !!t.providerPanel && !t.cardTerminalStarted;
   // A checks-only plan card runs no session (F72): the board runs its steps and merges them into it; Finish is its one action.
-  if (!t.sessionId && !live && t.planRun?.review !== "checks" && !terminalResume && !inPanel) {
+  if (t.status !== "done" && !t.sessionId && !live && t.planRun?.review !== "checks" && !terminalResume && !inPanel) {
+    // F131: no Start terminal beside it (29 November 2026): Card terminal on Add task is the way to a card's own terminal.
     actions.push(act("Start", "start", "primary"));
-    // F131: where Start opens this card in its provider's extension panel, Start terminal is the way to its own terminal.
-    if (isAcpTask(t) && state.providerPanels?.[t.provider] && !t.cardTerminal && !t.headless && !t.orchestrator && !t.openedBy && !t.battle && !t.workflow) actions.push(act("Start terminal", "startTerminal"));
   }
   if (terminalResume) actions.push(Object.assign(button("Resume", () => send("resume", { id: t.id }), "Continue this card in a new terminal on the same worktree. The provider's earlier terminal conversation is not reopened."), { className: "primary" }));
   if ((t.openedBy || t.orchestrator) && !live && !t.cancelled && !t.sessionId) actions.push(act("Cancel card", "cancel"));
   if (live && (!firstTurn || panelFirstTurn)) {
-    if ((isAcpTask(t) && t.cardTerminalStarted) || t.cardTerminal) actions.push(Object.assign(button("Focus terminal", () => cardTerminals?.focus(t.id)), { className: "primary" }));
+    if (t.cliEditorTab) actions.push(act("Focus terminal", "open", "primary"));
+    else if ((isAcpTask(t) && t.cardTerminalStarted) || t.cardTerminal) actions.push(Object.assign(button("Focus terminal", () => cardTerminals?.focus(t.id)), { className: "primary" }));
     // F41: a live, idle Claude Code background session is in no window, so there is nothing to open: Resume (below) ends it and continues it here.
     else if (!t.idleBackground && !reviewEditor) actions.push(act("Focus", "open", "primary"));
   }
-  if (own) actions.push(act("Stop", "stop", "danger"));
+  if (own || t.codexPanelControls && (t.status === "running" || t.status === "needs-input")) actions.push(act("Stop", "stop", "danger"));
+  const follow = () => Object.assign(button("Follow-up", () => {
+    drafts.set(t.id, drafts.get(t.id) || ""); saveDrafts(); render(); draftBox(t.id)?.focus({ preventScroll: true });
+  }), { className: "secondary", disabled: pendingSends.has(t.id) });
+  if (t.codexPanelControls && canFollowUp(t)) actions.push(follow());
   if (inPanel) {
     // F131: Focus shows the conversation in its panel; a follow-up goes to it where the board can type there; Start terminal starts over in the card's terminal.
     if (!live) actions.push(act("Focus", "open"));
-    if (t.panelFollowUp && t.status !== "done") actions.push(Object.assign(button("Follow-up", () => {
-      drafts.set(t.id, drafts.get(t.id) || ""); saveDrafts(); render(); draftBox(t.id)?.focus({ preventScroll: true });
-    }), { className: "secondary", disabled: pendingSends.has(t.id) }));
+    if (t.panelFollowUp && t.status !== "done") actions.push(follow());
     if (!live && t.worktree && t.status !== "done") actions.push(act("Start terminal", "startTerminal"));
   } else if (t.sessionId && t.worktree && isAcpTask(t)) {
     if (!live) {
-      if (!t.cardTerminalStarted) actions.push(Object.assign(button("Follow-up", () => {
-        drafts.set(t.id, drafts.get(t.id) || ""); saveDrafts(); render(); draftBox(t.id)?.focus({ preventScroll: true });
-      }), { className: "secondary", disabled: pendingSends.has(t.id) }));
+      if (!t.cardTerminalStarted) actions.push(follow());
       actions.push(act("Start terminal", "startTerminal"));
     }
   } else if (terminalResume) actions.push(act("Start terminal", "startTerminal"));
@@ -1797,18 +1835,20 @@ function card(t) {
     el("span", { className: "battle-provider", textContent: t.provider === "codex" ? "Codex" : ACP_NAMES[t.provider] || "Claude" }),
     el("span", { className: "battle-tag", textContent: "Battle Royale" })) : null;
   // F131: where the conversation is, and what the board can and cannot do there.
-  const panelLine = inPanel ? el("div", { className: "muted", textContent: t.providerPanel.drives ? `In ${t.providerPanel.name}, on the model and mode picked there.`
+  const panelLine = inPanel ? el("div", { className: "muted", textContent: t.provider === "antigravity" && t.providerPanel.drives ? `In ${t.providerPanel.name}.`
+    : t.providerPanel.drives ? `In ${t.providerPanel.name}, on the model and mode picked there.`
     : `In ${t.providerPanel.name}. The board cannot see that session: press Stop when its turn has ended.` }) : null;
   const node = el("div", { className: "card" + (parent ? " child" : "") + (run ? " master" : "") },
     battleHead, title, chipRow, doing, orchLine, projectLine, councilLine, planRow, step, waiting, queued, held, interrupted, panelLine,
     t.launchError ? el("div", { role: "alert", textContent: `Launch failed: ${t.launchError}` }) : null,
+    t.memoryOom ? el("div", { role: "alert", textContent: `A command was ended at the memory limit (${t.memoryOom.size})` }) : null,
     ...(details ? [details] : detailParts),
-    promptList, reply, (isAcpTask(t) || t.cardTerminal) && t.worktree && !inPanel ? cardTerminals?.view(t) : null, deliveryLine(t), terminalInputLine(t), cost, agentList, completionView(t), doneReviewView(t), el("div", { className: "row" }, ...actions), followUp, runRow, runChildren);
+    promptList, reply, (isAcpTask(t) || t.cardTerminal) && t.worktree && !inPanel && !t.cliEditorTab ? cardTerminals?.view(t) : null, deliveryLine(t), terminalInputLine(t), cost, agentList, completionView(t), doneReviewView(t), el("div", { className: "row" }, ...actions), followUp, runRow, runChildren);
   node.dataset.task = t.id;
   node.dataset.status = column; // the stripe colour (board.css), by the column it is drawn in; needs-input is the loud one
   node.dataset.provider = t.provider || "claude"; // the top edge in the provider's colour
   if (t.battle) node.dataset.battle = t.battle; // F105: the neon look (board.css)
-  node.setAttribute("data-vscode-context", JSON.stringify({ webviewSection: "entomaticalTask", taskId: t.id, entomaticalOwn: own && !firstTurn && !(t.headless && !t.takenOver) && !(inPanel && !t.panelFollowUp), entomaticalDone: t.status === "done", entomaticalCanSwitch: t.status !== "done", entomaticalAsana: !!state.asana && t.status !== "done", entomaticalObsidian: (!!state.obsidian && state.contextSource === "obsidian" || !!t.obsidian) && t.status !== "done", entomaticalCanMerge: !!t.worktree && !t.adopted && !live, entomaticalCanFinish: !!t.worktree && !t.adopted,
+  node.setAttribute("data-vscode-context", JSON.stringify({ webviewSection: "entomaticalTask", taskId: t.id, entomaticalOwn: t.codexPanelControls ? canFollowUp(t) : own && !firstTurn && !(t.headless && !t.takenOver) && !(inPanel && !t.panelFollowUp), entomaticalDone: t.status === "done", entomaticalCanSwitch: t.status !== "done", entomaticalAsana: !!state.asana && t.status !== "done", entomaticalObsidian: (!!state.obsidian && state.contextSource === "obsidian" || !!t.obsidian) && t.status !== "done", entomaticalCanMerge: !!t.worktree && !t.adopted && !live, entomaticalCanFinish: !!t.worktree && !t.adopted,
     entomaticalMaster: !!run, entomaticalPaused: !!t.paused,
     // F117: Make orchestrator, for a card of the user's own that is not one yet (Board.makeOrchestratorRefusal asks the same and decides).
     entomaticalCanOrchestrate: state.orchestratorEnabled !== false && !t.orchestrator && !t.openedBy && !t.planRun && !t.workflow && !t.battle && !t.role && !t.council && !t.governedBy && t.status !== "done",
@@ -1956,12 +1996,14 @@ function conditionItem(t, x, e) {
 
 // The task's completion rule and its latest acceptance-check run.
 function completionView(t) {
-  const c = t.completion, run = t.checks;
+  const configuringRoot = t.governedView?.isRoot || t.orchestrator && !t.orchestrator.root && t.plan && !t.approved;
+  const c = t.completion || (configuringRoot ? { commands: [] } : undefined), run = t.checks;
   if (!c?.doneWhen && !c?.commands?.length && !(c && t.status !== "done")) return null;
   // While running too: a check that never exits (a dev server, an open handle) would otherwise hold Finish, Merge and Discard for good.
   // Step 3: also when a condition's check result is Stale, missing, or only on uncommitted work (its detail says "Retry checks").
   const rerun = c?.commands?.length && run?.status !== "running" && (t.evidence || []).some((e) => e.check && (e.objective === "stale" || e.objective === "needs-evidence" || e.unclean));
-  const retry = run?.status === "error" || run?.status === "running" || rerun ? button("Retry checks", () => send("checksRetry", { id: t.id })) : null;
+  const finalChecks = t.governedView?.isRoot && c.commands?.length && t.worktree && !t.paused && !t.cancelled && t.status !== "done";
+  const retry = run?.status === "error" || run?.status === "running" || rerun || finalChecks ? button(!run && finalChecks ? "Run checks" : "Retry checks", () => send("checksRetry", { id: t.id })) : null;
   if (retry) retry.className = "secondary";
   // A failed check names what failed and shows why (the lines naming the failure, then the end of its output), with Fix it.
   const f = run?.status === "error" ? run.failure : undefined;
@@ -2091,7 +2133,9 @@ function render(fromHost = false) {
     const choices = groups.length === 1 ? options(groups[0][1]) : groups.map(([label, names]) => el("optgroup", { label }, ...options(names)));
     accountBox.replaceChildren(...(placeholder ? [placeholder, ...choices] : choices));
     const changedDefault = accountBox.dataset.active !== (state.activeAccount || "");
-    accountBox.value = draftAccount !== undefined ? draftAccount || "" : changedDefault && state.accounts.includes(state.activeAccount) ? state.activeAccount
+    const used = state.lastUsed?.account; // F140
+    accountBox.value = draftAccount !== undefined ? draftAccount || "" : state.accounts.includes(used) ? used
+      : changedDefault && state.accounts.includes(state.activeAccount) ? state.activeAccount
       : state.accounts.includes(chosen) ? chosen : state.activeAccount || state.accounts[0] || "";
     accountBox.dataset.active = state.activeAccount || "";
     accountBox.dataset.names = names;
@@ -2167,7 +2211,7 @@ window.addEventListener("message", (e) => {
   if (cardTerminals?.message(e.data)) return;
   if (e.data.refinement) {
     const r = e.data.refinement, current = refinements.get(r.target);
-    if (!current || current.requestId !== r.requestId) return;
+    if (!current || current.requestId !== r.requestId || !current.pending && !current.error) return;
     // A reload already marked it interrupted; the cancel the reload caused must not replace that message (second review, item 2).
     if (r.error && !current.pending) return;
     // A failed "Use answers" round gives its questions and typed answers back (F59-6); a late result clears an earlier error (F19-3).
@@ -2272,6 +2316,7 @@ window.addEventListener("message", (e) => {
   state = e.data;
   snapshotReady = !state.error;
   if (snapshotReady) carryDraftPicks(); // F53: once, after the host has said which picks it holds
+  if (snapshotReady) startOnLastUsed();
   if (selectedPlan && planSetup) {
     const choices = JSON.stringify([state.accounts, state.codex, state.externalProviders, state.acpCatalogs, (state.tasks || []).map((t) => [t.id, t.title])]);
     if (choices !== planSetup.element.dataset.choices) { planSetup.element.dataset.choices = choices; planSetup.updateState(state); }

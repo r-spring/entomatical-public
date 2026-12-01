@@ -26,16 +26,19 @@ export interface QueueTask {
 /** Holds a session slot: in Running, or started and not yet reporting (queued with a session id). */
 export const active = (t: QueueTask) => t.status === "running" || (t.status === "queued" && !!t.sessionId);
 
-/** Ordinary workers with a branch still on the board need proof it landed in their opener. Plans and watchers have their own gates. */
-export const needsParentIntegration = (t: QueueTask) => !!t.openedBy && !!t.branch && !t.workflow && !t.role &&
-  (!t.watchedBy || t.watchedBy === t.openedBy) && t.integrated?.into !== t.openedBy;
+/** A watched result releases work on the opener's branch only after the watcher delivers it there. */
+export function needsParentIntegration(t: QueueTask, tasks: QueueTask[] = []): boolean {
+  if (!t.openedBy || !t.branch && !t.integrated || t.workflow || t.integrated?.into === t.openedBy) return false;
+  const holder = t.integrated && tasks.find(card => card.id === t.integrated!.into);
+  return !(holder?.status === "done" && !holder.cancelled && holder.integrated?.into === t.openedBy);
+}
 
 /**
  * A card that releases the cards waiting on it: Done, or in Review after a real Stop with its acceptance checks passed (or none).
  * A watched card (an orchestrator's child, a plan step) only at Done: until its watcher merges it, a card that branches from the
  * watcher's branch would not have its changes (plan files, F72, 5 November 2026). A discarded card never: its work did not land.
  */
-export const finished = (t: QueueTask) => !t.discarded && !t.cancelled && (t.status === "done" && !needsParentIntegration(t)
+export const finished = (t: QueueTask, tasks: QueueTask[] = []) => !t.discarded && !t.cancelled && (t.status === "done" && !needsParentIntegration(t, tasks)
   || (!(t.watchedBy ?? t.openedBy) && t.status === "review" && !t.interrupted && (!t.completion?.commands.length || t.checks?.status === "complete")));
 
 // The discarded-blocker rule (discarded, blocked, discardedText) is from the parallel F72 build on card 3a156f's helper branch
@@ -51,8 +54,8 @@ export function waitReason(task: QueueTask, tasks: QueueTask[], maxRunning: numb
     if (!d) continue; // a deleted card holds nothing back (a discarded one that was deleted left `blocked` behind)
     if (d.discarded) return discardedText(d.title);
     if (d.cancelled) return `Blocked: ${d.title} was cancelled`;
-    if (d.status === "done" && needsParentIntegration(d)) return `Waiting for ${d.title} to be integrated`;
-    if (!finished(d)) return d.status === "review" && d.interrupted ? `Waiting: ${d.title} was interrupted` : `Starts after ${d.title}`;
+    if (d.status === "done" && needsParentIntegration(d, tasks)) return `Waiting for ${d.title} to be integrated`;
+    if (!finished(d, tasks)) return d.status === "review" && d.interrupted ? `Waiting: ${d.title} was interrupted` : `Starts after ${d.title}`;
   }
   if (maxRunning <= 0) return undefined;
   const running = tasks.filter(t => t.id !== task.id && (active(t) || starting?.(t.id))).length;
@@ -72,6 +75,16 @@ export function toStart(tasks: QueueTask[], maxRunning: number): QueueTask[] {
   }
   return out;
 }
+
+const QUIET_ALERT_MS = 45 * 60_000;
+
+/** Check for a quiet managed turn. Read transcripts and worker activity only for an eligible card. */
+export const quietForAlert = (c: { headless?: boolean; status: string; adopted?: boolean; started: boolean; interactive: boolean; held: boolean },
+  activity: () => number | undefined, now: number) => {
+  if (!c.headless || c.status !== "running" || c.adopted || !c.started || c.interactive || c.held) return false;
+  const at = activity();
+  return at !== undefined && now - at >= QUIET_ALERT_MS;
+};
 
 /** The panel returned a result before the Board finished updating the card and its pending messages. */
 export class PanelUpdateError extends Error {}

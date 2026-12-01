@@ -1,0 +1,28 @@
+{
+  "v": 2,
+  "name": "Record the README heading",
+  "review": "model",
+  "deliveryChecks": ["example-note"],
+  "reusable": true,
+  "permission": "auto",
+  "reviewer": { "permission": "ask" },
+  "execution": {
+    "limits": { "active": 2, "directChildren": 1, "depth": 1 },
+    "allowed": ["provider-defaults"],
+    "defaultChild": "provider-defaults"
+  },
+  "steps": [
+    {
+      "id": "record",
+      "title": "Record the heading",
+      "goal": "Copy the first heading from README.md into docs/plan-example/notes.md, commit it, and submit the revision.",
+      "contract": {
+        "reads": ["README.md"],
+        "writes": ["docs/plan-example/notes.md"],
+        "artifacts": ["docs/plan-example/notes.md"],
+        "acceptance": ["docs/plan-example/notes.md contains the first README heading verbatim."],
+        "resources": ["named:heading-report"]
+      }
+    }
+  ]
+}

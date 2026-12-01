@@ -752,7 +752,7 @@ export function doneWhenConditions(text = ""): string[] {
   }
   const bullet = /^([-*])\s/.exec(t)?.[1];
   if (bullet) return t.slice(2).split(` ${bullet} `).map((s) => s.trim()).filter(Boolean);
-  return t.split(/(?<=[.!?])\s+/).reduce<string[]>((out, s) => {
+  return t.split(/(?<=[.!?])\s+(?!\s|\[check:)/i).reduce<string[]>((out, s) => {
     const last = out[out.length - 1];
     return last && (/\b(?:e\.g|i\.e)\.$/i.test(last) || (/\betc\.$/i.test(last) && /^[a-z]/.test(s))) ? [...out.slice(0, -1), `${last} ${s}`] : [...out, s];
   }, []);

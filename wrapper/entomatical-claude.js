@@ -6,10 +6,11 @@
 //
 // Every call passes straight through, except a chat session (stream-json) that Entomatical asked for:
 // Entomatical writes <repo>/.entomatical/launch/pending.txt just before it opens a new Claude panel, and
-// <repo>/.entomatical/launch/<session id>.txt for later resumes. Each file holds three lines: the task's worktree, its
+// <repo>/.entomatical/launch/<session id>.txt for later resumes. Each file starts with three lines: the task's worktree, its
 // account config folder (empty = ~/.claude) and its hooks settings file (which also carries the task's model and effort).
 // That session runs in the worktree, with CLAUDE_CONFIG_DIR set (or cleared for the main account) and
 // --settings <hooks file> added. pending.txt adds the first-prompt file and the session name (--name).
+// A sixth line can set the Linux scope's memory limit for either kind of start.
 // It never reads or touches login data.
 //
 // The wrapper that claudeCode.claudeProcessWrapper named before Entomatical took the setting (for example a memory-cap
@@ -123,7 +124,7 @@ function apply(args, run) {
   log(`launch file ${launch ?? "none"}${resume !== undefined ? ` for resume ${resume}` : " (new session)"}`);
   if (!launch) return undefined;
 
-  // Lines: worktree, account config folder, hooks settings file, and for a new session the first-prompt file and session name.
+  // Lines: worktree, account config folder, hooks settings file, optional prompt file, session name and Linux memory limit.
   // Both files are read before anything changes, so a failed read leaves the session as the panel started it, not half set up.
   const lines = retry(() => fs.readFileSync(launch, "utf8")).split(/\r?\n/);
   let prompt;
@@ -143,6 +144,7 @@ function apply(args, run) {
   run.cwd = lines[0];
   if (lines[1]) run.env.CLAUDE_CONFIG_DIR = lines[1];
   else delete run.env.CLAUDE_CONFIG_DIR; // main-account tasks must not inherit the IDE default
+  if (process.platform === "linux" && /^[1-9][0-9]*[MG]$/.test(lines[5])) run.env.CLAUDE_SCOPE_MEM_MAX = lines[5];
   if (lines[2] && fs.existsSync(lines[2])) {
     args.push("--settings", lines[2]);
     // The extension's own --permission-mode=<mode> outranks the file's permissions.defaultMode (seen on the Linux machine, 4 November 2026),
@@ -158,7 +160,11 @@ function apply(args, run) {
       args[at] = `--permission-mode=${mode}`;
     }
   }
-  if (lines[2]) strictArgs(lines[2], args, run);
+  if (lines[2]) {
+    strictArgs(lines[2], args, run);
+    const messaging = lines[2].replace(/\.json$/, ".board-mcp.json");
+    if (!run.strictMcp && messaging !== lines[2] && fs.existsSync(messaging)) args.push("--mcp-config", messaging);
+  }
   if (lines[2]) run.metricDir = path.join(path.dirname(path.dirname(lines[2])), "metrics");
   if (claimed && lines[4]) args.push("--name", lines[4]); // the panel tab follows the session_title_changed this makes
   if (prompt === undefined) return undefined;
@@ -290,7 +296,8 @@ function noteRateLimit(line, key, m) {
     // unrounded percentages, which move even when the rounded ones do not.
     fs.appendFileSync(path.join(dir, `${key}.readings.jsonl`), JSON.stringify({ ...next, fiveHourExact, weekExact, sessionId: session }) + "\n");
     const tmp = `${file}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(next));
+    // Per-model limits (Fable) come only from the board's usage query: keep its last ones.
+    fs.writeFileSync(tmp, JSON.stringify({ ...next, ...(Array.isArray(last.scoped) && { scoped: last.scoped }) }));
     fs.renameSync(tmp, file);
   } catch (e) {
     log(`usage not written: ${e.message}`);

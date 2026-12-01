@@ -6,6 +6,8 @@
 !wrapper/entomatical-claude.exe
 !wrapper/entomatical-rec.exe
 !wrapper/entomatical-claude.js
+!wrapper/entomatical-codex.js
+!wrapper/entomatical-grok.js
 # Ship runtime role briefs explicitly; broad negations also let internal repair reports through.
 # workflows/: the check catalogue and its guide only; archive/ holds internal plans.
 !workflows/checks.json
@@ -34,7 +36,6 @@
 !tools/finish-linux-helpers.py
 !tools/folder-holders.ps1
 !tools/codex-panel-bridge.cjs
-!tools/codex-panel-patch.cjs
 !docs/refinement-prompt.md
 !THIRD_PARTY_NOTICES.md
 !licenses/**
@@ -55,11 +56,7 @@
 !node_modules/node-pty/prebuilds/win32-x64/*.node
 !node_modules/node-pty/prebuilds/win32-x64/conpty/*.dll
 !node_modules/node-pty/prebuilds/win32-x64/conpty/*.exe
-!node_modules/node-pty/prebuilds/win32-arm64/*.node
-!node_modules/node-pty/prebuilds/win32-arm64/conpty/*.dll
-!node_modules/node-pty/prebuilds/win32-arm64/conpty/*.exe
 !node_modules/node-pty/prebuilds/linux-x64/*.node
-!node_modules/node-pty/prebuilds/linux-arm64/*.node
 
 !docs/parakeet-cli.md
 

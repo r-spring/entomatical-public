@@ -64,6 +64,56 @@ def console_host(p):
         Path(os.environ["SystemRoot"]) / "System32" / "conhost.exe")
 
 
+def same_executable(path, exe):
+    try:
+        return bool(path) and os.path.samefile(path, exe)
+    except FileNotFoundError:
+        return False
+
+
+def codex_server(parent, cli):
+    exe = parent.exe()
+    if same_executable(cli, exe):
+        return True
+    # The editor can launch the standalone binary while PATH selects a shell wrapper.
+    standalone = Path.home() / ".codex/packages/standalone/current/bin/codex"
+    return sys.platform == "linux" and same_executable(standalone, exe)
+
+
+def bundled_repl(parent, proc):
+    if sys.platform != "linux" or proc.name() != "node_repl":
+        return False
+    bundled = Path("/usr/lib/chatgpt/resources/cua_node/bin/node_repl")
+    if not same_executable(bundled, proc.exe()) or len(proc.cmdline()) != 1:
+        return False
+    try:
+        stdio = {os.readlink(f"/proc/{proc.pid}/fd/{fd}") for fd in (0, 1)}
+        if len(stdio) != 2 or not all(link.startswith("pipe:[") for link in stdio):
+            return False
+        for fd in Path(f"/proc/{parent.pid}/fd").iterdir():
+            try:
+                stdio.discard(os.readlink(fd))
+            except FileNotFoundError:
+                continue
+            if not stdio:
+                return True
+    except FileNotFoundError:
+        return False
+    return False
+
+
+def has_nested_server(proc, members, cli, user):
+    # An editor started from a Codex session can host its own server. Its helpers
+    # are checked separately when the process scan reaches that inner server.
+    for ancestor in proc.parents():
+        if ancestor not in members:
+            break
+        if (ancestor.name().lower() in ("codex", "codex.exe") and ancestor.username() == user
+                and "app-server" in ancestor.cmdline()[1:] and codex_server(ancestor, cli)):
+            return True
+    return False
+
+
 def owned_groups(folder, servers):
     groups = []
     cli = shutil.which("codex.exe" if os.name == "nt" else "codex")
@@ -83,8 +133,13 @@ def owned_groups(folder, servers):
                 local = [p for p in members if at_folder(p, folder)]
                 if not local:
                     continue
-                if not cli or not os.path.samefile(cli, parent.exe()):
+                if root not in local and all(has_nested_server(proc, members, cli, user) for proc in local):
+                    continue
+                if not codex_server(parent, cli):
                     raise RuntimeError("The Codex server holding this worktree has a different executable.")
+                if local == [root] and members == [root] and bundled_repl(parent, root):
+                    groups.append((None, parent, root, members, local))
+                    continue
                 matched = [name for name, command, args in servers if launcher(root, command, args)]
                 if not matched:
                     raise RuntimeError("A process in the worktree does not match a configured Codex helper.")
@@ -102,7 +157,8 @@ def owned_groups(folder, servers):
                 groups.append((matched[0], parent, root, members, local))
             except psutil.NoSuchProcess:
                 continue
-    if len({g[0] for g in groups}) != len(groups) or len({g[1] for g in groups}) > 1:
+    configured = [g[0] for g in groups if g[0] is not None]
+    if len(set(configured)) != len(configured) or len({g[1] for g in groups}) > 1:
         raise RuntimeError("Multiple Codex sessions may own these helpers.")
     return groups
 
@@ -192,7 +248,7 @@ def main():
     verify()
     for name, parent, root, members, local in groups:
         if a.inspect:
-            print(f"{name}: " + ", ".join(str(p.pid) for p in members))
+            print(f"{name or 'bundled node_repl'}: " + ", ".join(str(p.pid) for p in members))
             continue
         for p in reversed(members):
             try:
@@ -202,6 +258,8 @@ def main():
                 if (root.parent() != parent or not parent.is_running() or
                     (p != root and root not in p.parents()) or (p in local and not at_folder(p, folder))):
                     raise RuntimeError("A helper changed ownership during cleanup.")
+                if name is None and (root.children() or not codex_server(parent, codex) or not bundled_repl(parent, root)):
+                    raise RuntimeError("A bundled Codex helper changed ownership during cleanup.")
                 end(p)
             except (psutil.NoSuchProcess, ProcessLookupError):
                 pass

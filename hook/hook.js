@@ -144,6 +144,21 @@ function sessionLines(file, session) {
   } catch { return []; } finally { if (fd !== undefined) fs.closeSync(fd); }
 }
 
+/** The Linux scope's name, cumulative OOM kills and finite memory limit. */
+function scopeMemory(env) {
+  if (process.platform !== "linux") return undefined;
+  try {
+    const cgroup = /^0::(\/[^\n]*)$/m.exec(fs.readFileSync(env.ENTOMATICAL_CGROUP_FILE || "/proc/self/cgroup", "utf8"))?.[1];
+    if (!cgroup) return undefined;
+    const dir = path.join(env.ENTOMATICAL_CGROUP_ROOT || "/sys/fs/cgroup", cgroup);
+    const events = fs.readFileSync(path.join(dir, "memory.events"), "utf8");
+    const kills = Number(/^oom_kill[ \t]+(\d+)$/m.exec(events)?.[1]);
+    if (!Number.isSafeInteger(kills) || kills <= 0) return undefined;
+    const max = fs.readFileSync(path.join(dir, "memory.max"), "utf8").trim();
+    return { oom_scope: path.basename(cgroup), oom_kills: kills, memory_max: /^\d+$/.test(max) ? max : undefined };
+  } catch { return undefined; }
+}
+
 const append = (event, env = process.env, print = (text) => process.stdout.write(text)) => {
   // The editor's shared app-server cannot give each hook process a different environment. Entomatical registers only its own
   // panel threads beside this script; all other sessions still have no destination and are ignored.
@@ -158,7 +173,7 @@ const append = (event, env = process.env, print = (text) => process.stdout.write
   const codex = !process.argv[2] && (env.ENTOMATICAL_RUNTIME === "codex" || (!env.ENTOMATICAL_RUNTIME && !!destination));
   destination ||= out;
   if (!destination) return; // a Codex session Entomatical did not start
-  const line = { t: Date.now() };
+  const line = { t: Date.now(), ...scopeMemory(env) };
   if (env.ENTOMATICAL_TERMINAL_LAUNCH) line.terminal_launch_id = env.ENTOMATICAL_TERMINAL_LAUNCH;
   for (const k of KEEP) if (event[k] !== undefined) line[k] = event[k];
   if (codex && CODEX_TURN_HOOKS.has(event.hook_event_name)
@@ -173,6 +188,17 @@ const append = (event, env = process.env, print = (text) => process.stdout.write
   if (event.hook_event_name === "UserPromptSubmit") { const a = notifiedAgent(event.prompt); if (a) line.agent = a; }
   if (event.hook_event_name === "PermissionRequest" && typeof event.tool_name === "string") line.call = callId(event);
   fs.appendFileSync(destination, JSON.stringify(line) + "\n");
+  if (line.hook_event_name === "PostToolUse" && !line.agent_id && line.session_id) {
+    // A separate hook process can wake the working agent at a tool boundary. Only receive consumes the message.
+    const id = path.basename(destination, ".jsonl");
+    if (/^[a-f0-9]{6}$/i.test(id) && path.basename(path.dirname(destination)) === "events") {
+      try {
+        const mail = JSON.parse(fs.readFileSync(path.join(path.dirname(destination), "..", "notices", id, "priority.json"), "utf8"));
+        if (mail.session === line.session_id && typeof mail.hint === "string")
+          print(JSON.stringify({ hookSpecificOutput: { hookEventName: "PostToolUse", additionalContext: mail.hint } }));
+      } catch { /* the inbox has no priority signal */ }
+    }
+  }
   // F91: only a run with nobody to answer is stopped; elsewhere a person answers the prompt and nothing is printed.
   if (env.ENTOMATICAL_NO_PROMPTS !== "1" || line.hook_event_name !== "PermissionRequest" || line.agent_id !== undefined) return;
   const stop = refusalStop(sessionLines(destination, line.session_id), line);

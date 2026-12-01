@@ -34,15 +34,17 @@ process.stdin.on("data", (c) => (data += c)).on("end", () => {
     fs.mkdirSync(dir, { recursive: true });
     const file = path.join(dir, `${process.argv[2] || "main"}.json`);
     const next = { fiveHour: five, week, fiveHourResets: r.five_hour && r.five_hour.resets_at, weekResets: r.seven_day && r.seven_day.resets_at, at: Date.now(), source: "statusline" };
+    let scoped; // per-model limits (Fable) come only from the board's usage query: keep its last ones
     // Every reading that differs from the last one goes to <key>.readings.jsonl with the session that saw it, so a later study
     // can put each change in the limits beside the API calls made at that time (hook.js writes those).
     let last = {};
     try { last = JSON.parse(fs.readFileSync(file, "utf8")) || {}; } catch { /* no earlier reading */ }
+    if (Array.isArray(last.scoped)) scoped = last.scoped;
     if (["fiveHour", "week", "fiveHourResets", "weekResets"].some((k) => last[k] !== next[k])) {
       fs.appendFileSync(path.join(dir, `${process.argv[2] || "main"}.readings.jsonl`), JSON.stringify({ ...next, sessionId: status.session_id }) + "\n");
     }
     const tmp = `${file}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(next));
+    fs.writeFileSync(tmp, JSON.stringify({ ...next, scoped }));
     fs.renameSync(tmp, file);
   } catch { /* locked or unwritable: the summary still prints */ }
   process.stdout.write(`5h ${five === undefined ? "?" : five}% · week ${week === undefined ? "?" : week}%`);

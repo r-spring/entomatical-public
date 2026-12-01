@@ -167,7 +167,7 @@
       },
       focus(id) { cards.get(id)?.term?.focus(); },
       prune(tasks) {
-        const present = new Set(tasks.filter((task) => task.provider === "grok" || task.provider === "antigravity" || task.cardTerminal).map((task) => task.id));
+        const present = new Set(tasks.filter((task) => task.worktree && (task.provider === "grok" || task.provider === "antigravity" || task.cardTerminal)).map((task) => task.id));
         for (const [id, card] of cards) if (!present.has(id)) { card.observer?.disconnect(); card.term?.dispose(); cards.delete(id); }
       },
     };

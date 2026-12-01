@@ -140,7 +140,7 @@ export interface Proc { pid: number; ppid: number; name: string; command: string
  * The leftover processes the sweep ends (pure): each process whose command line names a path under <root>/.entomatical/wt/<card> or
  * <root>/.entomatical/tmp/<card> of a cleared board (<card> being a card's 6-hex id), with every process below it, never a protected pid (the extension host), anything above
  * one, or a system pid (4 and below). A path counts only where a path can start (the line's start, a space, a quote, = , ; : ( or /), so
- * /backup/home/rob/Entomatical does not pass for /home/rob/Entomatical. On Windows paths compare without case and with either slash. A
+ * /backup/home/user/Entomatical does not pass for /home/user/Entomatical. On Windows paths compare without case and with either slash. A
  * child counts only when it started after its parent: Windows hands a dead parent's pid to new processes.
  */
 export function leftovers(procs: readonly Proc[], roots: readonly string[], protect: readonly number[], platform: NodeJS.Platform = process.platform): number[] {

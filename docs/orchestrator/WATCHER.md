@@ -22,7 +22,7 @@ The board runs you on Opus at medium effort for a Claude root, and on Codex's So
 ## Your responsibilities
 
 1. Judge each assigned card's delivery against its packet: the root's `ORCHESTRATION.md` step that names the card, and the card's own prompt.
-2. Move each card to an end state: Done, cancelled by the root, or handed back with a reason.
+2. For each hand-back run `board.js transfer <id> --to <root> --reason "what remains"`. Read the reply before declaring ready. The root can then accept the work or cancel it.
 3. Keep the run's evidence intact. Keep originals and failing runs, commit your review notes, and give the root what it needs to integrate.
 4. Report once, in the format below, then run `ready`.
 

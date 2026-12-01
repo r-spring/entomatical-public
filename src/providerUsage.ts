@@ -1,6 +1,6 @@
 /**
  * Grok and Antigravity token counts, sign-in identity and recent totals (F93), read only from files each CLI writes for itself.
- * Nothing here calls a provider, and no login token is kept: a sign-in file is parsed for its email and dropped.
+ * These local measurements make no provider calls. The separate Grok account quota query is in acp.ts.
  *
  * Grok (CLI 1.0.70): <GROK_HOME>/sessions/<encodeURIComponent(cwd)>/<session>/usage.json is the usage ledger `grok usage` prints,
  * cumulative per session with a per-model split and per-turn rows; inputTokens includes cached and cache-write input.
@@ -12,7 +12,7 @@
  * the usage agy's ACP server reported for the same prompts. agy records no cache writes and no call times. The signed-in email is
  * agy's "applyAuthResult: email=" log line; the token itself is in the OS keyring.
  *
- * Neither CLI reports plan limits, so nothing here claims a share of a plan.
+ * Local token totals cover activity on this machine. Subscription quotas come from the provider.
  */
 import * as fs from "fs";
 import * as os from "os";
@@ -220,7 +220,7 @@ interface Conversation { workspaces: string[]; tokens: Tokens; calls: number; un
 const conversations = new Map<string, { key: string; c: Conversation }>();
 let sqliteModule: any;
 /** node:sqlite ships with the Node inside VS Code 1.10x and VSCodium (Node 24.21 there on 6 November 2026); older hosts have none. */
-function sqlite(): any {
+export function sqlite(): any {
   if (sqliteModule === undefined) { try { sqliteModule = require("node:sqlite"); } catch { sqliteModule = null; } }
   return sqliteModule;
 }

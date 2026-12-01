@@ -62,7 +62,8 @@ function usageLine(usage, now = Date.now(), plan) {
   const mins = Math.max(0, Math.floor((now - usage.at) / 60000));
   const age = mins >= 15 ? `last reported ${mins < 60 ? `${mins} min` : `${Math.floor(mins / 60)} h`} ago` : "";
   const parts = usage.windows ? usage.windows.map((w) => part(windowShort(w.minutes), "w", { at: usage.at, w: w.pct, wResets: w.resets }))
-    : [fiveHourShown(plan, usage) && part("5-hour", "fiveHour"), part("weekly", "week")];
+    : [fiveHourShown(plan, usage) && part("5-hour", "fiveHour"), part("weekly", "week"),
+      ...(usage.scoped || []).map((s) => part(s.name, "w", { at: s.at, w: s.pct, wResets: s.resets }))];
   return [...parts, age].filter(Boolean).join(" · ");
 }
 

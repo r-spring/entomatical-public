@@ -9,13 +9,15 @@ import { Board, Task, accounts, paste } from "./board";
 import { measuresText } from "./run-record";
 import { BOARD_CSP } from "./cardTerminal";
 import { git } from "./git";
-import { RemoteRefused, cleanupStatus, confirmationFor, type EffectConfirmation, landedWhere, readinessText, refusalPrompt, statusPath, vaultHelperMissing, vaultQuestionText, vaultStatus, type Authorization, type Readiness, type VaultQuestion } from "./finish";
+import { RemoteRefused, ResolverFailed, conflictPrompt, cleanupStatus, confirmationFor, type EffectConfirmation, landedWhere, readinessText, refusalPrompt, statusPath, vaultHelperMissing, vaultQuestionText, vaultStatus, type Authorization, type Readiness, type VaultQuestion } from "./finish";
 import { activeConfigDir, accountRows, externalProviderAccounts, addAccount, pickAccount, useAccount, initAccounts, disposeAccounts, logIn, logOut, removeAccount, onAccountsChanged, rescan, codexLogIn, codexLogOut, addGrokAccount, grokLogIn, openGrok, removeGrokAccount, addAntigravityAccount, antigravityLogIn, antigravityLoginId, openAntigravity, hideAntigravityAccount } from "./accounts";
 import { restoreClaudeModels, syncModels } from "./model-sync";
 import type { ModelProvider } from "./models";
-import { CODEX_HOOK, WSL_NOT_ANSWERING, awaitCodexWsl, bundledCodex, codexAccounts, codexChoice, codexCommand, codexModels, codexTextPath, codexVersion, codexWsl, findCodexWsl, findCodexWslLater, hookConfig, placeCodexHook, setCodexBinary, toCodexPath, useCodexWsl } from "./codex";
+import { CODEX_HOOK, WSL_NOT_ANSWERING, awaitCodexWsl, bundledCodex, codexAccounts, codexChoice, codexCommand, codexModels, codexTextPath, codexVersion, codexWsl, findCodexWsl, findCodexWslLater, hookConfig, installedBinary, placeCodexHook, setCodexBinary, toCodexPath, useCodexWsl } from "./codex";
+import { CODEX_INNER, RELAY, relay } from "./codexRelay";
+import { memoryLimit } from "./memory";
 import { codexSelfTest, finishTest, panelTest, providerPanelTest, runSelfTests, selfTest } from "./selftest";
-import { DEFAULT_DIR, otherAccountDirs, sameFolder, transitionNote, sessionTitle } from "./sessions";
+import { DEFAULT_DIR, otherAccountDirs, sameFolder, transitionNote, sessionTitle, writeFileAtomic } from "./sessions";
 import { checkWorkspace, setWorkspaceRepo, unmovedDataFolder } from "./workspace";
 import { offerSetup, setUpWorkspace } from "./workspace-setup";
 import { completionRule, generateText, helperPolicy, renameSavedSession, reviewRules, withRule, type DoneInput, type DoneProposal } from "./text-actions";
@@ -45,7 +47,7 @@ import { battleRun, capsFrom, masterPrompt, panelListenNote } from "./orchestrat
 import { autoFinish } from "./auto-finish";
 import { ensureOperatorToken } from "./operator";
 import { hostClock } from "./local-time";
-import { describePlanFile, findPlanFiles, loadPlanFile, planPreview, planningPrompt, type FoundPlan } from "./plan";
+import { describePlanFile, findPlanFiles, loadPlanFile, placeOrchestratorBrief, planPreview, planningPrompt, type FoundPlan } from "./plan";
 import { applyPlanSetup } from "./plan-setup";
 import { detectHandoff, handoffDir, handoffPrompt, listHandoffs } from "./handoffs";
 import { attachmentText, saveAttachments } from "./attachments";
@@ -54,12 +56,12 @@ import { type BattleEntry, battleFallbackTitle, battleLineup, battlePrompt, cont
 import { arenaBoards, arenaCards, arenaRuns, callOff, endProcesses, leftovers, listProcesses, stopArena, sweepArena, warnArena, type Stopped, type Warned } from "./arena";
 import { HELPER_EFFORT_ORDER, PICKS_KEY, applyPick, cleanPick, readPicks, type ActionKey, type ActionPick, type ActionPicks } from "./action-picks";
 import { antigravityChoices } from "./acp";
-import { PROFILE_FILE, catalog as profileCatalog, pin as pinProfile } from "./profiles";
+import { PROFILE_FILE, catalog as profileCatalog, pin as pinProfile, type Provider } from "./profiles";
 import { COUNCIL_FILE, councilCatalog, pinCouncil } from "./council";
 import { logFile, logInterrupted, setSink, startRun, summary, wasLogged, type RunLog } from "./error-log";
 import { HeadlessActivity } from "./headless-activity";
 import * as http from "http";
-import { ANTIGRAVITY_EXTENSION, antigravityPanel, manifestPanel, type PanelHost, type ProviderPanel } from "./providerPanel";
+import { ANTIGRAVITY_EXTENSION, GROK_EXTENSION, GROK_INNER, GROK_RELAY, antigravityPanel, grokPanel, type PanelHost, type ProviderPanel } from "./providerPanel";
 // The board's own quota rules (media/usage.js, shipped in the package), so the Switch account list reads a reset or old reading the same way.
 const { usageLine } = require(path.join(__dirname, "..", "media", "usage.js")) as { usageLine: (usage: unknown, now?: number, plan?: string) => string };
 
@@ -74,11 +76,13 @@ async function showTakeoverRequest(board: Board, task: Task, by: Task) {
   } catch (e) { void vscode.window.showErrorMessage(`Entomatical: ${e instanceof Error ? e.message : e}`); }
 }
 
-export function codexPanelStarter(hook: string): Board["startCodexPanel"] {
-  return async (task, prompt, launchToken, env, policy) => {
+/** localBridge: true when Entomatical's own bridge owns the start command, which then only works through the relay (F37). */
+export function codexPanelStarter(hook: string, localBridge: () => boolean = () => false): Board["startCodexPanel"] {
+  return async (task, prompt, launchToken, env, policy, messaging) => {
     const codexExtension = vscode.extensions.getExtension("openai.chatgpt");
     if (!codexExtension) return undefined;
     await codexExtension.activate();
+    if (relayIsOn() ? !(await relay.connect(10_000)) : localBridge()) return undefined; // relay not connected yet, or off so our bridge cannot reach Codex
     // The loaded sidecar must enforce the sandbox and retain the launch token after turn/start acknowledgement.
     const start = "entomatical.codexPanelStartWithTokenStopV1";
     if (!(await vscode.commands.getCommands(true)).includes(start)) return undefined;
@@ -87,7 +91,7 @@ export function codexPanelStarter(hook: string): Board["startCodexPanel"] {
       taskId: task.id, launchToken, cwd: toCodexPath(task.worktree!), prompt, gitSha, model: task.model, effort: task.effort,
       title: task.title, named: task.named, ...policy,
       env: { ...env, ENTOMATICAL_EVENTS: toCodexPath(env.ENTOMATICAL_EVENTS), ENTOMATICAL_REPO: toCodexPath(env.ENTOMATICAL_REPO) },
-      hooks: hookConfig(hook),
+      hooks: hookConfig(hook), ...(messaging ? { messaging } : {}),
     });
   };
 }
@@ -105,8 +109,9 @@ const panelHost: PanelHost = {
   activate: async (id) => { const e = vscode.extensions.getExtension(id); return e ? (e.isActive ? e.exports : await e.activate()) : undefined; },
   command: (id, ...args) => Promise.resolve(vscode.commands.executeCommand(id, ...args)),
   fileUri: (file) => vscode.Uri.file(file).toString(),
-  copy: (text) => Promise.resolve(vscode.env.clipboard.writeText(text)),
-  tell: (message) => void vscode.window.showInformationMessage(message),
+  windowFolder: () => { const f = vscode.workspace.workspaceFolders?.[0]; return f?.uri.scheme === "file" ? f.uri.fsPath : undefined; },
+  // The tab API prefixes a webview's type ("mainThreadWebview-<type>"), hence endsWith.
+  webviewTab: (viewType) => vscode.window.tabGroups.all.some((g) => g.tabs.some((t) => t.input instanceof vscode.TabInputWebview && t.input.viewType.endsWith(viewType))),
   post: (url, headers, body) => new Promise((resolve, reject) => {
     const request = http.request(url, { method: "POST", agent: false, timeout: 5000, headers: { ...headers, "Content-Length": Buffer.byteLength(body) } }, (res) => {
       let text = "";
@@ -121,35 +126,26 @@ const panelHost: PanelHost = {
   }),
 };
 
-type Panels = { key: string; antigravity?: ProviderPanel; grok?: ProviderPanel; grokProblem?: string };
+type Panels = { key: string; antigravity?: ProviderPanel; grok?: ProviderPanel };
 let panels: Panels | undefined;
+/** The installed Grok extension's id as VS Code spells it, when it is installed here. */
+const installedGrok = () => vscode.extensions.all.find((e) => e.id.toLowerCase() === GROK_EXTENSION)?.id;
 /**
- * The panels this window has: Antigravity's when its extension is installed; Grok's only when entomatical.grokExtension names the
- * folder of an extension that is installed here (there is no official Grok extension, so none is assumed). Made again when the
- * setting or the installed extensions change.
+ * The panels this window has: Antigravity's when its extension is installed; Grok's when the Grok extension is installed, not on
+ * Windows, and grok.cliPath names the Grok relay (turnOnGrokRelay). Made again when either changes.
  */
 function providerPanels(): Panels {
   try {
-    const grokPath = vscode.workspace.getConfiguration("entomatical").get<string>("grokExtension", "").trim();
     const antigravity = !!vscode.extensions.getExtension(ANTIGRAVITY_EXTENSION);
-    const key = `${grokPath}|${antigravity}|${vscode.extensions.all.length}`;
+    const grok = !WIN && grokRelayIsOn() ? installedGrok() : undefined;
+    const key = `${grok ?? ""}|${antigravity}|${vscode.extensions.all.length}`;
     if (panels?.key === key) return panels;
-    const grok = grokPath ? manifestPanel(grokPath, panelHost) : undefined;
-    return panels = { key, antigravity: antigravity ? antigravityPanel(panelHost) : undefined,
-      grok: typeof grok === "object" ? grok : undefined, grokProblem: typeof grok === "string" ? grok : undefined };
+    return panels = { key, antigravity: antigravity ? antigravityPanel(panelHost) : undefined, grok: grok ? grokPanel(panelHost, grok) : undefined };
   } catch { return { key: "" }; } // a host without the extensions API (a test's stand-in): no panels
 }
-/** Whether Start opens a provider's ordinary cards in its panel: Antigravity unless entomatical.antigravityStart says terminal; Grok when an extension is named. */
+/** Whether Start opens a provider's ordinary cards in its panel: whenever this window has it. */
 function providerPanelStarts(provider: "grok" | "antigravity"): boolean {
-  if (!providerPanels()[provider]) return false;
-  return provider === "grok" || vscode.workspace.getConfiguration("entomatical").get<string>("antigravityStart", "panel") === "panel";
-}
-/** Says once per value why the extension entomatical.grokExtension names cannot be used; Grok cards then keep their terminal. */
-let grokProblemTold: string | undefined;
-function tellGrokProblem() {
-  const problem = providerPanels().grokProblem;
-  if (problem && problem !== grokProblemTold) void vscode.window.showWarningMessage(`Entomatical: entomatical.grokExtension cannot be used, so Grok cards run in their card's terminal: ${problem}.`);
-  grokProblemTold = problem;
+  return !!providerPanels()[provider];
 }
 
 export async function activate(context: vscode.ExtensionContext) {
@@ -170,22 +166,14 @@ export async function activate(context: vscode.ExtensionContext) {
   try { await enableTerminalDictationShortcut(); }
   catch (e) { void vscode.window.showWarningMessage(`Entomatical: F8 speech shortcut could not be enabled: ${e instanceof Error ? e.message : String(e)}`); }
   const placeFiles = placesFiles(context.extensionMode);
-  const panelBridge = async (action: "install" | "remove") => {
-    const codex = vscode.extensions.getExtension("openai.chatgpt");
-    if (!codex) throw new Error("The Codex extension is not installed in this window.");
-    const patch = require(path.join(context.extensionPath, "tools", "codex-panel-patch.cjs")) as { change: (root: string, action: string) => string };
-    const message = patch.change(codex.extensionPath, action);
-    const choice = await vscode.window.showInformationMessage(`Entomatical: ${message}`, "Reload Window");
-    if (choice === "Reload Window") await vscode.commands.executeCommand("workbench.action.reloadWindow");
-  };
-  context.subscriptions.push(
-    vscode.commands.registerCommand("entomatical.enableCodexPanelBridge", () => report(panelBridge("install"))),
-    vscode.commands.registerCommand("entomatical.disableCodexPanelBridge", () => report(panelBridge("remove"))),
-  );
+  ownRelay = path.join(context.extensionPath, "wrapper", "entomatical-codex.js");
+  ownGrokRelay = path.join(context.extensionPath, "wrapper", "entomatical-grok.js");
   // Codex tasks, sign-in and usage reads run entomatical.codexPath, else the binary chatgpt.cliExecutable names (so both extensions
   // share one CLI), else the installed `codex` on PATH (codexChoice in codex.ts). Never the Codex extension's bundled copy, which updates rarely.
   const codexPath = vscode.workspace.getConfiguration("entomatical").get<string>("codexPath", "").trim();
-  const configured = vscode.workspace.getConfiguration("chatgpt").get<string | null>("cliExecutable")?.trim();
+  const cliExecutable = vscode.workspace.getConfiguration("chatgpt").get<string | null>("cliExecutable")?.trim();
+  // Entomatical's own Codex runs (terminals, usage, background turns) never go through the relay: they run the codex it starts.
+  const configured = isRelay(cliExecutable) ? relayInner() : cliExecutable;
   const codex = codexChoice(codexPath, configured, !!vscode.workspace.getConfiguration("chatgpt").get<boolean>("runCodexInWindowsSubsystemForLinux"));
   if (codex.via === "wsl") {
     // the user, 1 November 2026: Codex runs in WSL. The Codex extension then runs it in the first Ubuntu distro with WSL's ~/.codex,
@@ -194,10 +182,11 @@ export async function activate(context: vscode.ExtensionContext) {
     if (found) useCodexWsl(found.distro, found.home);
     else waitForCodexWsl(context); // never Windows Codex instead (8 November 2026): that cannot see WSL's sessions
   } else if (codex.file) setCodexBinary(codex.file);
-  // An unset or missing cliExecutable: the Codex extension runs its own copy (entomatical.codexPath does not change what it runs).
-  if (codex.via !== "wsl" || codexWsl()) void noteCodexVersion(codex.via, !(configured && fs.existsSync(configured)));
+  // An unset or missing cliExecutable: the Codex extension runs its own copy (entomatical.codexPath does not change what it runs). The relay runs ours.
+  if (codex.via !== "wsl" || codexWsl()) void noteCodexVersion(codex.via, !isRelay(cliExecutable) && !(configured && fs.existsSync(configured)));
   context.subscriptions.push(vscode.workspace.onDidChangeConfiguration((e) => {
     if (!["entomatical.codexPath", "chatgpt.cliExecutable", "chatgpt.runCodexInWindowsSubsystemForLinux"].some((k) => e.affectsConfiguration(k))) return;
+    if (settingRelay && relayIsOn()) { settingRelay = false; return; } // turnOnRelay has its own message
     // The Codex binary is chosen once, above.
     void vscode.window.showInformationMessage("Entomatical: the Codex setting changes which Codex runs once the window reloads.", "Reload Window")
       .then((pick) => { if (pick) void vscode.commands.executeCommand("workbench.action.reloadWindow"); });
@@ -233,25 +222,36 @@ export async function activate(context: vscode.ExtensionContext) {
       placeCodexHook(path.join(context.extensionPath, "tools", "board.js"), path.join(os.homedir(), ".entomatical", "board.js"));
     } else board.boardCli = path.join(context.extensionPath, "tools", "board.js"); // a dev host never replaces the placed copy (F87)
     // Codex's editor needs the Codex extension; without it, Codex tasks stay in a terminal.
-    board.codexEditor = () => vscode.workspace.getConfiguration("entomatical").get<string>("codexStart", "editor") === "editor" && !!vscode.extensions.getExtension("openai.chatgpt");
+    board.codexEditor = () => !!vscode.extensions.getExtension("openai.chatgpt");
     // F131: an ordinary Antigravity card opens in the Antigravity extension's panel while that extension is installed, and a Grok card
-    // in the extension entomatical.grokExtension names; without one, each keeps its card terminal.
+    // in the Grok extension's panel while grok.cliPath names the Grok relay; without one, each keeps its card terminal.
     board.providerPanel = (provider) => providerPanels()[provider];
     board.providerPanelStart = providerPanelStarts;
-    tellGrokProblem();
     context.subscriptions.push(
-      vscode.workspace.onDidChangeConfiguration((e) => {
-        if (!e.affectsConfiguration("entomatical.grokExtension") && !e.affectsConfiguration("entomatical.antigravityStart")) return;
-        tellGrokProblem();
-        board.refresh();
-      }),
+      vscode.workspace.onDidChangeConfiguration((e) => { if (e.affectsConfiguration("grok.cliPath")) board.refresh(); }),
       // ?.: a test's stand-in for vscode.extensions has getExtension only.
-      vscode.extensions.onDidChange?.(() => { tellGrokProblem(); board.refresh(); }) ?? { dispose() { /* nothing to listen to */ } });
+      vscode.extensions.onDidChange?.(() => board.refresh()) ?? { dispose() { /* nothing to listen to */ } });
     board.panelHook = placeFiles ? CODEX_HOOK : board.hookScript;
-    board.startCodexPanel = codexPanelStarter(board.panelHook);
+    let localBridge = false;
+    board.startCodexPanel = codexPanelStarter(board.panelHook, () => localBridge);
+    board.codexRelay = relayIsOn;
+    if (LINUX) board.memoryLimit = configuredMemoryLimit;
+    if (!WIN) {
+      // F37: the bridge runs here on the relay's connection. A Codex extension an older build patched may still own its command ids.
+      try { require(path.join(context.extensionPath, "tools", "codex-panel-bridge.cjs"))(vscode, relay, context.subscriptions); localBridge = true; }
+      catch (e) { console.log(`Entomatical: the Codex panel bridge was not loaded: ${e instanceof Error ? e.message : e}`); }
+    }
+    board.panelControlsAvailable = () => localBridge && relayIsOn();
+    if (localBridge) board.controlCodexPanel = async request => {
+      await vscode.extensions.getExtension("openai.chatgpt")?.activate();
+      if (!await relay.connect(3000)) throw new Error("The Codex panel relay is disconnected. Open Codex in this window and retry.");
+      await vscode.commands.executeCommand("entomatical.codexPanelControlV1", request);
+    };
     board.stopCodexPanel = async (threadId) => { await vscode.commands.executeCommand("entomatical.codexPanelStop", threadId); };
     board.cancelCodexPanelStart = async (token) => { await vscode.commands.executeCommand("entomatical.codexPanelCancelStart", token); };
     context.subscriptions.push(
+      vscode.commands.registerCommand("entomatical.codexPanelCanControl", (token: string, threadId: string, turnId?: string) => board.canControlCodexPanel(token, threadId, turnId)),
+      vscode.commands.registerCommand("entomatical.codexPanelActivity", (e: Parameters<Board["codexPanelActivity"]>[0]) => board.codexPanelActivity(e)),
       vscode.commands.registerCommand("entomatical.codexPanelPrepared", (e: { taskId: string; launchToken: string; threadId: string; transcript?: string }) =>
         board.prepareCodexPanel(e.taskId, e.launchToken, e.threadId, e.transcript)),
       vscode.commands.registerCommand("entomatical.codexPanelCanStart", (e: { taskId: string; launchToken: string; threadId: string }) =>
@@ -266,7 +266,8 @@ export async function activate(context: vscode.ExtensionContext) {
     // it names a program Finish runs.
     board.vaultOf = () => vscode.workspace.getConfiguration("entomatical").inspect("finish.vaults")?.globalValue;
     board.capsOf = () => capsFrom(vscode.workspace.getConfiguration("entomatical").get("orchestrator.caps"));
-    if (placeFiles) placeCodexHook(path.join(context.extensionPath, "docs", "orchestrator", "BRIEF.md"), board.briefPath); else board.briefPath = path.join(context.extensionPath, "docs", "orchestrator", "BRIEF.md");
+    if (!placeFiles) board.briefPath = path.join(board.dir, "hook-dev", "BRIEF.md");
+    placeOrchestratorBrief(path.join(context.extensionPath, "docs"), board.briefPath);
     if (placeFiles) placeCodexHook(path.join(context.extensionPath, "docs", "orchestrator", "WATCHER.md"), board.watcherPath); else board.watcherPath = path.join(context.extensionPath, "docs", "orchestrator", "WATCHER.md");
     // F129: the handoff format guide at a fixed path, so Write handoff and runContext can name it to a card in any repository.
     if (placeFiles) placeCodexHook(path.join(context.extensionPath, "docs", "agents", "HANDOFF-FORMAT.md"), board.handoffGuidePath); else board.handoffGuidePath = path.join(context.extensionPath, "docs", "agents", "HANDOFF-FORMAT.md");
@@ -405,15 +406,21 @@ export async function activate(context: vscode.ExtensionContext) {
   showAccount();
 
   state = context.globalState;
+  workspaceMemo = context.workspaceState;
   actionPicks = readPicks(state.get(PICKS_KEY));
   if (placeFiles) placeWrapper(context.extensionPath);
-  else devWrapper = path.join(context.extensionPath, "wrapper", WIN ? "entomatical-claude.exe" : "entomatical-claude.js");
+  if (placeFiles && LINUX) {
+    report(refreshRelayMemory());
+    context.subscriptions.push(vscode.workspace.onDidChangeConfiguration((e) => {
+      if (e.affectsConfiguration("entomatical.memory")) report(refreshRelayMemory());
+    }));
+  }
+  if (placeFiles && !WIN) report(turnOnRelay());
+  if (placeFiles && !WIN) report(turnOnGrokRelay());
+  if (!placeFiles) devWrapper = path.join(context.extensionPath, "wrapper", WIN ? "entomatical-claude.exe" : "entomatical-claude.js");
   const wrapper = vscode.workspace.getConfiguration("claudeCode").get<string>("claudeProcessWrapper")?.trim();
-  if (wrapper && isRetiredWrapper(wrapper)) report(setPanel(true)); // a retired build had the panel on: carry on with ours
-  context.subscriptions.push(
-    vscode.commands.registerCommand("entomatical.usePanel", () => report(setPanel(true))),
-    vscode.commands.registerCommand("entomatical.useTerminal", () => report(setPanel(false))),
-  );
+  if (wrapper && isRetiredWrapper(wrapper)) report(setPanel()); // a retired build had the panel on: carry on with ours
+  context.subscriptions.push(vscode.commands.registerCommand("entomatical.usePanel", () => report(setPanel())));
 
   context.subscriptions.push(vscode.commands.registerCommand("entomatical.login", () => report(addAccount())),
     vscode.commands.registerCommand("entomatical.loginCodex", () => report(codexLogIn())));
@@ -444,6 +451,7 @@ function repoRoot(): string | undefined {
  */
 let errorChannel: vscode.OutputChannel | undefined, errorBoardDir: string | undefined;
 const SHOW_LOG = "Show log";
+const ASK_CARD = "Ask the card to resolve it"; // a Finish its conflict resolver could not land (ResolverFailed)
 function showErrorLog() {
   if (errorChannel) errorChannel.show(true);
   else void openErrorLog();
@@ -681,6 +689,8 @@ class BoardView implements vscode.WebviewViewProvider, vscode.WebviewPanelSerial
                 idleBackground: board.idleBackground?.(t) || undefined,
                 // F131: a follow-up from the board reaches this card's conversation in its extension panel. ?.: as above.
                 panelFollowUp: board.panelTakesFollowUp?.(t) || undefined,
+                memoryOom: LINUX ? t.memoryOom : undefined,
+                codexPanelControls: board.panelControlsCard?.(t) && (owner ??= board.isOwner()) || undefined,
                 // F136: Hand Back shows on a card the user took over by resuming it, in the window that owns the board. ?.: as above.
                 canHandBack: board.canHandBack?.(t) && (owner ??= board.isOwner()) || undefined,
                 planReady: t.planFile && fs.existsSync(path.join(board.repo, t.planFile)) || undefined }; }) : []; // F99: Run this plan now, until it is archived or deleted
@@ -690,6 +700,8 @@ class BoardView implements vscode.WebviewViewProvider, vscode.WebviewPanelSerial
       ...hostClock(),
       autoStart: vscode.workspace.getConfiguration("entomatical").get<boolean>("autoStart", true), // off: the Haiku title tickbox has nothing to do
       cards: cardParts(), // F130: which optional parts each card draws
+      // F140: the new-task menus start on these; with entomatical.newTask.rememberLastUsed off, on the defaults.
+      lastUsed: vscode.workspace.getConfiguration("entomatical").get<boolean>("newTask.rememberLastUsed", true) ? workspaceMemo?.get(LAST_USED_KEY) : undefined,
       activeAccount: claudeDefaultName(),
       dictation: WIN || LINUX ? "Dictate into this box using the selected speech provider" : false,
       dictationNeedsAccount: false,
@@ -1466,8 +1478,13 @@ async function handle(board: Board | undefined, m: Record<string, unknown>, reco
     const choice = text(m.asana);
     const asana = choice ? { choice, project: text(m.asanaProject), generation: typeof m.asanaGeneration === "number" ? m.asanaGeneration : 0 } : undefined;
     try {
-      return await addCard(board, { title: text(m.title), prompt: orchestrator ? masterPrompt(readBrief(board.briefPath), prompt) : prompt, account, parentId,
+      const added = await addCard(board, { title: text(m.title), prompt: orchestrator ? masterPrompt(readBrief(board.briefPath), prompt) : prompt, account, parentId,
         model: text(m.model), effort: text(m.effort), completion, step, name: m.autoTitle !== false && !text(m.title).trim(), asana, obsidian: text(m.obsidian) }, recordPrompt);
+      // F140: kept even with the setting off, so switching it on starts on the last Add task. The form sends its picks, not what a
+      // fixed menu showed (Plan first on Codex), so the next form starts as this one was set.
+      const used = (m.lastUsed ?? {}) as Record<string, unknown>;
+      await workspaceMemo?.update(LAST_USED_KEY, { account, model: text(used.model), effort: text(used.effort), permission: text(used.permission) });
+      return added;
     } finally {
       if (bound) markCandidate(board.dir, bound, board.tasks.find((t) => t.spec?.specId === spec!.specId)?.id);
       if (done) markDoneBinding(board.dir, done.requestId, { usedBy: board.tasks.find((t) => t.completion?.from?.requestId === done.requestId)?.id });
@@ -1788,6 +1805,7 @@ async function handle(board: Board | undefined, m: Record<string, unknown>, reco
     }
     case "startTerminal":
     case "start":
+      if (task.status === "done") throw new Error("This task has already finished.");
       // Pressed while Haiku names it: the session would start without the name, and the start after naming would then fail.
       if (naming.has(task.id)) return void vscode.window.showInformationMessage(`Entomatical: "${task.title}" is being named. It starts once its title is made, or waits its turn behind Start after or the running limit.`);
       board.mustOwn(); // first: in another window Use panel would set this profile's claudeProcessWrapper, then Start would refuse
@@ -1805,6 +1823,7 @@ async function handle(board: Board | undefined, m: Record<string, unknown>, reco
       // A battle's orchestrator and the cards it opens run in their terminals too (a47807).
       if (["grok", "antigravity"].includes(String(task.provider)) && (m.type === "startTerminal" || !(task.headless || task.orchestrator) || inCardTerminal(task))) {
         // F131: Start opens an ordinary card in its provider's extension panel where that is this window's default; Start terminal never does.
+        // An unstarted card no longer offers Start terminal (29 November 2026): it comes from a started card, a panel card at rest, or an ended in-card terminal.
         // ?.: the stand-in boards of older handler tests lack it; Board always has it.
         if (m.type !== "startTerminal" && board.startsInProviderPanel?.(task)) { await board.startInProviderPanel(task); started(); break; }
         if (task.sessionId || task.providerPanel || (task as typeof task & { cardTerminalStarted?: boolean }).cardTerminalStarted) {
@@ -1819,7 +1838,9 @@ async function handle(board: Board | undefined, m: Record<string, unknown>, reco
           board.mustOwn();
           if (board.get(task.id) !== task) throw new Error("The card changed while awaiting confirmation.");
         }
-        await (board as unknown as { startCardTerminal: (item: typeof task) => Promise<void> }).startCardTerminal(task);
+        const editorTab = task.provider === "antigravity" && m.type === "start" && !task.cardTerminal && !task.cardTerminalStarted &&
+          !task.providerPanel && !task.sessionId && !task.headless && !task.orchestrator && !task.openedBy && !task.workflow && !task.battle;
+        await board.startCardTerminal(task, false, editorTab);
         started();
         break;
       }
@@ -1840,7 +1861,7 @@ async function handle(board: Board | undefined, m: Record<string, unknown>, reco
       started();
       break;
     case "open": {
-      const term = board.terminal(task);
+      const term = (task.cliEditorTab && board.cliTabs.get(task.id)) || board.terminal(task);
       const found = task.sessionId ? board.external.get(task.sessionId) : undefined;
       if (task.providerPanel && !task.cardTerminalStarted) await board.openProviderPanel(task); // F131: its conversation in the extension's panel
       else if (task.headless && !task.takenOver && task.sessionId) await headlessActivity!.open(task);
@@ -1879,7 +1900,7 @@ async function handle(board: Board | undefined, m: Record<string, unknown>, reco
       (board as unknown as { selectAcpOption: (task: import("./board").Task, id: string, value: string) => void }).selectAcpOption(task, text(m.optionId), text(m.value));
       break;
     case "stop":
-      board.stop(task);
+      await board.stop(task, true);
       break;
     case "handBack":
       // F136: a card the user took over goes back to the board; its idle session, if still open, is ended first (Board.handBack).
@@ -2046,7 +2067,9 @@ async function handle(board: Board | undefined, m: Record<string, unknown>, reco
             // 28 November ("stop it and finish"): the card's own work under way (board.ownWork) is named here and stopped only once
             // this dialog is confirmed; the live cards of its run were refused before it.
             const work = state.stops?.length ? `Stop this task's work under way (${state.stops.join("; ")})` : "";
-            const stop = work ? (!state.open ? `${work}.` : state.asking ? `${work}, close its session, which is waiting on a prompt (the prompt goes unanswered), and wait for its process to end.`
+            const grokClose = task.provider === "grok" && task.providerPanel?.conversation && !task.cardTerminalStarted;
+            const stop = grokClose ? `${work ? work + ". " : ""}Close this card's Grok session if it is open and wait for its process to end.`
+              : work ? (!state.open ? `${work}.` : state.asking ? `${work}, close its session, which is waiting on a prompt (the prompt goes unanswered), and wait for its process to end.`
               : `${work}, close its session and wait for its process to end.`)
               : !state.open ? "" : state.asking ? "Close this task's session, which is waiting on a prompt (the prompt goes unanswered), and wait for its process to end."
               : "Close this task's session tab and wait for its process to end.";
@@ -2118,6 +2141,21 @@ async function handle(board: Board | undefined, m: Record<string, unknown>, reco
             await vscode.window.showErrorMessage(`Entomatical: ${e.message} Its session could not be asked about it (${sent instanceof Error ? sent.message : String(sent)}). The prompt for it is on the clipboard.`, { modal: true });
             break;
           }
+        }
+        // the user, 29 November 2026: a conflict Finish's resolver did not settle can go to the card's own session, which knows the work.
+        if (e instanceof ResolverFailed && board.get(task.id) === task && task.worktree) {
+          const pick = await vscode.window.showErrorMessage(`Entomatical: ${e.message}`, { modal: true }, ASK_CARD, SHOW_LOG);
+          if (pick === SHOW_LOG) showErrorLog();
+          if (pick !== ASK_CARD) break;
+          const prompt = conflictPrompt(task.title, task.branch ?? branch ?? "", e);
+          try {
+            await askCard(board, task, prompt);
+            void vscode.window.showInformationMessage(`Entomatical: "${task.title}" was asked to resolve the conflict. When it says the merge is committed, press Finish again.`);
+          } catch (sent) {
+            await vscode.env.clipboard.writeText(prompt);
+            await vscode.window.showErrorMessage(`Entomatical: The card's session could not be asked (${sent instanceof Error ? sent.message : String(sent)}). The prompt for it is on the clipboard.`, { modal: true });
+          }
+          break;
         }
         // Modal so a stopped Finish cannot be missed; handle()'s caller would show only a passing notification. Show log: F103.
         if (await vscode.window.showErrorMessage(`Entomatical: ${e instanceof Error ? e.message : String(e)}`, { modal: true }, SHOW_LOG) === SHOW_LOG) showErrorLog();
@@ -2436,10 +2474,10 @@ async function prepareRule(board: Board, prompt: string, account: string, comman
   const writer = acp ? `the agent's default model on ${acp.name}` : `${name} at ${pick.effort} effort`;
   return vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, cancellable: true, title: `Entomatical: Done when, ${writer}` }, async (progress, token) => {
     const controller = new AbortController(), cancel = token.onCancellationRequested(() => controller.abort());
-    const timer = setTimeout(() => controller.abort(), 900_000); // keep the existing deadline for slow calls and account retries
+    const timer = setTimeout(() => controller.abort(), 30_000); // the board.js add waiting on it gives up after 90 s
     try {
       const r = await completionRule(path.join(dir, "rule"), prompt, projectContext(board.repo), { configDir, fallbackConfigDirs: fallback, ...(acp ? { via: acp.via } : pick) }, controller.signal,
-        (step) => progress.report({ message: step }), commands);
+        (step) => progress.report({ message: step }), commands, commands ? readCatalogue(board.repo) : undefined);
       const last = r.answered.at(-1); // a call another account answered after a usage limit
       if (last) useFallbackAccount(last.configDir, configDir, last.note);
       void vscode.window.showInformationMessage(acp ? `Entomatical: ${acpLabel(acp.provider)} wrote when the task is done on ${acp.name}.` : `Entomatical: ${name} wrote when the task is done at ${pick.effort} effort.`);
@@ -2451,8 +2489,8 @@ async function prepareRule(board: Board, prompt: string, account: string, comman
       const completion: import("./board").Task["completion"] = { commands: rule.commands, doneWhen: rule.doneWhen, goal: rule.goal, writer: r.writer, effort: r.effort, ...(r.rule.promptVersion ? { promptVersion: r.rule.promptVersion } : {}) };
       return { prompt: withRule(prompt, rule), completion };
     } catch (e) {
-      if (controller.signal.aborted) throw new Error(token.isCancellationRequested ? "Cancelled; the prompt is back in the form." : "Writing the Done when timed out; the prompt is back in the form.");
-      void vscode.window.showWarningMessage(`Entomatical: the task starts without a Done when. ${e instanceof Error ? e.message : String(e)}`);
+      const why = !controller.signal.aborted ? (e instanceof Error ? e.message : String(e)) : token.isCancellationRequested ? "Writing it was cancelled." : "Writing it took more than 30 s.";
+      void vscode.window.showWarningMessage(`Entomatical: the task starts without a Done when. ${why}`);
       return { prompt, completion: undefined };
     } finally { clearTimeout(timer); cancel.dispose(); }
   });
@@ -2662,10 +2700,13 @@ const WRAPPER = path.join(os.homedir(), ".entomatical", WIN ? "entomatical-claud
 // [bundled file in wrapper/, where it goes]. The Windows launcher starts the .js beside itself.
 const WRAPPER_FILES: [string, string][] = WIN
   ? [["entomatical-claude.exe", WRAPPER], ["entomatical-claude.js", path.join(path.dirname(WRAPPER), "entomatical-claude.js")]]
-  : [["entomatical-claude.js", WRAPPER]];
+  : [["entomatical-claude.js", WRAPPER], ["entomatical-codex.js", RELAY], ["entomatical-grok.js", GROK_RELAY]];
 // The claudeProcessWrapper value from before Entomatical's, which entomatical-claude.js starts claude through.
 const INNER = path.join(path.dirname(WRAPPER), "inner-wrapper");
 let state: vscode.Memento;
+/** F140: the account, model, effort and permission of the last Add task in this workspace (LAST_USED_KEY). */
+let workspaceMemo: vscode.Memento | undefined;
+const LAST_USED_KEY = "newTaskLastUsed";
 /** The right-click picks of the buttons that call a helper model (F102, src/action-picks.ts), kept per profile in globalState. */
 let actionPicks: ActionPicks = {};
 /** The account an action's pick names while it is still on the board; else the action's own account (the form's, or the card's). */
@@ -2690,6 +2731,112 @@ let devWrapper: string | undefined;
 function sameFile(a: string, b: string) {
   const norm = (p: string) => { let r: string; try { r = fs.realpathSync.native(p); } catch { r = path.resolve(p); } return WIN ? r.toLowerCase() : r; };
   return norm(a) === norm(b);
+}
+/** This build's own wrapper/entomatical-codex.js, which a dev host's chatgpt.cliExecutable may name by hand. */
+let ownRelay: string | undefined;
+/** Set while turnOnRelay changes chatgpt.cliExecutable, so the reload notice for setting changes stays quiet. */
+let settingRelay = false;
+const isRelay = (f: string | null | undefined) => !!f && (path.resolve(f) === RELAY || sameFile(f, RELAY) || (!!ownRelay && sameFile(f, ownRelay)));
+/** True when chatgpt.cliExecutable names the Codex relay (F37), so Codex's panel and the board share one app-server. */
+const relayIsOn = () => isRelay(vscode.workspace?.getConfiguration("chatgpt").get<string | null>("cliExecutable")?.trim()); // ?.: a test's stand-in may have no workspace
+const isFile = (f: string) => { try { return fs.statSync(f).isFile(); } catch { return false; } };
+/** The codex CODEX_INNER names, when that is a file. */
+function relayInner(): string | undefined {
+  try { const f = fs.readFileSync(CODEX_INNER, "utf8").split(/\r?\n/)[0].trim(); return f && isFile(f) ? f : undefined; } catch { return undefined; }
+}
+
+function configuredMemoryLimit(provider: Provider): string | undefined {
+  if (!LINUX) return undefined;
+  const setting = vscode.workspace.getConfiguration("entomatical").get<Partial<Record<Provider, unknown>>>("memory");
+  let meminfo = "";
+  if (setting?.[provider] === "auto") {
+    try { meminfo = fs.readFileSync("/proc/meminfo", "utf8"); } catch { /* leave the wrapper's default */ }
+  }
+  return memoryLimit(setting, provider, meminfo);
+}
+
+function relayInnerContents(inner: string, provider: "codex" | "grok" = "codex"): string {
+  const limit = configuredMemoryLimit(provider);
+  return limit ? `${inner}\nmem=${limit}\n` : inner + "\n";
+}
+
+/** Keeps the `mem=` line of each relay's inner file (Codex's and Grok's) at entomatical.memory's entry for its provider. */
+async function refreshRelayMemory() {
+  for (const [file, provider] of [[CODEX_INNER, "codex"], [GROK_INNER, "grok"]] as const) {
+    let before: string;
+    try { before = fs.readFileSync(file, "utf8"); }
+    catch (e) {
+      if ((e as NodeJS.ErrnoException).code === "ENOENT") continue;
+      throw e;
+    }
+    const after = relayInnerContents(before.split(/\r?\n/, 1)[0], provider);
+    if (after !== before) writeFileAtomic(file, after);
+  }
+}
+
+/**
+ * F37 (29 November 2026): points chatgpt.cliExecutable at the placed relay, so Codex cards open in Codex's own panel in every
+ * permission mode. CODEX_INNER keeps the codex the setting named before, else (only when it has none yet) the codex on PATH.
+ */
+async function turnOnRelay() {
+  const chatgpt = vscode.workspace.getConfiguration("chatgpt");
+  if (chatgpt.get<boolean>("runCodexInWindowsSubsystemForLinux") || !vscode.extensions.getExtension("openai.chatgpt") || !fs.existsSync(RELAY) || relayIsOn()) return;
+  const before = chatgpt.get<string | null>("cliExecutable")?.trim();
+  const write = LINUX ? writeFileAtomic : fs.writeFileSync;
+  if (before && isFile(before) && !isRelay(before)) write(CODEX_INNER, relayInnerContents(before));
+  else if (!fs.existsSync(CODEX_INNER)) { const found = installedBinary(); if (path.isAbsolute(found)) write(CODEX_INNER, relayInnerContents(found)); }
+  settingRelay = true;
+  try { await chatgpt.update("cliExecutable", RELAY, vscode.ConfigurationTarget.Global); }
+  catch (e) { settingRelay = false; throw e; }
+  if (!relayIsOn()) {
+    // chatgpt.cliExecutable is application-scoped: Global writes the default profile, and a profile that sets the key itself still wins here.
+    settingRelay = false;
+    void vscode.window.showWarningMessage(`Entomatical: this window's profile sets chatgpt.cliExecutable itself (${vscode.workspace.getConfiguration("chatgpt").get<string | null>("cliExecutable") ?? "null"}), which hides the Codex relay. Remove that line from this profile's settings (Preferences: Open User Settings (JSON)) and reload the window.`);
+    return;
+  }
+  const inner = relayInner();
+  const pick = await vscode.window.showInformationMessage(`Entomatical: chatgpt.cliExecutable now names the Codex relay (${RELAY}), so Codex cards open in Codex's own panel. It runs ${inner ?? "the codex on PATH"}. Reload the window for the Codex extension to start it.`, "Reload Window");
+  if (pick) await vscode.commands.executeCommand("workbench.action.reloadWindow");
+}
+/** This build's own wrapper/entomatical-grok.js, which a dev host's grok.cliPath may name by hand. */
+let ownGrokRelay: string | undefined;
+const isGrokRelay = (f: string | null | undefined) => !!f && (path.resolve(f) === GROK_RELAY || sameFile(f, GROK_RELAY) || (!!ownGrokRelay && sameFile(f, ownGrokRelay)));
+/** True when grok.cliPath names the Grok relay (F131), so Grok cards open in the Grok extension's panel. */
+const grokRelayIsOn = () => isGrokRelay(vscode.workspace?.getConfiguration("grok").get<string>("cliPath")?.trim()); // ?.: a test's stand-in may have no workspace
+/** What the Grok extension runs with grok.cliPath empty: ~/.grok/bin/grok, else the first grok on PATH; never a relay. */
+function grokFound(): string | undefined {
+  const dirs = [path.join(os.homedir(), ".grok", "bin"), ...(process.env.PATH ?? "").split(path.delimiter).filter((d) => path.isAbsolute(d))];
+  for (const f of dirs.map((d) => path.join(d, "grok"))) {
+    try { if (isFile(f) && !isGrokRelay(f)) { fs.accessSync(f, fs.constants.X_OK); return f; } } catch { /* not runnable */ }
+  }
+  return undefined;
+}
+/**
+ * F131 (29 November 2026): points grok.cliPath at the placed Grok relay, so Grok cards open in the Grok extension's panel. GROK_INNER
+ * keeps the grok the setting named before, else (only when it has none yet) grokFound's. Entomatical's own Grok runs (card terminals,
+ * headless ACP, sign-in, usage: acpCommand in acp.ts, providerBinary in accounts.ts) never read grok.cliPath, so they keep the real grok.
+ * The extension keeps the CLI it found until the window reloads (sidebar.js locateProvider caches it), so the message offers Reload Window.
+ */
+async function turnOnGrokRelay() {
+  const grok = vscode.workspace.getConfiguration("grok");
+  if (!installedGrok() || !fs.existsSync(GROK_RELAY) || grokRelayIsOn()) return;
+  const before = grok.get<string>("cliPath")?.trim();
+  const write = LINUX ? writeFileAtomic : fs.writeFileSync;
+  if (before && isFile(before) && !isGrokRelay(before)) write(GROK_INNER, relayInnerContents(before, "grok"));
+  else if (!fs.existsSync(GROK_INNER)) { const found = grokFound(); if (found) write(GROK_INNER, relayInnerContents(found, "grok")); }
+  await grok.update("cliPath", GROK_RELAY, vscode.ConfigurationTarget.Global);
+  if (!grokRelayIsOn()) {
+    // A workspace or folder value outranks the Global one just written.
+    const now = vscode.workspace.getConfiguration("grok"), seen = now.inspect<string>("cliPath");
+    const from = seen?.workspaceFolderValue !== undefined ? "a folder setting (.vscode/settings.json of this window's folder)"
+      : seen?.workspaceValue !== undefined ? "a workspace setting (this window's workspace or .vscode/settings.json)" : "a setting Entomatical cannot see";
+    void vscode.window.showWarningMessage(`Entomatical: grok.cliPath was set to the Grok relay (${GROK_RELAY}), but this window still reads it as ${JSON.stringify(now.get<string>("cliPath") ?? "")}, so Grok cards keep their card terminal. That value probably comes from ${from}.`);
+    return;
+  }
+  let inner: string | undefined;
+  try { inner = fs.readFileSync(GROK_INNER, "utf8").split(/\r?\n/)[0].trim() || undefined; } catch { inner = undefined; }
+  const pick = await vscode.window.showInformationMessage(`Entomatical: grok.cliPath now names the Grok relay (${GROK_RELAY}), so Grok cards open in the Grok panel. It runs ${inner ?? "the grok on PATH"}. Reload the window for the Grok extension to start it.`, "Reload Window");
+  if (pick) await vscode.commands.executeCommand("workbench.action.reloadWindow");
 }
 const isDevWrapper = (w: string | undefined) => !!w && !!devWrapper && sameFile(w, devWrapper);
 /** True when this build's wrapper is the claudeProcessWrapper setting. */
@@ -2932,46 +3079,37 @@ function isOwnWrapper(wrapper: string) {
 }
 
 /**
- * Turns the panel wrapper on or off. A wrapper set before it (e.g. a memory-cap launcher) is kept in the chain and put back on off.
+ * Turns the panel wrapper on. A wrapper set before it (e.g. a memory-cap launcher) is kept in the chain.
  * claudeProcessWrapper is a per-profile setting, but INNER is one file for the whole machine, so it is only ever set to a real
- * wrapper: a profile with none set must not clear the one another profile's sessions rely on. What this profile had before
- * is kept in its own globalState (per profile), so off puts back exactly that and never removes a wrapper the user set.
+ * wrapper: a profile with none set must not clear the one another profile's sessions rely on.
  */
-async function setPanel(on: boolean) {
-  if (on && wrapperIsOn()) return void (await state.update("panelDeclined", false)); // already ours, or the dev host's own wrapper
-  if (on && !fs.existsSync(WRAPPER)) throw new Error(`The panel wrapper is missing at ${WRAPPER}. Only an installed Entomatical places it; in an Extension Development Host set ENTOMATICAL_PLACE_FILES=1.`);
+async function setPanel() {
+  if (wrapperIsOn()) return; // already ours, or the dev host's own wrapper
+  if (!fs.existsSync(WRAPPER)) throw new Error(`The panel wrapper is missing at ${WRAPPER}. Only an installed Entomatical places it; in an Extension Development Host set ENTOMATICAL_PLACE_FILES=1.`);
   const config = vscode.workspace.getConfiguration("claudeCode");
   const current = config.get<string>("claudeProcessWrapper");
-  if (on && current !== WRAPPER) {
+  if (current !== WRAPPER) {
     let earlier = current?.trim() ?? "";
     // A retired build's wrapper is dropped; what it kept inside it is what this profile had before any Entomatical.
     for (let i = 0; earlier && isRetiredWrapper(earlier) && i < 8; i++) earlier = innerOf(earlier);
     if (earlier && isOwnWrapper(earlier)) earlier = "";
-    await state.update("wrapperBefore", earlier);
     if (earlier) fs.writeFileSync(INNER, earlier);
   }
-  // Off only undoes Entomatical's own setting; any other wrapper stays as it is.
-  if (!on && current !== WRAPPER && !isDevWrapper(current)) return void (await state.update("panelDeclined", true));
-  const saved = state.get<string>("wrapperBefore");
-  // Installs from before wrapperBefore existed only have INNER.
-  const before = saved ?? (fs.existsSync(INNER) ? fs.readFileSync(INNER, "utf8").trim() : "");
-  await config.update("claudeProcessWrapper", on ? WRAPPER : before && !isOwnWrapper(before) ? before : undefined, vscode.ConfigurationTarget.Global);
-  await state.update("panelDeclined", !on);
+  await config.update("claudeProcessWrapper", WRAPPER, vscode.ConfigurationTarget.Global);
 }
 
 /**
  * True when Claude tasks open in a Claude Code panel. F131 (the user, 27 November 2026): the panel is the default wherever the Claude
  * Code extension is installed, so the first Start turns it on and says what it set; it asked "Open Entomatical tasks in the Claude
- * Code panel?" before. 'Entomatical: Use Terminal Instead' is the way back (panelDeclined). The terminal, without asking, where there
+ * Code panel?" before. Card terminal on the form keeps a card in its terminal (the user, 29 November 2026). The terminal, without asking, where there
  * is no panel to use: no Claude Code extension, no placed wrapper, or a development host that places no files (its wrapper is set by
  * hand, see devWrapper, so a check never changes that profile's setting by itself).
  */
 async function usePanel(): Promise<boolean> {
   if (wrapperIsOn()) return true;
-  if (state.get("panelDeclined")) return false;
   if (devWrapper || !panelHost.installed(CLAUDE_EXTENSION) || !fs.existsSync(WRAPPER)) return false;
-  await setPanel(true);
-  void vscode.window.showInformationMessage("Entomatical: Claude tasks open in the Claude Code panel. This set claudeCode.claudeProcessWrapper in your user settings to Entomatical's small wrapper (on Linux a wrapper already set there keeps running, inside it): it runs board tasks in their worktree and account, and every other Claude session passes through unchanged. 'Entomatical: Use Terminal Instead' turns it off.");
+  await setPanel();
+  void vscode.window.showInformationMessage("Entomatical: Claude tasks open in the Claude Code panel. This set claudeCode.claudeProcessWrapper in your user settings to Entomatical's small wrapper (on Linux a wrapper already set there keeps running, inside it): it runs board tasks in their worktree and account, and every other Claude session passes through unchanged.");
   return true;
 }
 

@@ -41,9 +41,14 @@ export function parseUsage(value: unknown): Usage {
     rows.some(r => r.kind === "weekly_all" && r.scope == null) &&
     rows.every(r => r.kind === "weekly_all" || r.kind === "weekly_scoped");
   const quotaCoverage = weeklyOnly ? "weekly-only" : !fiveHour || !week ? "incomplete" : undefined;
+  const at = Date.now();
+  // Per-model weekly limits, named as Claude names them. A row with no model name is shown as "Model".
+  const scoped = rows.filter((r) => r?.kind === "weekly_scoped" && percent(r.percent) !== undefined).map((r) => ({
+    name: typeof r.scope?.model?.display_name === "string" && r.scope.model.display_name ? r.scope.model.display_name as string : "Model",
+    pct: r.percent as number, resets: reset(r.resets_at), at }));
   // A conflicting reply supersedes earlier numbers for that window. 'at' records local receipt.
   return { fiveHour: fiveHour?.pct, week: week?.pct, fiveHourResets: fiveHour?.resets, weekResets: week?.resets,
-    ...(quotaCoverage && { quotaCoverage }), at: Date.now(), source: "query" };
+    ...(quotaCoverage && { quotaCoverage }), ...(scoped.length && { scoped }), at, source: "query" };
 }
 
 /** Same experimental control request used by Claude's usage panel. No user prompt or inference turn. */

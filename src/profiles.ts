@@ -36,6 +36,14 @@ export const STRICT_ROUTES: Readonly<Record<string, StrictRoute>> = {};
  * it passed the user's by-hand check on, and the provider CLI version it passed with. A route is supported only inside all three.
  */
 export interface StrictRoute { kinds: Kind[]; platforms: string[]; version: string }
+/** Whether any verified background route can enforce this selection. Launch still checks the installed CLI and inventory. */
+export function hasHeadlessRoute(snapshot: Snapshot, provider?: Provider): boolean {
+  return (provider ? [provider] : PROVIDERS).some(p => {
+    const route = STRICT_ROUTES[`${p}:headless`], variant = snapshot.variants[p];
+    return !!variant && !!route?.platforms.includes(process.platform) && variant.items.every(item => route.kinds.includes(item.kind));
+  });
+}
+
 /** Plugins built into Claude Code (2.1.327; card b50972's native check, 17 November 2026): in no file, on unless enabledPlugins says false. */
 export const CLAUDE_BUILTIN_PLUGINS: Record<string, string[]> = { "easel@builtin": ["easel"], "plugin-authoring@builtin": [] };
 

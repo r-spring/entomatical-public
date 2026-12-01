@@ -68,7 +68,7 @@ const ID = /^[0-9a-f]{6}$/;
 export const TYPE_KEYS = ["enter", "escape", "tab", "shift-tab", "backspace", "up", "down", "right", "left", "ctrl-c", "ctrl-d", "ctrl-l", "ctrl-u", "ctrl-o", "ctrl-r", "ctrl-t"];
 const FIELDS: Record<Op, string[]> = {
   add: ["title", "prompt", "parent", "account", "model", "effort", "permission", "completion", "autoRule", "after", "start", "mayOpen", "runtime", "role", "judge", "watch", "profile", "assignment", "delegate"],
-  send: ["id", "text"], receive: ["inferredEditor"], stop: ["id"], resume: ["id"], done: ["id"], cancel: ["id"], adopt: ["id"], rebind: [], ready: [], note: ["text"], plan: ["caps", "policy"],
+  send: ["id", "text", "inferredEditor"], receive: ["inferredEditor"], stop: ["id"], resume: ["id"], done: ["id"], cancel: ["id"], adopt: ["id"], rebind: [], ready: [], note: ["text"], plan: ["caps", "policy"],
   discard: ["id"], switch: ["id", "account"], finish: ["self", "id"], screen: ["id", "lines"], type: ["id", "text", "keys", "enter", "override"],
   claim: ["id", "reason"], "claim-tree": ["id", "reason"], "request-takeover": ["id", "reason"], transfer: ["id", "self", "to", "reason"], handoff: ["id", "self", "to", "reason"], "turn-done": [],
   submit: ["head", "base", "summary", "files", "claimedChecks", "limitations", "decisions", "covers"],
@@ -524,7 +524,7 @@ export function refusal(req: Request, tasks: Task[], ctx: RightsContext): string
   // turn-done is a Grok or Antigravity card terminal's own turn end (F87), not orchestration: it works with the orchestrator off.
   if (!ctx.enabled && req.op !== "turn-done") return "Orchestrator disabled (entomatical.orchestrator.enabled is off)";
   const by = tasks.find((t) => t.id === req.by);
-  if ((req.op === "receive" || req.op === "rebind") && tasks.some(t => t !== by && t.id === req.by)) return "Ambiguous card id on this board.";
+  if ((req.op === "receive" || req.op === "send" || req.op === "rebind") && tasks.some(t => t !== by && t.id === req.by)) return "Ambiguous card id on this board.";
   // A card terminal's ancestors may read and type in it whether or not they orchestrate (F89).
   if (!by || (!by.orchestrator && !["send", "receive", "rebind", "screen", "type", "turn-done", "submit", "readiness"].includes(req.op))) return req.op === "turn-done" ? `No card ${req.by}` : "Not an orchestrator";
   // Knowing a card id is not enough to act for it. Detached sessions bind explicitly; ordinary requests need the current controller.
@@ -532,6 +532,11 @@ export function refusal(req: Request, tasks: Task[], ctx: RightsContext): string
   const identity = boundSession(by);
   if (req.op !== "rebind" && !identity) return "Not bound: the card has no session yet";
   if (req.op !== "rebind" && req.session !== identity) return `Not bound: session ${short(req.session)} is not this card's controller (${short(identity!)}). Run board.js rebind explicitly from the current session`;
+  if (req.op === "send" || req.op === "receive") {
+    if (req.inferredEditor && (by.provider !== "codex" || by.codexEditor !== true || by.status === "done" || by.cancelled || by.sessionId !== req.session))
+      return `${req.op}: this thread no longer belongs to an active Codex editor on this board.`;
+    if (by.codexEditor && by.sessionId === req.session && tasks.some(t => t !== by && t.sessionId === req.session)) return "Ambiguous editor thread on this board.";
+  }
   const last = ctx.lastRequestAt.get(req.by);
   if ((ctx.rateMs ?? 1000) > 0 && last !== undefined && ctx.now - last < (ctx.rateMs ?? 1000)) return "Rate: at most one request per second";
   if (ctx.unprocessed(req.by) > 20) return "Rate: more than 20 requests waiting";
@@ -551,7 +556,7 @@ export function refusal(req: Request, tasks: Task[], ctx: RightsContext): string
   else if (req.op === "submit") return "submit: only a card of a governed run makes a submission";
   else if (req.op === "council") return "council: only a governed run has a council";
   else if (req.op === "integrate") {
-    if (!target || target.openedBy !== by.id) return "integrate needs a child you opened";
+    if (!target || (target.watchedBy ?? target.openedBy) !== by.id) return `integrate needs a child you hold directly${target ? " (holder " + (target.watchedBy ?? target.openedBy ?? "none") + ")" : ""}`;
     const blocked = targetEffectRefusal(target, tasks, "Integration") ?? targetEffectRefusal(by, tasks, "Integration");
     if (blocked) return blocked;
     if (!root.approved || root.paused || root.cancelled || root.status === "done" || by.cancelled || by.status === "done") return "Integration needs an approved, active run.";
@@ -605,10 +610,7 @@ export function refusal(req: Request, tasks: Task[], ctx: RightsContext): string
       if (ctx.catalogue && req.completion) for (const c of req.completion.commands) if (!inCatalogue(c, ctx.catalogue)) return `Check not in workflows/checks.json: ${c}`;
       return undefined;
     }
-    case "send": {
-      // Inbox messages are accepted in every state; delivery waits for a safe turn boundary.
-      return undefined;
-    }
+    case "send": case "receive": return undefined;
     case "resume": {
       if (target!.takenOver) return "taken over";
       if (target!.status === "running" || ctx.live?.(target!)) return "busy";
@@ -625,12 +627,14 @@ export function refusal(req: Request, tasks: Task[], ctx: RightsContext): string
     case "stop": return target!.status === "running" || target!.status === "needs-input" || ctx.live?.(target!) ? undefined
       : target!.status === "queued" && !target!.sessionId ? "not running (never started: no process to stop)" : "not running";
     case "done": {
-      if (target!.status === "done") return "done";
+      if (target && (target.watchedBy ?? target.openedBy) !== by.id) return `Only the direct holder (${target.watchedBy ?? target.openedBy ?? "none"}) can accept ${target.id}.`;
+      const recoverLanding = req.op === "integrate" && target!.status === "done" && target!.integrated?.into !== by.id;
+      if (target!.status === "done" && !recoverLanding) return "done";
       if (target!.cancelled || target!.launchError || !(ctx.everReady ? ctx.everReady(target!) : target!.sessionId)) return "Never started successfully; use cancel, not done";
-      if (target!.status !== "review" || ctx.live?.(target!)) return "Not ready for completion";
+      if ((!recoverLanding && target!.status !== "review") || ctx.live?.(target!)) return "Not ready for completion";
       if (target!.interrupted) return "Interrupted work is not complete";
       if ((req.op === "integrate" || needsParentIntegration(target!)) && target!.dependsOn?.some(id =>
-        !tasks.some(t => t.id === id && t.status === "done" && finished(t)))) return "A dependency is still outstanding.";
+        !tasks.some(t => t.id === id && t.status === "done" && finished(t, tasks)))) return "A dependency is still outstanding.";
       if (target!.judging || target!.scribe?.active) return "The standing role is still working on an assignment";
       if (target!.judge && target!.judged !== "pass") return "A passing judge verdict is required";
       if (target!.completion?.commands.length && target!.checks?.status !== "complete") return "Acceptance checks have not passed";
@@ -694,11 +698,6 @@ export function refusal(req: Request, tasks: Task[], ctx: RightsContext): string
       return undefined;
     }
     case "rebind": return by.status === "done" || by.cancelled ? `rebind: card ${by.id} is closed` : undefined;
-    case "receive":
-      if (req.inferredEditor && (by.provider !== "codex" || by.codexEditor !== true || by.status === "done" || by.cancelled || by.sessionId !== req.session))
-        return "receive: this thread no longer belongs to an active Codex editor on this board.";
-      return by.codexEditor && by.sessionId === req.session && tasks.some(t => t !== by && t.sessionId === req.session)
-        ? "Ambiguous editor thread on this board." : undefined;
     // F87 (the user, 9 November 2026: "Grok and Antigravity can decide for themselves"): the agent in a Grok or Antigravity card terminal
     // says its turn ended; the board does not read its screen. Only the caller's own card, bound by its session above, and only while it runs.
     case "turn-done": {
@@ -841,7 +840,7 @@ export const masterPrompt = (brief: string, prompt: string) =>
  * minutes at most.
  */
 export const panelListenNote = (cli: string) =>
-  `You run in the Claude Code panel, where the board cannot type to you. Before you end a turn, start \`node "${cli}" listen\` with the Monitor tool (timeout_ms 1800000), unless one is running. Each event it prints is a notice from the board, such as "Child settled: …", "Child needs input: …", a message or the plan's approval, and it wakes you. When the Monitor expires, start it again.`;
+  `You run in the Claude Code panel. Start \`node "${cli}" listen\` with the Monitor tool (timeout_ms 1800000) as soon as you begin, unless one is running. A high-priority alert means run board.js receive now, during this turn. Child and plan notices can also wake you. When the Monitor expires, start it again.`;
 
 /**
  * F117: the message to a card the user made an orchestrator after it was added (Make orchestrator). Its session never had the brief, so
@@ -935,7 +934,7 @@ export function bestAccount(accounts: (Pick<Usage, "week" | "fiveHour" | "quotaC
   return ok[0]?.name;
 }
 
-export interface HeadlessPlan { claude: string; hooks: string; sessionId: string; resume: boolean; title?: string; named?: boolean; orchestrator?: boolean; promptFile: string; stream: string; stderr: string; cwd: string; repo?: string }
+export interface HeadlessPlan { claude: string; hooks: string; messaging?: string; sessionId: string; resume: boolean; title?: string; named?: boolean; orchestrator?: boolean; promptFile: string; stream: string; stderr: string; cwd: string; repo?: string }
 /**
  * The arguments of a headless run (4.3): print mode, streamed, nobody to answer prompts, the task's settings file, the run's session.
  * repo: the main checkout, added as a working directory so a child in a stricter mode can read and copy what is there and in its
@@ -950,6 +949,7 @@ export function headlessArgs(p: HeadlessPlan): string[] {
   return ["-p", "--output-format", "stream-json", "--verbose", "--permission-prompts", "none", "--settings", p.hooks,
     ...(p.orchestrator ? ["--autocompact", "150k"] : []),
     ...(p.resume ? ["--resume", p.sessionId] : ["--session-id", p.sessionId, ...(p.named && p.title ? ["--name", p.title] : [])]),
+    ...(p.messaging ? ["--mcp-config", p.messaging] : []),
     ...(p.repo ? ["--add-dir", p.repo] : [])];
 }
 const q = (s: string) => `"${s}"`;
@@ -998,8 +998,9 @@ export const HEADLESS_ALLOW = [
  * A Claude card's permissions block for its --settings file. Ask stays strict on purpose (nothing that prompts runs headless); Bypass
  * needs no list; plan mode only reads. A terminal or panel card has a person to answer, so only headless cards get the list.
  */
-export function headlessPermissions(defaultMode: string, headless: boolean): { defaultMode: string; allow?: string[] } {
-  return headless && (defaultMode === "acceptEdits" || defaultMode === "auto") ? { defaultMode, allow: HEADLESS_ALLOW } : { defaultMode };
+export function headlessPermissions(defaultMode: string, headless: boolean, messaging = false): { defaultMode: string; allow?: string[] } {
+  return headless && (defaultMode === "acceptEdits" || defaultMode === "auto")
+    ? { defaultMode, allow: messaging ? [...HEADLESS_ALLOW, "mcp__entomatical_board__board_send", "mcp__entomatical_board__board_receive"] : HEADLESS_ALLOW } : { defaultMode };
 }
 
 /** The last assistant text in a headless run's stream file (the live line's second source, 4.2), from its tail. */

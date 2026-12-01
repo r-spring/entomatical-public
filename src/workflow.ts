@@ -43,11 +43,12 @@ export interface Step {
 }
 
 /** The part of a board card the scheduler reads. dependsOn controls execution; parentId (grouping) does not. */
-export interface StepTask { id: string; title: string; createdAt: string; dependsOn?: string[]; workflow?: Step }
+export interface StepTask { id: string; title: string; createdAt: string; sessionId?: string; dependsOn?: string[]; workflow?: Step }
 
 export interface Attempt {
   id: string; task: string; title: string;
-  state: "launching" | "running" | "ended";
+  state: "launching" | "running" | "awaiting-result" | "ended";
+  sessionId?: string;
   startedAt: string; endedAt?: string;
   resources: string[]; scope?: Scope; scopeHash?: string;
   /** Required access/admission names fixed at dispatch, rechecked at each execution phase. */
@@ -146,7 +147,7 @@ export class WorkflowStore {
 }
 
 export interface Readiness { state: "ready" | "dependency" | "resource" | "blocked" | "attempt" | "closed"; text: string }
-export interface Context { localBudget: number; now?: number; owner?: string; boardRoot?: string; verifyReceipt?: (task: StepTask, receipt: RunReceipt) => string | undefined }
+export interface Context { localBudget: number; now?: number; owner?: string; boardRoot?: string; confirmedSession?: (a: Attempt) => boolean; verifyReceipt?: (task: StepTask, receipt: RunReceipt) => string | undefined }
 
 /** Keep incompatible state readable for reconciliation, but never schedule or continue through an unknown resource namespace. */
 export function resourceProblem(tasks: StepTask[], store: WorkflowStore): string | undefined {
@@ -193,6 +194,7 @@ export function readiness(task: StepTask, tasks: StepTask[], store: WorkflowStor
     if (s.outcome === "unknown") return { state: "attempt", text: `Interrupted: attempt ${a.id} has no result yet (${a.reason ?? "no acknowledgement"}). Record its result` };
     if (a.state === "launching") return { state: "attempt", text: "Starting" };
     if (a.state === "running") return { state: "attempt", text: `Running${a.phase ? ` · ${a.phase}` : ""}` };
+    if (a.state === "awaiting-result") return { state: "attempt", text: "Turn finished. Continue the conversation or record its result." };
     return { state: "attempt", text: `Session ended: Record its result (attempt ${a.id})` };
   }
   if (a && store.claims().some((c) => c.attempt === a.id)) return { state: "attempt", text: `${s.outcome[0].toUpperCase()}${s.outcome.slice(1)} (attempt ${a.id}) still holds resources: Record its result` };
@@ -233,10 +235,14 @@ export function validateAttempt(task: StepTask, tasks: StepTask[], store: Workfl
   if (resources) return resources;
   const s = task.workflow, a = s?.attempt ? store.attempt(s.attempt) : undefined;
   if (!s || !a) return "No attempt to continue";
-  if (s.evidenceRequired && a.owner !== ctx.owner) return "An earlier board owner dispatched this attempt. Reconcile and record its result before a new dispatch; no replay.";
-  if (a.scope?.binding && a.state === "ended") return "This operator-gated dispatch has ended; record its result. A new attempt needs a new approval; no replay.";
+  if (a.task !== task.id || a.boardRoot && ctx.boardRoot && a.boardRoot !== ctx.boardRoot) return "This attempt belongs to a different card or workspace.";
+  const changedOwner = s.evidenceRequired && a.owner !== ctx.owner;
+  const continuing = () => !!s.evidenceRequired && !!task.sessionId && (!a.sessionId || a.sessionId === task.sessionId) && !!ctx.confirmedSession?.(a);
+  if (changedOwner && !continuing()) return "An earlier board owner dispatched this attempt. No confirmed conversation is available to continue; record its result before a new dispatch; no replay.";
+  if (s.evidenceRequired && a.sessionId && task.sessionId !== a.sessionId) return "The saved conversation changed. Record the result before a new dispatch.";
+  if (a.scope?.binding && (a.state === "ended" || a.state === "awaiting-result") && !continuing()) return "This operator-gated dispatch has ended; record its result. A new attempt needs a new approval; no replay.";
   const outcome = s.outcome === "pending" ? a.outcome ?? s.outcome : s.outcome;
-  if (outcome !== "pending") return `Attempt ${a.id} is ${outcome}: Record its result; no retry`;
+  if (outcome !== "pending" && !(outcome === "unknown" && !a.scope && continuing())) return `Attempt ${a.id} is ${outcome}: Record its result; no retry`;
   if (!sameScope(s.scope, a.scope, a.scopeHash))
     return "Scope changed since dispatch; awaiting scope review";
   if (a.scope) {
@@ -301,8 +307,8 @@ export function releaseStranded(store: WorkflowStore, boardRoot: string, onBoard
 export function mark(task: StepTask, store: WorkflowStore, state: "running" | "ended", unknown?: string) {
   const s = task.workflow, a = s?.attempt ? store.attempt(s.attempt) : undefined;
   if (!s || !a || a.state === "ended" || terminal(s.outcome) || s.outcome === "unknown") return;
-  if (state === "running") { a.state = "running"; store.saveAttempt(a); return; }
-  Object.assign(a, { state: "ended", endedAt: new Date().toISOString(), ...(unknown ? { outcome: "unknown", reason: unknown } : {}) }); store.saveAttempt(a);
+  if (state === "running") { a.state = "running"; if (s.evidenceRequired && task.sessionId) a.sessionId ??= task.sessionId; store.saveAttempt(a); return; }
+  Object.assign(a, { state: s.evidenceRequired && task.sessionId && !unknown ? "awaiting-result" : "ended", endedAt: new Date().toISOString(), ...(unknown ? { outcome: "unknown", reason: unknown } : {}) }); store.saveAttempt(a);
   if (unknown) s.outcome = "unknown";
   store.release(a.id, "local");
 }
@@ -310,9 +316,12 @@ export function mark(task: StepTask, store: WorkflowStore, state: "running" | "e
 /** Resumes an ended attempt's conversation: the same attempt, holding the same exclusive resources, with a local slot taken again. */
 export function reopen(task: StepTask, store: WorkflowStore, ctx: Context): string | undefined {
   const a = store.attempt(task.workflow!.attempt!)!;
-  if (a.state !== "ended") return undefined;
+  const betweenTurns = a.state === "ended" || a.state === "awaiting-result";
+  if (!betweenTurns && (!task.workflow!.evidenceRequired || a.owner === ctx.owner)) return undefined;
   if (a.resources.includes("local") && !store.claims().some((c) => c.attempt === a.id && c.resource === "local") && !store.claim("local", ctx.localBudget, a)) return "Waiting for a local session slot";
-  Object.assign(a, { state: "running", endedAt: undefined }); store.saveAttempt(a);
+  Object.assign(a, { state: "running", endedAt: undefined, owner: ctx.owner, window: process.pid });
+  if (task.workflow!.outcome === "unknown" || a.outcome === "unknown") { task.workflow!.outcome = "pending"; a.outcome = undefined; a.reason = undefined; }
+  store.saveAttempt(a);
   return undefined;
 }
 

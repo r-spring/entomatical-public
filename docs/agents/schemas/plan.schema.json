@@ -17,7 +17,7 @@
         1,
         2
       ],
-      "description": "v1 preserves legacy execution. v2 uses governed assignments, operator gates, evidence receipts and explicit scope."
+      "description": "Use v1 unless the operator asks for governed assignments, operator gates or evidence receipts. The governed example is examples/governed-evidence.plan.json."
     },
     "name": {
       "description": "The plan's name, shown in Run a plan… and on the plan card. Required, not blank, one line, at most 60 characters.",
@@ -35,7 +35,7 @@
     "deliveryChecks": {
       "$ref": "#/$defs/nameList",
       "minItems": 1,
-      "description": "Catalogue checks the board must run successfully on the clean integrated commit before the model reviewer can declare ready."
+      "description": "Catalogue checks the board runs on the clean integrated commit. A governed v2 plan uses its step checks when this list is omitted."
     },
     "review": {
       "description": "v1: checks auto-merge passing steps, or a model reviews them. v2: both modes require an owner-recorded accepted evidence receipt before governed integration; model mode additionally uses the reviewer.",
@@ -171,7 +171,11 @@
   },
   "allOf": [
     {
-      "if": { "required": ["deliveryChecks"] },
+      "if": { "not": { "properties": { "v": { "const": 1 }, "review": { "const": "checks" } }, "required": ["v", "review"] } },
+      "then": { "properties": { "steps": { "items": { "properties": { "noChangeExpected": false } } } } }
+    },
+    {
+      "if": { "required": ["deliveryChecks"], "properties": { "v": { "const": 1 } } },
       "then": { "properties": { "review": { "const": "model" }, "v": { "const": 1 } } }
     },
     {
@@ -375,6 +379,10 @@
         ]
       },
       "properties": {
+        "noChangeExpected": {
+          "type": "boolean",
+          "description": "Only on a v1 checks-reviewed step. True permits verification of existing work without a new commit."
+        },
         "id": {
           "description": "The step's id, unique in the plan: lowercase letters, digits and -, starting with a letter or digit, up to 30 characters. Six hex digits look like a board card id, so avoid them.",
           "type": "string",
@@ -658,7 +666,7 @@
             "pattern": "^(?=[\\s\\S]*\\S)[^\\u0000-\\u001f\\u007f]*$"
           },
           "minItems": 1,
-          "description": "Explicit allowed profile references; provider-defaults must be chosen to allow it."
+          "description": "List provider-defaults or workspace:<uuid>@<revision> or personal:<uuid>@<revision>. board.js capabilities lists profiles. Strict references describe saved selections. Currently only provider-defaults has a launch route."
         },
         "defaultChild": {
           "type": "string",

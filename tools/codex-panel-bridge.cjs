@@ -1,21 +1,22 @@
-// Entomatical's private bridge for the installed Codex IDE extension. The bridge is loaded by a version-checked patch inside
-// that extension, so both the panel and these requests use the extension's own app-server connection.
+// Entomatical's private bridge to Codex's own panel (F37). Entomatical loads it in its extension host with the Codex relay's connection
+// (src/codexRelay.ts): the relay sits where chatgpt.cliExecutable points, so the panel and these requests share the Codex extension's
+// own app-server. A card's thread is made here, opened in Codex's editor, and its prompt sent as the first turn; the panel answers
+// approvals itself.
 "use strict";
 
-module.exports = function installCodexPanelBridge(vscode, connection, subscriptions, webviews) {
+module.exports = function installPanelBridge(vscode, connection, subscriptions) {
   const provider = "entomatical-panel";
   const pending = new Map();
   const turns = new Map();
   const starts = new Map();
+  const stoppingLater = new Map();
   let sequence = 0;
   let initialized = !!connection.initialized;
   let initializationError;
   const waiting = new Set();
   class UnknownOutcome extends Error {}
 
-  // Only the source module lives beside our hook. A bare entomatical-panel-bridge.cjs from an older installer has no classifier.
-  const asks = installCodexPanelBridge.asks ?? (require("node:path").basename(__filename) === "codex-panel-bridge.cjs"
-    ? require("../hook/hook.js").asks : undefined);
+  const { asks } = require("../hook/hook.js");
   // Before acknowledgement any same-thread terminal may belong to another turn. Bound full answers per launch.
   const maxEarlyReplies = 4;
   const maxEarlyReplyBytes = 128 * 1024; // UTF-8 text and item ID together; at most 512 KiB across four replies
@@ -52,9 +53,13 @@ module.exports = function installCodexPanelBridge(vscode, connection, subscripti
     // CancelStart already placed the card in interrupted Review. Settle B locally without replaying its earlier success.
     if (buffered && active.cancelled && status === "completed") return;
     report(active, "turn/completed", status, active.turnId, evidence);
+    if (active.interruptRequested) {
+      void send("thread/backgroundTerminals/clean", { threadId: active.threadId }).catch(() => {});
+    }
   };
 
   const fail = (error) => {
+    stoppingLater.clear();
     initializationError = error instanceof Error ? error : new Error(String(error));
     for (const item of waiting) item.reject(initializationError);
     waiting.clear();
@@ -82,8 +87,21 @@ module.exports = function installCodexPanelBridge(vscode, connection, subscripti
     onNotification(message) {
       const threadId = message.params?.threadId;
       const active = turns.get(threadId);
-      if (!active) return;
       const { method } = message;
+      if (!active) {
+        // Later turns can start in the native composer. Send only lifecycle metadata; the Board resolves its own cards.
+        const turn = message.params?.turn;
+        const stopping = stoppingLater.get(threadId);
+        if (stopping && turn?.id && (method === "turn/completed" && turn.id === stopping || method === "turn/started" && turn.id !== stopping)) {
+          stoppingLater.delete(threadId);
+          if (method === "turn/completed" && turn.status === "interrupted") void send("thread/backgroundTerminals/clean", { threadId }).catch(() => {});
+        }
+        if (threadId && ((method === "turn/started" || method === "turn/completed") && turn?.id || method === "thread/status/changed")) {
+          void vscode.commands.executeCommand("entomatical.codexPanelActivity", { threadId, method, turnId: turn?.id,
+            status: method === "thread/status/changed" ? message.params.status : turn.status }).then(undefined, () => {});
+        }
+        return;
+      }
       if (method === "thread/status/changed") {
         active.threadStatus = message.params.status;
         if (!active.cancelled || active.interruptRefused || active.threadStatus?.type !== "active") report(active, method, active.threadStatus);
@@ -161,6 +179,7 @@ module.exports = function installCodexPanelBridge(vscode, connection, subscripti
       pending.delete(active.expiredInterruptId);
       active.expiredInterruptId = undefined;
       active.interruptRefused = false;
+      active.interruptRequested = true;
       return send("turn/interrupt", { threadId: active.threadId, turnId: active.turnId }, {
         interruptTarget: active,
         onReply(error, id) {
@@ -182,28 +201,20 @@ module.exports = function installCodexPanelBridge(vscode, connection, subscripti
     return stopping;
   };
 
-  const openPanel = async (threadId, title) => {
+  const openPanel = async (threadId) => {
     const uri = vscode.Uri.from({ scheme: "openai-codex", authority: "route", path: `/local/${threadId}` });
+    // The panel asks the server for its thread once it has loaded; a failed webview never starts an unseen task.
+    const seen = connection.seen(threadId, 30_000);
     await vscode.commands.executeCommand("vscode.openWith", uri, "chatgpt.conversationEditor", { preview: false, preserveFocus: true });
-    // Wait for Codex's own renderer-ready signal, so a failed webview never starts an unseen task.
-    const deadline = Date.now() + 30_000;
-    while (Date.now() < deadline) {
-      const entry = [...(webviews?.editorPanels?.entries() ?? [])].find(([, state]) => state.initialRoute === `/local/${threadId}` && state.ready);
-      if (entry) {
-        if (title) { entry[0].__entomaticalTitle = true; entry[0].title = title; }
-        return;
-      }
-      await new Promise((resolve) => setTimeout(resolve, 100));
-    }
-    throw new Error("Codex's panel did not become ready; the task was not started");
+    if (!(await seen)) throw new Error("Codex's panel did not become ready; the task was not started");
   };
 
   const startPanel = async (options) => {
     if (!options || typeof options.taskId !== "string" || !options.taskId || typeof options.cwd !== "string" || !options.cwd
       || typeof options.prompt !== "string" || !options.prompt.trim()) throw new Error("A task id, worktree and prompt are required");
     const { sandbox, approvalPolicy } = options;
-    if (approvalPolicy !== "never" || !["read-only", "workspace-write", "danger-full-access"].includes(sandbox)) {
-      throw new Error("This Codex panel requires an explicit sandbox and cannot answer approvals. Start the card in a Codex terminal.");
+    if (!["never", "on-request"].includes(approvalPolicy) || !["read-only", "workspace-write", "danger-full-access"].includes(sandbox)) {
+      throw new Error("This Codex panel requires an explicit sandbox and approval policy. Start the card in a Codex terminal.");
     }
     const active = { taskId: options.taskId, launchToken: options.launchToken, cancelled: false, completed: false };
     if (options.launchToken) starts.set(options.launchToken, active);
@@ -211,7 +222,7 @@ module.exports = function installCodexPanelBridge(vscode, connection, subscripti
     const started = await request("thread/start", {
       cwd: options.cwd, ...(options.model ? { model: options.model } : {}),
       sandbox, approvalPolicy,
-      ...(options.hooks || options.env ? { config: { ...(options.hooks || {}), ...(options.env ? { "shell_environment_policy.set": options.env } : {}) } } : {}),
+      ...(options.hooks || options.env || options.messaging ? { config: { ...options.messaging, ...options.hooks, ...(options.env ? { "shell_environment_policy.set": options.env } : {}) } } : {}),
     });
     const threadId = started?.thread?.id;
     if (typeof threadId !== "string" || !threadId) throw new Error("Codex did not return a thread id");
@@ -230,7 +241,7 @@ module.exports = function installCodexPanelBridge(vscode, connection, subscripti
       });
       if (!accepted) throw new Error("The task was cancelled before its panel opened");
     }
-    await openPanel(threadId, options.named ? options.title?.trim() : undefined);
+    await openPanel(threadId);
     if (options.launchToken && !(await vscode.commands.executeCommand("entomatical.codexPanelCanStart", {
       taskId: options.taskId, launchToken: options.launchToken, threadId,
     }))) throw new Error("The task was cancelled before its prompt was sent");
@@ -306,4 +317,55 @@ module.exports = function installCodexPanelBridge(vscode, connection, subscripti
     await interrupt(active);
   }));
   subscriptions.push(vscode.commands.registerCommand("entomatical.codexPanelStartWithTokenStopV1", startPanel));
+
+  // Resolve the turn on the panel's connection. A changed turn is a refusal, never an invitation to start another.
+  subscriptions.push(vscode.commands.registerCommand("entomatical.codexPanelControlV1", async (options) => {
+    const { threadId, action, text, expectedTurnId } = options;
+    const check = async turnId => {
+      if (!await vscode.commands.executeCommand("entomatical.codexPanelCanControl", options.token, threadId, turnId)) {
+        throw new Error("The card or its panel changed before the request could be sent.");
+      }
+    };
+    await ready();
+    await check();
+    const read = async () => {
+      const { thread } = await request("thread/read", { threadId, includeTurns: false });
+      if (thread?.id !== threadId) throw new Error("Codex did not confirm this card's thread.");
+      return thread.status;
+    };
+    let status = await read();
+    if (status?.type === "notLoaded" && action === "followUp" && !expectedTurnId) {
+      await check();
+      await openPanel(threadId);
+      status = await read();
+    }
+    if (status?.type === "idle" && action === "followUp" && !expectedTurnId && !turns.has(threadId)) {
+      await check();
+      const result = await send("turn/start", { threadId, input: [{ type: "text", text }] });
+      if (!result?.turn?.id) throw new Error("Codex did not confirm the follow-up turn. Check the panel before sending again.");
+      return;
+    }
+    if (status?.type !== "active") throw new Error("Codex has no active turn on this card to control.");
+    if (action !== "stop" && status.activeFlags?.some(flag => flag === "waitingOnApproval" || flag === "waitingOnUserInput")) {
+      throw new Error("Codex is waiting for an answer in its panel.");
+    }
+    const first = turns.get(threadId);
+    if (first && !first.turnId) throw new Error("Codex has not confirmed the first turn yet.");
+    const turnId = expectedTurnId || first?.turnId || (await request("thread/turns/list",
+      { threadId, sortDirection: "desc", limit: 1, itemsView: "notLoaded" })).data?.find(turn => turn.status === "inProgress")?.id;
+    if (!turnId || first && first.turnId !== turnId) throw new Error("Codex has not confirmed the active turn on this card.");
+    await check(turnId);
+    if (action === "stop") {
+      if (first) return interrupt(first);
+      stoppingLater.set(threadId, turnId);
+      try { await send("turn/interrupt", { threadId, turnId }); }
+      catch (error) {
+        if (!(error instanceof UnknownOutcome) && stoppingLater.get(threadId) === turnId) stoppingLater.delete(threadId);
+        throw error;
+      }
+    } else if (action === "steer" || action === "followUp") {
+      const result = await send("turn/steer", { threadId, expectedTurnId: turnId, input: [{ type: "text", text }] });
+      if (result?.turnId !== turnId) throw new Error("Codex did not confirm the steer. Check the panel before sending again.");
+    } else throw new Error("Unknown Codex panel action.");
+  }));
 };

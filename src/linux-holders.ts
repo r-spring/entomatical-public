@@ -39,26 +39,33 @@ export function rememberChildren(pid: number, started: string, children: Map<num
   }
 }
 
-/** Snapshot readable working directories for this effective UID, including processes whose ownership is unknown. */
+/**
+ * Snapshot readable working directories for this effective UID, including processes whose ownership is unknown.
+ * Synchronous on purpose: the whole of /proc reads in about 12 ms (1,200 processes on Linux, 29 November 2026), but awaited one by
+ * one it yielded to a busy extension host 1,200 times and ran past its 2 s limit during Finish.
+ */
 export async function linuxCwdHolders(folder: string): Promise<LinuxHolder[]> {
   let root: string;
-  try { root = await fs.promises.realpath(folder); }
+  try { root = fs.realpathSync(folder); }
   catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") return []; throw e; }
   const holders: LinuxHolder[] = [], uid = String(process.geteuid!()), deadline = performance.now() + 2000;
-  const pids = await fs.promises.readdir("/proc");
+  const pids = fs.readdirSync("/proc");
   if (!pids.includes(String(process.pid))) throw new Error("Cannot check working directories in /proc. Retry when procfs is available.");
   for (const pid of pids) {
     if (!/^\d+$/.test(pid)) continue;
     if (performance.now() >= deadline) throw new Error("Checking process working directories timed out. Press Finish again.");
     try {
-      const cwd = await fs.promises.readlink(`/proc/${pid}/cwd`);
+      const cwd = fs.readlinkSync(`/proc/${pid}/cwd`);
       if (!path.isAbsolute(cwd) || !inside(root, cwd)) continue;
-      const status = await fs.promises.readFile(`/proc/${pid}/status`, "utf8");
+      const status = fs.readFileSync(`/proc/${pid}/status`, "utf8");
       if (/^Uid:\s+\d+\s+(\d+)/m.exec(status)?.[1] !== uid) continue;
-      const stat = await fs.promises.readFile(`/proc/${pid}/stat`, "utf8").catch(e => {
-        if (e.code === "EACCES" || e.code === "EPERM") throw new Error(`Process ${pid} holds the worktree and its identity could not be read.`);
+      let stat: string;
+      try { stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8"); }
+      catch (e) {
+        const code = (e as NodeJS.ErrnoException).code;
+        if (code === "EACCES" || code === "EPERM") throw new Error(`Process ${pid} holds the worktree and its identity could not be read.`);
         throw e;
-      });
+      }
       const { name, started } = procStat(stat);
       holders.push({ pid: Number(pid), name, started });
     } catch (e) {

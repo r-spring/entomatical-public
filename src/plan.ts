@@ -11,6 +11,7 @@ import * as fs from "fs";
 import * as path from "path";
 import { spawnSync } from "child_process";
 import type { Catalogue } from "./checks";
+import { writeFileAtomic } from "./sessions";
 import { CODEX_PERMISSIONS, codexThreadPermissions } from "./codex";
 import { claudeName } from "./models";
 import { executionProblems, validateContract, type Contract, type Execution, type Input, type InputValues } from "./plan-contract";
@@ -21,6 +22,7 @@ export interface PlanStep {
   id: string; title: string; goal: string; source?: string; files?: string[]; avoid?: string[]; checks?: string[]; reply?: string; after?: string[];
   /** Request a verdict from this plan's standing judge before accepting this step. */
   judge?: boolean;
+  noChangeExpected?: boolean;
   /**
    * F119: this step may open its own cards (board.js add), as a coordinator that an orchestrator adds with --may-open may. Its
    * cards count against the run's caps; the step is accepted only once every card it opened is Done or cancelled.
@@ -106,7 +108,7 @@ export function pickAccount<A extends { name: string; provider?: string }>(accou
 }
 
 const TOP = ["v", "name", "about", "review", "reviewer", "account", "model", "effort", "permission", "judge", "scribe", "vars", "steps", "inputs", "execution", "reusable", "mayOpen", "deliveryChecks"];
-const STEP = ["id", "title", "goal", "source", "files", "avoid", "checks", "reply", "after", "each", "as", "account", "model", "effort", "permission", "judge", "contract", "mayOpen"];
+const STEP = ["id", "title", "goal", "source", "files", "avoid", "checks", "reply", "after", "each", "as", "account", "model", "effort", "permission", "judge", "contract", "mayOpen", "noChangeExpected"];
 /** A card on the board, named in a step's after: six hex digits (a step id is any other lowercase name). */
 export const CARD_ID = /^[0-9a-f]{6}$/;
 const ID = /^[a-z0-9][a-z0-9-]{0,29}$/;
@@ -154,7 +156,7 @@ export function validatePlanFile(raw: unknown, rules: PlanRules, vars: InputValu
   for (const k of Object.keys(r)) if (!TOP.includes(k)) errors.push(`Unknown field "${k}" at the top. Allowed: ${TOP.join(", ")}.`);
   if (r.deliveryChecks !== undefined) {
     list(r.deliveryChecks, '"deliveryChecks"');
-    if (r.v !== 1 || r.review !== "model") errors.push('"deliveryChecks" requires a v1 model-reviewed plan.');
+    if (r.v !== 2 && r.review !== "model") errors.push('"deliveryChecks" requires a governed v2 plan or a v1 model-reviewed plan.');
     if (!Array.isArray(r.deliveryChecks) || !r.deliveryChecks.length) errors.push('"deliveryChecks" must name at least one check.');
     else for (const name of r.deliveryChecks) if (typeof name === "string" && (!rules.catalogue || !own(rules.catalogue, name)))
       errors.push(`Delivery check "${name}" is not in workflows/checks.json.`);
@@ -257,6 +259,7 @@ export function validatePlanFile(raw: unknown, rules: PlanRules, vars: InputValu
     if (st.judge !== undefined && typeof st.judge !== "boolean") errors.push(`${where} "judge" must be true or false.`);
     if (st.judge === true && typeof r.judge !== "string") errors.push(`${where} requests a judge, but the plan has no judge model.`);
     if (st.mayOpen !== undefined && typeof st.mayOpen !== "boolean") errors.push(`${where} "mayOpen" must be true or false.`);
+    if (st.noChangeExpected !== undefined && (typeof st.noChangeExpected !== "boolean" || r.v !== 1 || r.review !== "checks")) errors.push(`${where}: noChangeExpected must be a boolean on a version 1 checks-reviewed step.`);
     if (r.v === 2 && st.mayOpen === true) errors.push(`${where} "mayOpen": true is only supported in v1. Remove it and list each governed assignment as its own step.`);
     text(st.reply, `${where} "reply"`, 500, false);
     if (!rules.profiles) { choice(st.model, `${where} "model"`, rules.models); choice(st.effort, `${where} "effort"`, rules.efforts); choice(st.permission, `${where} "permission"`, rules.permissions); }
@@ -390,23 +393,32 @@ export function validatePlanFile(raw: unknown, rules: PlanRules, vars: InputValu
   return errors.length ? { errors } : { plan, cards, ...(judgeProvider ? { judgePermission: standingJudgePermission(judgeProvider, plan.permission ?? "bypass") } : {}) };
 }
 
+/** A governed plan can name its final checks or reuse the checks selected for its steps on the integrated result. */
+export const finalCheckNames = (plan: PlanFile, cards: PlanCard[]): string[] =>
+  plan.deliveryChecks ?? (plan.v === 2 ? [...new Set(cards.flatMap(c => c.step.checks ?? []))] : []);
+
+export function finalCheckRule(plan: PlanFile, cards: PlanCard[], catalogue: Catalogue | undefined) {
+  const names = finalCheckNames(plan, cards);
+  if (names.length) return { commands: names.map(name => catalogue![name].run), doneWhen: `Delivery checks pass: ${names.join(", ")}.` };
+}
+
 /** The check commands of a step, from the catalogue. */
 export const stepCommands = (step: PlanStep, catalogue: Catalogue | undefined) => (step.checks ?? []).map((n) => catalogue?.[n]?.run).filter((c): c is string => !!c);
 
 /** The one prompt template every card gets (the brief's four parts: goal, where to work, boundaries, what to reply), filled in by code. */
-export function stepPrompt(plan: PlanFile, cards: PlanCard[], index: number, planCard: string, catalogue: Catalogue | undefined): string {
+export function stepPrompt(plan: PlanFile, cards: PlanCard[], index: number, planCard: string, catalogue: Catalogue | undefined, inputDirectory?: string): string {
   const { step, after } = cards[index];
   const checks = (step.checks ?? []).map((n) => `${n} (${catalogue?.[n]?.run ?? "?"})`);
   const before = after.flatMap((k) => { const c = cards.find((x) => x.key === k); return c ? [`"${c.step.title}"`] : []; });
   return [
     `Step ${index + 1} of ${cards.length} of plan "${plan.name}" (plan card ${planCard}).${before.length ? ` Your branch starts from the plan's branch, which already holds ${before.join(", ")}.` : ""}`,
-    `Goal:\n${step.goal.trim()}${step.source ? `\n\nThe full task is written down: read ${step.source.trim()} before you start, and follow it.` : ""}`,
+    `Goal:\n${step.goal.trim()}${step.source ? `\n\nThe full task is written down: read ${inputDirectory ? path.join(inputDirectory, step.source) : step.source.trim()} before you start, and follow it.` : ""}`,
     [
       `Work in: ${step.files?.length ? step.files.join(", ") : "the files the goal needs"}.`,
       `Do not touch: ${step.avoid?.length ? `${step.avoid.join(", ")}. Also never` : "never"} push, merge into main, or change settings or CLAUDE.md.`,
-      checks.length ? `When you finish, the board runs these checks in your worktree: ${checks.join(", ")}. Run them yourself first and fix what fails.` : "",
+      checks.length ? `When you finish, the board runs these checks in your worktree: ${checks.join(", ")}. It sends failures back. Run a targeted check yourself only when needed to diagnose a problem.` : "",
       plan.v === 1 && step.mayOpen ? "You may open your own cards for parts of this step (node ~/.entomatical/board.js add; the brief above says how). Merge each card you accept into this branch, mark it Done, and run board.js ready before your last reply. The board accepts this step only when every card you opened is Done or cancelled." : "",
-      "Commit your work on this branch before you finish.",
+      step.noChangeExpected ? "This plan explicitly allows a passing verification step with no new commit." : "Commit your work on this branch before you finish.",
       "Nobody can answer questions while you work. If something blocks you, stop and say what blocked you in your last reply.",
       `Your last reply must contain: ${(step.reply ?? DEFAULT_REPLY).trim()}.`,
     ].filter(Boolean).join("\n"),
@@ -418,7 +430,7 @@ export interface StepCard { id: string; card: PlanCard }
 /** The step list as the reviewer and the plan card show it: card id, title, checks and the cards it waits for. */
 export function stepTable(rows: StepCard[]): string {
   const idOf = (k: string) => rows.find((r) => r.card.key === k)?.id ?? k;
-  return rows.map(({ id, card: { step, after } }) => `- ${id}  "${step.title}"  checks: ${step.checks?.length ? step.checks.join(", ") : "none"}${step.judge ? "  JUDGE REQUIRED: do not merge until a pass for the exact revision" : ""}${step.mayOpen ? "  MAY OPEN CARDS: it accepts its own cards; it is ready for you only after it ran board.js ready" : ""}${after.length ? `  waits for: ${after.map(idOf).join(", ")}` : ""}`).join("\n");
+  return rows.map(({ id, card: { step, after } }) => `- ${id}  "${step.title}"  checks: ${step.checks?.length ? step.checks.join(", ") : "none"}${step.noChangeExpected ? "  Verification only: a pass may have no new commit" : ""}${step.judge ? "  JUDGE REQUIRED: do not merge until a pass for the exact revision" : ""}${step.mayOpen ? "  MAY OPEN CARDS: it accepts its own cards; it is ready for you only after it ran board.js ready" : ""}${after.length ? `  waits for: ${after.map(idOf).join(", ")}` : ""}`).join("\n");
 }
 
 /** The plan's variables for this run, one line, when it has any. */
@@ -435,6 +447,7 @@ export const reviewerPrompt = (brief: string, plan: PlanFile, file: string, rows
 /** The preview before Run: one line per card, in order, with what it waits for and its checks. */
 export function planPreview(plan: PlanFile, cards: PlanCard[], catalogue: Catalogue | undefined): string[] {
   if (plan.v === 2) return [plan.about ?? plan.name, `Governed run: ${plan.execution!.limits.active} active executions; ${plan.execution!.limits.directChildren} direct children; depth ${plan.execution!.limits.depth}; child profile ${plan.execution!.defaultChild}.`,
+    `Final checks on the integrated commit: ${finalCheckNames(plan, cards).map(n => catalogue?.[n]?.run ?? n).join(", ") || "none selected"}.`,
     `Reusable: ${plan.reusable}. Reviewer permissions: ${plan.reviewer?.permission ?? "no model reviewer"}. Scope is enforced at integration, not an OS or network sandbox.`,
     ...cards.map(({ key, step, after }) => `${key}: ${step.title}; after ${after.join(", ") || "none"}; worker permissions ${step.permission ?? plan.permission}; reads ${step.contract!.reads.join(", ")}; allowed writes ${step.contract!.writes.join(", ")}; evidence ${step.contract!.artifacts.join(", ")}; locks ${step.contract!.resources.join(", ") || "none"}; ${step.contract!.gate ? `operator gate: ${step.contract!.gate.action}; target ${step.contract!.gate.target}; candidate ${step.contract!.gate.candidate}` : "preparation (no operator gate)"}.`),
     "Run pins the effective manifest. Approve scope authorizes one dispatch; hardware authentication remains separate. Record result supplies acceptance evidence. Only accepted, integrated results release dependencies. Finish remains the owner's action."];
@@ -450,7 +463,7 @@ export function planPreview(plan: PlanFile, cards: PlanCard[], catalogue: Catalo
     ...(plan.scribe ? [`Standing scribe: ${plan.scribe.model ?? "default model"} on ${plan.account ?? "the default account"}; ${plan.permission ?? "bypass"} permissions; updates ${plan.scribe.documents.join(", ")} after ${plan.scribe.after.join(", ")}.`] : []),
     ...(plan.judge || plan.scribe ? ["Standing roles start only when needed and use model calls when awakened."] : []),
     "",
-    ...cards.map(({ step: s, after }, i) => `${i + 1}. ${s.title}${after.length ? ` · after ${after.map(titleOf).join(", ")}` : ""} · account: ${s.account ?? plan.account ?? "default"} · checks: ${(s.checks ?? []).map((n) => catalogue?.[n]?.run ?? n).join(", ") || "none"}${s.judge ? " · judged" : ""}${s.mayOpen ? " · may open its own cards" : ""}${s.model ?? plan.model ? ` · ${s.model ?? plan.model}` : ""}${s.effort ?? plan.effort ? ` · ${s.effort ?? plan.effort} effort` : ""} · ${s.permission ?? plan.permission ?? "bypass"} permissions`),
+    ...cards.map(({ step: s, after }, i) => `${i + 1}. ${s.title}${s.noChangeExpected ? " (verification only, no new commit required)" : ""}${after.length ? ` · after ${after.map(titleOf).join(", ")}` : ""} · account: ${s.account ?? plan.account ?? "default"} · checks: ${(s.checks ?? []).map((n) => catalogue?.[n]?.run ?? n).join(", ") || "none"}${s.judge ? " · judged" : ""}${s.mayOpen ? " · may open its own cards" : ""}${s.model ?? plan.model ? ` · ${s.model ?? plan.model}` : ""}${s.effort ?? plan.effort ? ` · ${s.effort ?? plan.effort} effort` : ""} · ${s.permission ?? plan.permission ?? "bypass"} permissions`),
     "",
     "Run makes the plan card and its steps, and starts the steps that wait for nothing.",
   ].filter((l, i) => i > 0 || l);
@@ -501,6 +514,23 @@ export function planningPrompt(template: string, paths: { guide: string; schema:
   const filled = template.replace(/\{\{guide\}\}/g, paths.guide).replace(/\{\{schema\}\}/g, paths.schema).replace(/\{\{checks\}\}/g, paths.checks)
     .replace(/\{\{workflows\}\}/g, paths.workflows ?? "workflows").trim();
   return task === undefined ? filled : filled.split("{{task}}").join(task.trim());
+}
+
+/** Copy the shipped guide with its relative schema and example links. Publish the brief after its targets exist. */
+export function placeOrchestratorBrief(docs: string, brief: string): void {
+  const agents = path.join(docs, "agents"), target = path.join(path.dirname(brief), "agents");
+  const write = (file: string, text: string) => {
+    if (fs.existsSync(file) && fs.readFileSync(file, "utf8") === text) return;
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    writeFileAtomic(file, text);
+  };
+  for (const file of fs.readdirSync(agents, { recursive: true, encoding: "utf8" })) {
+    const from = path.join(agents, file);
+    if (fs.statSync(from).isFile()) write(path.join(target, file), fs.readFileSync(from, "utf8"));
+  }
+  const template = fs.readFileSync(path.join(docs, "orchestrator", "BRIEF.md"), "utf8");
+  write(brief, template.replace("{{guide}}", () => path.join(target, "README.md"))
+    .replace("{{schema}}", () => path.join(target, "schemas", "orchestrator.schema.json")));
 }
 
 /** Runs git in dir: { ok, out } with trimmed stdout, or stderr when it failed. Also used to archive a handoff (src/handoffs.ts). */

@@ -18,11 +18,11 @@ export interface LiveSession {
   name?: string;
   /** Who named the session, from its session file: "user" for a rename, "auto" for the CLI's generated name. */
   nameSource?: string;
-  /** A Codex TUI found through /proc (codex.ts); unset = Claude. */
-  provider?: "codex";
-  /** The card status a Codex session's rollout shows (statusOf uses it instead of `status`). */
+  /** A Codex TUI (codex.ts) or a Grok or Antigravity session (acpSessions.ts) found through /proc; unset = Claude. */
+  provider?: "codex" | "grok" | "antigravity";
+  /** The card status a Codex rollout, or a Grok or Antigravity session's files, show (statusOf uses it instead of `status`). */
   cardStatus?: Status;
-  /** A Codex session's rollout file. */
+  /** A Codex session's rollout file; Grok's chat_history.jsonl; Antigravity's conversation .db. */
   transcript?: string;
   /** The name other Claude sessions use to message this one (the CLI's own name, placeholder included). */
   address?: string;
@@ -196,7 +196,7 @@ export function alive(pid: number): boolean {
 // Adapted from vishalguptax/claude-code-manager src/core/atomicWrite.ts (commit 0e2d85f3,
 // Apache-2.0). Modified: trimmed to the write-temp-then-rename core.
 // Also retries the rename a few times: antivirus on Windows briefly locks files (EPERM/EBUSY).
-export function writeFileAtomic(filePath: string, data: string, durable = false): void {
+export function writeFileAtomic(filePath: string, data: string | Buffer, durable = false): void {
   const tmp = `${filePath}.${process.pid}.tmp`;
   try {
     if (durable) { const fd = fs.openSync(tmp, "w"); try { writeWhole(fd, data); fs.fsyncSync(fd); } finally { fs.closeSync(fd); } }
@@ -257,8 +257,9 @@ export function appendDurable(filePath: string, line: string): void {
   try { writeWhole(fd, line.endsWith("\n") ? line : line + "\n"); fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
 }
 /** fs.writeSync reports a short write (a full disk) only by its count: that is an error here, never a silently torn record. */
-function writeWhole(fd: number, data: string) {
-  if (fs.writeSync(fd, data) !== Buffer.byteLength(data)) throw new Error("Short write: the disk may be full");
+function writeWhole(fd: number, data: string | Buffer) {
+  const bytes = typeof data === "string" ? Buffer.from(data) : data;
+  if (fs.writeSync(fd, bytes) !== bytes.length) throw new Error("Short write: the disk may be full");
 }
 function fsyncDir(dir: string) {
   if (process.platform === "win32") return;
@@ -972,6 +973,8 @@ export interface Usage {
   fiveHourResets?: number;
   weekResets?: number;
   windows?: UsageWindow[];
+  /** Claude's per-model weekly limits (Fable). Only a usage query reports them, so each keeps the time of its own reading. */
+  scoped?: { name: string; pct: number; resets?: number; at: number }[];
   at: number;
   source: "statusline" | "stream" | "query";
 }
@@ -994,8 +997,12 @@ export function readUsage(configDir: string, dir = USAGE_DIR, key = usageKey(con
     const windows = Array.isArray(raw.windows)
       ? raw.windows.filter((w: any) => typeof w?.minutes === "number" && w.minutes > 0).map((w: any) => ({ minutes: w.minutes, pct: pct(w.pct), resets: reset(w.resets) }))
       : undefined;
+    const scoped = Array.isArray(raw.scoped)
+      ? raw.scoped.filter((s: any) => typeof s?.name === "string" && pct(s.pct) !== undefined && Number.isFinite(s.at)).map((s: any) => ({ name: s.name, pct: s.pct, resets: reset(s.resets), at: s.at }))
+      : undefined;
     return { fiveHour: pct(raw.fiveHour), week: pct(raw.week), fiveHourResets: reset(raw.fiveHourResets), weekResets: reset(raw.weekResets),
       ...(windows?.length ? { windows } : {}),
+      ...(scoped?.length ? { scoped } : {}),
       ...(raw.quotaCoverage === "weekly-only" || raw.quotaCoverage === "incomplete" ? { quotaCoverage: raw.quotaCoverage } : {}),
       at: raw.at, source: raw.source === "query" ? "query" : raw.source === "stream" ? "stream" : "statusline" };
   } catch {

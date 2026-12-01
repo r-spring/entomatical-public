@@ -10,6 +10,17 @@
     { "$ref": "#/$defs/capabilities" }
   ],
   "$defs": {
+    "disposition": {
+      "type": "object", "additionalProperties": false, "required": ["finding", "disposition"],
+      "properties": {
+        "finding": {"type": "string", "minLength": 1}, "disposition": {"enum": ["confirmed", "disproved", "outside-scope", "unresolved"]},
+        "evidence": {"type": "string"}, "rationale": {"type": "string"}
+      },
+      "allOf": [
+        {"if": {"properties": {"disposition": {"const": "disproved"}}}, "then": {"required": ["evidence"], "properties": {"evidence": {"pattern": "\\S"}}}},
+        {"if": {"properties": {"disposition": {"const": "outside-scope"}}}, "then": {"required": ["rationale"], "properties": {"rationale": {"pattern": "\\S"}}}}
+      ]
+    },
     "cardId": {
       "description": "A board card id: six lowercase hex digits, for example 0db6d1.",
       "type": "string",
@@ -136,7 +147,7 @@
         "role": { "description": "A fixed standing role (--role): judge (read-only verdicts), scribe (updates named documents), research (answers from evidence, read-only). One judge and one scribe per run. Not with mayOpen or judge.", "enum": ["judge", "scribe", "research"] },
         "judge": { "description": "true (--judge): the run's standing judge must pass this card before Done. Needs an open judge and acceptance checks (completion or autoRule).", "type": "boolean" },
         "watch": { "description": "Cards this coordinator supervises (--watch id,id): 1 to 20 distinct ids of available direct children of the root, at most caps.perWatcher. Needs mayOpen, no role; only the root may assign.", "type": "array", "minItems": 1, "maxItems": 20, "uniqueItems": true, "items": { "$ref": "#/$defs/cardId" } },
-        "profile": {"description": "Phase 3, governed run: the child's capability profile, an exact ref (<scoped id>@<revision>, or provider-defaults) from your delegation allowance (board.js capabilities). Omitted: the allowance's default child profile; no default is refused (choice required).", "allOf": [{"$ref": "#/$defs/plainText"}], "minLength": 1, "maxLength": 300},
+        "profile": {"description": "Phase 3, governed run: the child's capability profile, an exact ref (<scoped id>@<revision>, or provider-defaults) from your delegation allowance (board.js capabilities). A strict reference uses workspace:<uuid>@<revision> or personal:<uuid>@<revision>. Currently only provider-defaults has a launch route. Omitted: the allowance's default child profile; no default is refused (choice required).", "allOf": [{"$ref": "#/$defs/plainText"}], "minLength": 1, "maxLength": 300},
         "assignment": {"description": "Phase 3, governed run (required there): the bounded assignment (--assignment-file). key is idempotent per opener: the same key and payload return the same card, another payload is refused.", "type": "object", "additionalProperties": false, "required": ["key", "outcome"], "properties": {"key": {"description": "1 to 64 letters, digits, dot, dash or underscore.", "type": "string", "pattern": "^[A-Za-z0-9._-]{1,64}$"}, "outcome": {"description": "What the child delivers, at most 1000 characters.", "type": "string", "minLength": 1, "maxLength": 1000}, "owns": {"description": "Files or components it owns (up to 20, each at most 200 characters); overlap with another open assignment is reported, not refused.", "type": "array", "maxItems": 20, "items": {"type": "string", "minLength": 1, "maxLength": 200}}, "acceptance": {"description": "Requirement or acceptance ids it covers (up to 20, each at most 40 characters).", "type": "array", "maxItems": 20, "items": {"type": "string", "minLength": 1, "maxLength": 40}}, "evidence": {"description": "Evidence it must return (up to 10, each at most 200 characters).", "type": "array", "maxItems": 10, "items": {"type": "string", "minLength": 1, "maxLength": 200}}, "returns": {"description": "The return format, at most 500 characters.", "type": "string", "maxLength": 500}}},
         "delegate": {"description": "Phase 3, governed run, with mayOpen only: narrow what the coordinator may delegate (--delegate-file). Every ref must be in your own allowance and depth below yours; omitted parts inherit yours, one level shallower.", "type": "object", "additionalProperties": false, "properties": {"allowed": {"description": "Profile refs, a subset of your allowance.", "type": "array", "maxItems": 20, "items": {"type": "string", "maxLength": 300}}, "defaultChild": {"description": "One of allowed.", "type": "string"}, "depth": {"description": "Edges of delegation below the coordinator, 1 to yours minus 1.", "type": "integer"}}}
       },
@@ -154,16 +165,17 @@
       "properties": { "id": { "$ref": "#/$defs/cardId", "description": "The target card (board.js accepts self for ENTOMATICAL_TASK)." } }
     },
     "send": {
-      "description": "board.js send <id>: a message to any card, delivered at its next safe turn boundary.",
+      "description": "board.js send <id> queues a high-priority message that the target can receive during its current turn.",
       "allOf": [{ "$ref": "#/$defs/common" }], "unevaluatedProperties": false, "required": ["op", "id", "text"],
       "properties": { "op": { "const": "send", "description": "send" }, "v": true, "by": true, "session": true, "at": true, "nonce": true, "protocol": true,
         "id": { "$ref": "#/$defs/cardId", "description": "The card to message." },
+        "inferredEditor": { "const": true, "description": "The CLI resolved the sending card from its Codex editor thread. The board verifies the binding before sending." },
         "text": { "description": "The message (--text-file or --text): not blank, at most 24000 characters.", "allOf": [{ "$ref": "#/$defs/plainText" }], "minLength": 1, "maxLength": 24000 } }
     },
     "receive": { "description": "board.js receive: consume queued messages for this card.", "allOf": [{ "$ref": "#/$defs/common" }], "unevaluatedProperties": false, "properties": { "op": { "const": "receive", "description": "receive" }, "v": true, "by": true, "session": true, "at": true, "nonce": true, "protocol": true, "inferredEditor": { "const": true, "description": "The CLI resolved the card from its editor thread. The owner rechecks that binding before collecting mail." } } },
     "stop": { "description": "board.js stop <id>: stop a running card of your run; worktree and branch stay.", "allOf": [{ "$ref": "#/$defs/common" }, { "$ref": "#/$defs/idOnly" }], "unevaluatedProperties": false, "properties": { "op": { "const": "stop", "description": "stop" }, "v": true, "by": true, "session": true, "at": true, "nonce": true, "protocol": true, "id": true } },
     "integrate": { "description": "board.js integrate <child> accepts a direct child's clean reviewed revision into the controller's branch. Required checks and any judgment must match the commit. Governed runs additionally verify the submission and journal the operation. A conflict leaves the card open.", "allOf": [{ "$ref": "#/$defs/common" }, { "$ref": "#/$defs/idOnly" }], "unevaluatedProperties": false, "properties": { "op": { "const": "integrate", "description": "integrate" }, "v": true, "by": true, "session": true, "at": true, "nonce": true, "protocol": true, "id": true } },
-    "council": {"description": "board.js council (phase 5, the governed root only): convene a checkpoint of the council the user saved and pinned at approval (a fixed package, one read-only judge card per member on exactly the saved account, model and effort; an unavailable member is recorded, never substituted; members take run leases), reconcile the round's material findings (confirmed, disproved with evidence, outside scope with a rationale, unresolved), retry an invalid or late member within the saved attempts, or show the full record. Refused when the round limit is reached: the user's decision then.", "allOf": [{"$ref": "#/$defs/common"}], "unevaluatedProperties": false, "required": ["op", "action"], "properties": {"op": {"const": "council", "description": "council"}, "v": true, "by": true, "session": true, "at": true, "nonce": true, "protocol": true, "action": {"description": "convene, reconcile, retry or show.", "enum": ["convene", "reconcile", "retry", "show"]}, "checkpoint": {"description": "plan, milestone or final; required except for show.", "enum": ["plan", "milestone", "final"]}, "member": {"description": "retry: the member's key.", "type": "string", "minLength": 1, "maxLength": 40}, "dispositions": {"description": "reconcile: 1 to 100 of {finding: \"<member>/<finding id>\", disposition, evidence?, rationale?}.", "type": "array", "minItems": 1, "maxItems": 100, "items": {"type": "object"}}}},
+    "council": {"description": "board.js council (phase 5, the governed root only): convene a checkpoint of the council the user saved and pinned at approval (a fixed package, one read-only judge card per member on exactly the saved account, model and effort; an unavailable member is recorded, never substituted; members take run leases), reconcile the round's material findings (confirmed, disproved with evidence, outside-scope with a rationale, unresolved), retry an invalid or late member within the saved attempts, or show the full record. Refused when the round limit is reached: the user's decision then.", "allOf": [{"$ref": "#/$defs/common"}], "unevaluatedProperties": false, "required": ["op", "action"], "properties": {"op": {"const": "council", "description": "council"}, "v": true, "by": true, "session": true, "at": true, "nonce": true, "protocol": true, "action": {"description": "convene, reconcile, retry or show.", "enum": ["convene", "reconcile", "retry", "show"]}, "checkpoint": {"description": "plan, milestone or final; required except for show.", "enum": ["plan", "milestone", "final"]}, "member": {"description": "retry: the member's key.", "type": "string", "minLength": 1, "maxLength": 40}, "dispositions": {"description": "reconcile: 1 to 100 of {finding: \"<member>/<finding id>\", disposition, evidence?, rationale?}.", "type": "array", "minItems": 1, "maxItems": 100, "items": {"$ref": "#/$defs/disposition"}}}},
     "readiness": { "description": "board.js readiness [<id>|self] (phase 4): the board's readiness check now, read-only. A governed child: whether it can be integrated into its opener's branch; a governed root: whether the user's Finish could take the run to the target (it always lists the missing authorization, which only the user's Finish gives). Structured reasons, notes, exact candidate and target revisions.", "allOf": [{ "$ref": "#/$defs/common" }, { "$ref": "#/$defs/idOnly" }], "unevaluatedProperties": false, "properties": { "op": { "const": "readiness", "description": "readiness" }, "v": true, "by": true, "session": true, "at": true, "nonce": true, "protocol": true, "id": true } },
     "resume": { "description": "board.js resume <id>: continue a stopped or interrupted card of your run.", "allOf": [{ "$ref": "#/$defs/common" }, { "$ref": "#/$defs/idOnly" }], "unevaluatedProperties": false, "properties": { "op": { "const": "resume", "description": "resume" }, "v": true, "by": true, "session": true, "at": true, "nonce": true, "protocol": true, "id": true } },
     "done": { "description": "board.js done <id>: accept a card that started, settled in Review and passed its checks (and judge, and ready for a coordinator).", "allOf": [{ "$ref": "#/$defs/common" }, { "$ref": "#/$defs/idOnly" }], "unevaluatedProperties": false, "properties": { "op": { "const": "done", "description": "done" }, "v": true, "by": true, "session": true, "at": true, "nonce": true, "protocol": true, "id": true } },
@@ -277,6 +289,7 @@
             "pressureWatchers": { "description": "add --watch is implemented.", "type": "boolean" },
             "standingRoles": { "description": "Roles add --role accepts.", "type": "array", "items": { "enum": ["judge", "scribe", "research"] } },
             "controls": { "description": "Extra controls agents may request.", "type": "array", "items": { "type": "string" } },
+            "priorityMessages": { "description": "Cards can send and receive high-priority messages while working.", "type": "boolean" },
             "runBudget": { "description": "caps.points is enforced.", "type": "boolean" },
             "governedRuns": { "description": "Phase 3 to 5: governed runs are implemented: protocol, ops (submit, integrate, readiness, council), how target effects happen (only the user's Finish on the root after the readiness check; push separately) and what stays unsupported.", "type": "object" }
           }
@@ -310,7 +323,16 @@
             "properties": {
               "name": { "description": "The account label to pass as account.", "type": "string" },
               "runtime": { "description": "The provider.", "enum": ["claude", "codex", "grok", "antigravity"] },
-              "aliases": { "description": "Other names the board accepts (Codex: Codex).", "type": "array", "items": { "type": "string" } }
+              "aliases": { "description": "Other names the board accepts (Codex: Codex).", "type": "array", "items": { "type": "string" } },
+              "weeklyQuota": {
+                "description": "The signed-in Grok profile's last reported weekly subscription usage.",
+                "type": "object", "additionalProperties": false, "required": ["percentUsed", "readAt"],
+                "properties": {
+                  "percentUsed": { "type": "number", "minimum": 0, "maximum": 100 },
+                  "readAt": { "type": "string", "format": "date-time" },
+                  "resetsAt": { "type": "string", "format": "date-time" }
+                }
+              }
             }
           }
         }

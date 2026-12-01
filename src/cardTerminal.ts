@@ -1,6 +1,7 @@
 import { randomUUID } from "crypto";
 import * as path from "path";
 import { acpCommand, AcpProvider, antigravityArgs, grokArgs } from "./acp";
+import { ownPids } from "./acpSessions";
 import { exactModel } from "./models";
 import type { IPty, IPtyForkOptions } from "node-pty";
 import type { Terminal as HeadlessTerminal } from "@xterm/headless";
@@ -262,6 +263,9 @@ export class CardTerminals {
   private open(id: string, file: string, args: string[], cwd: string, env: NodeJS.ProcessEnv, provider?: AcpProvider): CardTerminalState & { pid: number } {
     const state: CardTerminalState = { id, generation: randomUUID(), state: "running", cols: 80, rows: OPEN_ROWS };
     const process = this.spawn(file, args, { cwd, env: colorEnv(env), name: "xterm-256color", cols: state.cols, rows: state.rows });
+    const pid = process.pid;
+    ownPids.add(pid); // the card's own session, never a found one
+    process.onExit(() => ownPids.delete(pid));
     let screen: HeadlessTerminal | undefined;
     try { screen = this.headless(state.cols, state.rows); } catch { screen = undefined; } // no screen for a parent; the terminal itself still works
     // Tests replace spawn with stand-ins whose pids are not theirs to end, so only node-pty's own processes get taskkill by default.

@@ -2,10 +2,51 @@
 
 Source changes are listed below. Check [GitHub Releases](https://github.com/r-spring/entomatical-public/releases) for published releases and any attached packages.
 
+## 0.8.36
+
+The GitHub release includes the changes since 0.8.29. Antigravity cards open under the board project, use the selected panel model and can run in a dedicated CLI tab. Finish closes Grok panel sessions and releases helpers for nested Codex sessions. Dictation handles a board closing during microphone setup, and SuperGrok accounts show their shared weekly allowance.
+
+The Linux x64 and Windows x64 downloads include only the current build output. The public source includes the build scripts, runtime sources, licenses and user guides. Download the matching VSIX and verify it against `SHA256SUMS`. [Release downloads](https://github.com/r-spring/entomatical-public/releases/tag/v0.8.36)
+
+### Fixed
+
+- Finish can release a Codex card’s helpers when its editor was launched from another Codex session.
+
+## 0.8.35
+
+### Fixed
+
+- Finish closes a Grok card’s panel session before removing its worktree. Finished terminal cards release their terminal view and no longer show Start.
+
+## 0.8.34
+
+### Changed
+
+- Without the Antigravity extension, ordinary Antigravity tasks open the interactive agy CLI in a dedicated editor tab. Select Card terminal to run it inside the card.
+
+## 0.8.33
+
+### Fixed
+
+- Antigravity panel tasks use the model selected on the card for the first turn. The board reports a launch error when the panel cannot supply that model.
+
+## 0.8.32
+
+### Fixed
+
+- New Antigravity tasks appear under the project for the board repository. Each conversation still runs in its card’s Git worktree.
+
+## 0.8.31
+
+### Fixed
+
+- Antigravity opens its panel before Git prepares the task worktree. A progress notification stays visible during checkout, and the board sends the task once the worktree is ready.
+
 ## 0.8.30
 
 ### Fixed
 
+- SuperGrok accounts show the percentage used from their shared weekly allowance and its reset time. Cards can read the same figures with `board.js accounts`, and parity checks use that weekly meter.
 - Closing the board editor while Mic checks speech settings now cancels that request. The first Mic click in the sidebar starts recording, and a late settings result from the closed editor can no longer interrupt it or open Speech Settings.
 - Linux and Windows packages now include only JavaScript emitted by the current TypeScript project, even when an earlier build left retired modules in the output directory.
 

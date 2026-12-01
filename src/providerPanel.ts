@@ -20,11 +20,28 @@
  * None of this is a documented interface: every call is checked, and a changed answer reads as "unknown", never as "finished".
  * Evidence: docs/evidence/parity-win-2026-11-27/F131.md.
  *
- * Grok has no official extension, so nothing is assumed about one (27 November 2026): the setting entomatical.grokExtension
- * names an extension's folder, and manifestPanel uses only what that extension's package.json declares. The board opens its view,
- * runs its "new session" command when it declares one, and hands the prompt over on the clipboard. It cannot type there or see a turn end.
+ * Grok (29 November 2026: "Grok in the panel through a relay, with the prompt shown as a quoted line"; Linux and macOS): the
+ * extension pawelhuryn.grok-vscode-phuryn ("AFK Pilot") runs the CLI its setting grok.cliPath names. What follows was read from its
+ * 4.15.9 source and run against it with Grok CLI 1.0.92 in a throwaway proof on Linux, 29 November 2026:
+ *   - It runs `<cli> --version`, and per panel session one `<cli> agent [--reasoning-effort e] stdio` in the window's folder, which it
+ *     talks newline-delimited ACP JSON-RPC to: `initialize`, then `session/new {cwd, mcpServers}` (or `session/load`), then its own
+ *     `_x.ai/...` requests. `grok.open` shows the view; `grok.newSession` starts a new session, and with it a new process.
+ *   - The first time Grok Build is connected it starts one short-lived process in a `grok-cred-probe-…` folder as a credential probe.
+ *   - A relay in the CLI's seat (wrapper/entomatical-grok.js) that rewrote that `session/new`'s cwd to the card's worktree, ran grok
+ *     there, and after the session existed and the extension had been quiet for 2.5 s sent its own `session/prompt`: Grok worked in the
+ *     worktree and its reply appeared live in the panel. The extension draws no bubble for a live `user_message_chunk`, so the relay
+ *     shows the prompt as a quoted `agent_message_chunk` first.
+ *   - On a fresh profile the view first shows "Connect an agent"; until Grok Build is picked there, `grok.newSession` starts nothing.
+ * So grokPanel leaves the card's start in GROK_RELAY_DIR/pending.json for the process the panel starts next in this window's folder,
+ * and reads the state file and socket the relay keeps for each session it carries. It replaced the clipboard hand-over the user rejected
+ * the same day.
  */
+import { ANTIGRAVITY_FAMILIES, antigravityTakesEffort } from "./acp";
+import { newestOf } from "./models";
+import { randomUUID } from "crypto";
 import * as fs from "fs";
+import * as net from "net";
+import * as os from "os";
 import * as path from "path";
 
 /** What an adapter needs from VS Code and the network; tests pass stand-ins. */
@@ -36,11 +53,12 @@ export interface PanelHost {
   command(id: string, ...args: unknown[]): Promise<unknown>;
   /** The URI VS Code makes for a folder (vscode.Uri.file(...).toString()). */
   fileUri(file: string): string;
-  copy(text: string): Promise<void>;
-  /** A notification; not awaited. */
-  tell(message: string): void;
+  /** The window's (first) folder, which the Grok extension starts its CLI in. */
+  windowFolder?(): string | undefined;
   /** A JSON POST to the extension's own local server. */
   post(url: string, headers: Record<string, string>, body: string): Promise<{ status: number; text: string }>;
+  /** Whether this window has an editor tab of that webview type open. Absent: the host cannot tell, and the chat stays where it is. */
+  webviewTab?(viewType: string): boolean;
   sleep?(ms: number): Promise<void>;
   platform?: NodeJS.Platform;
 }
@@ -50,6 +68,7 @@ export interface PanelConversation {
   running: boolean;
   /** The folders it works in, normalized (normalFolder). */
   folders: string[];
+  projectId?: string;
   created?: number;
   lastInput?: number;
   /** Its last turn was cancelled, or ended with an error. */
@@ -65,11 +84,13 @@ export interface ProviderPanel {
   /** False: the board only opens the extension and hands the prompt over; it cannot type there, stop a turn or see one end. */
   readonly drives: boolean;
   /** Starts a new conversation for the card in `cwd` with `prompt`. Resolves to the conversation's id when the extension has one. */
-  start(cwd: string, prompt: string, title: string): Promise<string | undefined>;
-  /** Shows the conversation, or the extension's view when there is none to name. */
-  open(conversation?: string): Promise<void>;
-  send?(conversation: string, text: string): Promise<void>;
+  start(cwd: string, prompt: string, title: string, repo: string, model?: string, effort?: string): Promise<string | undefined>;
+  /** Shows the conversation, or the extension's view when there is none to name. `cwd`: the card's worktree, where the conversation runs. */
+  open(conversation?: string, cwd?: string): Promise<void>;
+  send?(conversation: string, text: string, cwd?: string): Promise<void>;
   stop?(conversation: string): Promise<void>;
+  /** Release the process holding this card's worktree after Finish is confirmed. */
+  close?(conversation: string, cwd: string, timeoutMs: number): Promise<void>;
   /** The conversations the extension can report on now, by id. One it does not list is unknown, not finished. */
   conversations?(): Promise<Map<string, PanelConversation>>;
 }
@@ -78,6 +99,16 @@ export interface ProviderPanel {
 export interface PanelRecord { extension: string; name: string; conversation?: string; drives?: boolean }
 
 export const ANTIGRAVITY_EXTENSION = "google.google-antigravity";
+/** The webview type of the editor tab the Antigravity extension moves its chat into (read from 1.13.0). */
+export const ANTIGRAVITY_TAB = "jetski-web.editor";
+/** The Grok extension's id in lower case (its manifest says PawelHuryn.grok-vscode-phuryn). */
+export const GROK_EXTENSION = "pawelhuryn.grok-vscode-phuryn";
+/** Where installed windows place the Grok relay; grok.cliPath names this path while the relay is on. */
+export const GROK_RELAY = path.join(os.homedir(), ".entomatical", "entomatical-grok");
+/** The real grok the relay starts: this file's first line (and `mem=<size>` on the second). */
+export const GROK_INNER = path.join(os.homedir(), ".entomatical", "grok-inner");
+/** The relay's pending start, and each carried session's <id>.json and <id>.sock. */
+export const GROK_RELAY_DIR = path.join(os.homedir(), ".entomatical", "grok-relay");
 const HUB_SERVICE = "exa.language_server_pb.LanguageServerService";
 const pause = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
@@ -98,13 +129,13 @@ export function antigravityConversations(answer: unknown, platform: NodeJS.Platf
   for (const [id, raw] of Object.entries(all as Record<string, unknown>)) {
     if (!raw || typeof raw !== "object") continue;
     const s = raw as { status?: unknown; createdTime?: unknown; lastUserInputTime?: unknown; latestExecutorTerminationReason?: unknown;
-      workspaces?: unknown; trajectoryMetadata?: { workspaceUris?: unknown } };
+      workspaces?: unknown; trajectoryMetadata?: { workspaceUris?: unknown; projectId?: string } };
     const listed = [...(Array.isArray(s.workspaces) ? s.workspaces.map((w) => (w as { workspaceFolderAbsoluteUri?: unknown })?.workspaceFolderAbsoluteUri) : []),
       ...(Array.isArray(s.trajectoryMetadata?.workspaceUris) ? s.trajectoryMetadata.workspaceUris : [])];
     const reason = typeof s.latestExecutorTerminationReason === "string" ? s.latestExecutorTerminationReason : "";
     out.set(id, { running: s.status !== "CASCADE_RUN_STATUS_IDLE",
       folders: [...new Set(listed.filter((u): u is string => typeof u === "string" && !!u).map((u) => normalFolder(u, platform)))],
-      created: time(s.createdTime), lastInput: time(s.lastUserInputTime),
+      projectId: s.trajectoryMetadata?.projectId, created: time(s.createdTime), lastInput: time(s.lastUserInputTime),
       cancelled: reason.endsWith("_USER_CANCELED") || undefined, failed: reason.endsWith("_ERROR") || undefined });
   }
   return out;
@@ -125,7 +156,42 @@ export function antigravityPanel(host: PanelHost): ProviderPanel {
     if (r.status !== 200) throw new Error(`Antigravity's server answered ${r.status} to ${method}.`);
     try { return JSON.parse(r.text || "{}"); } catch { throw new Error(`Antigravity's server answered ${method} with text that is not JSON.`); }
   };
-  const conversations = async (patient = false) => antigravityConversations(await hub("GetAllCascadeTrajectories", {}, patient), platform);
+  const conversations = async () => antigravityConversations(await hub("GetAllCascadeTrajectories", {}), platform);
+  const panelModel = async (model: string, effort?: string) => {
+    const { clientModelConfigs = [] } = await hub("GetCascadeModelConfigData", {}, true) as {
+      clientModelConfigs?: { modelId: string; modelOrAlias?: { model?: string } }[];
+    };
+    const ids = clientModelConfigs.map(c => c.modelId).filter(Boolean);
+    // Older cards store a family and a separate effort. Current cards store the exact picker ID.
+    let id = model;
+    if (ANTIGRAVITY_FAMILIES.includes(model)) {
+      const newest = newestOf("antigravity", model, ids);
+      if (newest) id = newest.replace(/-(low|medium|high)$/, "") + "-" + (effort || "high");
+    } else if (antigravityTakesEffort(model) && (effort || !ids.includes(model))) id = model + "-" + (effort || "high");
+    const selected = clientModelConfigs.find(c => c.modelId === id)?.modelOrAlias?.model;
+    if (!selected) throw new Error(`The Antigravity panel does not offer ${model}${effort ? ` at ${effort} effort` : ""}.`);
+    return selected;
+  };
+  // Match by repository URI. Different checkouts can have the same project name.
+  const projectFor = async (repo: string) => {
+    type Project = { id: string; archived?: boolean; isWorkspaceOnly?: boolean;
+      projectResources?: { resources?: { folderUri?: string; gitFolder?: { folderUri?: string } }[] } };
+    const { projectIds } = await hub("ListProjects", {}, true) as { projectIds?: string[] };
+    const uri = host.fileUri(repo), folder = normalFolder(uri, platform);
+    if (projectIds?.length) {
+      const { projects, failedIds } = await hub("ReadProjects", { ids: projectIds }) as { projects?: Project[]; failedIds?: string[] };
+      if (!projects || failedIds?.length) throw new Error("Antigravity could not read its projects.");
+      const matches = projects.filter(p => !p.archived && p.projectResources?.resources?.some(r =>
+        normalFolder(r.folderUri ?? r.gitFolder?.folderUri ?? "", platform) === folder));
+      const explicitProjects = matches.filter(p => !p.isWorkspaceOnly);
+      const candidates = explicitProjects.length ? explicitProjects : matches;
+      if (candidates.length > 1) throw new Error(`Several Antigravity projects include ${repo}. The board cannot choose between them.`);
+      if (candidates.length) return candidates[0].id;
+    }
+    const id = randomUUID();
+    await hub("CreateProject", { project: { id, name: (platform === "win32" ? path.win32 : path.posix).basename(repo), isWorkspaceOnly: true, projectResources: { resources: [{ folderUri: uri }] } } });
+    return id;
+  };
   /** Sends what is in the box, and again while `sent` does not see it: triggerSend right after addContext can find the box still empty. */
   const sendBox = async (sent: (all: Map<string, PanelConversation>) => boolean): Promise<boolean> => {
     for (let attempt = 0; attempt < 3; attempt++) {
@@ -137,94 +203,186 @@ export function antigravityPanel(host: PanelHost): ProviderPanel {
     }
     return false;
   };
+  /**
+   * The chat in an editor tab, as Claude's and Codex's conversations are, in every window (29 November 2026). The extension
+   * has one chat per window and its own command to move it between the side bar and a tab; the command is not in its manifest (read
+   * from 1.13.0) and moves it back when the tab is open, so it runs only while there is no tab. A build without the command keeps
+   * the side bar.
+   */
+  const tab = async () => {
+    if (!host.webviewTab || host.webviewTab(ANTIGRAVITY_TAB)) return;
+    try {
+      await host.activate(ANTIGRAVITY_EXTENSION); // its commands exist only once it is active
+      await host.command("antigravity.moveBetweenEditorAndSidebar");
+    } catch { /* no such command: the side bar view, as before */ }
+  };
+  const send = async (conversation: string, text: string) => {
+    await tab();
+    await host.command("antigravity.openConversation", conversation); // loads it too: a reloaded window's server has not read it yet
+    await sleep(500);
+    const was = (await conversations()).get(conversation)?.lastInput ?? 0;
+    await host.command("antigravity.addContext", text);
+    await sleep(500);
+    // Sent: its turn runs. The summary's last input time moves only later (seen 27 November 2026: unchanged for 9 s after a follow-up
+    // that was sent at once), so it is the second sign, not the first. A follow-up to a turn still running is queued by the panel.
+    if (!(await sendBox((all) => { const c = all.get(conversation); return !!c && (c.running || (c.lastInput ?? 0) > was); })))
+      throw new Error("The message is in the Antigravity panel's box, but the panel did not send it. Press Enter there.");
+  };
   return {
     extension: ANTIGRAVITY_EXTENSION, name: "the Antigravity panel", drives: true, conversations: () => conversations(),
-    async start(cwd, prompt) {
-      const folder = normalFolder(cwd, platform), since = Date.now();
-      await host.command("antigravity.toggleChatFocus"); // the view exists and is ready: startNewConversation gives up after 2 s otherwise
-      const before = new Set((await conversations(true)).keys());
-      await host.command("antigravity.startNewConversation", host.fileUri(cwd));
-      await sleep(500);
-      await host.command("antigravity.addContext", prompt);
-      await sleep(500);
-      let id: string | undefined;
-      const mine = (all: Map<string, PanelConversation>) => {
-        // Not one that was there before, and not an older one of this folder the server has only now read.
-        id = [...all].filter(([key, c]) => !before.has(key) && c.folders.includes(folder) && (c.created ?? since) >= since - 10_000)
-          .sort((a, b) => (a[1].created ?? 0) - (b[1].created ?? 0))[0]?.[0];
-        return !!id;
-      };
-      if (!(await sendBox(mine)) || !id)
-        throw new Error("The Antigravity panel was given this card's prompt, but no conversation for its worktree appeared in 9 s. Look at the Antigravity panel: it may be asking you to sign in, or the prompt may still be in its box.");
-      return id;
+    async start(cwd, prompt, _title, repo, model, effort) {
+      const requestedModel = model ? await panelModel(model, effort) : undefined;
+      const projectId = await projectFor(repo), uri = host.fileUri(cwd);
+      // The panel's startNewConversation command accepts only one folder and makes that folder its project.
+      const { cascadeId } = await hub("StartCascade", { source: "CORTEX_TRAJECTORY_SOURCE_VSCODE",
+        ...(requestedModel ? { requestedModel } : {}), projectEnvConfig: { projectId }, workspaceUris: [uri], overrideWorkspaceUris: [uri] }) as { cascadeId?: string };
+      if (!cascadeId) throw new Error("Antigravity did not return a conversation ID.");
+      const conversation = (await conversations()).get(cascadeId);
+      if (!conversation || conversation.projectId !== projectId || !conversation.folders.includes(normalFolder(uri, platform)))
+        throw new Error("Antigravity did not open the conversation in the selected project and task worktree.");
+      if (requestedModel) {
+        await tab();
+        await host.command("antigravity.openConversation", cascadeId);
+        // triggerSend rebuilds the turn from the panel picker and overrides StartCascade.requestedModel.
+        await hub("SendUserCascadeMessage", { cascadeId, items: [{ text: prompt }],
+          cascadeConfig: { plannerConfig: { planModel: requestedModel } } });
+      } else await send(cascadeId, prompt);
+      return cascadeId;
     },
     async open(conversation) {
+      await tab();
       if (conversation) await host.command("antigravity.openConversation", conversation);
       else await host.command("antigravity.toggleChatFocus");
     },
-    async send(conversation, text) {
-      await host.command("antigravity.openConversation", conversation); // loads it too: a reloaded window's server has not read it yet
-      await sleep(500);
-      const was = (await conversations()).get(conversation)?.lastInput ?? 0;
-      await host.command("antigravity.addContext", text);
-      await sleep(500);
-      // Sent: its turn runs. The summary's last input time moves only later (seen 27 November 2026: unchanged for 9 s after a follow-up
-      // that was sent at once), so it is the second sign, not the first. A follow-up to a turn still running is queued by the panel.
-      if (!(await sendBox((all) => { const c = all.get(conversation); return !!c && (c.running || (c.lastInput ?? 0) > was); })))
-        throw new Error("The follow-up is in the Antigravity panel's box, but the panel did not send it. Press Enter there.");
-    },
+    send,
     async stop(conversation) { await hub("CancelCascadeInvocation", { cascadeId: conversation }); },
   };
 }
 
-/** What a manifest says of an extension the board knows nothing else about. */
-export interface ManifestFacts { id: string; name: string; view?: string; newSession?: string }
-
-/** A command that starts a new chat, by its declared id: …newSession, …newChat, …startNewConversation. Never one that makes a worktree. */
-const NEW_SESSION = /(?:^|\.)(?:start)?new(?:session|chat|conversation|thread)$/i;
-
-/**
- * Reads `<folder>/package.json` (or the file itself) of the extension a setting names. Returns why it cannot be used as a string.
- * The name shown is the manifest's displayName up to its first ":", "(", "|" or dash; a %key% is looked up in package.nls.json.
- */
-export function readManifest(location: string): ManifestFacts | string {
-  const file = /package\.json$/i.test(location) ? location : path.join(location, "package.json");
-  let json: { name?: unknown; publisher?: unknown; displayName?: unknown; contributes?: { views?: unknown; commands?: unknown } };
-  try { json = JSON.parse(fs.readFileSync(file, "utf8")); } catch (e) { return `${file} could not be read (${e instanceof Error ? e.message : String(e)})`; }
-  if (typeof json.name !== "string" || typeof json.publisher !== "string" || !json.name || !json.publisher) return `${file} names no publisher and name, so it is not a VS Code extension's manifest`;
-  let shown = typeof json.displayName === "string" ? json.displayName : json.name;
-  const key = /^%(.+)%$/.exec(shown)?.[1];
-  if (key) { try { const nls = JSON.parse(fs.readFileSync(path.join(path.dirname(file), "package.nls.json"), "utf8")); shown = typeof nls[key] === "string" ? nls[key] : json.name; } catch { shown = json.name; } }
-  shown = shown.split(/[:(|\u2013\u2014]| - /)[0].trim().slice(0, 40) || json.name;
-  const views = Object.values(json.contributes?.views && typeof json.contributes.views === "object" ? json.contributes.views as Record<string, unknown> : {})
-    .flatMap((list) => Array.isArray(list) ? list as { id?: unknown; type?: unknown }[] : []).filter((v) => typeof v?.id === "string" && !!v.id);
-  const view = (views.find((v) => v.type === "webview") ?? views[0])?.id as string | undefined;
-  const commands = (Array.isArray(json.contributes?.commands) ? json.contributes.commands as { command?: unknown }[] : []).map((c) => c?.command).filter((c): c is string => typeof c === "string");
-  return { id: `${json.publisher}.${json.name}`, name: shown, view, newSession: commands.find((c) => NEW_SESSION.test(c)) };
+/** One line to a carried session's socket and the relay's one-line answer. */
+function relayCommand(sock: string, command: object): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const c = net.connect(sock);
+    let buf = "", done = false;
+    const end = (e?: Error) => { if (done) return; done = true; c.destroy(); if (e) reject(e); else resolve(); };
+    c.setEncoding("utf8");
+    c.setTimeout(5000, () => end(new Error("The Grok relay did not answer in 5 s.")));
+    c.on("connect", () => c.write(JSON.stringify(command) + "\n"));
+    c.on("data", (d: string) => {
+      buf += d;
+      const i = buf.indexOf("\n");
+      if (i < 0) return;
+      let a: { ok?: unknown; error?: unknown };
+      try { a = JSON.parse(buf.slice(0, i)); } catch { return end(new Error("The Grok relay answered with text that is not JSON.")); }
+      end(a?.ok === true ? undefined : new Error(typeof a?.error === "string" ? a.error : "The Grok relay refused the command."));
+    });
+    c.on("error", (e: NodeJS.ErrnoException) => end(e.code === "ENOENT" || e.code === "ECONNREFUSED"
+      ? new Error("This Grok session is not open in this window; open it in the Grok panel first.") : e));
+    c.on("close", () => end(new Error("The Grok relay closed the connection without an answer.")));
+  });
 }
 
-/** The line a hand-over prompt starts with: the extension's session may run in the window's folder, not the card's. */
-export const panelFolderNote = (cwd: string) => `Work only in this folder, a git worktree of this repository on its own branch:\n${cwd}`;
+/** One carried session's state file, as the Grok relay writes it (wrapper/entomatical-grok.js). */
+export type GrokRelayState = { pid?: unknown; cwd?: unknown; running?: unknown; cancelled?: unknown; failed?: unknown; launch?: unknown };
+const alive = (pid: unknown) => {
+  if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return true; } catch (e) { return (e as NodeJS.ErrnoException).code === "EPERM"; }
+};
+/** Every carried session's state file whose relay is alive, by session id. A missing folder: no relay has carried a session yet. */
+export function grokRelayStates(dir = GROK_RELAY_DIR): Map<string, GrokRelayState> {
+  const out = new Map<string, GrokRelayState>();
+  let names: string[];
+  try { names = fs.readdirSync(dir); } catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") return out; throw e; }
+  for (const name of names) {
+    if (!name.endsWith(".json") || name === "pending.json" || name.startsWith("taken-") || name.startsWith("failed-")) continue;
+    let s: GrokRelayState;
+    try { s = JSON.parse(fs.readFileSync(path.join(dir, name), "utf8")); } catch { continue; } // gone, or mid-rename
+    if (s && typeof s === "object" && alive(s.pid)) out.set(name.slice(0, -5), s);
+  }
+  return out;
+}
 
-/**
- * An extension known only by its manifest (entomatical.grokExtension). Start shows its view, runs its new-session command when it
- * declares one, and leaves the prompt on the clipboard for the user to paste. Returns why the extension cannot be used as a string.
- */
-export function manifestPanel(location: string, host: PanelHost): ProviderPanel | string {
-  const facts = readManifest(location);
-  if (typeof facts === "string") return facts;
-  if (!host.installed(facts.id)) return `${facts.id} (${location}) is not installed and enabled in this window`;
-  if (!facts.view) return `${facts.id} declares no view to open`;
-  const show = async () => { await host.activate(facts.id); await host.command(`${facts.view}.focus`); };
+/** The Grok extension's panel, driven through the Grok relay (wrapper/entomatical-grok.js; see the file comment). */
+export function grokPanel(host: PanelHost, extension = GROK_EXTENSION, dir = GROK_RELAY_DIR): ProviderPanel {
+  const sleep = host.sleep ?? pause, platform = host.platform ?? process.platform;
+  const states = () => grokRelayStates(dir);
+  const conversations = async () => {
+    const out = new Map<string, PanelConversation>();
+    for (const [id, s] of states()) out.set(id, { running: s.running === true, folders: typeof s.cwd === "string" ? [normalFolder(s.cwd, platform)] : [],
+      cancelled: s.cancelled === true || undefined, failed: s.failed === true || undefined });
+    return out;
+  };
+  const sock = (conversation: string) => {
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(conversation)) throw new Error("This Grok session is not open in this window; open it in the Grok panel first.");
+    return path.join(dir, `${conversation}.sock`);
+  };
+  /**
+   * Leaves a start in pending.json for the process the panel starts next in this window's folder (a prompt for a new session, or
+   * `resume` to load a card's conversation), runs grok.newSession, and resolves to the session whose state names this start.
+   */
+  const launch = async (fields: { cwd: string; prompt?: string; resume?: string }, again: string): Promise<string> => {
+    const from = host.windowFolder?.();
+    if (!from) throw new Error("The Grok panel starts its sessions in this window's folder, and this window has none open.");
+    await host.activate(extension);
+    await host.command("grok.open");
+    const id = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`, pending = path.join(dir, "pending.json");
+    const failed = path.join(dir, `failed-${id}.json`);
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const tmp = `${pending}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify({ from, ...fields, id }), { mode: 0o600 });
+    fs.renameSync(tmp, pending);
+    // Only our own start: a relay may have taken it, and another start may have replaced it.
+    const unclaim = () => { try { if (JSON.parse(fs.readFileSync(pending, "utf8")).id === id) fs.rmSync(pending); } catch { /* taken, or gone */ } };
+    try {
+      await host.command("grok.newSession");
+      for (let i = 0; i < 120; i++) { // 30 s
+        for (const [conversation, s] of states()) if (s.launch === id) return conversation;
+        let why: unknown;
+        try { why = JSON.parse(fs.readFileSync(failed, "utf8"))?.error; } catch { why = undefined; }
+        if (why !== undefined) {
+          fs.rmSync(failed, { force: true });
+          const message = (why as { message?: unknown })?.message;
+          throw new Error(`Grok could not load this card's conversation${typeof message === "string" && message ? ` (${message})` : ""}. Start terminal starts it over in the card's terminal.`);
+        }
+        await sleep(250);
+      }
+    } catch (e) { unclaim(); throw e; }
+    unclaim();
+    throw new Error(`The Grok panel started no session for this card in 30 s. Open the Grok panel and connect Grok Build once (its first-run screen), then ${again}.`);
+  };
+  /** A card's conversation that no live relay carries (the window was reloaded) is loaded into a new panel session first. */
+  const ensureOpen = async (conversation: string, cwd: string) => {
+    if (!states().has(conversation)) await launch({ cwd, resume: conversation }, "try again");
+  };
   return {
-    extension: facts.id, name: facts.name, drives: false,
-    async start(cwd, prompt, title) {
-      await show();
-      if (facts.newSession) await host.command(facts.newSession);
-      await host.copy(`${panelFolderNote(cwd)}\n\n${prompt}`);
-      host.tell(`Entomatical: the prompt of "${title}" is on the clipboard. Paste it into ${facts.name} and send it. The board cannot see that session: press Stop on the card when its turn has ended.`);
-      return undefined;
+    extension, name: "the Grok panel", drives: true, conversations,
+    async start(cwd, prompt) { return launch({ cwd, prompt }, "press Start again"); },
+    async open(conversation, cwd) {
+      if (conversation && cwd) await ensureOpen(conversation, cwd);
+      await host.command("grok.open");
     },
-    open: show,
+    async send(conversation, text, cwd) {
+      if (cwd) await ensureOpen(conversation, cwd);
+      await relayCommand(sock(conversation), { op: "prompt", text });
+    },
+    async close(conversation, cwd, timeoutMs) {
+      const state = states().get(conversation);
+      if (!state || typeof state.cwd !== "string" || normalFolder(state.cwd, platform) !== normalFolder(cwd, platform)) return;
+      try {
+        await relayCommand(sock(conversation), { op: "close", cwd: state.cwd, launch: state.launch });
+      } catch (error) {
+        if (!states().has(conversation)) return; // the panel closed it during Finish
+        if (error instanceof Error && error.message === 'unknown command "close"')
+          throw new Error("This Grok session uses an older relay. Close the session in the Grok panel, then press Finish again.");
+        throw error;
+      }
+      const deadline = Date.now() + timeoutMs;
+      while (states().get(conversation)?.pid === state.pid) {
+        if (Date.now() >= deadline) throw new Error("The Grok process still has this card open. Close its session in the Grok panel and retry Finish.");
+        await sleep(100);
+      }
+    },
+    // A conversation no relay carries has no turn to stop (Stop and Finish then read it as not running).
+    async stop(conversation) { if (states().has(conversation)) await relayCommand(sock(conversation), { op: "cancel" }); },
   };
 }

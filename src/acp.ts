@@ -5,12 +5,15 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import { exactModel, familyLabel, isExactModel, newestOf, parseModel, tryResolve } from "./models";
+import { ownPids } from "./acpSessions";
 
 export type AcpProvider = "grok" | "antigravity";
 export interface AcpOption { id: string; name: string; category?: string; currentValue?: string; values: { value: string; name: string }[] }
 export const ACP_PERMISSION_LABELS: Record<string, string> = { allow_once: "Allow once", allow_always: "Allow always", reject_once: "Reject once", reject_always: "Reject always" };
 type JsonObject = Record<string, any>;
 type Pending = { resolve: (value: any) => void; reject: (error: Error) => void };
+
+export interface GrokWeeklyQuota { percentUsed: number; readAt: string; resetsAt?: string }
 
 /** The Antigravity models a task can pick (the user, 6 November 2026: only Opus and Argon; 14 November 2026: Carbon too, for the
  *  Battle Royale button), each the newest version `agy models` lists (fix 11: claude-opus-5-5 and gemini-4-argon on 6 November 2026,
@@ -241,17 +244,34 @@ export class AcpSession {
     for (const p of this.pending.values()) p.reject(error);
     this.pending.clear();
   }
-  async open(cwd: string, resumeId?: string): Promise<string> {
+  private async initialize() {
+    const init = await this.request("initialize", { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: "entomatical", version: "1" } });
+    if (init?.protocolVersion !== 1) throw new Error("The agent does not support ACP version 1.");
+    return init;
+  }
+  /** The same read-only request as Grok Build's /usage. It needs neither a conversation nor a model turn. */
+  async grokWeeklyQuota(): Promise<GrokWeeklyQuota | undefined> {
+    await this.initialize();
+    const { config } = await this.request("_x.ai/billing", {}) ?? {};
+    const percentUsed = config?.creditUsagePercent, period = config?.currentPeriod;
+    if (typeof period?.type === "string" && period.type !== "USAGE_PERIOD_TYPE_WEEKLY") return undefined;
+    if (period?.type !== "USAGE_PERIOD_TYPE_WEEKLY" || typeof percentUsed !== "number" || !Number.isFinite(percentUsed) || percentUsed < 0 || percentUsed > 100) {
+      throw new Error("Grok did not report a weekly usage percentage. Check /usage in Grok.");
+    }
+    const end = typeof period.end === "string" ? Date.parse(period.end) : NaN;
+    if (period.end != null && !Number.isFinite(end)) throw new Error("Grok reported an invalid weekly reset time.");
+    return { percentUsed, readAt: new Date().toISOString(), ...(Number.isFinite(end) ? { resetsAt: new Date(end).toISOString() } : {}) };
+  }
+  async open(cwd: string, resumeId?: string, mcpServers: { name: string; command: string; args: string[]; env: { name: string; value: string }[] }[] = []): Promise<string> {
     const timer = setTimeout(() => { this.fail(new Error("Agent did not initialize within 30 seconds.")); this.child.kill(); }, 30_000);
     timer.unref?.();
     try {
-    const init = await this.request("initialize", { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: "entomatical", version: "1" } });
-    if (init?.protocolVersion !== 1) throw new Error("The agent does not support ACP version 1.");
+    const init = await this.initialize();
     const canResume = init?.agentCapabilities?.sessionCapabilities?.resume != null;
     if (resumeId && !canResume && !init?.agentCapabilities?.loadSession) throw new Error("This agent cannot load an existing ACP session.");
     const method = !resumeId ? "session/new" : canResume ? "session/resume" : "session/load";
     // session/load may replay prior updates before its response, which must not be confused with a new turn.
-    const result = await this.request(method, { cwd, mcpServers: [], ...(resumeId ? { sessionId: resumeId } : {}) });
+    const result = await this.request(method, { cwd, mcpServers, ...(resumeId ? { sessionId: resumeId } : {}) });
     const id = resumeId ?? result?.sessionId;
     if (typeof id !== "string" || !id || id.length > 256 || /[\x00-\x1f\x7f]/.test(id)) throw new Error("The agent did not return a valid session ID.");
     this.sessionId = id;
@@ -341,7 +361,20 @@ export function noAskMode(account: string | undefined, options: AcpOption[] | un
 export function startAcp(provider: AcpProvider, cwd: string, grokHome?: string, onUpdate?: (update: JsonObject) => void,
   onPermission?: (request: JsonObject) => Promise<string | undefined>, env: NodeJS.ProcessEnv = process.env): AcpSession {
   const run = acpCommand(provider, grokHome, env);
-  return new AcpSession(spawn(run.file, run.args, { cwd, env: run.env, windowsHide: true, detached: process.platform !== "win32" }), onUpdate, onPermission);
+  const child = spawn(run.file, run.args, { cwd, env: run.env, windowsHide: true, detached: process.platform !== "win32" });
+  const pid = child.pid;
+  if (pid) { ownPids.add(pid); child.on("exit", () => ownPids.delete(pid)); } // the board's own session, never a found one
+  return new AcpSession(child, onUpdate, onPermission);
+}
+
+export async function queryGrokWeeklyQuota(dir: string, signal: AbortSignal): Promise<GrokWeeklyQuota | undefined> {
+  signal.throwIfAborted();
+  const session = startAcp("grok", dir, dir);
+  const stop = () => { session.child.stdin.end(); session.close(); };
+  const timer = setTimeout(stop, 20_000);
+  signal.addEventListener("abort", stop, { once: true });
+  try { return await session.grokWeeklyQuota(); }
+  finally { clearTimeout(timer); signal.removeEventListener("abort", stop); stop(); }
 }
 
 /**

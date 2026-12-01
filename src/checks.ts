@@ -298,8 +298,8 @@ export class TaskChecks {
     return task.checks!.revision;
   }
   retry(task: Task) {
-    if (!task.planRun?.deliveryCommands) return this.start(task);
-    if (task.paused || task.cancelled || task.status === "done") throw new Error("Delivery checks require an active plan.");
+    if ((task.governed || task.planRun?.deliveryCommands) && (task.paused || task.cancelled || task.status === "done")) throw new Error("Delivery checks require an active run.");
+    if (!task.planRun?.deliveryCommands) return this.start(task, !!task.governed);
     const problem = this.deliveryProblem(task, true);
     if (problem && task.checks?.status !== "running") throw new Error(problem);
   }
@@ -322,9 +322,12 @@ export class TaskChecks {
     try {
       const children = isTop(task) ? runCards(task.id, this.board.tasks).map(t => ({ id: t.id, prompt: t.prompt, doneWhen: t.completion?.doneWhen })) : [];
       // Step 3: which command answers each check-bound condition, as the condition read when this run started (ConditionEvidence).
-      const catalogue = task.completion!.conditions?.some((c) => c.check?.trim()) ? catalogueOrNone(this.board.repo) : undefined;
+      // Also each command's time limit, as auto-finish sets it: a hung check must end, not stay "running" for ever.
+      // An unreadable catalogue gives every command the default limit here rather than blocking Review's checks.
+      const approval = task.planRun?.approval ?? (task.governedBy ? this.board.get(task.governedBy)?.planRun?.approval : undefined);
+      const catalogue = approval?.manifest.checks ?? catalogueOrNone(this.board.repo);
       const conditions = task.completion!.conditions?.filter((c) => c.check?.trim()).map((c) => ({ text: c.text, check: c.check.trim(), command: checkCommand(c.check, catalogue) }));
-      saveJson(path.join(run, "job.json"), { commands: task.completion!.commands, cwd: task.worktree, ruleId: checkRuleId(task.prompt, task.completion, children), ...context, ...(conditions?.length ? { conditions } : {}) });
+      saveJson(path.join(run, "job.json"), { commands: task.completion!.commands, cwd: task.worktree, ruleId: checkRuleId(task.prompt, task.completion, children), limitsMs: checkLimitsMs(task.completion!.commands, catalogue), ...context, ...(conditions?.length ? { conditions } : {}) });
       startWorker(path.join(run, "job.json"), tempEnv(this.board.cardTemp(task), tempRoot(this.board.repo)));
     } catch (e) {
       this.board.recordChecks(task, { status: "error", run, ...context, error: `Acceptance checks could not start: ${e instanceof Error ? e.message : e}` });

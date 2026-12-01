@@ -10,7 +10,7 @@ import { promisify } from "util";
 import { ACCOUNTS_ROOT, sameFolder, Usage, accountFolders, accountStatuses, authStatus, claudeAccountEnv, discoverAccounts, forgetAuthStatus, freshAuthStatus, meantFor, readUsage, USAGE_DIR, usageKey, writeFileAtomic } from "./sessions";
 import { queryUsage } from "./usage";
 import { recordUsage } from "./usage-history";
-import { discoverAntigravityModels } from "./acp";
+import { discoverAntigravityModels, queryGrokWeeklyQuota, type GrokWeeklyQuota } from "./acp";
 import { discoverClaudeModels } from "./claude-models";
 import { claudeListedModels } from "./models";
 import { CODEX_DIR, codexCommand, codexStatus, codexUsage, discoverCodex } from "./codex";
@@ -57,6 +57,10 @@ export async function rescan(refreshUsage = false, oneAtATime = false) {
   // No Codex session reports usage to Entomatical, so its reading is asked for when missing or older than 15 minutes.
   const codex = codexStatus()?.loggedIn && (refreshUsage || !((readUsage(CODEX_DIR)?.at ?? 0) > Date.now() - 15 * 60_000));
   const dirs = [...(refreshUsage ? accountStatuses().filter((s) => s.loggedIn).map((s) => s.configDir) : []), ...(codex ? [CODEX_DIR] : [])];
+  for (const dir of grokFolders()) {
+    const quota = grokQuotaState(dir);
+    if (quota && (refreshUsage || Date.now() - quota.attemptedAt >= 15 * 60_000)) dirs.push(dir);
+  }
   if (oneAtATime) for (const dir of dirs) await refreshAccountUsage(dir);
   else await Promise.all(dirs.map(refreshAccountUsage));
 }
@@ -66,19 +70,33 @@ const usageErrors = new Map<string, string>();
 
 /** Coalesce repeated clicks, and discard requests invalidated by login/logout. */
 export function refreshAccountUsage(dir: unknown): Promise<void> {
+  if (typeof dir === "string" && grokFolders().includes(dir)) {
+    const quota = grokQuotaState(dir);
+    if (!quota) return Promise.resolve();
+    return requestUsage(dir, async signal => {
+      quota.attemptedAt = Date.now();
+      const reading = await queryGrokWeeklyQuota(dir, signal);
+      if (!signal.aborted && grokQuotaState(dir) === quota) quota.reading = reading;
+    });
+  }
   const codex = dir === CODEX_DIR;
   const configDir = codex ? CODEX_DIR : known(dir);
-  const pending = usageRequests.get(configDir);
-  if (pending) return pending.promise;
-  const controller = new AbortController();
-  usageErrors.delete(configDir);
-  const promise = (codex ? codexUsage(controller.signal) : queryUsage(configDir, controller.signal)).then((usage) => {
-    if (controller.signal.aborted) return;
+  return requestUsage(configDir, async signal => {
+    const usage = await (codex ? codexUsage(signal) : queryUsage(configDir, signal));
+    if (signal.aborted) return;
     fs.mkdirSync(USAGE_DIR, { recursive: true });
     writeFileAtomic(path.join(USAGE_DIR, `${usageKey(configDir)}.json`), JSON.stringify(usage));
     // null records a missing or ambiguous five-hour reading. Codex has no readings log.
     if (!codex) fs.appendFileSync(path.join(USAGE_DIR, `${usageKey(configDir)}.readings.jsonl`), JSON.stringify({ ...usage, fiveHour: usage.fiveHour ?? null, fiveHourResets: usage.fiveHourResets ?? null }) + "\n");
-  }).catch((error) => {
+  });
+}
+
+function requestUsage(configDir: string, read: (signal: AbortSignal) => Promise<void>): Promise<void> {
+  const pending = usageRequests.get(configDir);
+  if (pending) return pending.promise;
+  const controller = new AbortController();
+  usageErrors.delete(configDir);
+  const promise = read(controller.signal).catch((error) => {
     if (!controller.signal.aborted) usageErrors.set(configDir, error instanceof Error ? error.message : "Usage refresh failed. Try Refresh again.");
   }).finally(() => {
     if (usageRequests.get(configDir)?.controller === controller) usageRequests.delete(configDir);
@@ -127,6 +145,7 @@ export interface AccountRow {
   seenAt?: number;
   /** The CLI's latest 5-hour and weekly quota reading for this folder, if any session has reported one. */
   usage?: Usage;
+  weeklyQuota?: GrokWeeklyQuota;
   usageRefreshing: boolean;
   usageError?: string;
 }
@@ -155,9 +174,11 @@ export function accountRows(): AccountRow[] {
       usageError: usageErrors.get(s.configDir),
     };
   }), ...codexRow, ...grokFolders().map((dir): AccountRow => {
-    const { signedIn, email, recent } = providerInfo(`grok:${dir}`, () => ({ ...grokSignIn(dir), recent: grokRecent(dir) }));
+    const quota = grokQuotaState(dir);
+    const { recent } = providerInfo(`grok:${dir}`, () => ({ recent: grokRecent(dir) }));
     return { configDir: dir, provider: "grok", active: false, folder: dir === GROK_DEFAULT ? "Default (~/.grok)" : path.basename(dir),
-      removable: dir !== GROK_DEFAULT, loggedIn: !!signedIn, email, recent, usageRefreshing: false };
+      removable: dir !== GROK_DEFAULT, loggedIn: !!quota, email: quota?.email, recent, weeklyQuota: quota?.reading,
+      usageRefreshing: usageRequests.has(dir), usageError: usageErrors.get(dir) };
   }), ...(state.get<boolean>("antigravityAccount", false) ? [((): AccountRow => {
     const { email, at, recent } = providerInfo("antigravity", () => ({ ...antigravitySignIn(), recent: antigravityRecent() }));
     return { configDir: "", provider: "antigravity", active: false, folder: "Shared Google sign-in", loggedIn: !!email, email, seenAt: at, recent, usageRefreshing: false };
@@ -361,6 +382,29 @@ export async function addAccount(): Promise<void> {
 // Grok owns each profile's credentials. Folder names are user labels, not verified identities.
 const GROK_ACCOUNTS = path.join(os.homedir(), ".grok-accounts");
 const GROK_DEFAULT = path.join(os.homedir(), ".grok");
+interface GrokQuotaState { fileStamp: string; email?: string; attemptedAt: number; reading?: GrokWeeklyQuota }
+const grokQuotas = new Map<string, GrokQuotaState>();
+
+/** A profile may be signed out or reassigned outside the board. Never attribute the former login's reading to its replacement. */
+function grokQuotaState(dir: string): GrokQuotaState | undefined {
+  const previous = grokQuotas.get(dir);
+  let fileStamp: string | undefined;
+  try {
+    const st = fs.statSync(path.join(dir, "auth.json"));
+    fileStamp = `${st.ino}:${st.mtimeMs}:${st.ctimeMs}:${st.size}`;
+  } catch { /* signed out */ }
+  if (previous && previous.fileStamp === fileStamp) return previous;
+  const login = fileStamp && grokSignIn(dir);
+  if (previous && fileStamp && login && login.signedIn && login.email && login.email === previous.email) {
+    previous.fileStamp = fileStamp; // a token refresh on the same account
+    return previous;
+  }
+  if (previous) { grokQuotas.delete(dir); cancelUsage(dir); }
+  if (!fileStamp || !login || !login.signedIn) return undefined;
+  const current: GrokQuotaState = { fileStamp, email: login.email, attemptedAt: 0 };
+  grokQuotas.set(dir, current);
+  return current;
+}
 function grokFolders(): string[] {
   let profiles: string[] = [];
   try { profiles = fs.readdirSync(GROK_ACCOUNTS, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => path.join(GROK_ACCOUNTS, e.name)); }
@@ -369,9 +413,13 @@ function grokFolders(): string[] {
   return profiles;
 }
 /** Configured task profiles. These labels do not assert that a provider is signed in. */
-export function externalProviderAccounts(): { name: string; configDir: string; provider: "grok" | "antigravity" }[] {
+export function externalProviderAccounts(): { name: string; configDir: string; provider: "grok" | "antigravity"; weeklyQuota?: GrokWeeklyQuota }[] {
   return [
-    ...grokFolders().map((dir) => ({ name: `Grok · ${dir === GROK_DEFAULT ? "~/.grok" : path.basename(dir)}`, configDir: dir, provider: "grok" as const })),
+    ...grokFolders().map((dir) => {
+      const quota = grokQuotaState(dir);
+      const weeklyQuota = usageErrors.has(dir) ? undefined : quota?.reading;
+      return { name: `Grok · ${dir === GROK_DEFAULT ? "~/.grok" : path.basename(dir)}`, configDir: dir, provider: "grok" as const, ...(weeklyQuota && { weeklyQuota }) };
+    }),
     ...(state?.get<boolean>("antigravityAccount", false) ? [{ name: "Antigravity · Shared", configDir: "", provider: "antigravity" as const }] : []),
   ];
 }
@@ -419,7 +467,8 @@ async function providerLogin(provider: "grok" | "antigravity", dir: string): Pro
     if (term.exitStatus?.code === 0) {
       term.dispose();
       if (provider === "antigravity") await state.update("antigravityLoginId", randomUUID());
-      void vscode.window.showInformationMessage("Sign-in finished. Entomatical cannot verify the account identity or usage yet.");
+      if (provider === "grok") void refreshAccountUsage(dir);
+      void vscode.window.showInformationMessage("Sign-in finished.");
     } else {
       void vscode.window.showWarningMessage("Sign-in did not finish successfully. Check the terminal.");
     }
@@ -447,6 +496,8 @@ export async function removeGrokAccount(dir: unknown): Promise<void> {
     { modal: true, detail: "Moves this profile and its Grok sign-in and history to the trash. Open sessions may still use it." }, "Remove");
   if (ok !== "Remove") return;
   await vscode.workspace.fs.delete(vscode.Uri.file(folder), { recursive: true, useTrash: true });
+  grokQuotas.delete(folder);
+  cancelUsage(folder);
   changed.fire();
 }
 export async function addAntigravityAccount(): Promise<void> {

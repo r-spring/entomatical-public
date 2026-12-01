@@ -3,7 +3,7 @@
   "displayName": "Entomatical",
   "description": "Manage Claude Code, Codex, Grok and Antigravity tasks in Git worktrees, with checks, orchestration and optional dictation.",
   "publisher": "r-spring",
-  "version": "0.8.30",
+  "version": "0.8.36",
   "license": "SEE LICENSE IN LICENSE",
   "repository": {
     "type": "git",
@@ -77,18 +77,6 @@
       {
         "command": "entomatical.usePanel",
         "title": "Entomatical: Open Tasks in Claude Code Panel"
-      },
-      {
-        "command": "entomatical.useTerminal",
-        "title": "Entomatical: Use Terminal Instead"
-      },
-      {
-        "command": "entomatical.enableCodexPanelBridge",
-        "title": "Entomatical: Enable Immediate Codex Panel"
-      },
-      {
-        "command": "entomatical.disableCodexPanelBridge",
-        "title": "Entomatical: Restore Original Codex Panel"
       },
       {
         "command": "entomatical.task.rename",
@@ -280,48 +268,45 @@
             "default": true,
             "description": "On startup or reload, show the Entomatical board and the session tabs that were open, nothing else: close the right (secondary) sidebar and turn off chatgpt.openOnStartup, so Codex does not open and load its sidebar there."
           },
-          "entomatical.codexStart": {
-            "type": "string",
-            "enum": [
-              "editor",
-              "terminal"
-            ],
-            "default": "editor",
-            "enumDescriptions": [
-              "Ask and Auto open a terminal for approvals. Bypass opens in Codex's editor before the first turn with the permission-aware panel bridge, or after the background turn otherwise. Needs the Codex extension (openai.chatgpt).",
-              "The Codex CLI runs in a terminal in the task's worktree, with follow-ups, Stop and Resume from the board."
-            ],
-            "description": "Where a Codex task runs."
-          },
           "entomatical.codexPath": {
             "type": "string",
             "default": "",
             "scope": "machine",
             "description": "The Codex CLI that runs Codex tasks, sign-in and usage reads. Empty: in WSL when chatgpt.runCodexInWindowsSubsystemForLinux is on (the `codex` on the Ubuntu distro's PATH), else chatgpt.cliExecutable, else the `codex` installed on PATH (for example `npm i -g @openai/codex`). Never the Codex extension's bundled copy. Takes effect after a window reload."
           },
-          "entomatical.antigravityStart": {
-            "type": "string",
-            "enum": [
-              "panel",
-              "terminal"
-            ],
-            "default": "panel",
-            "enumDescriptions": [
-              "A new Antigravity task opens a conversation in the Antigravity extension's panel, in the task's worktree, on the model and mode picked in that panel. Needs the Antigravity extension (google.google-antigravity). Without it, or with Card terminal ticked for the task, the task runs in a terminal inside its card.",
-              "The agy CLI runs in a terminal inside the card, with the task's model, effort and permission mode."
-            ],
-            "description": "Where an Antigravity task runs. Orchestrators, the cards they open and Battle Royale cards are not affected."
-          },
-          "entomatical.grokExtension": {
-            "type": "string",
-            "default": "",
-            "scope": "machine",
-            "description": "The folder of the VS Code extension that Grok tasks open in: the folder that holds its package.json, for example one under ~/.vscode/extensions. Empty: Grok tasks run in a terminal inside their card. There is no official Grok extension, so Entomatical assumes nothing about the one named here: it opens that extension's view, runs its new-session command when it declares one, and puts the task's prompt on the clipboard for you to paste. It cannot type there or see a turn end, so press Stop on the card when the turn has ended."
-          },
           "entomatical.autoStart": {
             "type": "boolean",
             "default": true,
             "description": "Start a task's Claude session as soon as it is added."
+          },
+          "entomatical.newTask.rememberLastUsed": {
+            "type": "boolean",
+            "default": true,
+            "description": "The account, model, effort and permission menus under the new-task box start on what the last Add task in this workspace used, also after the workspace is closed and opened again. Off: they start on the defaults (the active account, the account's default model and effort, Bypass permissions)."
+          },
+          "entomatical.memory": {
+            "type": "object",
+            "default": {},
+            "description": "Linux CLI memory limits by provider. Use a fixed size such as 6G or auto (available memory minus 2 GiB, with a 4 GiB minimum). Omit a provider to use its wrapper's default.",
+            "additionalProperties": false,
+            "properties": {
+              "claude": {
+                "type": "string",
+                "pattern": "^(auto|[1-9][0-9]*[MG])$"
+              },
+              "codex": {
+                "type": "string",
+                "pattern": "^(auto|[1-9][0-9]*[MG])$"
+              },
+              "grok": {
+                "type": "string",
+                "pattern": "^(auto|[1-9][0-9]*[MG])$"
+              },
+              "antigravity": {
+                "type": "string",
+                "pattern": "^(auto|[1-9][0-9]*[MG])$"
+              }
+            }
           },
           "entomatical.maxRunning": {
             "type": "number",
@@ -912,8 +897,6 @@
   "scripts": {
     "build": "tsc -p .",
     "watch": "tsc -p . --watch",
-    "test": "tsc -p . && node test/run.js test/*.test.js",
-    "parity": "node tools/parity.js",
     "build:wrapper": "pwsh -NoProfile -File wrapper/build.ps1",
     "package": "node tools/package.js",
     "package:linux": "node tools/package.js --os linux",
