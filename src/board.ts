@@ -8498,7 +8498,7 @@ ${cardTerminalTurnNote(this.boardCli)}`;
       const check = this.launchGuard(task);
       this.gate(task, "panel");
       check();
-      await panel.send(conversation, text, task.worktree);
+      await panel.send(conversation, text, task.worktree, task.model, task.effort);
       task.judged = undefined; task.judgedRevision = undefined; task.judgeReady = undefined; // new work, as a headless follow-up's
       this.update(task, { status: "running", interrupted: undefined });
     }));

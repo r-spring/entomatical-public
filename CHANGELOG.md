@@ -2,6 +2,12 @@
 
 Source changes are listed below. Check [GitHub Releases](https://github.com/r-spring/entomatical-public/releases) for published releases and any attached packages.
 
+## 0.8.37
+
+### Fixed
+
+- On Linux, Antigravity follow-ups from the board go directly to the card’s conversation with its selected model. Cards without a saved model use the first model in the board’s Antigravity menu.
+
 ## 0.8.36
 
 The GitHub release includes the changes since 0.8.29. Antigravity cards open under the board project, use the selected panel model and can run in a dedicated CLI tab. Finish closes Grok panel sessions and releases helpers for nested Codex sessions. Dictation handles a board closing during microphone setup, and SuperGrok accounts show their shared weekly allowance.

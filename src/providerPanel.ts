@@ -36,7 +36,7 @@
  * and reads the state file and socket the relay keeps for each session it carries. It replaced the clipboard hand-over the user rejected
  * the same day.
  */
-import { ANTIGRAVITY_FAMILIES, antigravityTakesEffort } from "./acp";
+import { ANTIGRAVITY_FAMILIES, antigravityChoices, antigravityTakesEffort } from "./acp";
 import { newestOf } from "./models";
 import { randomUUID } from "crypto";
 import * as fs from "fs";
@@ -87,7 +87,7 @@ export interface ProviderPanel {
   start(cwd: string, prompt: string, title: string, repo: string, model?: string, effort?: string): Promise<string | undefined>;
   /** Shows the conversation, or the extension's view when there is none to name. `cwd`: the card's worktree, where the conversation runs. */
   open(conversation?: string, cwd?: string): Promise<void>;
-  send?(conversation: string, text: string, cwd?: string): Promise<void>;
+  send?(conversation: string, text: string, cwd?: string, model?: string, effort?: string): Promise<void>;
   stop?(conversation: string): Promise<void>;
   /** Release the process holding this card's worktree after Finish is confirmed. */
   close?(conversation: string, cwd: string, timeoutMs: number): Promise<void>;
@@ -216,7 +216,14 @@ export function antigravityPanel(host: PanelHost): ProviderPanel {
       await host.command("antigravity.moveBetweenEditorAndSidebar");
     } catch { /* no such command: the side bar view, as before */ }
   };
-  const send = async (conversation: string, text: string) => {
+  const sendDirect = async (conversation: string, text: string, requestedModel: string) => {
+    await tab();
+    await host.command("antigravity.openConversation", conversation);
+    await hub("SendUserCascadeMessage", { cascadeId: conversation, items: [{ text }],
+      cascadeConfig: { plannerConfig: { planModel: requestedModel } } });
+  };
+  const send = async (conversation: string, text: string, _cwd?: string, model?: string, effort?: string) => {
+    if (platform === "linux") return sendDirect(conversation, text, await panelModel(model || antigravityChoices()[0][0], effort));
     await tab();
     await host.command("antigravity.openConversation", conversation); // loads it too: a reloaded window's server has not read it yet
     await sleep(500);
@@ -231,7 +238,9 @@ export function antigravityPanel(host: PanelHost): ProviderPanel {
   return {
     extension: ANTIGRAVITY_EXTENSION, name: "the Antigravity panel", drives: true, conversations: () => conversations(),
     async start(cwd, prompt, _title, repo, model, effort) {
-      const requestedModel = model ? await panelModel(model, effort) : undefined;
+      // Older cards can lack a saved model. On Linux the hub requires one, so use the board menu's default.
+      const pick = model || (platform === "linux" ? antigravityChoices()[0][0] : undefined);
+      const requestedModel = pick ? await panelModel(pick, effort) : undefined;
       const projectId = await projectFor(repo), uri = host.fileUri(cwd);
       // The panel's startNewConversation command accepts only one folder and makes that folder its project.
       const { cascadeId } = await hub("StartCascade", { source: "CORTEX_TRAJECTORY_SOURCE_VSCODE",
@@ -240,13 +249,8 @@ export function antigravityPanel(host: PanelHost): ProviderPanel {
       const conversation = (await conversations()).get(cascadeId);
       if (!conversation || conversation.projectId !== projectId || !conversation.folders.includes(normalFolder(uri, platform)))
         throw new Error("Antigravity did not open the conversation in the selected project and task worktree.");
-      if (requestedModel) {
-        await tab();
-        await host.command("antigravity.openConversation", cascadeId);
-        // triggerSend rebuilds the turn from the panel picker and overrides StartCascade.requestedModel.
-        await hub("SendUserCascadeMessage", { cascadeId, items: [{ text: prompt }],
-          cascadeConfig: { plannerConfig: { planModel: requestedModel } } });
-      } else await send(cascadeId, prompt);
+      if (requestedModel) await sendDirect(cascadeId, prompt, requestedModel);
+      else await send(cascadeId, prompt);
       return cascadeId;
     },
     async open(conversation) {

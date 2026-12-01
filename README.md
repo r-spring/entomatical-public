@@ -4,7 +4,11 @@ Entomatical brings coding-agent tasks into a board in VS Code. Give each task it
 
 [Download Entomatical for Linux or Windows](https://github.com/r-spring/entomatical-public/releases/latest) · [Getting started](https://github.com/r-spring/entomatical-public/blob/main/docs/getting-started.md)
 
+Entomatical was previously called AgentBoard. Its settings and data folders used the `agentboard` identifier before the November 2026 rename.
+
 Connect Claude Code, Codex, Grok or Antigravity. Keep a small fix on one card, split a larger job into subtasks, or approve a coordinated run with a defined scope and limits. The board keeps the task, session status and review controls together while you work.
+
+On Linux, a follow-up sent from an Antigravity panel card opens its saved conversation with the model selected on that card. [Release notes](https://github.com/r-spring/entomatical-public/releases/tag/v0.8.37)
 
 ## From prompt to reviewed change
 
