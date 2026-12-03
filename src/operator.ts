@@ -7,6 +7,7 @@ import * as crypto from "crypto";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
+import { withLock } from "./jobs";
 
 export const OPERATOR_TOKEN_FILE = () => path.join(os.homedir(), ".entomatical", "operator-token");
 /** What the operator may do from a terminal: what the card's own buttons do, plus answering a takeover request. Never Discard or Finish. */
@@ -20,8 +21,39 @@ export const OPERATOR_SKEW_MS = 5 * 60_000;
 export function ensureOperatorToken(file = OPERATOR_TOKEN_FILE()): void {
   if (readOperatorToken(file)) { if (process.platform !== "win32") try { fs.chmodSync(file, 0o600); } catch { /* not ours to fix */ } return; }
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  try { fs.rmSync(file, { force: true }); fs.writeFileSync(file, crypto.randomBytes(32).toString("hex") + "\n", { mode: 0o600, flag: "wx" }); }
-  catch (e) { if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e; }
+  withLock(file, () => {
+    const token = crypto.randomBytes(32).toString("hex") + "\n";
+    try {
+      fs.writeFileSync(file, token, { mode: 0o600, flag: "wx" });
+      return;
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+    }
+    let raw: string;
+    try {
+      raw = fs.readFileSync(file, "utf8");
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === "ENOENT") {
+        try { fs.writeFileSync(file, token, { mode: 0o600, flag: "wx" }); }
+        catch (we) { if ((we as NodeJS.ErrnoException).code !== "EEXIST") throw we; }
+      }
+      // On transient read failures (e.g. Windows EBUSY/EPERM), never delete a potentially valid token.
+      return;
+    }
+    if (/^[0-9a-f]{64}$/.test(raw.trim())) {
+      if (process.platform !== "win32") try { fs.chmodSync(file, 0o600); } catch { /* not ours to fix */ }
+      return;
+    }
+    // Confirmed readable and malformed: replace atomically while holding the lock.
+    const tmp = `${file}.${process.pid}.tmp`;
+    try {
+      fs.writeFileSync(tmp, token, { mode: 0o600 });
+      fs.renameSync(tmp, file);
+    } catch (e) {
+      try { fs.rmSync(tmp, { force: true }); } catch { /* best effort */ }
+      throw e;
+    }
+  });
 }
 export function readOperatorToken(file = OPERATOR_TOKEN_FILE()): string | undefined {
   try { const t = fs.readFileSync(file, "utf8").trim(); return /^[0-9a-f]{64}$/.test(t) ? t : undefined; } catch { return undefined; }

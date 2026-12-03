@@ -45,12 +45,12 @@ const SEPARATORS = ["&&", "||", ";", "|", "\n"];
 
 /** The git verb of a segment's words: the first word after "git" that is not an option, skipping the value of -C and -c. */
 function gitVerb(words) {
-  if (words[0] !== "git") return undefined;
+  if (!/^git(\.exe)?$/i.test(words[0] ?? "")) return undefined;
   for (let i = 1; i < words.length; i++) {
     if (words[i] === "-C" || words[i] === "-c") {
       const quote = words[++i]?.[0];
       // A quoted value with a space ("/home/example/Dev Stuff/entomatical") spans words: skip to the word that closes the quote.
-      if ((quote === '"' || quote === "'") && !words[i].endsWith(quote)) {
+      if ((quote === '"' || quote === "'") && (words[i].length === 1 || !words[i].endsWith(quote))) {
         const close = words.findIndex((w, j) => j > i && w.endsWith(quote));
         i = close < 0 ? words.length : close;
       }

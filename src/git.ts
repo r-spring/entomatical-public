@@ -1,37 +1,230 @@
 // Git operations for task worktrees. No VS Code imports, so test/git.test.js can run them against a throwaway repo.
-import { execFile, execFileSync } from "child_process";
+import { execFile, execFileSync, spawn, type ChildProcess } from "child_process";
 import * as fs from "fs";
 import * as path from "path";
-import { promisify } from "util";
+import { StringDecoder } from "string_decoder";
 
-const run = promisify(execFile);
+export interface GitOptions {
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}
+
+const LOCAL_TIMEOUT_MS = 30_000;
+const LONG_TIMEOUT_MS = 120_000;
+const LONG_SUBCOMMANDS = new Set(["fetch", "push", "pull", "ls-remote", "clone", "commit", "merge", "worktree", "hook"]);
+const MAX_CHANGES_DIFF = 4 * 1024 * 1024;
+
+function gitSubcommand(args: string[]): string | undefined {
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === "-c" || a === "-C" || a === "--git-dir" || a === "--work-tree") { i++; continue; }
+    if (a.startsWith("-")) continue;
+    return a;
+  }
+  return undefined;
+}
+
+function defaultTimeout(args: string[]): number {
+  return LONG_SUBCOMMANDS.has(gitSubcommand(args) ?? "") ? LONG_TIMEOUT_MS : LOCAL_TIMEOUT_MS;
+}
+
+function killGitChild(child: ChildProcess, detachedPosix: boolean) {
+  const pid = child.pid;
+  if (process.platform === "win32") {
+    if (pid) execFile("taskkill", ["/PID", String(pid), "/T", "/F"], { windowsHide: true }, () => {});
+    else try { child.kill(); } catch { /* already gone */ }
+    return;
+  }
+  const send = (sig: NodeJS.Signals) => {
+    if (detachedPosix && pid) {
+      try { process.kill(-pid, sig); return; } catch { /* fall through */ }
+    }
+    try { child.kill(sig); } catch { /* already gone */ }
+  };
+  send("SIGTERM");
+  const escalate = setTimeout(() => {
+    if (child.exitCode === null && child.signalCode === null) send("SIGKILL");
+  }, 1500);
+  escalate.unref?.();
+}
+
+function gitEnv(env?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  return { ...process.env, ...env, GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0" };
+}
+
+function runGit(cwd: string, args: string[], trim: boolean, env?: NodeJS.ProcessEnv, options?: GitOptions): Promise<string> {
+  const signal = options?.signal;
+  if (signal?.aborted) return Promise.reject(new Error("git command aborted"));
+  const timeoutMs = options?.timeoutMs ?? defaultTimeout(args);
+  return new Promise<string>((resolve, reject) => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const settle = (err?: Error, out?: string) => {
+      if (settled) return;
+      settled = true;
+      if (timer) { clearTimeout(timer); timer = undefined; }
+      signal?.removeEventListener("abort", onAbort);
+      if (err) reject(err);
+      else resolve(out!);
+    };
+    const child = execFile("git", args, { cwd, windowsHide: true, maxBuffer: 1 << 26, env: gitEnv(env) }, (err, stdout, stderr) => {
+      if (settled) return;
+      if (err) {
+        const said = `${stdout ?? ""}\n${stderr ?? ""}`.trim();
+        settle(new Error(said || err.message));
+      } else {
+        settle(undefined, trim ? stdout.trim() : stdout);
+      }
+    });
+    const abortWith = (message: string) => {
+      if (settled) return;
+      killGitChild(child, false);
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      settle(new Error(message));
+    };
+    const onAbort = () => abortWith("git command aborted");
+    signal?.addEventListener("abort", onAbort, { once: true });
+    if (timeoutMs > 0 && Number.isFinite(timeoutMs)) {
+      timer = setTimeout(() => {
+        const cmd = gitSubcommand(args) ?? args[0] ?? "";
+        abortWith(`git ${cmd} timed out after ${Math.round(timeoutMs / 1000)}s`.trim());
+      }, timeoutMs);
+      timer.unref?.();
+    }
+    if (signal?.aborted) onAbort();
+  });
+}
 
 /**
  * Runs git and returns trimmed stdout; a failure throws an Error carrying git's own output (merge conflicts print to stdout, most errors to stderr).
  * GIT_OPTIONAL_LOCKS=0: a status or diff must never take index.lock in a worktree where an agent may be running its own git command.
+ * GIT_TERMINAL_PROMPT=0 + finite timeout: prevents permanent hangs on credential prompts, stalled remotes, or hung hooks.
  */
-export async function git(cwd: string, args: string[], env?: NodeJS.ProcessEnv): Promise<string> {
-  try {
-    return (await run("git", args, { cwd, windowsHide: true, maxBuffer: 1 << 26, env: { ...process.env, ...env, GIT_OPTIONAL_LOCKS: "0" } })).stdout.trim();
-  } catch (e) {
-    const err = e as { stdout?: string; stderr?: string; message: string };
-    const said = `${err.stdout ?? ""}\n${err.stderr ?? ""}`.trim();
-    throw new Error(said || err.message);
+export function git(cwd: string, args: string[], env?: NodeJS.ProcessEnv, options?: GitOptions): Promise<string> {
+  return runGit(cwd, args, true, env, options);
+}
+
+/**
+ * Runs git and returns untrimmed stdout verbatim. Use for `--porcelain` and `-z` outputs so leading/trailing whitespace in paths is preserved.
+ */
+export function gitRaw(cwd: string, args: string[], env?: NodeJS.ProcessEnv, options?: GitOptions): Promise<string> {
+  return runGit(cwd, args, false, env, options);
+}
+
+/** Parses `git status --porcelain -z` output without losing leading/trailing whitespace or C-quoting non-ASCII names. */
+export function porcelainZ(raw: string): { status: string; path: string }[] {
+  const entries: { status: string; path: string }[] = [];
+  const parts = raw.split("\0");
+  for (let i = 0; i < parts.length; i++) {
+    const entry = parts[i];
+    if (!entry) continue;
+    const status = entry.slice(0, 2);
+    entries.push({ status, path: entry.slice(3) });
+    if (status[0] === "R" || status[0] === "C" || status[1] === "R" || status[1] === "C") i++;
   }
+  return entries;
+}
+
+/**
+ * Streams stdout of a git command up to `maxChars` characters, stopping the child early once the cap is exceeded.
+ * Prevents buffering huge diffs into RAM or failing with ERR_CHILD_PROCESS_STDIO_MAXBUFFER.
+ */
+export function gitHead(cwd: string, args: string[], maxChars: number, env?: NodeJS.ProcessEnv, options?: GitOptions): Promise<{ text: string; truncated: boolean }> {
+  const signal = options?.signal;
+  if (signal?.aborted) return Promise.reject(new Error("git command aborted"));
+  const timeoutMs = options?.timeoutMs ?? defaultTimeout(args);
+  const detachedPosix = process.platform !== "win32";
+  return new Promise<{ text: string; truncated: boolean }>((resolve, reject) => {
+    const child = spawn("git", args, { cwd, windowsHide: true, detached: detachedPosix, stdio: ["ignore", "pipe", "pipe"], env: gitEnv(env) });
+    const decoder = new StringDecoder("utf8");
+    const chunks: string[] = [];
+    let length = 0, stderr = "", settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let exitTimer: ReturnType<typeof setTimeout> | undefined;
+    const settle = (err?: Error, value?: { text: string; truncated: boolean }) => {
+      if (settled) return;
+      settled = true;
+      if (timer) { clearTimeout(timer); timer = undefined; }
+      if (exitTimer) { clearTimeout(exitTimer); exitTimer = undefined; }
+      signal?.removeEventListener("abort", onAbort);
+      if (err) reject(err);
+      else resolve(value!);
+    };
+    const stopChild = () => {
+      killGitChild(child, detachedPosix);
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+    };
+    const append = (str: string) => {
+      if (!str || settled) return;
+      if (length + str.length > maxChars) {
+        if (length < maxChars) chunks.push(str.slice(0, maxChars - length));
+        stopChild();
+        settle(undefined, { text: chunks.join(""), truncated: true });
+        return;
+      }
+      chunks.push(str);
+      length += str.length;
+    };
+    child.stdout.on("data", (buf: Buffer) => append(decoder.write(buf)));
+    child.stderr.on("data", (buf: Buffer) => { stderr = (stderr + buf.toString("utf8")).slice(-8192); });
+    const onAbort = () => {
+      if (settled) return;
+      stopChild();
+      settle(new Error("git command aborted"));
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    if (timeoutMs > 0 && Number.isFinite(timeoutMs)) {
+      timer = setTimeout(() => {
+        if (settled) return;
+        stopChild();
+        const cmd = gitSubcommand(args) ?? args[0] ?? "";
+        settle(new Error(`git ${cmd} timed out after ${Math.round(timeoutMs / 1000)}s`.trim()));
+      }, timeoutMs);
+      timer.unref?.();
+    }
+    child.on("error", (err) => settle(err));
+    const finishWith = (code: number | null) => {
+      if (settled) return;
+      const tail = decoder.end();
+      if (tail) append(tail);
+      if (settled) return;
+      if (code === 0) {
+        settle(undefined, { text: chunks.join(""), truncated: false });
+      } else {
+        const said = `${chunks.join("")}\n${stderr}`.trim();
+        settle(new Error(said || `git exited with ${code}`));
+      }
+    };
+    child.on("exit", (code) => {
+      if (settled || exitTimer) return;
+      exitTimer = setTimeout(() => {
+        exitTimer = undefined;
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        finishWith(code);
+      }, 500);
+      exitTimer.unref?.();
+    });
+    child.on("close", (code) => finishWith(code));
+    if (signal?.aborted) onAbort();
+  });
 }
 
 /** The task's work so far: everything in the worktree, committed or not, against where the branch left the repo. */
 export async function changes(repo: string, worktree: string, branch: string): Promise<{ diff: string; untracked: string[] }> {
   const base = await git(repo, ["merge-base", "HEAD", branch]);
-  const diff = await git(worktree, ["diff", base]);
-  const status = await git(worktree, ["status", "--porcelain", "--untracked-files=all"]);
-  const untracked = status.split("\n").filter((l) => l.startsWith("?? ")).map((l) => l.slice(3));
+  const { text, truncated } = await gitHead(worktree, ["-c", "core.quotePath=false", "diff", base], MAX_CHANGES_DIFF);
+  const diff = truncated ? `${text.trimEnd()}\n\n# [diff truncated at ${MAX_CHANGES_DIFF.toLocaleString("en")} characters]\n` : text.trim();
+  const status = await gitRaw(worktree, ["-c", "core.quotePath=false", "status", "--porcelain", "--untracked-files=all", "-z"]);
+  const untracked = porcelainZ(status).filter((e) => e.status === "??").map((e) => e.path);
   return { diff, untracked };
 }
 
 /** Nothing uncommitted, untracked files included. */
 export async function isClean(cwd: string): Promise<boolean> {
-  return (await git(cwd, ["status", "--porcelain"])) === "";
+  return (await gitRaw(cwd, ["status", "--porcelain"])) === "";
 }
 
 /** How many commits merging `branch` would bring into the repo's current branch that `branch` shares with `other` (a subtask's parent branch); 0 when they share none. */
@@ -42,7 +235,7 @@ export async function sharedCommits(repo: string, branch: string, other: string)
 
 /** Merges the task branch into the repo's current branch. Refuses uncommitted changes to tracked files (untracked ones are safe: git will not overwrite one); a conflict is aborted, leaving the repo as it was. */
 export async function mergeTask(repo: string, branch: string, beforeMerge?: () => void): Promise<void> {
-  if (await git(repo, ["status", "--porcelain", "--untracked-files=no"])) throw new Error("The repo has uncommitted changes. Commit or stash them, then merge.");
+  if (await gitRaw(repo, ["status", "--porcelain", "--untracked-files=no"])) throw new Error("The repo has uncommitted changes. Commit or stash them, then merge.");
   beforeMerge?.();
   try {
     await git(repo, ["merge", "--no-ff", "--no-edit", branch]);

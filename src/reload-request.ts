@@ -22,22 +22,48 @@ export function wantsReload(text: string, startedAt: number): boolean {
  * timer rather than using fs.watchFile: watchFile's first stat is asynchronous, and a request written before it lands becomes the
  * baseline, so no change is ever seen (missed under the full suite's load, linux, 6 November 2026).
  */
+const MAX_RELOAD_BYTES = 4096;
+
 export function watchReloadRequests(startedAt: number, reload: () => void, file = RELOAD_FILE, interval = 2000): { dispose(): void } {
   let done = false;
+  let timer: ReturnType<typeof setInterval> | undefined;
+  let lastMtime: number | undefined, lastCtime: number | undefined, lastSize: number | undefined, lastIno: number | undefined;
+  const stop = () => {
+    done = true;
+    if (timer !== undefined) {
+      clearInterval(timer);
+      timer = undefined;
+    }
+  };
   const check = () => {
     if (done) return;
+    let stat: fs.Stats;
+    try {
+      stat = fs.statSync(file);
+    } catch {
+      lastMtime = lastCtime = lastSize = lastIno = undefined;
+      return; // no request yet
+    }
+    if (stat.mtimeMs === lastMtime && stat.ctimeMs === lastCtime && stat.size === lastSize && stat.ino === lastIno) return;
+    if (!stat.isFile() || stat.size <= 0 || stat.size > MAX_RELOAD_BYTES) {
+      lastMtime = stat.mtimeMs; lastCtime = stat.ctimeMs; lastSize = stat.size; lastIno = stat.ino;
+      return;
+    }
     let text: string;
     try {
       text = fs.readFileSync(file, "utf8");
     } catch {
-      return; // no request yet
+      return; // momentarily unavailable or removed; retry next poll
     }
+    lastMtime = stat.mtimeMs; lastCtime = stat.ctimeMs; lastSize = stat.size; lastIno = stat.ino;
     if (wantsReload(text, startedAt)) {
-      done = true;
+      stop();
       reload();
     }
   };
-  const timer = setInterval(check, interval);
   check();
-  return { dispose: () => clearInterval(timer) };
+  if (done) return { dispose: stop };
+  timer = setInterval(check, interval);
+  timer.unref?.();
+  return { dispose: stop };
 }

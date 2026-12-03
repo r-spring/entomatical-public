@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import type { Readable } from "node:stream";
 import * as path from "node:path";
 import { spawn, type ChildProcess } from "node:child_process";
-import { git } from "./git";
+import { git, gitRaw } from "./git";
 
 const exitCode = (child: ChildProcess) => new Promise<number | null>((resolve, reject) => {
   child.once("error", reject);
@@ -12,14 +12,22 @@ const exitCode = (child: ChildProcess) => new Promise<number | null>((resolve, r
 });
 
 // Latin-1 maps each byte to one code unit. Preserve every byte except CR in CRLF, even across chunk boundaries.
-async function textDigest(stream: Readable): Promise<string | undefined> {
+async function textDigest(stream: Readable, isAborted?: () => boolean): Promise<string | undefined> {
   const hash = createHash("sha256");
   let tail = "", binary = false;
-  for await (const chunk of stream) {
-    const data = tail + chunk.toString("latin1");
-    binary ||= data.includes("\0");
-    tail = data.endsWith("\r") ? "\r" : "";
-    hash.update((tail ? data.slice(0, -1) : data).replace(/\r\n/g, "\n"), "latin1");
+  try {
+    for await (const chunk of stream) {
+      if (isAborted?.() || (Buffer.isBuffer(chunk) ? chunk.includes(0) : String(chunk).includes("\0"))) {
+        binary = true;
+        break;
+      }
+      const data = tail + chunk.toString("latin1");
+      tail = data.endsWith("\r") ? "\r" : "";
+      hash.update((tail ? data.slice(0, -1) : data).replace(/\r\n/g, "\n"), "latin1");
+    }
+  } catch (e) {
+    if (isAborted?.() && (e as NodeJS.ErrnoException)?.code === "ERR_STREAM_PREMATURE_CLOSE") return undefined;
+    throw e;
   }
   return binary ? undefined : hash.update(tail).digest("hex");
 }
@@ -28,9 +36,42 @@ async function textDigest(stream: Readable): Promise<string | undefined> {
 async function matchesBlob(repo: string, file: string, oid: string): Promise<boolean> {
   if (!(await fs.lstat(file)).isFile()) return false;
   if (await git(repo, ["hash-object", "--no-filters", "--", file]) === oid) return true;
-  const blob = spawn("git", ["cat-file", "blob", oid], { cwd: repo, windowsHide: true, stdio: ["ignore", "pipe", "ignore"] });
-  const [code, incoming, local] = await Promise.all([exitCode(blob), textDigest(blob.stdout), textDigest(createReadStream(file))]);
-  return code === 0 && incoming !== undefined && incoming === local;
+  const blob = spawn("git", ["cat-file", "blob", oid], {
+    cwd: repo, windowsHide: true, stdio: ["ignore", "pipe", "ignore"],
+    env: { ...process.env, GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0" },
+  });
+  const localStream = createReadStream(file);
+  let stopped = false, aborted = false;
+  const stopBlob = () => {
+    if (stopped) return;
+    stopped = true;
+    blob.stdout?.destroy();
+    if (blob.exitCode === null && blob.signalCode === null) {
+      try { blob.kill(); } catch { /* already gone */ }
+    }
+  };
+  const abortBoth = () => {
+    aborted = true;
+    stopBlob();
+    localStream.destroy();
+  };
+  try {
+    const blobExit = exitCode(blob);
+    const incomingP = textDigest(blob.stdout, () => aborted).then((d) => {
+      if (d === undefined) abortBoth();
+      return d;
+    });
+    const localP = textDigest(localStream, () => aborted).then((d) => {
+      if (d === undefined) abortBoth();
+      return d;
+    });
+    // Avoid unhandled rejections if one branch fails before the others settle.
+    blobExit.catch(() => {}); incomingP.catch(() => {}); localP.catch(() => {});
+    const [code, incoming, local] = await Promise.all([blobExit, incomingP, localP]);
+    return code === 0 && incoming !== undefined && incoming === local;
+  } finally {
+    abortBoth();
+  }
 }
 
 /** Handle only the untracked regular files named in Git's refusal. An unfamiliar diagnostic stays a refusal. */
@@ -45,14 +86,14 @@ export async function retryMatchingUntracked(repo: string, tip: string, failure:
     return !path.relative(parent, await fs.realpath(parent));
   };
   const untracked = async (name: string) =>
-    await git(repo, ["--literal-pathspecs", "ls-files", "--others", "--exclude-standard", "-z", "--", name]) === name + "\0";
+    await gitRaw(repo, ["--literal-pathspecs", "ls-files", "--others", "--exclude-standard", "-z", "--", name]) === name + "\0";
   const files: { name: string; source: string; oid: string }[] = [];
   for (const name of names) {
     const parts = name.split("/");
     if (path.isAbsolute(name) || /[\\:\x00-\x1f]/.test(name) || parts.some(p => !p || p === "." || p === ".." || p.toLowerCase() === ".git")) throw failure;
     const source = path.join(root, name);
     if (!await directParent(name)) throw failure;
-    const entry = await git(repo, ["--literal-pathspecs", "ls-tree", "-z", tip, "--", name]);
+    const entry = await gitRaw(repo, ["--literal-pathspecs", "ls-tree", "-z", tip, "--", name]);
     const mode = /^(100644|100755) blob ([0-9a-f]+)\t/.exec(entry);
     if (!mode || entry.slice(mode[0].length) !== name + "\0" || !await untracked(name) ||
         !await matchesBlob(repo, source, mode[2])) throw failure;

@@ -22,6 +22,10 @@ import { DEFAULT_DIR, accountFolders, claimOwner, usageKey, writeFileAtomic } fr
 export const LEDGER_DIR = process.env.ENTOMATICAL_LEDGER_DIR || path.join(os.homedir(), ".entomatical", "ledger");
 const VERSION = 1;
 const CHUNK = 4 << 20;
+const MAX_LINE = 16 << 20; // cap single-line buffering so a giant base64/tool_result line cannot OOM the extension host
+const OVERSIZED_SAMPLE = 64 << 10; // head/tail sample retained to extract promptId/timestamp from oversized user lines
+const WRITTEN_MAX = 64; // LRU cap on cached session ID sets in memory
+const MAX_QUERY_SOURCES = 64; // cap in-flight api-request -> querySource map while reading a transcript
 const SETTLED_MS = 30_000; // a reply's last line can lag; the calls still held are written once their file has been quiet this long
 const HOLD = 8; // calls held per file before the oldest finished one is written
 const OPEN_MAX = 64; // calls without a stop reason held per file at most
@@ -131,7 +135,11 @@ export class Ledger {
   private catalog: Record<string, SessionEntry>;
   /** Per session, the message and prompt ids already in sessions/<id>.jsonl and the size they were read at. Not in state.json. */
   private written = new Map<string, { size: number; ids: Set<string>; partial: boolean }>();
+  private loaded = false;
+  private stateStamp?: string;
+  private catalogStamp?: string;
   private timer?: NodeJS.Timeout;
+  private initialTimer?: NodeJS.Timeout;
   private running = false;
   private warned = false;
   private told = false;
@@ -144,8 +152,17 @@ export class Ledger {
     this.catalog = {};
   }
 
-  /** The saved state, read again at every pass: another window may have owned the ledger since this one last did. False: no pass now. */
+  private fileStamp(name: string): string | undefined {
+    try {
+      const s = fs.statSync(path.join(this.dir, name), { bigint: true });
+      return `${s.dev}:${s.ino}:${s.size}:${s.mtimeNs}`;
+    } catch { return undefined; }
+  }
+
+  /** The saved state, read again when changed on disk (another window may have owned the ledger). False: no pass now. */
   private load(): boolean {
+    const sStamp = this.fileStamp("state.json"), cStamp = this.fileStamp("sessions.json");
+    if (this.loaded && !this.dirty && sStamp && cStamp && sStamp === this.stateStamp && cStamp === this.catalogStamp) return true;
     const at = (name: string) => path.join(this.dir, name);
     const read = (name: string) => fs.readFileSync(at(name), "utf8");
     const stamp = new Date().toISOString().replace(/[:.]/g, "-");
@@ -171,8 +188,14 @@ export class Ledger {
       try {
         catalog = JSON.parse(read("sessions.json"));
       } catch (e) {
-        if ((e as NodeJS.ErrnoException).code !== "ENOENT") return this.skip(`sessions.json: ${(e as Error).message}`);
-        // No catalog: rebuilt like missing state, or the sessions already read would never be in it.
+        if (!(e instanceof SyntaxError)) {
+          if ((e as NodeJS.ErrnoException).code !== "ENOENT") return this.skip(`sessions.json: ${(e as Error).message}`);
+          // No catalog: rebuilt like missing state, or the sessions already read would never be in it.
+        } else {
+          // Damaged catalog would stop the ledger for good: set it aside and rebuild the index, as with state.json.
+          try { fs.renameSync(at("sessions.json"), at(`sessions.json.bad-${stamp}`)); } catch (r) { return this.skip(`sessions.json is damaged and could not be set aside: ${(r as Error).message}`); }
+          this.tell(`Entomatical: the call ledger's sessions.json was damaged, so it was kept as sessions.json.bad-${stamp} in ${this.dir} and the index is being rebuilt from the transcripts.`);
+        }
       }
     }
     if (!state || !catalog) {
@@ -186,9 +209,13 @@ export class Ledger {
       }
       this.prune("sessions.before-");
       this.prune("state.json.bad-");
+      this.prune("sessions.json.bad-");
       this.state = { version: VERSION, files: {}, next: {} };
       this.catalog = {};
       this.written.clear();
+      this.loaded = false;
+      this.stateStamp = undefined;
+      this.catalogStamp = undefined;
       this.dirty = true;
       return true;
     }
@@ -198,6 +225,9 @@ export class Ledger {
     this.state = state;
     this.catalog = catalog;
     this.dirty = legacy;
+    this.stateStamp = sStamp;
+    this.catalogStamp = cStamp;
+    this.loaded = true;
     if (legacy) {
       this.written.clear();
       for (const [id, entry] of Object.entries(catalog)) this.ids(id, entry);
@@ -233,16 +263,25 @@ export class Ledger {
 
   /** Runs a pass now and every 30 s while this window owns the ledger. */
   start(everyMs = 30_000) {
+    this.dispose();
     this.place();
     const tick = () => { this.owned = claimOwner(path.join(this.dir, "owner.json"), this.pid, Date.now(), 3 * everyMs, undefined, true); if (this.owned) void this.pass().catch((e) => this.skip(`a pass failed: ${(e as Error).message}`)); };
     this.timer = setInterval(tick, everyMs);
-    setTimeout(tick, 5_000).unref?.();
+    this.initialTimer = setTimeout(() => { this.initialTimer = undefined; tick(); }, 5_000);
+    this.initialTimer.unref?.();
   }
-  dispose() { if (this.timer) clearInterval(this.timer); }
+  dispose() {
+    if (this.timer) { clearInterval(this.timer); this.timer = undefined; }
+    if (this.initialTimer) { clearTimeout(this.initialTimer); this.initialTimer = undefined; }
+  }
 
   /** Runs `job` every `everyMs`, in the window that owns the ledger only. */
   whileOwned(everyMs: number, job: () => unknown) {
-    const t = setInterval(() => { if (this.owned && this.mine()) job(); }, everyMs);
+    const t = setInterval(() => {
+      if (this.owned && this.mine()) {
+        Promise.resolve().then(job).catch((e) => console.error(`Entomatical ledger: scheduled job failed: ${e instanceof Error ? e.message : String(e)}`));
+      }
+    }, everyMs);
     return { dispose: () => clearInterval(t) };
   }
 
@@ -287,12 +326,18 @@ export class Ledger {
       for (const [key, st] of Object.entries(this.state.files)) {
         if (seen.has(key) || (st.named && fs.existsSync(st.named))) continue;
         const session = key.split("/")[0];
-        const entry = this.entry(session, "");
-        const ids = this.ids(session, entry), out: object[] = [];
-        for (const c of st.pending ?? []) this.take(c, entry, ids, out);
-        if (out.length && !(await this.append(session, out))) return written;
-        written += out.length;
+        if (st.pending?.length) {
+          const entry = this.entry(session, "");
+          const ids = this.ids(session, entry), out: object[] = [];
+          for (const c of st.pending) this.take(c, entry, ids, out);
+          if (out.length && !(await this.append(session, out))) return written;
+          written += out.length;
+        }
         delete this.state.files[key];
+        if (!Object.keys(this.state.files).some((k) => k === session || k.startsWith(`${session}/`))) {
+          delete this.state.next[session];
+          this.written.delete(session);
+        }
         this.dirty = true;
       }
       finished = !this.dirty || this.save();
@@ -300,7 +345,12 @@ export class Ledger {
     } finally {
       this.running = false;
       // The index can now be ahead of the saved catalog, which the next pass loads: its ids are read again, and the totals recounted.
-      if (!finished) this.written.clear();
+      if (!finished) {
+        this.written.clear();
+        this.loaded = false;
+        this.stateStamp = undefined;
+        this.catalogStamp = undefined;
+      }
     }
   }
 
@@ -309,6 +359,9 @@ export class Ledger {
     fs.mkdirSync(this.dir, { recursive: true });
     writeFileAtomic(path.join(this.dir, "sessions.json"), JSON.stringify(this.catalog));
     writeFileAtomic(path.join(this.dir, "state.json"), JSON.stringify(this.state));
+    this.stateStamp = this.fileStamp("state.json");
+    this.catalogStamp = this.fileStamp("sessions.json");
+    this.loaded = true;
     this.dirty = false;
     return true;
   }
@@ -326,7 +379,11 @@ export class Ledger {
     let size = 0;
     try { size = fs.statSync(file).size; } catch { /* nothing written yet */ }
     const known = this.written.get(session);
-    if (known && known.size === size) return known.ids;
+    if (known && known.size === size) {
+      this.written.delete(session);
+      this.written.set(session, known);
+      return known.ids;
+    }
     let text = "";
     try { text = fs.readFileSync(file, "utf8"); } catch { /* nothing written yet */ }
     const ids = new Set<string>(), calls = new Map<string, any>();
@@ -341,7 +398,13 @@ export class Ledger {
     entry.calls = calls.size;
     entry.tokens = { input: 0, cacheWrite: 0, cacheRead: 0, output: 0 };
     for (const c of calls.values()) for (const k of TOKENS) entry.tokens[k] += num(c[k]) ?? 0;
+    this.written.delete(session);
     this.written.set(session, { size: Buffer.byteLength(text), ids, partial: text.length > 0 && !text.endsWith("\n") });
+    while (this.written.size > WRITTEN_MAX) {
+      const oldest = this.written.keys().next().value;
+      if (oldest === undefined) break;
+      this.written.delete(oldest);
+    }
     return ids;
   }
 
@@ -384,7 +447,7 @@ export class Ledger {
       Object.assign(st, { offset: 0, pending: undefined, promptId: undefined, fork: undefined });
     }
 
-    const querySources: Record<string, string> = { ...st.requests }; // an api-request line can end one pass and its reply start the next
+    const querySources = new Map<string, string>(Object.entries(st.requests ?? {})); // an api-request line can end one pass and its reply start the next
     // A reply spans several lines with one message id, and other lines (tool results, other replies) can sit between them.
     // Current transcripts (CLI 2.1.312) put the stop reason on a multi-line reply's first line, so a stop reason does not mean its
     // last line was seen; older subagent transcripts have a partial count first (output 3, no stop reason) and the final one lines,
@@ -422,7 +485,7 @@ export class Ledger {
       }
       open.push({
         k: "c", f: st.f, offset: at, at: e.timestamp, promptId: st.promptId, messageId: m.id, requestId: e.requestId,
-        querySource: querySources[e.requestRef], model: m.model, effort: e.effort, stop: m.stop_reason ?? undefined, tools: named, ...counts(m.usage),
+        querySource: querySources.get(e.requestRef), model: m.model, effort: e.effort, stop: m.stop_reason ?? undefined, tools: named, ...counts(m.usage),
       });
       finish(false);
       if (!s.agentId) {
@@ -452,26 +515,85 @@ export class Ledger {
       // A fork subagent's file starts with a fork-context-ref line, then a copy of the parent's call that started it: the parent's file has that call.
       if (e.type === "fork-context-ref") st.fork = true;
       else if (e.type === "assistant") { if (!st.fork) assistant(e, at); }
-      else if (e.type === "api-request" && typeof e.id === "string") querySources[e.id] = e.querySource;
+      else if (e.type === "api-request" && typeof e.id === "string") {
+        querySources.delete(e.id);
+        querySources.set(e.id, e.querySource);
+        if (querySources.size > MAX_QUERY_SOURCES) {
+          const oldest = querySources.keys().next().value;
+          if (oldest !== undefined) querySources.delete(oldest);
+        }
+      }
       else if (e.type === "user") user(typeof e.promptId === "string" ? e.promptId : undefined, at, e.timestamp);
     };
 
     let fd: fs.promises.FileHandle;
     try { fd = await fs.promises.open(s.file, "r"); } catch { return 0; }
     let pos = st.offset;
+    const handleOversized = (head: string, tail: string, at: number) => {
+      if (head.includes('"type":"user"') || tail.includes('"type":"user"')) {
+        user(PROMPT_ID.exec(head)?.[1] ?? PROMPT_ID.exec(tail)?.[1], at, TIMESTAMP.exec(head)?.[1] ?? TIMESTAMP.exec(tail)?.[1]);
+      }
+    };
     try {
-      for (let chunk = CHUNK; pos < s.size; ) {
-        const buf = Buffer.alloc(Math.min(chunk, s.size - pos));
-        const { bytesRead } = await fd.read(buf, 0, buf.length, pos);
+      const remaining = Math.max(0, s.size - pos);
+      const buf = remaining ? Buffer.allocUnsafe(Math.min(CHUNK, remaining)) : Buffer.alloc(0);
+      let cursor = pos, lineStart = pos;
+      let pieces: Buffer[] = [], pieceBytes = 0, oversized = false, headSample = "", tailSample = "";
+      const appendHead = (slice: Buffer) => {
+        if (headSample.length < OVERSIZED_SAMPLE) headSample += slice.subarray(0, Math.min(slice.length, OVERSIZED_SAMPLE - headSample.length)).toString("utf8");
+      };
+      const updateTail = (slice: Buffer) => {
+        if (slice.length >= OVERSIZED_SAMPLE) { tailSample = slice.subarray(slice.length - OVERSIZED_SAMPLE).toString("utf8"); return; }
+        tailSample += slice.toString("utf8");
+        if (tailSample.length > OVERSIZED_SAMPLE) tailSample = tailSample.slice(-OVERSIZED_SAMPLE);
+      };
+      while (cursor < s.size) {
+        const toRead = Math.min(buf.length, s.size - cursor);
+        const { bytesRead } = await fd.read(buf, 0, toRead, cursor);
         if (!bytesRead) break;
         let start = 0;
-        for (let nl; (nl = buf.indexOf(10, start)) >= 0 && nl < bytesRead; start = nl + 1) line(buf.toString("utf8", start, nl), pos + start);
-        if (start === 0) {
-          if (bytesRead === buf.length && pos + bytesRead < s.size) { chunk *= 2; continue; } // a line longer than the chunk
-          break; // only an unfinished last line is left: next time
+        for (let nl; (nl = buf.indexOf(10, start)) >= 0 && nl < bytesRead; start = nl + 1) {
+          if (!pieces.length && !oversized) {
+            line(buf.toString("utf8", start, nl), cursor + start);
+          } else if (!oversized) {
+            const segLen = nl - start;
+            if (pieceBytes + segLen <= MAX_LINE) {
+              if (segLen) pieces.push(Buffer.from(buf.subarray(start, nl)));
+              line(Buffer.concat(pieces).toString("utf8"), lineStart);
+            } else {
+              for (const p of pieces) appendHead(p);
+              updateTail(buf.subarray(start, nl));
+              handleOversized(headSample, tailSample, lineStart);
+            }
+          } else {
+            const seg = buf.subarray(start, nl);
+            appendHead(seg);
+            updateTail(seg);
+            handleOversized(headSample, tailSample, lineStart);
+          }
+          pieces = []; pieceBytes = 0; oversized = false; headSample = ""; tailSample = "";
+          lineStart = cursor + nl + 1;
+          pos = lineStart;
         }
-        pos += start;
-        chunk = CHUNK;
+        if (start < bytesRead) {
+          const tail = buf.subarray(start, bytesRead);
+          if (!oversized) {
+            if (pieceBytes + tail.length <= MAX_LINE) {
+              pieces.push(Buffer.from(tail));
+              pieceBytes += tail.length;
+            } else {
+              oversized = true;
+              for (const p of pieces) appendHead(p);
+              pieces = []; pieceBytes = 0;
+              appendHead(tail);
+              updateTail(tail);
+            }
+          } else {
+            appendHead(tail);
+            updateTail(tail);
+          }
+        }
+        cursor += bytesRead;
         await new Promise((r) => setImmediate(r)); // let the editor breathe on a long first read
       }
     } finally {
@@ -479,7 +601,7 @@ export class Ledger {
     }
     if (settled) finish(true);
     st.pending = open;
-    st.requests = Object.fromEntries(Object.entries(querySources).slice(-4));
+    st.requests = Object.fromEntries([...querySources.entries()].slice(-4));
     st.offset = pos;
     st.size = s.size;
     st.mtime = s.mtime;

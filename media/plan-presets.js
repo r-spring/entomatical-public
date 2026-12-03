@@ -39,6 +39,7 @@
   }
   function mount(container, options) {
     const doc = container.ownerDocument;
+    let destroyed = false;
     function render() {
       const selectedId = container.querySelector?.('select[aria-label="Personal settings preset"]')?.value;
       const typedName = container.querySelector?.('input[aria-label="Preset name"]')?.value || "";
@@ -64,13 +65,14 @@
         const removed = replacementSummary(options.plan, preset.settings);
         // Without a concrete confirmation callback, replacing any explicit value is refused.
         if (removed.length && (!options.confirm || !await options.confirm(removed, preset))) return;
+        if (destroyed) return;
         options.onApply?.(apply(options.plan, preset.settings), preset.id);
       }, !(options.presets || []).length);
       button("Rename personal preset", () => { const value = named(); if (current() && value) options.onRename?.(current().id, value); }, !(options.presets || []).length);
       button("Delete personal preset", () => { if (current()) options.onDelete?.(current().id); }, !(options.presets || []).length);
     }
     render();
-    return { update(next) { options = { ...options, ...next }; render(); }, destroy() { container.replaceChildren(); } };
+    return { update(next) { if (destroyed) return; options = { ...options, ...next }; render(); }, destroy() { destroyed = true; container.replaceChildren(); } };
   }
   const api = { capture, apply, replacementSummary, mount };
   if (typeof module !== "undefined" && module.exports) module.exports = api;

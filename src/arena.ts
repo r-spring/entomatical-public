@@ -5,6 +5,7 @@
 // merged cards that Finish could not delete. The extension (src/extension.ts) holds the popup's messages, the countdown and the report;
 // this file holds what it does to the boards, the pure choice of leftover processes, and the one OS-specific part: listing and ending them.
 import * as fs from "fs";
+import * as path from "path";
 import { execFile } from "child_process";
 import type { Board, Task } from "./board";
 
@@ -190,6 +191,20 @@ export async function listProcesses(): Promise<Proc[]> {
     if (!Array.isArray(list) || !list.length) throw new Error("PowerShell listed no processes.");
     return list.map((p: any) => ({ pid: Number(p.pid), ppid: Number(p.ppid), name: String(p.name ?? ""), command: String(p.command ?? ""), ...(typeof p.started === "number" ? { started: p.started } : {}) }));
   }
+  if (process.platform === "darwin" || !fs.existsSync("/proc")) {
+    const out = await new Promise<string>((resolve, reject) => execFile("ps", ["-axo", "pid=,ppid=,args="],
+      { encoding: "utf8", maxBuffer: 1 << 26, timeout: 60_000 }, (err, stdout) => (err ? reject(err) : resolve(stdout))));
+    const procs: Proc[] = [];
+    for (const line of out.split(/\r?\n/)) {
+      const m = /^\s*(\d+)\s+(\d+)\s+(.*)$/.exec(line);
+      if (!m) continue;
+      const command = m[3].trim();
+      const first = command.split(/\s+/)[0] ?? "";
+      procs.push({ pid: Number(m[1]), ppid: Number(m[2]), name: path.basename(first), command });
+    }
+    if (!procs.length) throw new Error("ps listed no processes.");
+    return procs;
+  }
   // /proc/<pid>/stat: the name in parentheses (it may hold spaces), then state, ppid … and starttime, the 22nd field.
   const out: Proc[] = [];
   for (const entry of fs.readdirSync("/proc").filter((n) => /^\d+$/.test(n))) {
@@ -206,14 +221,30 @@ export async function listProcesses(): Promise<Proc[]> {
 
 /**
  * Ends each pid on its own (the tree is already in the list, so no protected process below one can be reached): taskkill /F on Windows,
- * SIGTERM on Linux. A pid already gone is neither ended nor a failure.
+ * SIGTERM then SIGKILL on POSIX. A pid already gone is neither ended nor a failure.
  */
 export async function endProcesses(pids: readonly number[]): Promise<{ ended: number; failures: string[] }> {
   const r = { ended: 0, failures: [] as string[] };
   if (process.platform !== "win32") {
+    const alive: number[] = [];
     for (const pid of pids) {
-      try { process.kill(pid, "SIGTERM"); r.ended++; }
+      try { process.kill(pid, "SIGTERM"); r.ended++; alive.push(pid); }
       catch (e) { if ((e as NodeJS.ErrnoException).code !== "ESRCH") r.failures.push(`process ${pid}: ${said(e)}`); }
+    }
+    if (alive.length) {
+      const deadline = Date.now() + 1500;
+      let remaining = alive;
+      while (remaining.length && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        remaining = remaining.filter((pid) => {
+          try { process.kill(pid, 0); return true; }
+          catch (e) { return (e as NodeJS.ErrnoException).code === "EPERM"; }
+        });
+      }
+      for (const pid of remaining) {
+        try { process.kill(pid, "SIGKILL"); }
+        catch (e) { if ((e as NodeJS.ErrnoException).code !== "ESRCH") r.failures.push(`process ${pid}: ${said(e)}`); }
+      }
     }
     return r;
   }

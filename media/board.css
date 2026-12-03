@@ -150,6 +150,7 @@ details.column > summary h3 { display: inline-block; }
 body.vscode-high-contrast .card, body.vscode-high-contrast-light .card { border-color: var(--vscode-contrastBorder, currentColor); border-left-width: 3px; background: transparent; }
 body.vscode-high-contrast .card::before, body.vscode-high-contrast-light .card::before { display: none; }
 
+.session-label { font-size: var(--fs-small); color: var(--text-muted); }
 .title { font-weight: 600; font-size: var(--fs-title); margin: 2px 0; overflow-wrap: anywhere; }
 .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; border: 1px solid var(--text-muted); vertical-align: 1px; }
 /* By the column the card is drawn in (board.js): every Running card's dot is blue and pulses, every Review card's is solid green. */

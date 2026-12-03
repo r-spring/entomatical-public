@@ -7,7 +7,7 @@ import * as path from "path";
 import { execFile } from "child_process";
 import { randomUUID } from "crypto";
 import { promisify } from "util";
-import { ACCOUNTS_ROOT, sameFolder, Usage, accountFolders, accountStatuses, authStatus, claudeAccountEnv, discoverAccounts, forgetAuthStatus, freshAuthStatus, meantFor, readUsage, USAGE_DIR, usageKey, writeFileAtomic } from "./sessions";
+import { ACCOUNTS_ROOT, sameFolder, Usage, accountFolders, accountStatuses, authStatus, claudeAccountEnv, discoverAccounts, forgetAuthStatus, freshAuthStatus, meantFor, perPass, readUsage, USAGE_DIR, usageKey, writeFileAtomic } from "./sessions";
 import { queryUsage } from "./usage";
 import { recordUsage } from "./usage-history";
 import { discoverAntigravityModels, queryGrokWeeklyQuota, type GrokWeeklyQuota } from "./acp";
@@ -17,29 +17,101 @@ import { CODEX_DIR, codexCommand, codexStatus, codexUsage, discoverCodex } from 
 import { claudeBinary } from "./worker";
 import { Recent, antigravityRecent, antigravitySignIn, grokRecent, grokSignIn } from "./providerUsage";
 
+/** Cached per-account usage reading keyed by file identity/mtime/size so board renders do not re-parse or touch history on unchanged files. */
+const usageCache = new Map<string, { stamp: string; usage?: Usage; recordedAt?: number }>();
+
 /** The latest reading, kept in the account's history too (usage-history.ts) so a task's cost can be worked out later. */
 const usageRow = (configDir: string) => {
+  const key = usageKey(configDir);
+  const file = path.join(USAGE_DIR, `${key}.json`);
+  let stamp: string | undefined;
+  try {
+    const st = fs.statSync(file);
+    stamp = `${st.ino}:${st.mtimeMs}:${st.size}`;
+  } catch { /* no usage file yet */ }
+  const hit = usageCache.get(configDir);
+  if (stamp !== undefined && hit?.stamp === stamp) return hit.usage;
   const usage = readUsage(configDir);
-  recordUsage(usageKey(configDir), usage);
+  if (usage && hit?.recordedAt !== usage.at) recordUsage(key, usage, USAGE_DIR);
+  if (stamp !== undefined) usageCache.set(configDir, { stamp, usage, recordedAt: usage?.at ?? hit?.recordedAt });
+  else usageCache.delete(configDir);
   return usage;
 };
 
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const loginWaiters = new Set<() => void>();
+function waitForTerminalExit(term: vscode.Terminal, timeoutMs = 10 * 60_000): Promise<vscode.TerminalExitStatus | undefined> {
+  if (term.exitStatus) return Promise.resolve(term.exitStatus);
+  return new Promise((resolve) => {
+    let settled = false;
+    let sub: vscode.Disposable | undefined;
+    let poll: NodeJS.Timeout | undefined;
+    let timer: NodeJS.Timeout | undefined;
+    const finish = (status: vscode.TerminalExitStatus | undefined) => {
+      if (settled) return;
+      settled = true;
+      loginWaiters.delete(cancel);
+      if (timer) clearTimeout(timer);
+      if (poll) clearInterval(poll);
+      try { sub?.dispose(); } catch { /* already disposed */ }
+      resolve(status);
+    };
+    const cancel = () => finish(term.exitStatus);
+    loginWaiters.add(cancel);
+    timer = setTimeout(() => finish(term.exitStatus), timeoutMs);
+    timer.unref?.();
+    if (typeof vscode.window.onDidCloseTerminal === "function") {
+      sub = vscode.window.onDidCloseTerminal((closed) => {
+        if (closed === term) finish(term.exitStatus);
+      });
+      if (term.exitStatus) finish(term.exitStatus);
+    } else {
+      // Fallback for test stubs without onDidCloseTerminal that mutate term.exitStatus directly.
+      poll = setInterval(() => { if (term.exitStatus) finish(term.exitStatus); }, 50);
+      poll.unref?.();
+    }
+  });
+}
+
+const READINGS_COMPACT_BYTES = 1 << 20;
+const READINGS_KEEP_LINES = 2000;
+const READINGS_TARGET_BYTES = 512 * 1024;
+function appendBoundedReading(file: string, line: string) {
+  fs.appendFileSync(file, line);
+  try {
+    if (fs.statSync(file).size > READINGS_COMPACT_BYTES) {
+      const lines = fs.readFileSync(file, "utf8").split("\n").filter(Boolean);
+      const kept = lines.slice(-READINGS_KEEP_LINES);
+      let totalBytes = 0;
+      for (const l of kept) totalBytes += Buffer.byteLength(l, "utf8") + 1;
+      let start = 0;
+      if (totalBytes >= READINGS_COMPACT_BYTES - 8 * 1024) {
+        while (start < kept.length - 1 && totalBytes > READINGS_TARGET_BYTES) {
+          totalBytes -= Buffer.byteLength(kept[start], "utf8") + 1;
+          start++;
+        }
+      }
+      writeFileAtomic(file, kept.slice(start).join("\n") + "\n");
+    }
+  } catch { /* the next append retries compaction */ }
+}
+
 const changed = new vscode.EventEmitter<void>();
 /** Fires after the account list was rescanned. */
 export const onAccountsChanged = changed.event;
 
-let state: vscode.Memento;
+let state: vscode.Memento | undefined;
 export function initAccounts(globalState: vscode.Memento) {
   state = globalState;
   void rescan();
 }
 
-/** `oneAtATime`: for the 15-minute poll, which nobody waits on; each account's check and usage query starts a CLI. */
-export async function rescan(refreshUsage = false, oneAtATime = false) {
+let rescanInFlight: Promise<void> | undefined;
+let rescanQueued: { refreshUsage: boolean; oneAtATime: boolean; promise: Promise<void>; resolve: () => void; reject: (e: unknown) => void } | undefined;
+
+async function doRescan(refreshUsage: boolean, oneAtATime: boolean) {
   // F88: what the shared Antigravity sign-in has, for the new-task form's model menu, only once Antigravity was connected here; a
   // short name runs the newest id it lists (F92).
-  await Promise.all([discoverAccounts(oneAtATime, expected()), discoverCodex(), ...(state?.get<boolean>("antigravityAccount", false) ? [discoverAntigravityModels()] : [])]);
+  await Promise.all([discoverAccounts(oneAtATime, expected(), claudeBinary()), discoverCodex(), ...(state?.get<boolean>("antigravityAccount", false) ? [discoverAntigravityModels()] : [])]);
   // Claude's models are asked of the claude binary too (28 November 2026): the IDE's account folder first, then the others. Nobody
   // waits for it (a slow binary must not hold up the account list): the board redraws when the list changed. No answer keeps the
   // last list (the one kept from the last session, or the four short names) and never fails the scan.
@@ -53,16 +125,50 @@ export async function rescan(refreshUsage = false, oneAtATime = false) {
   // login of another account into it is caught.
   const unbound = accountStatuses().filter((s) => s.loggedIn && s.email && !meantFor(s.configDir, expected()));
   if (state && unbound.length) await state.update("expectedEmails", { ...expected(), ...Object.fromEntries(unbound.map((s) => [s.configDir, s.email!])) });
+  const currentGrok = grokFolders();
+  pruneGrokCaches(currentGrok);
   changed.fire();
   // No Codex session reports usage to Entomatical, so its reading is asked for when missing or older than 15 minutes.
   const codex = codexStatus()?.loggedIn && (refreshUsage || !((readUsage(CODEX_DIR)?.at ?? 0) > Date.now() - 15 * 60_000));
   const dirs = [...(refreshUsage ? accountStatuses().filter((s) => s.loggedIn).map((s) => s.configDir) : []), ...(codex ? [CODEX_DIR] : [])];
-  for (const dir of grokFolders()) {
+  for (const dir of currentGrok) {
     const quota = grokQuotaState(dir);
     if (quota && (refreshUsage || Date.now() - quota.attemptedAt >= 15 * 60_000)) dirs.push(dir);
   }
   if (oneAtATime) for (const dir of dirs) await refreshAccountUsage(dir);
   else await Promise.all(dirs.map(refreshAccountUsage));
+}
+
+async function runRescanLoop(refresh: boolean, serial: boolean): Promise<void> {
+  try {
+    await doRescan(refresh, serial);
+  } finally {
+    const next = rescanQueued;
+    if (next) {
+      rescanQueued = undefined;
+      rescanInFlight = runRescanLoop(next.refreshUsage, next.oneAtATime).then(next.resolve, next.reject);
+    } else {
+      rescanInFlight = undefined;
+    }
+  }
+}
+
+/** `oneAtATime`: for the 15-minute poll, which nobody waits on; each account's check and usage query starts a CLI. */
+export function rescan(refreshUsage = false, oneAtATime = false): Promise<void> {
+  if (rescanInFlight) {
+    if (rescanQueued) {
+      rescanQueued.refreshUsage = rescanQueued.refreshUsage || refreshUsage;
+      rescanQueued.oneAtATime = rescanQueued.oneAtATime && oneAtATime;
+      return rescanQueued.promise;
+    }
+    let resolve!: () => void, reject!: (e: unknown) => void;
+    const promise = new Promise<void>((res, rej) => { resolve = res; reject = rej; });
+    rescanQueued = { refreshUsage, oneAtATime, promise, resolve, reject };
+    return promise;
+  }
+  const current = runRescanLoop(refreshUsage, oneAtATime);
+  rescanInFlight = current.then(() => undefined, () => undefined);
+  return current;
 }
 
 const usageRequests = new Map<string, { controller: AbortController; promise: Promise<void> }>();
@@ -82,12 +188,14 @@ export function refreshAccountUsage(dir: unknown): Promise<void> {
   const codex = dir === CODEX_DIR;
   const configDir = codex ? CODEX_DIR : known(dir);
   return requestUsage(configDir, async signal => {
-    const usage = await (codex ? codexUsage(signal) : queryUsage(configDir, signal));
+    const usage = await (codex ? codexUsage(signal) : queryUsage(configDir, signal, claudeBinary()));
     if (signal.aborted) return;
     fs.mkdirSync(USAGE_DIR, { recursive: true });
     writeFileAtomic(path.join(USAGE_DIR, `${usageKey(configDir)}.json`), JSON.stringify(usage));
+    recordUsage(usageKey(configDir), usage, USAGE_DIR);
+    usageCache.delete(configDir);
     // null records a missing or ambiguous five-hour reading. Codex has no readings log.
-    if (!codex) fs.appendFileSync(path.join(USAGE_DIR, `${usageKey(configDir)}.readings.jsonl`), JSON.stringify({ ...usage, fiveHour: usage.fiveHour ?? null, fiveHourResets: usage.fiveHourResets ?? null }) + "\n");
+    if (!codex) appendBoundedReading(path.join(USAGE_DIR, `${usageKey(configDir)}.readings.jsonl`), JSON.stringify({ ...usage, fiveHour: usage.fiveHour ?? null, fiveHourResets: usage.fiveHourResets ?? null }) + "\n");
   });
 }
 
@@ -114,7 +222,16 @@ function cancelUsage(configDir: string) {
 }
 
 export function disposeAccounts() {
-  for (const dir of usageRequests.keys()) cancelUsage(dir);
+  for (const dir of [...usageRequests.keys()]) cancelUsage(dir);
+  for (const cancel of [...loginWaiters]) cancel();
+  loginWaiters.clear();
+  for (const timer of providerTimers.values()) clearTimeout(timer);
+  providerTimers.clear();
+  providerCache.clear();
+  grokQuotas.clear();
+  usageErrors.clear();
+  usageCache.clear();
+  if (typeof changed.dispose === "function") changed.dispose();
 }
 
 /** The email each folder is meant for, as typed when logging in through Entomatical. Lower case, like the CLI's. */
@@ -157,6 +274,8 @@ export function accountRows(): AccountRow[] {
     configDir: CODEX_DIR, provider: "codex", active: false, folder: "Codex (~/.codex)", loggedIn: codex.loggedIn, email: codex.email, plan: codex.plan,
     usage: usageRow(CODEX_DIR), usageRefreshing: usageRequests.has(CODEX_DIR), usageError: usageErrors.get(CODEX_DIR) ?? codex.error,
   }] : [];
+  const currentGrok = grokFolders();
+  pruneGrokCaches(currentGrok);
   return [...all.map((s) => {
     const want = meantFor(s.configDir, expected());
     const twins = all.filter((o) => o !== s && o.loggedIn && s.loggedIn && o.email === s.email).map((o) => label(o.configDir));
@@ -173,26 +292,38 @@ export function accountRows(): AccountRow[] {
       usageRefreshing: usageRequests.has(s.configDir),
       usageError: usageErrors.get(s.configDir),
     };
-  }), ...codexRow, ...grokFolders().map((dir): AccountRow => {
+  }), ...codexRow, ...currentGrok.map((dir): AccountRow => {
     const quota = grokQuotaState(dir);
     const { recent } = providerInfo(`grok:${dir}`, () => ({ recent: grokRecent(dir) }));
     return { configDir: dir, provider: "grok", active: false, folder: dir === GROK_DEFAULT ? "Default (~/.grok)" : path.basename(dir),
       removable: dir !== GROK_DEFAULT, loggedIn: !!quota, email: quota?.email, recent, weeklyQuota: quota?.reading,
       usageRefreshing: usageRequests.has(dir), usageError: usageErrors.get(dir) };
-  }), ...(state.get<boolean>("antigravityAccount", false) ? [((): AccountRow => {
+  }), ...(state?.get<boolean>("antigravityAccount", false) ? [((): AccountRow => {
     const { email, at, recent } = providerInfo("antigravity", () => ({ ...antigravitySignIn(), recent: antigravityRecent() }));
     return { configDir: "", provider: "antigravity", active: false, folder: "Shared Google sign-in", loggedIn: !!email, email, seenAt: at, recent, usageRefreshing: false };
   })()] : [])];
 }
-// F93: the Grok and Antigravity rows read the CLIs' own files; accountRows() runs on every board update, so each read is reused for a minute.
-const providerCache = new Map<string, { at: number; info: { signedIn?: boolean; email?: string; at?: number; recent?: Recent } }>();
-function providerInfo(key: string, read: () => { signedIn?: boolean; email?: string; at?: number; recent?: Recent }) {
+// F93: the Grok and Antigravity rows read the CLIs' own files; accountRows() runs on every board update, so each read is reused for a minute
+// and refreshed asynchronously off the synchronous render path.
+type ProviderInfo = { signedIn?: boolean; email?: string; at?: number; recent?: Recent };
+const providerCache = new Map<string, { at: number; info: ProviderInfo }>();
+const providerTimers = new Map<string, NodeJS.Timeout>();
+function providerInfo(key: string, read: () => ProviderInfo): ProviderInfo {
   const hit = providerCache.get(key);
   if (hit && Date.now() - hit.at < 60_000) return hit.info;
-  let info: { signedIn?: boolean; email?: string; at?: number; recent?: Recent } = {};
-  try { info = read(); } catch (e) { console.error("Entomatical: provider account info", e); }
-  providerCache.set(key, { at: Date.now(), info });
-  return info;
+  if (!providerTimers.has(key)) {
+    const timer = setTimeout(() => {
+      providerTimers.delete(key);
+      let info: ProviderInfo = {};
+      try { info = read(); } catch (e) { console.error("Entomatical: provider account info", e); }
+      const prev = providerCache.get(key)?.info;
+      providerCache.set(key, { at: Date.now(), info });
+      if (JSON.stringify(prev) !== JSON.stringify(info)) changed.fire();
+    }, 0);
+    timer.unref?.();
+    providerTimers.set(key, timer);
+  }
+  return hit?.info ?? {};
 }
 
 /** The IDE setting is the source of truth, including changes made outside Entomatical. */
@@ -217,7 +348,7 @@ export function claudeModelFolders(): string[] {
 /** Select a previously signed-in folder through Claude Code's native environment setting. */
 export async function useAccount(dir: unknown): Promise<void> {
   const configDir = known(dir);
-  const current = await authStatus(configDir);
+  const current = await authStatus(configDir, claudeBinary());
   if (!current.loggedIn) throw new Error("This account is not signed in. Log in, then try again.");
   const want = meantFor(configDir, expected());
   if (want && current.email !== want) throw new Error("This folder is signed in as a different account. Log in again to fix it.");
@@ -279,7 +410,7 @@ export async function logIn(dir: unknown, knownEmail?: string): Promise<void> {
     fs.mkdirSync(ACCOUNTS_ROOT, { recursive: true });
     fs.mkdirSync(newFolder);
     // Keep the chosen address when its sanitized folder name differs, even if the first login is cancelled.
-    if (requested && requested !== intended) await state.update("expectedEmails", { ...expected(), [newFolder]: requested });
+    if (requested && requested !== intended) await state?.update("expectedEmails", { ...expected(), [newFolder]: requested });
   }
   const term = vscode.window.createTerminal({
     name: `Log in ${email || label(configDir)}`,
@@ -291,21 +422,16 @@ export async function logIn(dir: unknown, knownEmail?: string): Promise<void> {
   });
   term.show();
   void vscode.window.showInformationMessage(`Finish signing in${email ? ` as ${email}` : ""} in your browser. Entomatical notices when you are done.`);
-  let exit: vscode.TerminalExitStatus | undefined;
-  for (const deadline = Date.now() + 10 * 60_000; Date.now() < deadline;) {
-    exit = term.exitStatus;
-    if (exit) break;
-    await sleep(2000);
-  }
+  const exit = await waitForTerminalExit(term);
   if (exit?.reason === vscode.TerminalExitReason.User) return void vscode.window.showWarningMessage(`Entomatical: Sign-in for ${label(configDir)} was cancelled.`);
   if (exit?.code === undefined || exit.reason !== vscode.TerminalExitReason.Process) {
     return void vscode.window.showWarningMessage(`Entomatical: Sign-in for ${label(configDir)} was not confirmed. Check the login terminal.`);
   }
   if (exit.code !== 0) return void vscode.window.showWarningMessage(`Entomatical: Sign-in for ${label(configDir)} failed (exit code ${exit.code}). Check the login terminal.`);
   term.dispose();
-  const now = await freshAuthStatus(configDir);
+  const now = await freshAuthStatus(configDir, claudeBinary());
   if (!now) return void vscode.window.showWarningMessage(`Entomatical: Could not verify the current sign-in for ${label(configDir)}.`);
-  if (email && !meantFor(configDir, expected())) await state.update("expectedEmails", { ...expected(), [configDir]: email });
+  if (email && !meantFor(configDir, expected())) await state?.update("expectedEmails", { ...expected(), [configDir]: email });
   cancelUsage(configDir);
   fs.rmSync(path.join(USAGE_DIR, `${usageKey(configDir)}.json`), { force: true }); // never show the previous login's quota
   await rescan();
@@ -338,8 +464,10 @@ export async function logOut(dir: unknown): Promise<void> {
   if (ok !== "Log out") return;
   cancelUsage(configDir);
   const env = { ...process.env };
-  delete env.CLAUDE_CONFIG_DIR;
-  if (configDir) env.CLAUDE_CONFIG_DIR = configDir;
+  for (const [key, value] of Object.entries(claudeAccountEnv(configDir))) {
+    if (value === null) delete env[key];
+    else env[key] = value;
+  }
   await promisify(execFile)(claudeBinary(), ["auth", "logout"], { env, timeout: 30_000, windowsHide: true });
   forgetAuthStatus(configDir);
   fs.rmSync(path.join(USAGE_DIR, `${usageKey(configDir)}.json`), { force: true });
@@ -361,8 +489,8 @@ export async function removeAccount(dir: unknown): Promise<void> {
   await vscode.workspace.fs.delete(vscode.Uri.file(configDir), { recursive: true, useTrash: true });
   forgetAuthStatus(configDir);
   fs.rmSync(path.join(USAGE_DIR, `${usageKey(configDir)}.json`), { force: true });
-  const { [configDir]: _, ...rest } = state.get<Record<string, string>>("expectedEmails", {});
-  await state.update("expectedEmails", rest);
+  const { [configDir]: _, ...rest } = state?.get<Record<string, string>>("expectedEmails", {}) ?? {};
+  await state?.update("expectedEmails", rest);
   await rescan();
 }
 
@@ -405,12 +533,35 @@ function grokQuotaState(dir: string): GrokQuotaState | undefined {
   grokQuotas.set(dir, current);
   return current;
 }
-function grokFolders(): string[] {
+function readGrokFolders(): string[] {
   let profiles: string[] = [];
   try { profiles = fs.readdirSync(GROK_ACCOUNTS, { withFileTypes: true }).filter((e) => e.isDirectory()).map((e) => path.join(GROK_ACCOUNTS, e.name)); }
   catch { /* no managed profiles yet */ }
   try { if (fs.statSync(GROK_DEFAULT).isDirectory()) profiles.unshift(GROK_DEFAULT); } catch { /* no default profile */ }
   return profiles;
+}
+const listGrokFolders = typeof perPass === "function" ? perPass((): string[] => readGrokFolders()) : (_key: string) => readGrokFolders();
+function grokFolders(): string[] { return listGrokFolders("").slice(); }
+/** Drop cache entries for Grok profile folders removed outside Entomatical. */
+function pruneGrokCaches(currentFolders: readonly string[]) {
+  const active = new Set(currentFolders);
+  for (const dir of [...grokQuotas.keys()]) {
+    if (!active.has(dir)) {
+      grokQuotas.delete(dir);
+      cancelUsage(dir);
+    }
+  }
+  for (const key of [...providerCache.keys()]) {
+    if (key.startsWith("grok:") && !active.has(key.slice(5))) {
+      providerCache.delete(key);
+      const timer = providerTimers.get(key);
+      if (timer) { clearTimeout(timer); providerTimers.delete(key); }
+    }
+  }
+  const managedPrefix = GROK_ACCOUNTS + path.sep;
+  for (const dir of [...usageErrors.keys()]) {
+    if ((dir === GROK_DEFAULT || dir.startsWith(managedPrefix)) && !active.has(dir)) usageErrors.delete(dir);
+  }
 }
 /** Configured task profiles. These labels do not assert that a provider is signed in. */
 export function externalProviderAccounts(): { name: string; configDir: string; provider: "grok" | "antigravity"; weeklyQuota?: GrokWeeklyQuota }[] {
@@ -463,16 +614,22 @@ async function providerLogin(provider: "grok" | "antigravity", dir: string): Pro
       // agy shows a code after the browser step and waits for it in the terminal: on 6 November 2026 a sign-in finished in the browser alone
       // sat there unfinished because this message did not say so (F86).
       : "Sign in with Google in the browser, then paste the code it shows into the \"Sign in Antigravity\" terminal and press Enter. Antigravity uses its shared local sign-in.");
-    for (const end = Date.now() + 10 * 60_000; Date.now() < end && !term.exitStatus;) await sleep(2000);
-    if (term.exitStatus?.code === 0) {
+    const exit = await waitForTerminalExit(term);
+    if (exit?.code === 0) {
       term.dispose();
-      if (provider === "antigravity") await state.update("antigravityLoginId", randomUUID());
+      if (provider === "antigravity") await state?.update("antigravityLoginId", randomUUID());
       if (provider === "grok") void refreshAccountUsage(dir);
       void vscode.window.showInformationMessage("Sign-in finished.");
     } else {
       void vscode.window.showWarningMessage("Sign-in did not finish successfully. Check the terminal.");
     }
-  } finally { providerLogins.delete(key); providerCache.clear(); changed.fire(); } // the row shows the new sign-in at once
+  } finally {
+    providerLogins.delete(key);
+    for (const timer of providerTimers.values()) clearTimeout(timer);
+    providerTimers.clear();
+    providerCache.clear();
+    changed.fire();
+  } // the row shows the new sign-in at once
 }
 export async function addGrokAccount(): Promise<void> {
   const label = (await vscode.window.showInputBox({ title: "Add a Grok account", prompt: "A label for this Grok account (letters, numbers, @, dot, dash or underscore)" }))?.trim();
@@ -497,11 +654,15 @@ export async function removeGrokAccount(dir: unknown): Promise<void> {
   if (ok !== "Remove") return;
   await vscode.workspace.fs.delete(vscode.Uri.file(folder), { recursive: true, useTrash: true });
   grokQuotas.delete(folder);
+  const cacheKey = `grok:${folder}`;
+  const pendingTimer = providerTimers.get(cacheKey);
+  if (pendingTimer) { clearTimeout(pendingTimer); providerTimers.delete(cacheKey); }
+  providerCache.delete(cacheKey);
   cancelUsage(folder);
   changed.fire();
 }
 export async function addAntigravityAccount(): Promise<void> {
-  await state.update("antigravityAccount", true);
+  await state?.update("antigravityAccount", true);
   changed.fire();
   void discoverAntigravityModels().then(() => changed.fire()); // F88: the form's models, without waiting for the 15-minute scan
   // Antigravity has one shared Google sign-in per machine, often already working. A forced `agy acp --login` could replace it with
@@ -512,7 +673,7 @@ export async function addAntigravityAccount(): Promise<void> {
 }
 export const antigravityLogIn = () => providerLogin("antigravity", "");
 export function openAntigravity(): void { providerTerminal("antigravity", "", false).show(); }
-export async function hideAntigravityAccount(): Promise<void> { await state.update("antigravityAccount", false); changed.fire(); }
+export async function hideAntigravityAccount(): Promise<void> { await state?.update("antigravityAccount", false); changed.fire(); }
 
 /** Signs Codex in with its own `codex login` (browser), waits for it, then reads who got signed in. */
 export async function codexLogIn(): Promise<void> {
@@ -522,8 +683,7 @@ export async function codexLogIn(): Promise<void> {
   const term = vscode.window.createTerminal({ name: "Log in Codex", shellPath: login.file, shellArgs: login.args, cwd: os.homedir(), iconPath: new vscode.ThemeIcon("account") });
   term.show();
   void vscode.window.showInformationMessage("Finish signing in to Codex in your browser. Entomatical notices when you are done.");
-  for (const end = Date.now() + 10 * 60_000; Date.now() < end && !term.exitStatus; ) await sleep(2000);
-  const exit = term.exitStatus?.code;
+  const exit = (await waitForTerminalExit(term))?.code;
   if (exit === 0) term.dispose(); // a failed login stays open so its message can be read
   await rescan();
   if (exit !== 0) {

@@ -19,6 +19,19 @@ import * as os from "os";
 import * as path from "path";
 import { fileURLToPath } from "url";
 import type { Measurement, Tokens } from "./metrics";
+import { perPass } from "./sessions";
+
+const CACHE_LIMIT = 512;
+function lruGet<K, V>(map: Map<K, V>, key: K): V | undefined {
+  const v = map.get(key);
+  if (v !== undefined) { map.delete(key); map.set(key, v); }
+  return v;
+}
+function lruSet<K, V>(map: Map<K, V>, key: K, value: V, limit = CACHE_LIMIT): void {
+  if (map.has(key)) map.delete(key);
+  map.set(key, value);
+  while (map.size > limit) map.delete(map.keys().next().value!);
+}
 
 const zero = (): Tokens => ({ input: 0, cacheRead: 0, cacheWrite: 0, output: 0 });
 const add = (a: Tokens, b: Tokens) => { a.input += b.input; a.cacheRead += b.cacheRead; a.cacheWrite += b.cacheWrite; a.output += b.output; };
@@ -87,10 +100,14 @@ function grokSessionDirs(home: string, cwd: string): string[] {
 
 const grokFiles = new Map<string, { key: string; parsed: ReturnType<typeof grokUsageFile> }>();
 function readGrokUsage(file: string) {
-  const st = fs.statSync(file), key = `${st.mtimeMs}:${st.size}`, hit = grokFiles.get(file);
+  let st: fs.Stats;
+  try { st = fs.statSync(file); } catch (e) { if ((e as NodeJS.ErrnoException)?.code === "ENOENT") grokFiles.delete(file); throw e; }
+  const key = `${st.mtimeMs}:${st.size}`, hit = lruGet(grokFiles, file);
   if (hit?.key === key) return hit.parsed;
-  const parsed = grokUsageFile(fs.readFileSync(file, "utf8"));
-  grokFiles.set(file, { key, parsed });
+  let text: string;
+  try { text = fs.readFileSync(file, "utf8"); } catch (e) { if ((e as NodeJS.ErrnoException)?.code === "ENOENT") grokFiles.delete(file); throw e; }
+  const parsed = grokUsageFile(text);
+  lruSet(grokFiles, file, { key, parsed });
   return parsed;
 }
 
@@ -216,7 +233,7 @@ export function agyWorkspaces(blob: Uint8Array): string[] {
   return out;
 }
 
-interface Conversation { workspaces: string[]; tokens: Tokens; calls: number; unreadableRows: number; readFailed?: boolean; changed: number }
+interface Conversation { workspaces: string[]; tokens?: Tokens; calls: number; unreadableRows: number; readFailed?: boolean; changed: number }
 const conversations = new Map<string, { key: string; c: Conversation }>();
 let sqliteModule: any;
 /** node:sqlite ships with the Node inside VS Code 1.10x and VSCodium (Node 24.21 there on 6 November 2026); older hosts have none. */
@@ -224,28 +241,54 @@ export function sqlite(): any {
   if (sqliteModule === undefined) { try { sqliteModule = require("node:sqlite"); } catch { sqliteModule = null; } }
   return sqliteModule;
 }
-function readConversation(file: string): Conversation {
+function readConversation(file: string, needTokens = true): Conversation {
   let changed = 0, key = "";
-  for (const f of [file, file + "-wal"]) {
-    try { const st = fs.statSync(f); changed = Math.max(changed, st.mtimeMs); key += `${st.mtimeMs}:${st.size};`; } catch { /* no WAL */ }
+  try {
+    const st = fs.statSync(file);
+    changed = st.mtimeMs;
+    key = `${st.mtimeMs}:${st.size};`;
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException)?.code === "ENOENT") conversations.delete(file);
+    throw e;
   }
-  const hit = conversations.get(file);
-  if (hit?.key === key) return hit.c;
+  try {
+    const st = fs.statSync(file + "-wal");
+    changed = Math.max(changed, st.mtimeMs);
+    key += `${st.mtimeMs}:${st.size};`;
+  } catch { /* no WAL */ }
+  const hit = lruGet(conversations, file);
+  if (hit?.key === key && (!needTokens || hit.c.tokens !== undefined)) return hit.c;
   const db = new (sqlite().DatabaseSync)(file, { readOnly: true });
   try {
-    const c: Conversation = { workspaces: [], tokens: zero(), calls: 0, unreadableRows: 0, changed };
-    // One row at a time (a conversation holds hundreds of ~80 KB rows); a row that does not decode is skipped, not the conversation.
-    for (const row of db.prepare("SELECT data FROM trajectory_metadata_blob").iterate()) { try { if (row.data) c.workspaces.push(...agyWorkspaces(row.data)); } catch { /* skip row */ } }
+    let workspaces: string[];
+    if (hit?.key === key) {
+      workspaces = hit.c.workspaces;
+    } else {
+      const ws = new Set<string>();
+      // One row at a time (a conversation holds hundreds of ~80 KB rows); a row that does not decode is skipped, not the conversation.
+      for (const row of db.prepare("SELECT data FROM trajectory_metadata_blob").iterate()) {
+        try { if (row.data) for (const w of agyWorkspaces(row.data)) ws.add(w); } catch { /* skip row */ }
+      }
+      workspaces = [...ws];
+    }
+    if (!needTokens) {
+      const c: Conversation = { workspaces, calls: 0, unreadableRows: 0, changed };
+      lruSet(conversations, file, { key, c });
+      return c;
+    }
+    const tokens = zero();
+    let calls = 0, unreadableRows = 0, readFailed = false;
     try {
       for (const row of db.prepare("SELECT data FROM gen_metadata").iterate()) {
         try {
           if (!(row.data instanceof Uint8Array)) throw new Error("Expected a call metadata blob");
           const t = agyCallTokens(row.data);
-          if (t) { add(c.tokens, t); c.calls++; }
-        } catch { c.unreadableRows++; }
+          if (t) { add(tokens, t); calls++; }
+        } catch { unreadableRows++; }
       }
-    } catch { c.readFailed = true; }
-    if (!c.readFailed) conversations.set(file, { key, c });
+    } catch { readFailed = true; }
+    const c: Conversation = { workspaces, tokens, calls, unreadableRows, ...(readFailed ? { readFailed: true } : {}), changed };
+    if (!readFailed) lruSet(conversations, file, { key, c });
     return c;
   } finally { db.close(); }
 }
@@ -281,7 +324,7 @@ function recentConversations(since: number, dir = path.join(AGY_DIR, "conversati
       for (const f of [file, file + "-wal"]) { try { at = Math.max(at, fs.statSync(f).mtimeMs); } catch { /* none */ } }
       return { file, at };
     });
-    scans.set(dir, scan = { at: Date.now(), files: files.sort((a, b) => b.at - a.at) });
+    lruSet(scans, dir, scan = { at: Date.now(), files: files.sort((a, b) => b.at - a.at) }, 32);
   }
   return scan.files.filter((f) => f.at >= since);
 }
@@ -291,31 +334,92 @@ function recentConversations(since: number, dir = path.join(AGY_DIR, "conversati
  * fill trajectory_metadata_blob), but each run's log names its folder ("CLI store manager for workspace <dir>") and then every
  * conversation it created. cache/last_conversations.json keeps the newest per folder, in case the log is gone.
  */
-const runLogs = new Map<string, { key: string; workspace?: string; ids: string[] }>();
-function agyRunConversations(cwd: string, since: number, root: string): string[] {
-  const ids = new Set<string>();
+interface RunLogEntry { identity: string; size: number; mtimeMs: number; offset: number; tail: string; workspace?: string; ids: string[] }
+const runLogs = new Map<string, RunLogEntry>();
+const RUN_LOG_CHUNK = 64 * 1024;
+const RUN_LOG_MAX_SCAN = 8 << 20;
+
+const readLastConversations = perPass((root: string): Record<string, string> => {
   try {
     const last = JSON.parse(fs.readFileSync(path.join(root, "cache", "last_conversations.json"), "utf8"));
-    for (const [dir, id] of Object.entries(last ?? {})) if (typeof id === "string" && samePath(dir, cwd)) ids.add(id);
-  } catch { /* no runs yet */ }
+    return object(last) ? last as Record<string, string> : {};
+  } catch { return {}; }
+});
+const listCliLogs = perPass((logs: string): string[] => {
+  try { return fs.readdirSync(logs).filter((n) => n.startsWith("cli-") && n.endsWith(".log")); } catch { return []; }
+});
+
+function scanRunLog(file: string, st: fs.Stats): RunLogEntry {
+  const identity = `${st.dev}:${st.ino}`;
+  let hit = lruGet(runLogs, file);
+  if (hit && hit.identity === identity && hit.size === st.size && hit.mtimeMs === st.mtimeMs) return hit;
+  if (!hit || hit.identity !== identity || st.size < hit.offset || (st.size === hit.offset && st.mtimeMs !== hit.mtimeMs)) {
+    hit = { identity, size: 0, mtimeMs: 0, offset: 0, tail: "", ids: [] };
+  }
+  const limit = Math.min(st.size, RUN_LOG_MAX_SCAN);
+  if (hit.offset < limit) {
+    let fd: number | undefined;
+    try {
+      fd = fs.openSync(file, "r");
+      const chunk = Buffer.alloc(Math.min(RUN_LOG_CHUNK, limit - hit.offset));
+      const seenIds = new Set(hit.ids);
+      let pos = hit.offset;
+      let tail = hit.tail;
+      const wsRe = /store manager for workspace (.+?)\r?$/;
+      const convRe = /Created conversation ([0-9a-f-]{36})/g;
+      const scanLine = (line: string) => {
+        if (!hit!.workspace) {
+          const m = wsRe.exec(line);
+          if (m) hit!.workspace = m[1];
+        }
+        if (line.includes("Created conversation ")) {
+          convRe.lastIndex = 0;
+          for (let m; (m = convRe.exec(line)); ) {
+            if (!seenIds.has(m[1])) { seenIds.add(m[1]); hit!.ids.push(m[1]); }
+          }
+        }
+      };
+      while (pos < limit) {
+        const count = fs.readSync(fd, chunk, 0, Math.min(chunk.length, limit - pos), pos);
+        if (!count) break;
+        pos += count;
+        const text = tail + chunk.subarray(0, count).toString("utf8");
+        const lines = text.split("\n");
+        tail = lines.pop() ?? "";
+        for (const line of lines) scanLine(line);
+        if (tail.length > 4096) { scanLine(tail); tail = tail.slice(-256); }
+      }
+      if (pos >= st.size && tail) scanLine(tail);
+      hit.offset = pos;
+      hit.tail = tail;
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException)?.code === "ENOENT") runLogs.delete(file);
+      throw e;
+    } finally {
+      if (fd !== undefined) fs.closeSync(fd);
+    }
+  }
+  hit.size = st.size;
+  hit.mtimeMs = st.mtimeMs;
+  lruSet(runLogs, file, hit);
+  return hit;
+}
+
+function agyRunConversations(cwd: string, since: number, root: string): string[] {
+  const ids = new Set<string>();
+  for (const [dir, id] of Object.entries(readLastConversations(root))) if (typeof id === "string" && samePath(dir, cwd)) ids.add(id);
   const logs = path.join(root, "log");
-  let names: string[] = [];
-  try { names = fs.readdirSync(logs).filter((n) => n.startsWith("cli-") && n.endsWith(".log")); } catch { /* no logs */ }
-  for (const n of names) {
+  for (const n of listCliLogs(logs)) {
     const file = path.join(logs, n);
     try {
-      const st = fs.statSync(file), key = `${st.mtimeMs}:${st.size}`;
+      const st = fs.statSync(file);
       if (st.mtimeMs < since) continue;
-      let hit = runLogs.get(file);
-      if (hit?.key !== key) {
-        const fd = fs.openSync(file, "r"), buf = Buffer.alloc(Math.min(st.size, 8 << 20)); // the folder and the conversations come early
-        try { fs.readSync(fd, buf, 0, buf.length, 0); } finally { fs.closeSync(fd); }
-        const text = buf.toString("utf8");
-        hit = { key, workspace: /store manager for workspace (.+?)\r?$/m.exec(text)?.[1], ids: [...text.matchAll(/Created conversation ([0-9a-f-]{36})/g)].map((x) => x[1]) };
-        runLogs.set(file, hit);
-      }
+      const hit = scanRunLog(file, st);
       if (hit.workspace && samePath(hit.workspace, cwd)) for (const id of hit.ids) ids.add(id);
-    } catch { /* unreadable log: skipped */ }
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException)?.code === "ENOENT") runLogs.delete(file);
+      /* unreadable log: skipped */
+    }
   }
   return [...ids];
 }
@@ -329,15 +433,21 @@ export function antigravityMeasurement(cwd: string | undefined, since: number, r
   const folder = dir ?? path.join(AGY_DIR, "conversations");
   const runs = new Set(agyRunConversations(cwd, since - 60_000, path.dirname(folder)).map((id) => path.join(folder, id + ".db")).filter((f) => fs.existsSync(f)));
   for (const file of new Set([...runs, ...recentConversations(since - 60_000, dir).map((f) => f.file)])) {
+    const inRuns = runs.has(file);
     let c: Conversation;
-    try { c = readConversation(file); } catch {
-      if (runs.has(file)) m.gaps.push(`An Antigravity conversation file could not be read: ${file}`);
+    try {
+      c = readConversation(file, inRuns);
+      if (!inRuns) {
+        if (!c.workspaces.some((w) => samePath(w, cwd))) continue;
+        c = readConversation(file, true);
+      }
+    } catch {
+      if (inRuns) m.gaps.push(`An Antigravity conversation file could not be read: ${file}`);
       continue;
     }
-    if (!runs.has(file) && !c.workspaces.some((w) => samePath(w, cwd))) continue;
     if (c.readFailed) m.gaps.push(`Antigravity call records could not be read from ${path.basename(file)}.`);
     if (c.unreadableRows) m.gaps.push(`Antigravity conversation ${path.basename(file)} has unreadable call rows: ${c.unreadableRows}.`);
-    if (!c.calls) continue;
+    if (!c.calls || !c.tokens) continue;
     found++;
     add((m.models[model] ??= zero()), c.tokens); add(m.tokens, c.tokens);
     m.at = Math.max(m.at ?? 0, c.changed);
@@ -361,12 +471,47 @@ export function antigravityRecent(now = Date.now(), dir?: string): Recent {
   if (!sqlite()) return r;
   for (const { file, at } of recentConversations(now - WEEK, dir)) {
     try {
-      const c = readConversation(file), t = total(c.tokens);
+      const c = readConversation(file, true);
+      if (!c.tokens) continue;
+      const t = total(c.tokens);
       r.week += t; r.weekOutput += c.tokens.output;
       if (at >= now - DAY) { r.day += t; r.dayOutput += c.tokens.output; }
     } catch { /* unreadable conversation: left out */ }
   }
   return r;
+}
+
+const signInLogs = new Map<string, { key: string; email: string | null }>();
+const SIGN_IN_CHUNK = 64 * 1024;
+const SIGN_IN_OVERLAP = 256;
+const SIGN_IN_MAX_SCAN = 4 << 20;
+
+function scanLogSignIn(file: string, size: number): string | null {
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(file, "r");
+    const minStart = Math.max(0, size - SIGN_IN_MAX_SCAN);
+    const buf = Buffer.alloc(Math.min(SIGN_IN_CHUNK + SIGN_IN_OVERLAP, Math.max(1, size - minStart)));
+    const re = /applyAuthResult: email=([^\s,]+)/g;
+    for (let end = size; end > minStart; ) {
+      const start = Math.max(minStart, end - SIGN_IN_CHUNK);
+      const readEnd = Math.min(size, end + SIGN_IN_OVERLAP);
+      const count = fs.readSync(fd, buf, 0, Math.min(buf.length, readEnd - start), start);
+      if (count > 0) {
+        const text = buf.subarray(0, count).toString("utf8");
+        if (text.includes("applyAuthResult: email=")) {
+          re.lastIndex = 0;
+          let last: string | undefined;
+          for (let m; (m = re.exec(text)); ) last = m[1];
+          if (last) return last;
+        }
+      }
+      end = start;
+    }
+    return null;
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+  }
 }
 
 /**
@@ -381,17 +526,21 @@ export function antigravitySignIn(dir = path.join(AGY_DIR, "log")): { email?: st
     });
   } catch { return {}; }
   for (const f of files.sort((a, b) => b.at - a.at).slice(0, 40)) {
-    let text: string;
+    const key = `${f.at}:${f.size}`;
+    const hit = lruGet(signInLogs, f.file);
+    if (hit?.key === key) {
+      if (hit.email !== null) return { email: hit.email, at: f.at };
+      continue;
+    }
+    let email: string | null;
     try {
-      const fd = fs.openSync(f.file, "r");
-      try {
-        const n = Math.min(f.size, 4 << 20), buf = Buffer.alloc(n); // the tail of a large log is enough: the latest sign-in is what counts
-        fs.readSync(fd, buf, 0, n, f.size - n);
-        text = buf.toString("utf8");
-      } finally { fs.closeSync(fd); }
-    } catch { continue; }
-    const all = [...text.matchAll(/applyAuthResult: email=([^\s,]+)/g)];
-    if (all.length) return { email: all[all.length - 1][1], at: f.at };
+      email = f.size > 0 ? scanLogSignIn(f.file, f.size) : null;
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException)?.code === "ENOENT") signInLogs.delete(f.file);
+      continue;
+    }
+    lruSet(signInLogs, f.file, { key, email });
+    if (email !== null) return { email, at: f.at };
   }
   return {};
 }

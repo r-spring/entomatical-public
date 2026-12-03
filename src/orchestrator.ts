@@ -2,6 +2,7 @@
 // 4 November 2026): inbox requests, their validation and refusals, the run's membership and caps, the prompt prefix, the plan
 // summary, settle notices, account headroom and the headless command line. Pure of VS Code and of the file system, so tests
 // drive every refusal directly. The board (src/board.ts) reads and writes the files and runs the sessions.
+import * as crypto from "crypto";
 import * as path from "path";
 import type { Caps, Task } from "./board";
 import { inCatalogue, type Catalogue } from "./checks";
@@ -412,11 +413,15 @@ export function claimRefusal(by: Task, target: Task, tasks: Task[], ctx: RightsC
     if (target.openedBy === owner) return `Card ${target.id} is assigned to ancestor ${owner}; only that coordinator can change this assignment`;
     owner = tasks.find((t) => t.id === owner)?.openedBy;
   }
-  const hold = heldClaim(target, ctx);
-  if (hold) return `Card ${target.id} was claimed by ${hold.to} at ${hhmm(Date.parse(hold.at))}; it stays with ${hold.to} for an hour so collectors do not pass it back and forth. Message ${hold.to} (\`board.js send ${hold.to} --text "..."\`).`;
-  if (target.takenOver) return `the user took card ${target.id} over himself. ${askHint(target.id)}.`;
+  const subtree = [target, ...runCards(target.id, tasks)];
+  for (const t of subtree) {
+    const hold = heldClaim(t, ctx);
+    if (hold) return `Card ${t.id}${t === target ? "" : ` under ${target.id}`} was claimed by ${hold.to} at ${hhmm(Date.parse(hold.at))}; it stays with ${hold.to} for an hour so collectors do not pass it back and forth. Message ${hold.to} (\`board.js send ${hold.to} --text "..."\`).`;
+  }
+  const taken = subtree.find((t) => t.takenOver);
+  if (taken) return `the user took card ${taken.id}${taken === target ? "" : ` under ${target.id}`} over himself. ${askHint(target.id)}.`;
   if (isLive(target, ctx)) return `Card ${target.id} has a live session (${target.status}); claim never moves a live session. ${askHint(target.id)}.`;
-  const below = runCards(target.id, tasks).find((t) => isLive(t, ctx));
+  const below = subtree.slice(1).find((t) => isLive(t, ctx));
   if (below) return `Card ${below.id} under ${target.id} has a live session; claim never moves a live session. ${askHint(target.id)}.`;
   const grace = samePlanFile(by, target, tasks) ? 0 : ctx.claimGraceMs ?? CLAIM_GRACE_MS;
   for (const h of holdersOf(target, tasks)) if (!holderIdle(h.task, ctx, grace))
@@ -436,15 +441,16 @@ export function claimTree(by: Task, root: Task, tasks: Task[], ctx: RightsContex
     return { error: `Card ${h.id} is ${holderState(h.task, ctx)}; claim-tree takes only a finished or idle run. ${askHint(root.id)} or message it (\`board.js send ${h.id} --text "..."\`).` };
   const cards = runCards(root.id, tasks).filter((t) => !isOwn(by, t, tasks));
   const live = cards.filter((t) => isLive(t, ctx));
-  // A live card keeps its holders and everything under it: the cards above it up to the root, and the cards it holds or watches.
+  // A live, taken-over, or claim-held card keeps its holders and everything under it: the cards above it up to the root, and the cards it holds or watches.
   const blocked = new Set<string>();
-  for (const l of live) {
-    blocked.add(l.id);
-    for (const a of holdersOf(l, tasks)) blocked.add(a.id);
-    for (const d of runCards(l.id, tasks)) blocked.add(d.id);
-    for (const w of cards) if (w.watchedBy === l.id) blocked.add(w.id);
-  }
-  for (const t of cards) if (t.takenOver || heldClaim(t, ctx)) blocked.add(t.id);
+  const blockWithFamily = (t: Task) => {
+    blocked.add(t.id);
+    for (const a of holdersOf(t, tasks)) blocked.add(a.id);
+    for (const d of runCards(t.id, tasks)) blocked.add(d.id);
+    for (const w of cards) if (w.watchedBy === t.id) blocked.add(w.id);
+  };
+  for (const l of live) blockWithFamily(l);
+  for (const t of cards) if (t.takenOver || heldClaim(t, ctx)) blockWithFamily(t);
   const movable = cards.filter((t) => !blocked.has(t.id) && t.status !== "done" && !t.cancelled);
   const ids = new Set(movable.map((t) => t.id));
   const tops = movable.filter((t) => !t.openedBy || !ids.has(t.openedBy));
@@ -952,17 +958,23 @@ export function headlessArgs(p: HeadlessPlan): string[] {
     ...(p.messaging ? ["--mcp-config", p.messaging] : []),
     ...(p.repo ? ["--add-dir", p.repo] : [])];
 }
-const q = (s: string) => `"${s}"`;
+const cmdQuote = (s: string) => {
+  if (/["\r\n]/.test(s)) throw new Error("Windows headless script argument cannot contain double quotes or newlines.");
+  return `"${s}"`;
+};
 /** The script the hidden terminal runs: the prompt on stdin, the stream to a file, as the probes ran it (`run-probe.js`). */
 export function headlessScript(p: HeadlessPlan, platform = process.platform): string {
   // cmd.exe acts on these even inside quotes (%) or once a stray " ends them, so a card title keeps none of them (audit, 10 November 2026).
-  const args = headlessArgs({ ...p, title: p.title?.replace(/["%&|<>^]/g, "") }).map((a) => (/[\s"]/.test(a) ? q(a) : a)).join(" ");
   // ENTOMATICAL_NO_PROMPTS=1 for this claude process only (F91): its hooks inherit it, so hook.js knows nobody can answer a prompt here
   // and stops a run that keeps getting refused. Terminal, panel and Codex sessions never have it.
   // A .cmd file expands % even inside quotes, so every % in a path or argument is doubled to %% (audit finding 8, 11 November 2026).
   // The script changes into the worktree itself: cmd.exe starts it by its bare name from its own folder (headlessLaunch), since cmd /c
   // expands %NAME% in a path on its command line (F71 live check, 12 November 2026: a board folder holding %OS% was not found).
-  if (platform === "win32") return `@echo off\r\nset ENTOMATICAL_NO_PROMPTS=1\r\n${`cd /d ${q(p.cwd)} || exit /b 1`.replace(/%/g, "%%")}\r\n${`${q(p.claude)} ${args} < ${q(p.promptFile)} > ${q(p.stream)} 2> ${q(p.stderr)}`.replace(/%/g, "%%")}\r\n`;
+  if (platform === "win32") {
+    const args = headlessArgs({ ...p, title: p.title?.replace(/["%&|<>^\r\n]/g, "") })
+      .map((a) => (/[\s"&|<>^()!;=,\r\n]/.test(a) ? cmdQuote(a) : a)).join(" ");
+    return `@echo off\r\nset ENTOMATICAL_NO_PROMPTS=1\r\n${`cd /d ${cmdQuote(p.cwd)} || exit /b 1`.replace(/%/g, "%%")}\r\n${`${cmdQuote(p.claude)} ${args} < ${cmdQuote(p.promptFile)} > ${cmdQuote(p.stream)} 2> ${cmdQuote(p.stderr)}`.replace(/%/g, "%%")}\r\n`;
+  }
   const sq = (s: string) => `'${s.replace(/'/g, "'\\''")}'`;
   // No exec: sh keeps the hidden terminal's pty open. An exec'd claude with all three streams redirected left nothing holding it, and
   // VS Code ended the run within 0.3 s, before it read its prompt (Linux machine, 4 November 2026).
@@ -1282,7 +1294,7 @@ export function overlaps(cards: Task[]): { a: string; b: string; paths: string[]
   return out;
 }
 /** A stable digest of an assignment payload, for idempotent add (same key, same payload: the same card; another payload: refused). */
-export const payloadHash = (x: unknown) => JSON.stringify(x);
+export const payloadHash = (x: unknown): string => crypto.createHash("sha256").update(JSON.stringify(x) ?? "undefined").digest("hex");
 
 /** The compact, authoritative brief: derived from the root's accepted spec (phase 1) or prompt, and the user's governed configuration. Not editable. */
 export function governedBrief(root: Task): Record<string, unknown> {

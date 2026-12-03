@@ -24,6 +24,7 @@ let snapshot: AsanaSnapshot | undefined;
 // entomatical.asana.project is resource-scoped: read it for the board's folder, or VS Code logs a warning on every read.
 const settingsFor = () => vscode.workspace.getConfiguration("entomatical", vscode.workspace.workspaceFolders?.[0]?.uri);
 const project = () => projectGid(settingsFor().get<string>("asana.project", "") ?? "");
+const asanaActive = () => !["obsidian", "none"].includes(settingsFor().get<string>("contextSource", "asana") ?? "asana");
 export const asanaSnapshot = () => snapshot && snapshot.project === project() ? snapshot : undefined;
 const isCurrent = (request: AsanaRequest) => request.generation === generation && request.project === project();
 const staleSelection = () => new Error("The Asana selection expired. Refresh and pick again.");
@@ -66,9 +67,11 @@ export function registerAsana(context: vscode.ExtensionContext, board: Board | u
   secrets = context.secrets;
   changed = onChange;
   const report = (p: Promise<unknown>) => p.catch((e) => vscode.window.showErrorMessage(`Entomatical: ${e instanceof Error ? e.message : String(e)}`));
-  const timer = setInterval(() => void refreshAsana(), REFRESH_MS);
-  context.subscriptions.push({ dispose: () => clearInterval(timer) },
-    vscode.workspace.onDidChangeConfiguration((e) => { if (e.affectsConfiguration("entomatical.asana")) void refreshAsana(); }),
+  const timer = setInterval(() => { if (asanaActive()) void refreshAsana(); }, REFRESH_MS);
+  context.subscriptions.push({ dispose: () => { clearInterval(timer); changed = () => undefined; secrets = undefined; snapshot = undefined; generation++; } },
+    vscode.workspace.onDidChangeConfiguration((e) => {
+      if (e.affectsConfiguration("entomatical.asana") || (e.affectsConfiguration("entomatical.contextSource") && asanaActive())) void refreshAsana();
+    }),
     vscode.commands.registerCommand("entomatical.asanaToken", () => report(setToken())),
     vscode.commands.registerCommand("entomatical.asanaProject", () => report(chooseProject())),
     vscode.commands.registerCommand("entomatical.asanaRefresh", () => report(refreshAsana())));
@@ -86,7 +89,7 @@ export function registerAsana(context: vscode.ExtensionContext, board: Board | u
       catch (e) { void vscode.window.showWarningMessage(`Entomatical: "${task.title}" starts without its Asana context. ${e instanceof Error ? e.message : String(e)}`); }
     };
   }
-  void refreshAsana();
+  if (asanaActive()) void refreshAsana();
 }
 
 async function setToken() {

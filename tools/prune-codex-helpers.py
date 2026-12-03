@@ -51,17 +51,26 @@ def launcher(proc, command, args):
         # Accept only the configured literal invocation, never a compound shell command.
         if any(any(c in v for c in '&|<>^%!"\r\n') for v in [exe, *args]):
             return False
-        invocation = " ".join(argv[pos + 2:])
+        tail = argv[pos + 2:]
+        if not tail or any(any(c in v for c in '&|<>^%!\r\n') for v in tail):
+            return False
+        if len(tail) == 1 + len(args) and os.path.normcase(tail[0].strip('"')) == os.path.normcase(exe) and tail[1:] == args:
+            return True
+        invocation = " ".join(tail)
+        expected = (" " + subprocess.list2cmdline(args), " " + " ".join(args)) if args else ("",)
         for prefix in (exe, '"' + exe + '"'):
             if os.path.normcase(invocation[:len(prefix)]) == os.path.normcase(prefix):
-                return invocation[len(prefix):] == (" " + subprocess.list2cmdline(args) if args else "")
+                return invocation[len(prefix):] in expected
         return False
     return canonical(proc.exe()) == canonical(exe) and argv[1:] == args
 
 
 def console_host(p):
-    return os.name == "nt" and p.name().lower() == "conhost.exe" and canonical(p.exe()) == canonical(
-        Path(os.environ["SystemRoot"]) / "System32" / "conhost.exe")
+    try:
+        return os.name == "nt" and p.name().lower() == "conhost.exe" and canonical(p.exe()) == canonical(
+            Path(os.environ["SystemRoot"]) / "System32" / "conhost.exe")
+    except (psutil.NoSuchProcess, psutil.ZombieProcess, psutil.AccessDenied):
+        return False
 
 
 def same_executable(path, exe):
@@ -108,9 +117,12 @@ def has_nested_server(proc, members, cli, user):
     for ancestor in proc.parents():
         if ancestor not in members:
             break
-        if (ancestor.name().lower() in ("codex", "codex.exe") and ancestor.username() == user
-                and "app-server" in ancestor.cmdline()[1:] and codex_server(ancestor, cli)):
-            return True
+        try:
+            if (ancestor.name().lower() in ("codex", "codex.exe") and ancestor.username() == user
+                    and "app-server" in ancestor.cmdline()[1:] and codex_server(ancestor, cli)):
+                return True
+        except (psutil.NoSuchProcess, psutil.ZombieProcess, psutil.AccessDenied):
+            continue
     return False
 
 
@@ -129,7 +141,11 @@ def owned_groups(folder, servers):
             continue
         for root in children:
             try:
-                members = [root, *(p for p in root.children(recursive=True) if not console_host(p))]
+                try:
+                    descendants = root.children(recursive=True)
+                except psutil.AccessDenied:
+                    descendants = []
+                members = [root, *(p for p in descendants if not console_host(p))]
                 local = [p for p in members if at_folder(p, folder)]
                 if not local:
                     continue
@@ -155,8 +171,10 @@ def owned_groups(folder, servers):
                 if any(p.name().lower() not in wrappers for p in members[1:]):
                     raise RuntimeError("A helper has a child outside its recognized stdio transport.")
                 groups.append((matched[0], parent, root, members, local))
-            except psutil.NoSuchProcess:
+            except (psutil.NoSuchProcess, psutil.ZombieProcess):
                 continue
+            except psutil.AccessDenied:
+                raise RuntimeError("A process in the worktree could not be verified.")
     configured = [g[0] for g in groups if g[0] is not None]
     if len(set(configured)) != len(configured) or len({g[1] for g in groups}) > 1:
         raise RuntimeError("Multiple Codex sessions may own these helpers.")
@@ -255,13 +273,26 @@ def main():
                 if not p.is_running():
                     continue
                 verify()
-                if (root.parent() != parent or not parent.is_running() or
-                    (p != root and root not in p.parents()) or (p in local and not at_folder(p, folder))):
+                if not parent.is_running():
                     raise RuntimeError("A helper changed ownership during cleanup.")
-                if name is None and (root.children() or not codex_server(parent, codex) or not bundled_repl(parent, root)):
-                    raise RuntimeError("A bundled Codex helper changed ownership during cleanup.")
+                root_alive = True
+                try:
+                    if root.parent() != parent:
+                        raise RuntimeError("A helper changed ownership during cleanup.")
+                except (psutil.NoSuchProcess, psutil.ZombieProcess):
+                    root_alive = False
+                if p == root:
+                    if not root_alive:
+                        continue
+                    if p in local and not at_folder(p, folder):
+                        raise RuntimeError("A helper changed ownership during cleanup.")
+                    if name is None and (root.children() or not codex_server(parent, codex) or not bundled_repl(parent, root)):
+                        raise RuntimeError("A bundled Codex helper changed ownership during cleanup.")
+                else:
+                    if (root_alive and root not in p.parents()) or not at_folder(p, folder):
+                        raise RuntimeError("A helper changed ownership during cleanup.")
                 end(p)
-            except (psutil.NoSuchProcess, ProcessLookupError):
+            except (psutil.NoSuchProcess, psutil.ZombieProcess, ProcessLookupError):
                 pass
         _, alive = psutil.wait_procs(members, timeout=3)
         if alive:

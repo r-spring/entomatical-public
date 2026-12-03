@@ -48,8 +48,10 @@ async function setUp(folder: string, progress: (step: string) => void): Promise<
   if (!(await ok("git", ["rev-parse", "--verify", "HEAD"], folder))) {
     // Only the workspace file goes in the first commit: the folder's other files are the user's to add, and none of them is pushed unseen.
     progress("Making the first commit");
-    await run("git", ["add", "--", path.basename(ws.file)], folder);
-    await run("git", ["commit", "-m", `Add ${path.basename(ws.file)}`], folder);
+    const wsName = path.basename(ws.file);
+    const spec = `:(literal)${wsName}`;
+    await run("git", ["add", "-f", "--", spec], folder);
+    await run("git", ["commit", "-m", `Add ${wsName}`, "--only", "--", spec], folder);
     notes.push("committed the workspace file (your other files are not committed)");
   }
   if (!(await run("git", ["remote"], folder)).split(/\r?\n/).includes("origin")) {
@@ -67,18 +69,33 @@ async function setUp(folder: string, progress: (step: string) => void): Promise<
   return { file: ws.file, notes };
 }
 
+let settingUp = false;
+
 /** "Entomatical: Set Up This Workspace": the board's Set up button and the notification at a window that cannot run the board. */
 export async function setUpWorkspace(): Promise<void> {
-  const open = (vscode.workspace.workspaceFolders ?? []).find((f) => f.uri.scheme === "file")?.uri.fsPath;
-  const folder = open ?? (await vscode.window.showOpenDialog({ canSelectFolders: true, canSelectFiles: false, title: "Entomatical: the project folder to set up", openLabel: "Set up" }))?.[0]?.fsPath;
-  if (!folder) return;
-  const done = await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: "Entomatical: setting up" },
-    (p) => setUp(folder, (message) => p.report({ message })));
-  const current = vscode.workspace.workspaceFile?.scheme === "file" ? vscode.workspace.workspaceFile.fsPath : undefined;
-  void vscode.window.showInformationMessage(`Entomatical: ${done.notes.length ? done.notes.join("; ") : "nothing was missing"}. The window reopens with the board.`);
-  const norm = (p: string) => (process.platform === "linux" ? path.resolve(p) : path.resolve(p).toLowerCase());
-  if (current && norm(current) === norm(done.file)) await vscode.commands.executeCommand("workbench.action.reloadWindow");
-  else await vscode.commands.executeCommand("vscode.openFolder", vscode.Uri.file(done.file), { forceReuseWindow: true });
+  if (settingUp) return;
+  settingUp = true;
+  try {
+    const open = (vscode.workspace.workspaceFolders ?? []).find((f) => f.uri.scheme === "file")?.uri.fsPath;
+    const folder = open ?? (await vscode.window.showOpenDialog({ canSelectFolders: true, canSelectFiles: false, title: "Entomatical: the project folder to set up", openLabel: "Set up" }))?.[0]?.fsPath;
+    if (!folder) return;
+    const done = await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: "Entomatical: setting up" },
+      (p) => setUp(folder, (message) => p.report({ message })));
+    const current = vscode.workspace.workspaceFile?.scheme === "file" ? vscode.workspace.workspaceFile.fsPath : undefined;
+    const summaryText = done.notes.length ? done.notes.join("; ") : "nothing was missing";
+    const hasWarning = done.notes.some((n) => n.startsWith("no GitHub repository"));
+    if (hasWarning) {
+      const pick = await vscode.window.showWarningMessage(`Entomatical: ${summaryText}. Reopen the window to start the board.`, "Reopen Window");
+      if (pick !== "Reopen Window") return;
+    } else {
+      void vscode.window.showInformationMessage(`Entomatical: ${summaryText}. The window reopens with the board.`);
+    }
+    const norm = (p: string) => (process.platform === "linux" ? path.resolve(p) : path.resolve(p).toLowerCase());
+    if (current && norm(current) === norm(done.file)) await vscode.commands.executeCommand("workbench.action.reloadWindow");
+    else await vscode.commands.executeCommand("vscode.openFolder", vscode.Uri.file(done.file), { forceReuseWindow: true });
+  } finally {
+    settingUp = false;
+  }
 }
 
 /** At activation of a window with a folder but no board: one notification offering the setup. */

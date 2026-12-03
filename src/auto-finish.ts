@@ -31,8 +31,19 @@ export interface AutoFinishDeps {
 const UNRECORDED = "The worktree state could not be recorded, so the push waits for you.";
 const CHANGED = "The run's files changed while it was being reviewed, so the push waits for you.";
 const UNCOVERED = "The review lacks verified evidence for the current run's requirements.";
-/** A finishReady that came while the master was being finished (board.completing), with its review if any: never two at once, none lost. */
-const pending = new Map<string, DoneReview | undefined>();
+/** Active autoFinish runs and queued finishReady re-triggers, scoped per Board so manual Finish never leaks entries or collides across boards. */
+const activeAuto = new WeakMap<Board, Set<string>>();
+const pending = new WeakMap<Board, Map<string, DoneReview | undefined>>();
+const activeFor = (board: Board) => {
+  let set = activeAuto.get(board);
+  if (!set) { set = new Set(); activeAuto.set(board, set); }
+  return set;
+};
+const pendingFor = (board: Board) => {
+  let map = pending.get(board);
+  if (!map) { map = new Map(); pending.set(board, map); }
+  return map;
+};
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 function sameUnmet(previous: DoneReview, current: DoneReview): boolean {
   const bound = previous.declarations && current.declarations;
@@ -68,11 +79,33 @@ type Outcome = "finished" | "sent-back" | "asked" | "stopped";
  */
 export async function autoFinish(board: Board, master: Task, deps: AutoFinishDeps, reviewed?: DoneReview): Promise<Outcome> {
   if (master.battle || (master.finishAsked?.reviewInterrupted && !reviewed)) return "stopped";
-  if (board.completing.has(master.id)) { pending.set(master.id, reviewed); return "stopped"; }
-  const result = await finishOnce(board, master, deps, reviewed);
-  if (!pending.has(master.id)) return result;
-  const next = pending.get(master.id);
-  pending.delete(master.id);
+  if (activeAuto.get(board)?.has(master.id)) {
+    const map = pendingFor(board);
+    // Preserve an already-queued DoneReview rather than overwriting it with undefined.
+    if (!map.has(master.id) || reviewed !== undefined) map.set(master.id, reviewed);
+    return "stopped";
+  }
+  // Manual Finish/Merge/Discard holds board.completing and does not drain autoFinish's pending queue; leave it alone without leaking.
+  if (board.completing.has(master.id)) return "stopped";
+  const active = activeFor(board);
+  active.add(master.id);
+  let result: Outcome;
+  let hasNext = false;
+  let next: DoneReview | undefined;
+  try {
+    result = await finishOnce(board, master, deps, reviewed);
+  } finally {
+    active.delete(master.id);
+    if (active.size === 0) activeAuto.delete(board);
+    const map = pending.get(board);
+    if (map?.has(master.id)) {
+      hasNext = true;
+      next = map.get(master.id);
+      map.delete(master.id);
+      if (map.size === 0) pending.delete(board);
+    }
+  }
+  if (!hasNext) return result;
   return result === "finished" || result === "sent-back" ? result : autoFinish(board, master, deps, next); // those answered it
 }
 

@@ -14,7 +14,8 @@ export function askClaudeModels(configDir: string, timeoutMs = 30_000): Promise<
   return new Promise((resolve, reject) => {
     const env = { ...process.env };
     // The account folder's own sign-in, as the usage query: never an inherited session, API key or token.
-    for (const key of ["CLAUDE_CONFIG_DIR", "CLAUDECODE", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"]) delete env[key];
+    const strip = new Set(["CLAUDE_CONFIG_DIR", "CLAUDECODE", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"]);
+    for (const key of Object.keys(env)) if (strip.has(key.toUpperCase())) delete env[key];
     if (configDir) env.CLAUDE_CONFIG_DIR = configDir;
     const child = spawn(claudeBinary(), ["--print", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--safe-mode", "--no-session-persistence"],
       { cwd: os.homedir(), env, windowsHide: true });
@@ -25,16 +26,22 @@ export function askClaudeModels(configDir: string, timeoutMs = 30_000): Promise<
       done = true;
       clearTimeout(timer);
       reader.close();
-      child.stdin.destroy();
-      child.kill();
+      try { child.stdin.destroy(); } catch { /* closed */ }
+      try { child.stdout.destroy(); } catch { /* closed */ }
+      try { child.stderr.destroy(); } catch { /* closed */ }
+      try { child.kill(); } catch { /* already gone */ }
       if (error) reject(error); else resolve(models!);
     };
     const timer = setTimeout(() => finish(new Error("Claude Code did not list its models in time.")), timeoutMs);
+    timer.unref?.();
     child.on("error", () => finish(new Error("Could not start Claude Code to list its models. Check that Claude Code is installed.")));
     child.on("exit", () => finish(new Error("Claude Code closed before listing its models.")));
     child.stdin.on("error", () => finish(new Error("Claude Code could not receive the request for its models.")));
+    child.stdout.on("error", () => finish(new Error("Claude Code closed before listing its models.")));
+    child.stderr.on("error", () => { /* drained */ });
     child.stderr.resume();
     reader.on("line", (line) => {
+      if (done) return;
       let message;
       try { message = JSON.parse(line); } catch { return; }
       const response = message?.response;
@@ -43,7 +50,12 @@ export function askClaudeModels(configDir: string, timeoutMs = 30_000): Promise<
       const models = parseClaudeModels(response.response?.models);
       if (models.length) finish(undefined, models); else finish(new Error("This Claude Code version lists no models in its initialize answer."));
     });
-    child.stdin.write(JSON.stringify({ type: "control_request", request_id: "initialize", request: { subtype: "initialize" } }) + "\n");
+    try {
+      if (child.stdin.destroyed || !child.stdin.writable) throw new Error("stdin closed");
+      child.stdin.write(JSON.stringify({ type: "control_request", request_id: "initialize", request: { subtype: "initialize" } }) + "\n");
+    } catch {
+      finish(new Error("Claude Code could not receive the request for its models."));
+    }
   });
 }
 

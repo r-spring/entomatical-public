@@ -8,8 +8,10 @@
   };
   window.createPlanSetup = ({ send, onCancel }) => {
     const element = node("section", { className: "plan-setup", ariaLabel: "Run a plan setup", hidden: true, tabIndex: -1 });
-    let selection, state = {}, draft, revision = 0, result, pending = false, bulk = false, graph, presets, presetList = [], presetKey = "";
+    let selection, state = {}, draft, revision = 0, result, pending = false, bulk = false, graph, presets, presetList = [], presetKey = "", rawJson = "";
     let activeTab = "setup", reviewOpen = false, rolesOpen = false, sourceOpen = false;
+    let cancelConfirm, previewTimer, lastMultilinePreviewAt = 0;
+    const PREVIEW_THROTTLE_MS = 180;
     const tabs = [["setup", "Setup"], ["steps", "Steps"], ["dependencies", "Dependencies"], ["presets", "Presets"]];
     let scribeDocuments = "", scribeMilestones = "";
     const graphBox = node("section", { className: "plan-setup-section" });
@@ -31,6 +33,13 @@
       if (key === "account") return accounts().map((a) => [a, a]);
       if (account && !accounts().includes(account)) return [];
       if (key === "permission") return (external ? ["ask", "bypass"] : codex ? ["ask", "auto", "bypass"] : ["ask", "edits", "auto", "bypass"]).filter((p) => p !== "ask" || catalog?.ask !== null).map((v) => [v, v]);
+      // Grok's models: what the account advertised, then every other id `grok models` lists (media/board.js grokChoices, 3 December 2026).
+      if (external === "grok" && key === "model") {
+        const seen = catalog?.models || [];
+        return [...seen, ...(state.grokModels?.[account] || []).filter((id) => !seen.some(([v]) => v === id)).map((id) => [id, id])];
+      }
+      // Grok's efforts: the levels read for the picked model, "" for its default (media/board.js grokEffortChoices), else what it advertised.
+      if (external === "grok" && key === "effort") return state.grokEfforts?.[account]?.[model || ""] || catalog?.efforts || [];
       if (external) return catalog?.[key === "model" ? "models" : "efforts"] || [];
       // Codex's hidden models come last, marked (28 November 2026: "list the hidden ones too"), as on the board (media/board.js hiddenMark).
       if (key === "model") return codex ? (state.codex?.models || []).map((m) => { const text = m.label && m.label !== m.model ? `${m.label} (${m.model})` : m.model; return [m.model, m.hidden ? `${text} · hidden` : text]; }) : state.claudeModels || ["opus", "sonnet", "haiku", "fable"].map((v) => [v, v]);
@@ -38,8 +47,38 @@
       return (codex ? (state.codex?.models || []).find((m) => m.model === model)?.efforts || [] : (model && state.claudeEfforts?.[model]) || ["low", "medium", "high", "xhigh", "max"]).map((v) => [v, v]);
     }
     function request() {
+      clearTimeout(previewTimer); previewTimer = undefined;
+      if (!selection) return;
       revision++; result = undefined; pending = false; bulk = false;
       send("previewSelectedPlan", { selectionId: selection.selectionId, revision, draft: copy(draft) });
+    }
+    function scheduleMultilineRequest() {
+      if (!selection) return;
+      const now = Date.now();
+      if (!previewTimer && now - lastMultilinePreviewAt >= PREVIEW_THROTTLE_MS) {
+        lastMultilinePreviewAt = now;
+        request();
+        refreshSummary();
+        return;
+      }
+      result = undefined;
+      refreshSummary();
+      clearTimeout(previewTimer);
+      previewTimer = setTimeout(() => {
+        previewTimer = undefined;
+        if (!selection) return;
+        lastMultilinePreviewAt = Date.now();
+        request();
+        refreshSummary();
+      }, PREVIEW_THROTTLE_MS);
+    }
+    function flushMultilineRequest() {
+      if (!previewTimer) return;
+      clearTimeout(previewTimer); previewTimer = undefined;
+      if (!selection) return;
+      lastMultilinePreviewAt = Date.now();
+      request();
+      refreshSummary();
     }
     function change(set) { set(); request(); render(); }
     function sourceDraft() {
@@ -58,10 +97,20 @@
     }
     function graphDraft(plan) { return { order: plan.steps.map((s) => s.id), dependencies: Object.fromEntries(plan.steps.map((s) => [s.id, s.after || []])) }; }
     function confirmChanges(lines) {
+      cancelConfirm?.();
       const confirmedRevision = revision;
       return new Promise((resolve) => {
         const box = node("div", { className: "plan-setup-confirm", role: "group", ariaLabel: "Confirm preset changes" }, node("p", { textContent: "Replace these existing settings?" }), node("ul", {}, ...lines.map((line) => node("li", { textContent: line }))));
-        const finish = (answer) => { box.remove(); resolve(answer && revision === confirmedRevision); };
+        let done = false;
+        const finish = (answer) => {
+          if (done) return;
+          done = true;
+          if (cancelConfirm === cancel) cancelConfirm = undefined;
+          box.remove();
+          resolve(answer && revision === confirmedRevision);
+        };
+        const cancel = () => finish(false);
+        cancelConfirm = cancel;
         box.append(node("button", { textContent: "Apply changes", onclick: () => finish(true) }), node("button", { textContent: "Keep current settings", onclick: () => finish(false) }));
         presetsBox.append(box); box.querySelector("button")?.focus();
       });
@@ -110,7 +159,8 @@
     }
     function multiline(label, value, update, hint) {
       const input = node("textarea", { ariaLabel: label, rows: 2, value });
-      input.oninput = () => { update(input.value); request(); refreshSummary(); };
+      input.oninput = () => { update(input.value); scheduleMultilineRequest(); };
+      input.onblur = () => flushMultilineRequest();
       return field(label, input, hint);
     }
     const section = (title, ...content) => node("section", { className: "plan-setup-section" }, node("h3", { textContent: title }), ...content);
@@ -152,8 +202,8 @@
       if (result && !errors.length && (roleBypass || cards.some((c) => (c.step.permission ?? defaults) === "bypass")))
         summary.append(node("p", { className: "plan-setup-permission-note", textContent: "Includes bypass permissions. Review the effective settings before running." }));
       if (plan?.deliveryChecks?.length) {
-        const commands = plan.deliveryChecks.map(name => result.catalogue[name].run);
-        summary.append(node("p", { textContent: `Required on the integrated commit: ${commands.join(", ")}.` }));
+        const commands = plan.deliveryChecks.map((name) => result?.catalogue?.[name]?.run).filter(Boolean);
+        if (commands.length) summary.append(node("p", { textContent: `Required on the integrated commit: ${commands.join(", ")}.` }));
       }
       if (plan?.mayOpen === true) summary.append(node("p", { textContent: "The reviewer may open additional cards within this run’s limits." }));
       if (errors.length) {
@@ -192,7 +242,7 @@
       if (cards.length) review.append(node("ul", { className: "plan-setup-effective" }, ...cards.map((c) => node("li", { textContent: `${c.step.title}: ${c.step.account || result.plan?.account || "default account"} · ${c.step.model || result.plan?.model || (state.defaultModels?.[resolveAccount(c.step.account || result.plan?.account)] ? `Default: ${state.defaultModels[resolveAccount(c.step.account || result.plan?.account)]}` : "account default model")} · ${c.step.effort || result.plan?.effort || "account default effort"} · ${c.step.permission || result.plan?.permission || "bypass"} permissions${c.after?.length ? ` · depends on ${c.after.join(", ")}` : " · no dependencies"}${c.step.mayOpen === true ? " · may open its own cards" : ""}` }))));
       summary.append(review);
       const run = node("button", { textContent: pending ? "Starting plan…" : "Run plan", disabled: pending || !result || errors.length > 0, className: "primary" });
-      run.onclick = () => { if (run.disabled) return; pending = true; bulk = false; render(); send("startSelectedPlan", { selectionId: selection.selectionId, revision, draft: copy(draft) }); };
+      run.onclick = () => { if (run.disabled) return; cancelConfirm?.(); pending = true; bulk = false; render(); send("startSelectedPlan", { selectionId: selection.selectionId, revision, draft: copy(draft) }); };
       summary.append(node("div", { className: "plan-setup-actions" }, run, node("button", { textContent: "Cancel plan", disabled: pending, onclick: onCancel })));
       return summary;
     }
@@ -212,7 +262,7 @@
       const focusedTab = active?.getAttribute("role") === "tab" ? active.id : "";
       const graphButton = active?.tagName === "BUTTON" && graphBox.contains(active) ? active.textContent : "";
       const raw = selection.raw, visiblePlan = sourceDraft();
-      const source = node("details", { className: "plan-setup-source-file", open: sourceOpen }, node("summary", { textContent: "View original plan file" }), node("pre", { textContent: JSON.stringify(raw, null, 2) }));
+      const source = node("details", { className: "plan-setup-source-file", open: sourceOpen }, node("summary", { textContent: "View original plan file" }), node("pre", { textContent: rawJson }));
       source.ontoggle = () => { sourceOpen = source.open; };
       const intro = node("header", { className: "plan-setup-header" }, node("p", { className: "plan-setup-eyebrow", textContent: "RUN A PLAN" }), node("h2", { textContent: raw.name || "Run a plan" }), raw.about ? node("p", { className: "plan-setup-description", textContent: raw.about }) : null,
         node("div", { className: "plan-setup-meta" }, node("span", { textContent: `${raw.steps?.length || 0} source steps` }), node("span", { textContent: raw.review === "model" ? "Model review" : "Checks review" })),
@@ -266,7 +316,7 @@
       if (graph) graph.update({ expanded: result?.cards || [], externalCards: state.tasks || [] });
       if (presets) {
         const plan = sourceDraft(), key = JSON.stringify(window.PlanPresets.capture(plan));
-        if (key !== presetKey) { presetKey = key; presets.update({ plan, presets: presetList }); }
+        if (key !== presetKey) { cancelConfirm?.(); presetKey = key; presets.update({ plan, presets: presetList }); }
       }
       for (const e of element.querySelectorAll("select,textarea")) {
         if (pending && !e.disabled) { e.dataset.planTemporaryDisabled = "true"; e.disabled = true; }
@@ -294,11 +344,26 @@
       else if (focusedTab && !pending) document.getElementById(focusedTab)?.focus();
       else if (graphButton && !pending) [...graphBox.querySelectorAll("button")].find((e) => !e.disabled && e.textContent === graphButton)?.focus();
     }
+    function clear() {
+      clearTimeout(previewTimer); previewTimer = undefined; lastMultilinePreviewAt = 0;
+      cancelConfirm?.();
+      graph?.destroy(); presets?.destroy(); graph = presets = undefined;
+      selection = draft = result = undefined;
+      rawJson = "";
+      state = {}; presetList = []; presetKey = "";
+      pending = false; bulk = false;
+      activeTab = "setup"; reviewOpen = rolesOpen = sourceOpen = false;
+      scribeDocuments = scribeMilestones = "";
+      opened.clear();
+      element.replaceChildren();
+      element.hidden = true;
+    }
     return { element,
+      clear,
       getDraft() { return draft ? copy(draft) : undefined; },
       getSelection() { return selection ? copy(selection) : undefined; },
-      ready() { pending = false; render(); },
-      setPresets(next) { presetList = Array.isArray(next) ? next : []; if (presets) { presetKey = ""; presets.update({ presets: presetList, plan: sourceDraft() }); } },
+      ready() { if (!selection) return; pending = false; render(); },
+      setPresets(next) { presetList = Array.isArray(next) ? next : []; if (presets && selection) { cancelConfirm?.(); presetKey = ""; presets.update({ presets: presetList, plan: sourceDraft() }); } },
       setDraft(next) {
         if (!selection || !next || typeof next !== "object" || !next.defaults || !next.vars || !next.steps || !next.reviewer) throw new Error("A complete plan setup draft is required.");
         for (const s of selection.raw.steps || []) if (!next.steps[s.id] || typeof next.steps[s.id] !== "object") throw new Error(`Missing source step ${s.id}.`);
@@ -306,8 +371,11 @@
       },
       load(next, nextState = {}) {
         if (!next?.raw || typeof next.raw !== "object" || Array.isArray(next.raw) || !Array.isArray(next.raw.steps) || next.raw.steps.some((s) => !s || typeof s !== "object")) throw new Error("The selected plan must contain a list of source steps.");
-        selection = next; state = nextState; revision = 0; result = undefined; pending = false; activeTab = "setup"; reviewOpen = rolesOpen = sourceOpen = false; opened.clear();
+        clearTimeout(previewTimer); previewTimer = undefined; lastMultilinePreviewAt = 0;
+        cancelConfirm?.();
+        selection = next; state = nextState; revision = 0; result = undefined; pending = false; bulk = false; activeTab = "setup"; reviewOpen = rolesOpen = sourceOpen = false; opened.clear();
         const raw = next.raw;
+        rawJson = JSON.stringify(raw, null, 2);
         const vars = raw.vars && typeof raw.vars === "object" && !Array.isArray(raw.vars) ? raw.vars : {};
         const reviewer = raw.reviewer && typeof raw.reviewer === "object" && !Array.isArray(raw.reviewer) ? raw.reviewer : {};
         draft = { defaults: Object.fromEntries(fields.filter((k) => typeof raw[k] === "string").map((k) => [k, raw[k]])), vars: Object.fromEntries(Object.entries(vars).filter(([, v]) => typeof v === "string")), steps: Object.fromEntries((raw.steps || []).map((s) => [s.id, Object.fromEntries(fields.filter((k) => typeof s[k] === "string").map((k) => [k, s[k]]))])), reviewer: copy(reviewer), ...(raw.judge !== undefined ? { judge: raw.judge } : {}), ...(raw.scribe && typeof raw.scribe === "object" && !Array.isArray(raw.scribe) ? { scribe: copy(raw.scribe) } : {}) };

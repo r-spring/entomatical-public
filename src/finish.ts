@@ -11,7 +11,7 @@ import { isDeepStrictEqual, promisify } from "node:util";
 import { createInterface } from "node:readline";
 import { execFile, spawn } from "child_process";
 import { redact } from "./error-log";
-import { git } from "./git";
+import { git, gitHead, gitRaw, porcelainZ } from "./git";
 import { retryMatchingUntracked } from "./finish-untracked";
 import { claudeModelId, exactModel } from "./models";
 import { claudeBinary, environment, textJob, type TextVia } from "./worker";
@@ -48,9 +48,10 @@ export function plainTail(text: string, max = 300): string {
   if (plain.length <= max) return plain;
   return `…${plain.slice(-max).replace(/^\S*\s/, "")}`;
 }
-/** The path in one "git status --porcelain" line. git() trims its output, so the first line may have lost its leading space. */
-export const statusPath = (line: string) => line.replace(/^[ MTADRCU?!]{1,2} /, "").replace(/^.* -> /, "").replace(/^"|"$/g, "");
-const paths = (status: string) => lines(status).map(statusPath);
+/** The path in one "git status --porcelain" line. Preserves leading whitespace on raw 2-char status lines while tolerating legacy trimmed lines. */
+export const statusPath = (line: string) => line.replace(/^(?:[ MTADRCU?!]{2} |[MTADRCU?!] )/, "").replace(/^.* -> /, "").replace(/^"|"$/g, "");
+const nulList = (raw: string) => raw.split("\0").filter(Boolean);
+const rawLines = (text: string) => { const trimmed = text.replace(/\r?\n$/, ""); return trimmed ? trimmed.split(/\r?\n/) : []; };
 const same = (a: string) => a.replace(/\\/g, "/").toLowerCase();
 const ok = (p: Promise<unknown>) => p.then(() => true, () => false);
 
@@ -90,11 +91,11 @@ export async function landedIn(repo: string, branch: string, plan: FinishPlan): 
 
 /** Uncommitted tracked files in the main checkout, and those of them the task branch or its worktree also changes. */
 export async function overlapWith(repo: string, worktree: string, branch: string, target: string): Promise<{ mainDirty: string[]; overlap: string[] }> {
-  const mainDirty = paths(await git(repo, ["status", "--porcelain", "--untracked-files=no"]));
+  const mainDirty = porcelainZ(await gitRaw(repo, ["-c", "core.quotePath=false", "status", "--porcelain", "--untracked-files=no", "-z"])).map((e) => e.path);
   if (!mainDirty.length) return { mainDirty, overlap: [] };
   const base = await git(repo, ["merge-base", target, branch]);
-  const touched = new Set([...lines(await git(repo, ["diff", "--name-only", base, branch])),
-    ...(worktree && checkedOut(worktree) ? paths(await git(worktree, ["status", "--porcelain", "--untracked-files=all"])) : [])].map(same));
+  const touched = new Set([...nulList(await gitRaw(repo, ["-c", "core.quotePath=false", "diff", "--name-only", "-z", base, branch])),
+    ...(worktree && checkedOut(worktree) ? porcelainZ(await gitRaw(worktree, ["-c", "core.quotePath=false", "status", "--porcelain", "--untracked-files=all", "-z"])).map((e) => e.path) : [])].map(same));
   return { mainDirty, overlap: mainDirty.filter((f) => touched.has(same(f))) };
 }
 
@@ -106,31 +107,36 @@ export async function overlapWith(repo: string, worktree: string, branch: string
 export async function planFinish(repo: string, worktree: string, branch: string, vault?: VaultDestination): Promise<FinishPlan> {
   const target = await git(repo, ["rev-parse", "--abbrev-ref", "HEAD"]);
   if (target === "HEAD") throw new Error("The main checkout is not on a branch, so there is nothing to merge into. Check out a branch there first.");
-  const remote = vault ? "" : await git(repo, ["config", "--get", `branch.${target}.remote`]).catch(() => "");
-  const merge = vault ? "" : await git(repo, ["config", "--get", `branch.${target}.merge`]).catch(() => "");
-  if (!(await git(repo, ["branch", "--list", branch]))) throw new Error(`The task branch ${branch} no longer exists.`);
-  // A deleted folder holds no uncommitted work, and git cannot run in it.
-  let status = "";
-  if (checkedOut(worktree)) {
-    await assertTaskCheckout(worktree, branch);
-    status = await git(worktree, ["status", "--porcelain", "--untracked-files=all"]);
-  }
-  const log = await git(repo, ["log", "--oneline", `${target}..${branch}`]);
-  return { target, ...(vault ? { vault } : remote && merge ? { remote, remoteBranch: merge.replace(/^refs\/heads\//, "") } : {}),
-    dirty: lines(status), commits: lines(log), ...(await overlapWith(repo, worktree, branch, target)) };
+  // the user, 3 December 2026: the Finish dialog took seconds to come up. These reads run at once (one after another they took about
+  // 1 s on Windows); their failures are then taken in the order they ran in before, so Finish stops with the same message.
+  const [remote, merge, listed, status, log, overlap] = await Promise.allSettled([
+    vault ? "" : git(repo, ["config", "--get", `branch.${target}.remote`]).catch(() => ""),
+    vault ? "" : git(repo, ["config", "--get", `branch.${target}.merge`]).catch(() => ""),
+    git(repo, ["branch", "--list", branch]),
+    // A deleted folder holds no uncommitted work, and git cannot run in it.
+    checkedOut(worktree) ? assertTaskCheckout(worktree, branch).then(() => gitRaw(worktree, ["-c", "core.quotePath=false", "status", "--porcelain", "--untracked-files=all"])) : "",
+    git(repo, ["log", "--oneline", `${target}..${branch}`]),
+    overlapWith(repo, worktree, branch, target),
+  ]);
+  const value = <T>(r: PromiseSettledResult<T>): T => { if (r.status === "rejected") throw r.reason; return r.value; };
+  if (!value(listed)) throw new Error(`The task branch ${branch} no longer exists.`);
+  const dirty = rawLines(value(status)), commits = lines(value(log)), { mainDirty, overlap: both } = value(overlap);
+  const [r, m] = [value(remote), value(merge)];
+  return { target, ...(vault ? { vault } : r && m ? { remote: r, remoteBranch: m.replace(/^refs\/heads\//, "") } : {}),
+    dirty, commits, mainDirty, overlap: both };
 }
 
 /** Files that look like secrets: Finish never commits them on its own. */
 const SECRET = /(^|\/)(\.env(\..+)?|.+\.(pem|key|p12|pfx|keystore)|id_(rsa|dsa|ecdsa|ed25519)(\.pub)?|\.?credentials(\.json)?|auth\.json|\.netrc|\.npmrc|\.pypirc)$/i;
 export const secretLike = (files: string[]) => files.filter((f) => SECRET.test(f.replace(/\\/g, "/")));
 
-/** Staged paths, raw: without -z git C-quotes unusual names ("caf\303\251.pem"), which hides them from secretLike. */
-export const stagedFiles = async (worktree: string) => (await git(worktree, ["diff", "--cached", "--name-only", "-z"])).split("\0").filter(Boolean);
+/** Staged paths, raw: without -z git C-quotes unusual names ("caf\303\251.pem"), which hides them from secretLike, and gitRaw preserves leading spaces. */
+export const stagedFiles = async (worktree: string) => nulList(await gitRaw(worktree, ["diff", "--cached", "--name-only", "-z"]));
 
 /** Everything uncommitted in the worktree, ready to commit: the file list and the staged diff (capped) for the message writer. */
 export async function stageAll(worktree: string): Promise<{ files: string[]; diff: string }> {
   // git add -A would mark conflict markers resolved, and Finish would commit and push them.
-  const unmerged = lines(await git(worktree, ["diff", "--name-only", "--diff-filter=U"]));
+  const unmerged = nulList(await gitRaw(worktree, ["diff", "--name-only", "--diff-filter=U", "-z"]));
   if (unmerged.length) throw new Error(`The worktree has unresolved merge conflicts in ${unmerged.join(", ")}. Resolve them (or abort the merge), then press Finish again.`);
   await git(worktree, ["add", "-A"]);
   const files = await stagedFiles(worktree);
@@ -139,8 +145,13 @@ export async function stageAll(worktree: string): Promise<{ files: string[]; dif
     await git(worktree, ["reset", "-q"]).catch(() => undefined);
     throw new Error(`These look like secrets, so Finish will not commit them: ${secrets.join(", ")}. Remove them or add them to .gitignore, then press Finish again.`);
   }
-  const diff = await git(worktree, ["diff", "--cached", "--stat"]) + "\n\n" + await git(worktree, ["diff", "--cached"]);
-  return { files, diff: diff.length > 30_000 ? `${diff.slice(0, 30_000)}\n[truncated]` : diff };
+  const MAX_DIFF = 30_000;
+  const stat = await git(worktree, ["diff", "--cached", "--stat"]);
+  const prefix = stat + "\n\n";
+  if (prefix.length > MAX_DIFF) return { files, diff: `${prefix.slice(0, MAX_DIFF)}\n[truncated]` };
+  const body = await gitHead(worktree, ["diff", "--cached"], MAX_DIFF - prefix.length);
+  const diff = prefix + (body.truncated ? body.text : body.text.trim());
+  return { files, diff: body.truncated || diff.length > MAX_DIFF ? `${diff.slice(0, MAX_DIFF)}\n[truncated]` : diff };
 }
 
 export const COMMIT_MESSAGE_SCHEMA = { type: "object", additionalProperties: false, properties: { message: { type: "string" } }, required: ["message"] };
@@ -237,7 +248,7 @@ export async function integrate(worktree: string, branch: string, plan: FinishPl
     await git(worktree, ["merge", "--no-edit", base]);
   } catch (e) {
     try {
-      const conflicted = lines(await git(worktree, ["diff", "--name-only", "--diff-filter=U"]).catch(() => ""));
+      const conflicted = nulList(await gitRaw(worktree, ["diff", "--name-only", "--diff-filter=U", "-z"]).catch(() => ""));
       if (conflicted.length) {
         // MERGE_HEAD records what Git actually merged, even if another fetch has already moved the tracking ref.
         const [taskTip, baseTip] = (await git(worktree, ["rev-parse", "HEAD", "MERGE_HEAD"])).split(/\r?\n/);
@@ -392,21 +403,75 @@ export const HELPER_DENIED = ["Bash(git push:*)", "Bash(git switch:*)"];
  */
 export function headlessClaude(worktree: string, configDir: string, sessionId: string | undefined, prompt: string, signal: AbortSignal, newId?: string,
   run: { model?: string; effort?: string; permission?: string } = {}): Promise<{ code: number | null; output: string }> {
+  if (signal.aborted) return Promise.resolve({ code: null, output: "" });
   const env = environment(configDir);
   // run: Finish's right-click pick (F102, action-picks.ts finishRun); unset keeps the session's own model and effort, and acceptEdits.
   const args = ["-p", ...(sessionId ? ["--resume", sessionId] : newId ? ["--session-id", newId] : []), ...(run.model ? ["--model", exactModel("claude", claudeModelId(run.model))] : []), // the full id (models.ts CLAUDE_MODEL_IDS)
     ...(run.effort ? ["--effort", run.effort] : []), "--permission-mode", run.permission || "acceptEdits", "--disallowedTools", ...HELPER_DENIED, "--allowedTools", helperTools()];
   return new Promise((resolve, reject) => {
-    const child = spawn(claudeBinary(), args, { cwd: worktree, env, windowsHide: true });
-    let output = "";
+    const detachedPosix = process.platform !== "win32";
+    const child = spawn(claudeBinary(), args, { cwd: worktree, env, windowsHide: true, detached: detachedPosix });
+    let output = "", settled = false;
+    let killTimer: ReturnType<typeof setTimeout> | undefined;
+    let exitTimer: ReturnType<typeof setTimeout> | undefined;
+    const clearTimers = () => {
+      if (killTimer) { clearTimeout(killTimer); killTimer = undefined; }
+      if (exitTimer) { clearTimeout(exitTimer); exitTimer = undefined; }
+    };
+    const settle = (err?: Error, code: number | null = null) => {
+      if (settled) return;
+      settled = true;
+      clearTimers();
+      signal.removeEventListener("abort", cancel);
+      if (err) reject(err);
+      else resolve({ code, output: output.trim() });
+    };
+    const killTree = (force: boolean) => {
+      const pid = child.pid;
+      if (process.platform === "win32") {
+        if (pid) execFile("taskkill", ["/PID", String(pid), "/T", "/F"], { windowsHide: true }, () => {});
+        else try { child.kill(); } catch { /* already gone */ }
+      } else {
+        const sig: NodeJS.Signals = force ? "SIGKILL" : "SIGTERM";
+        if (detachedPosix && pid) {
+          try { process.kill(-pid, sig); return; } catch { /* fall through */ }
+        }
+        try { child.kill(sig); } catch { /* already gone */ }
+      }
+    };
     const keep = (c: Buffer) => { output = (output + c.toString()).slice(-4000); };
     child.stdout.on("data", keep); child.stderr.on("data", keep);
-    const cancel = () => child.kill();
+    const cancel = () => {
+      if (settled) return;
+      killTree(false);
+      if (!killTimer) {
+        killTimer = setTimeout(() => {
+          killTimer = undefined;
+          killTree(true);
+          child.stdout?.destroy();
+          child.stderr?.destroy();
+          settle(undefined, null);
+        }, 2000);
+        killTimer.unref?.();
+      }
+    };
     signal.addEventListener("abort", cancel, { once: true });
-    child.on("error", reject);
-    child.on("close", (code) => { signal.removeEventListener("abort", cancel); resolve({ code, output: output.trim() }); });
+    child.on("error", (err) => settle(err));
+    child.on("exit", (code) => {
+      if (settled || exitTimer) return;
+      // Give buffered stdio a brief window to flush and emit "close", but settle even if a descendant holds stdio open.
+      exitTimer = setTimeout(() => {
+        exitTimer = undefined;
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        settle(undefined, code);
+      }, 500);
+      exitTimer.unref?.();
+    });
+    child.on("close", (code) => settle(undefined, code));
     child.stdin.on("error", () => {}); // EPIPE when the child exits without reading the prompt; "close" still reports its exit
     child.stdin.end(prompt);
+    if (signal.aborted) cancel();
   });
 }
 
@@ -517,13 +582,19 @@ export class CheckoutRecoveryRequired extends Error {}
 async function withPreparedRef(cwd: string, command: string, apply: () => Promise<void>, gitDir?: string) {
   const child = spawn("git", [...(gitDir ? [`--git-dir=${gitDir}`] : []), "update-ref", "--no-deref", "--stdin"], { cwd, windowsHide: true });
   let error = "", prepared = false, committed = false;
+  const replies = createInterface({ input: child.stdout });
   const closed = new Promise<number | null>(resolve => {
-    child.on("error", e => { error = e.message; });
-    child.once("close", resolve);
+    let settled = false;
+    const finish = (code: number | null) => { if (!settled) { settled = true; resolve(code); } };
+    child.once("error", e => {
+      error = e.message;
+      replies.close();
+      finish(null);
+    });
+    child.once("close", finish);
   });
   child.stderr.on("data", chunk => { error = (error + chunk).slice(-8192); });
   child.stdin.on("error", () => {}); // a rejected transaction reports its reason on stderr
-  const replies = createInterface({ input: child.stdout });
   try {
     child.stdin.write(`start\n${command}\nprepare\n`);
     for await (const line of replies) {
@@ -538,6 +609,7 @@ async function withPreparedRef(cwd: string, command: string, apply: () => Promis
     if (!prepared) throw new RefPrepareError(error.trim() || "Git could not prepare the ref transaction.");
     if (code !== 0 || !committed) throw new Error(error.trim() || "Git did not confirm the ref transaction.");
   } finally {
+    replies.close();
     if (!child.stdin.writableEnded) child.stdin.end(); // EOF aborts an uncommitted transaction
     await closed;
   }

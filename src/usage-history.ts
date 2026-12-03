@@ -11,7 +11,7 @@
  */
 import * as fs from "fs";
 import * as path from "path";
-import { Usage, USAGE_DIR, windowName } from "./sessions";
+import { Usage, USAGE_DIR, windowName, writeFileAtomic } from "./sessions";
 
 /** One run of a task's session: from entering Running to reaching Review or Done. */
 export interface UsageRun {
@@ -30,6 +30,8 @@ export interface WindowCost { name: string; points?: number; reset?: boolean; in
 export interface TaskCost { windows: WindowCost[]; runs: number; open: boolean }
 
 const KEEP_LINES = 2000;
+const COMPACT_BYTES = 1 << 20;
+const COMPACT_TARGET_BYTES = 512 * 1024;
 const REPEAT_AFTER = 15 * 60_000;
 const historyFile = (key: string, dir: string) => path.join(dir, `${key}.history.jsonl`);
 
@@ -51,8 +53,8 @@ function lastInFile(file: string): Usage | undefined {
   try {
     fd = fs.openSync(file, "r");
     const size = fs.fstatSync(fd).size, tail = Buffer.alloc(Math.min(size, 8192));
-    fs.readSync(fd, tail, 0, tail.length, size - tail.length);
-    for (const line of tail.toString("utf8").split("\n").reverse()) {
+    const count = fs.readSync(fd, tail, 0, tail.length, size - tail.length);
+    for (const line of tail.subarray(0, count).toString("utf8").split("\n").reverse()) {
       try { const u = JSON.parse(line); if (u && Number.isFinite(u.at)) return u; } catch { /* a torn or cut-off line */ }
     }
   } catch { /* no history yet */ } finally { if (fd !== undefined) fs.closeSync(fd); }
@@ -69,9 +71,19 @@ export function recordUsage(key: string, usage: Usage | undefined, dir = USAGE_D
   fs.mkdirSync(dir, { recursive: true });
   fs.appendFileSync(file, JSON.stringify(usage) + "\n");
   try {
-    if (fs.statSync(file).size > 1 << 20) { // bounded: the newest lines are the useful ones
+    if (fs.statSync(file).size > COMPACT_BYTES) { // bounded: the newest lines are the useful ones
       const lines = fs.readFileSync(file, "utf8").split("\n").filter(Boolean);
-      fs.writeFileSync(file, lines.slice(-KEEP_LINES).join("\n") + "\n");
+      const kept = lines.slice(-KEEP_LINES);
+      let totalBytes = 0;
+      for (const l of kept) totalBytes += Buffer.byteLength(l, "utf8") + 1;
+      let start = 0;
+      if (totalBytes >= COMPACT_BYTES - 8 * 1024) {
+        while (start < kept.length - 1 && totalBytes > COMPACT_TARGET_BYTES) {
+          totalBytes -= Buffer.byteLength(kept[start], "utf8") + 1;
+          start++;
+        }
+      }
+      writeFileAtomic(file, kept.slice(start).join("\n") + "\n");
     }
   } catch { /* the next append tries again */ }
 }

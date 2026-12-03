@@ -10,7 +10,13 @@ from contextlib import ExitStack
 
 
 def stat_fields(proc):
-    return (proc / "stat").read_bytes().rsplit(b") ", 1)[1].split()
+    parts = (proc / "stat").read_bytes().rsplit(b") ", 1)
+    if len(parts) < 2:
+        raise ProcessLookupError(f"malformed stat for {proc}")
+    fields = parts[1].split()
+    if len(fields) < 20:
+        raise ProcessLookupError(f"truncated stat for {proc}")
+    return fields
 
 
 def release(repo, folder, task, thread, candidates):
@@ -24,7 +30,10 @@ def release(repo, folder, task, thread, candidates):
     pid = os.getpid()
     while pid > 1 and pid not in protected:
         protected.add(pid)
-        pid = int(stat_fields(Path(f"/proc/{pid}"))[1])
+        try:
+            pid = int(stat_fields(Path(f"/proc/{pid}"))[1])
+        except (FileNotFoundError, ProcessLookupError, PermissionError, ValueError):
+            break
 
     def owned(pid, started, descendant):
         if folder.resolve(strict=True) != expected or not os.path.samestat(original, folder.lstat()):
@@ -36,10 +45,13 @@ def release(repo, folder, task, thread, candidates):
         cwd = Path(os.readlink(proc / "cwd"))
         if not cwd.is_relative_to(expected) or not os.path.samefile(cwd, proc / "cwd"):
             return False
-        uid = next(line for line in (proc / "status").read_bytes().splitlines() if line.startswith(b"Uid:"))
-        if int(uid.split()[2]) != os.geteuid():
+        uid = next((line for line in (proc / "status").read_bytes().splitlines() if line.startswith(b"Uid:")), None)
+        if uid is None:
             return False
-        exe = Path(os.readlink(proc / "exe")).name
+        uid_parts = uid.split()
+        if len(uid_parts) < 3 or int(uid_parts[2]) != os.geteuid():
+            return False
+        exe = Path(os.readlink(proc / "exe").removesuffix(" (deleted)")).name
         argv = (proc / "cmdline").read_bytes().split(b"\0")
         if (exe in ("code", "code-insiders", "codium", "electron") or (exe == "codex" and b"app-server" in argv)
                 or (exe == "git" and int(fields[1]) == os.getppid())):

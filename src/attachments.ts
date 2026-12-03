@@ -44,15 +44,24 @@ export function saveAttachments(boardDir: string, files: unknown, tooLarge: unkn
   prune(dir, now.getTime());
   const two = (n: number) => String(n).padStart(2, "0");
   const stamp = `${now.getFullYear()}-${two(now.getMonth() + 1)}-${two(now.getDate())}_${two(now.getHours())}${two(now.getMinutes())}${two(now.getSeconds())}`;
+  const maxBase64 = Math.ceil(ATTACH_MAX_BYTES / 3) * 4 + 4;
   for (const f of list) {
     const name = safeName(f?.name);
+    if (typeof f?.data === "string" && f.data.length > maxBase64) { notes.push(over(name)); continue; }
     const bytes = typeof f?.data === "string" ? Buffer.from(f.data, "base64") : Buffer.alloc(0);
     if (!bytes.length) { notes.push(`${name} is empty or could not be read.`); continue; }
     if (bytes.length > ATTACH_MAX_BYTES) { notes.push(over(name)); continue; }
-    let file = path.join(dir, `${stamp}-${name}`);
-    for (let n = 2; fs.existsSync(file); n++) file = path.join(dir, `${stamp}-${n}-${name}`);
-    fs.writeFileSync(file, bytes, { flag: "wx" });
-    saved.push(file);
+    for (let n = 1; ; n++) {
+      const file = path.join(dir, n === 1 ? `${stamp}-${name}` : `${stamp}-${n}-${name}`);
+      try {
+        fs.writeFileSync(file, bytes, { flag: "wx" });
+        saved.push(file);
+        break;
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code === "EEXIST") continue;
+        throw e;
+      }
+    }
   }
   return { files: saved, notes };
 }

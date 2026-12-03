@@ -14,7 +14,15 @@ const folder = () => settingsFor().get<string>("obsidian.folder", "").trim();
 export const contextSource = () => settingsFor().get<string>("contextSource", "asana");
 /** Windows paths differ only in case (`c:\` from a setting, `C:\` from realpath) and still name one folder. */
 const samePath = (a: string, b: string) => process.platform === "win32" ? path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase() : path.resolve(a) === path.resolve(b);
-export const obsidianSnapshot = () => snapshot;
+const sameObsidianLink = (a: Task["obsidian"], b: Task["obsidian"]) => (!a && !b) || (!!a && !!b && a.note === b.note && samePath(a.folder, b.folder));
+function cardWithLink(board: Board, task: Task, link: Task["obsidian"]): Task | undefined {
+  const current = typeof board.get === "function" ? board.get(task.id) : task;
+  return current && current.createdAt === task.createdAt && sameObsidianLink(current.obsidian, link) ? current : undefined;
+}
+export const obsidianSnapshot = () => {
+  const current = folder();
+  return snapshot && current && snapshot.folder === current ? snapshot : undefined;
+};
 
 export async function refreshObsidian(): Promise<void> {
   const current = folder(), id = ++refreshId;
@@ -33,9 +41,17 @@ export async function refreshObsidian(): Promise<void> {
 export function registerObsidian(context: vscode.ExtensionContext, board: Board | undefined, onChange: () => void) {
   changed = onChange;
   const report = (p: Promise<unknown>) => p.catch((e) => vscode.window.showErrorMessage(`Entomatical: ${e instanceof Error ? e.message : String(e)}`));
-  const timer = setInterval(() => void refreshObsidian(), 5 * 60_000);
-  context.subscriptions.push({ dispose: () => clearInterval(timer) },
-    vscode.workspace.onDidChangeConfiguration((e) => { if (e.affectsConfiguration("entomatical.obsidian")) void refreshObsidian(); else if (e.affectsConfiguration("entomatical.contextSource")) changed(); }),
+  const timer = setInterval(() => { if (contextSource() === "obsidian") void refreshObsidian(); }, 5 * 60_000);
+  context.subscriptions.push({ dispose: () => { clearInterval(timer); changed = () => undefined; snapshot = undefined; refreshId++; } },
+    vscode.workspace.onDidChangeConfiguration((e) => {
+      if (e.affectsConfiguration("entomatical.obsidian")) {
+        if (contextSource() === "obsidian") void refreshObsidian();
+        else { snapshot = undefined; changed(); }
+      } else if (e.affectsConfiguration("entomatical.contextSource")) {
+        if (contextSource() === "obsidian") void refreshObsidian();
+        else changed();
+      }
+    }),
     vscode.commands.registerCommand("entomatical.contextSource", () => report(chooseSource())),
     vscode.commands.registerCommand("entomatical.obsidianFolder", () => report(chooseFolder())),
     vscode.commands.registerCommand("entomatical.obsidianRefresh", () => report(refreshObsidian())));
@@ -44,12 +60,17 @@ export function registerObsidian(context: vscode.ExtensionContext, board: Board 
     board.beforeStart = async (task) => {
       board.noteStartContext.delete(task.id);
       await before(task);
-      if (!task.obsidian) return;
-      try { board.noteStartContext.set(task.id, await noteContext(task.obsidian)); }
+      const live = typeof board.get === "function" ? board.get(task.id) : task;
+      const link = live && live.createdAt === task.createdAt ? live.obsidian : undefined;
+      if (!link) return;
+      try {
+        const text = await noteContext(link);
+        if (cardWithLink(board, task, link)) board.noteStartContext.set(task.id, text);
+      }
       catch (e) { void vscode.window.showWarningMessage(`Entomatical: "${task.title}" starts without its Obsidian note. ${e instanceof Error ? e.message : String(e)}`); }
     };
   }
-  void refreshObsidian();
+  if (contextSource() === "obsidian") void refreshObsidian();
 }
 
 async function chooseSource() {
@@ -97,7 +118,11 @@ export async function linkObsidian(board: Board, task: Task, choice: string): Pr
 
 export async function pickObsidianLink(board: Board, task: Task): Promise<void> {
   board.mustOwn();
+  const linked = task.obsidian;
   await refreshObsidian();
+  const afterRefresh = cardWithLink(board, task, linked);
+  if (!afterRefresh) throw new Error("The card's Obsidian link changed. Open Obsidian note again.");
+  task = afterRefresh;
   if (snapshot?.error && !task.obsidian) throw new Error(snapshot.error);
   const items = [
     ...(folder() && !snapshot?.error ? [{ label: "$(add) New Obsidian note from this card", note: "new" }] : []),
@@ -108,9 +133,15 @@ export async function pickObsidianLink(board: Board, task: Task): Promise<void> 
   const pick = await vscode.window.showQuickPick(items, { title: `Obsidian note for "${task.title}"`, placeHolder: snapshot?.truncated ? "Only the first 500 notes are listed; choose a smaller folder" : snapshot?.folder });
   if (!pick) return;
   board.mustOwn();
-  if (pick.note === "unlink") return void board.update(task, { obsidian: undefined });
-  await linkObsidian(board, task, pick.note);
-  if (task.sessionId) void vscode.window.showInformationMessage(`Entomatical: linked to "${task.obsidian?.note}". This session already started, so its context was not sent; Finish still appends the result.`);
+  const current = cardWithLink(board, task, linked);
+  if (!current) throw new Error("The card's Obsidian link changed. Open Obsidian note again.");
+  if (pick.note === "unlink") {
+    board.update(current, { obsidian: undefined });
+    board.noteStartContext.delete(current.id);
+    return;
+  }
+  await linkObsidian(board, current, pick.note);
+  if (current.sessionId) void vscode.window.showInformationMessage(`Entomatical: linked to "${current.obsidian?.note}". This session already started, so its context was not sent; Finish still appends the result.`);
 }
 
 /** After Finish or Merge: warn on failure but do not undo the completed task. */

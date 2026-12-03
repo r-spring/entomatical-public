@@ -57,11 +57,15 @@ export const antigravityDefault = () => {
 /** Asks agy which models its sign-in has (the account scan, and Connect Antigravity); a failed or slow answer keeps the last list. */
 export function discoverAntigravityModels(): Promise<void> {
   const { file, args, env } = acpCommand("antigravity");
-  return new Promise((resolve) => execFile(file, [...args.slice(0, -1), "models"], { env, timeout: 20_000, windowsHide: true, encoding: "utf8" }, (error, stdout) => {
-    const listed = error ? [] : parseAgyModels(stdout);
-    if (listed.length) agyListed = listed;
-    resolve();
-  }));
+  return new Promise((resolve) => {
+    try {
+      execFile(file, [...args.slice(0, -1), "models"], { env, timeout: 20_000, windowsHide: true, encoding: "utf8" }, (error, stdout) => {
+        const listed = error ? [] : parseAgyModels(stdout);
+        if (listed.length) agyListed = listed;
+        resolve();
+      });
+    } catch { resolve(); }
+  });
 }
 /** The board's permission choices (PERMISSIONS in board.ts) as agy flags (agy --help: --mode accept-edits|auto|plan,
  *  --dangerously-skip-permissions). Ask passes none: agy asks unless its own settings allow the tool. */
@@ -92,12 +96,14 @@ export function antigravityArgs(o: { model?: string; effort?: string; permission
   return [...(o.model ? [`--model=${o.model}`] : []), ...(o.effort ? [`--effort=${o.effort}`] : []), ...(o.permission ? ANTIGRAVITY_PERMISSIONS[o.permission] : [])];
 }
 /**
- * Grok's flags for a task's model and permission; throws on a value the board does not offer. The model is the exact id the board
- * resolved from `grok models` (Board.grokLaunchModel; grok 1.0.77: "-m, --model <MODEL>  Model ID to use"); Grok keeps its own effort.
+ * Grok's flags for a task's model, effort and permission; throws on a value the board does not offer. The model is the exact id the board
+ * resolved from `grok models` (Board.grokLaunchModel; grok 1.0.77: "-m, --model <MODEL>  Model ID to use"). The effort is one of the
+ * levels Grok advertised (Board.grokEfforts; grok 1.0.100: "--reasoning-effort <EFFORT>  Reasoning effort for reasoning models").
  */
-export function grokArgs(o: { model?: string; permission?: string }): string[] {
+export function grokArgs(o: { model?: string; effort?: string; permission?: string }): string[] {
   if (o.permission && !Object.hasOwn(GROK_PERMISSIONS, o.permission)) throw new Error(`Unknown permission mode ${o.permission}.`);
-  return [...(o.model ? [`--model=${exactModel("grok", o.model)}`] : []), ...(o.permission ? GROK_PERMISSIONS[o.permission] : [])];
+  if (o.effort && !/^[a-z]+$/.test(o.effort)) throw new Error(`Unknown effort level ${o.effort} for Grok.`);
+  return [...(o.model ? [`--model=${exactModel("grok", o.model)}`] : []), ...(o.effort ? [`--reasoning-effort=${o.effort}`] : []), ...(o.permission ? GROK_PERMISSIONS[o.permission] : [])];
 }
 /**
  * `grok models` output (grok 1.0.77): a "Default model: grok-4.7" line, then "  * grok-4.7 (default)" and "  - grok-4.6" lines.
@@ -144,11 +150,21 @@ export function rememberGrokModels(grokHome: string, listed: { ids: string[]; de
 /** Asks `grok models` (with this profile's GROK_HOME) which models it has and which is its default; a failure lists none. */
 export function discoverGrokModels(grokHome: string): Promise<{ ids: string[]; default?: string }> {
   const { file, args, env } = acpCommand("grok", grokHome);
-  return new Promise((resolve) => execFile(file, [...args.slice(0, -2), "models"], { env, timeout: 20_000, windowsHide: true, encoding: "utf8" },
-    (error, stdout) => { const listed = error ? { ids: [] } : parseGrokModels(stdout); rememberGrokModels(grokHome, listed); resolve(listed); }));
+  return new Promise((resolve) => {
+    try {
+      execFile(file, [...args.slice(0, -2), "models"], { env, timeout: 20_000, windowsHide: true, encoding: "utf8" },
+        (error, stdout) => { const listed = error ? { ids: [] } : parseGrokModels(stdout); rememberGrokModels(grokHome, listed); resolve(listed); });
+    } catch {
+      const listed = { ids: [] };
+      rememberGrokModels(grokHome, listed);
+      resolve(listed);
+    }
+  });
 }
 
 /** The agent owns authentication. Remove ambient keys so a selected CLI login is not silently replaced. */
+export const ANTIGRAVITY_AUTH_ENV = ["GEMINI_HOME", "GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "AGY_ADC_AUTH"];
+
 export function acpCommand(provider: AcpProvider, grokHome?: string, env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform) {
   const clean = { ...env };
   const clear = (...names: string[]) => { for (const key of Object.keys(clean)) if (names.includes(key.toUpperCase())) delete clean[key]; };
@@ -163,12 +179,38 @@ export function acpCommand(provider: AcpProvider, grokHome?: string, env: NodeJS
     return platform === "win32" ? { file: "cmd.exe", args: ["/d", "/c", "grok", "agent", "stdio"], env: clean }
       : { file: "grok", args: ["agent", "stdio"], env: clean };
   }
-  clear("GEMINI_HOME", "GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "AGY_ADC_AUTH");
+  clear(...ANTIGRAVITY_AUTH_ENV);
   const installed = [path.join(os.homedir(), ".gemini", "bin", `agy${exe}`), ...(env.LOCALAPPDATA ? [path.join(env.LOCALAPPDATA, "agy", "bin", `agy${exe}`)] : [])];
   const found = installed.find((file) => fs.existsSync(file));
   if (found) return { file: found, args: ["acp"], env: clean };
   return platform === "win32" ? { file: "cmd.exe", args: ["/d", "/c", "agy", "acp"], env: clean }
     : { file: "agy", args: ["acp"], env: clean };
+}
+
+function killAcpChild(child: ChildProcessWithoutNullStreams, detached: boolean): void {
+  const pid = child.pid;
+  const aliveChild = () => child.exitCode === null && child.signalCode === null;
+  try { child.stdin.end(); } catch { /* closed */ }
+  if (!pid || !aliveChild()) {
+    try { child.kill(); } catch { /* already gone */ }
+    return;
+  }
+  if (process.platform === "win32") {
+    execFile("taskkill", ["/PID", String(pid), "/T", "/F"], { windowsHide: true }, (error) => {
+      if (error && aliveChild()) try { child.kill(); } catch { /* already gone */ }
+    });
+    return;
+  }
+  const send = (sig: NodeJS.Signals) => {
+    if (detached) {
+      try { process.kill(-pid, sig); return; } catch { /* fall back to direct child */ }
+    }
+    try { child.kill(sig); } catch { /* already gone */ }
+  };
+  send("SIGTERM");
+  const escalate = setTimeout(() => { if (aliveChild()) send("SIGKILL"); }, 3000);
+  escalate.unref?.();
+  child.once("exit", () => clearTimeout(escalate));
 }
 
 /** A connection owns one conversation. Loading a previous session is conditional on the agent's capability. */
@@ -185,7 +227,8 @@ export class AcpSession {
 
   constructor(readonly child: ChildProcessWithoutNullStreams,
     private readonly onUpdate: (update: JsonObject) => void = () => {},
-    private readonly onPermission: (request: JsonObject) => Promise<string | undefined> = async () => undefined) {
+    private readonly onPermission: (request: JsonObject) => Promise<string | undefined> = async () => undefined,
+    private readonly detached = false) {
     this.reader = createInterface({ input: child.stdout });
     this.reader.on("line", (line) => {
       let message: JsonObject;
@@ -208,6 +251,8 @@ export class AcpSession {
     child.on("error", (error) => this.fail(error));
     child.on("exit", () => this.fail(new Error("Agent exited before completing the request.")));
     child.stdin.on("error", (error) => this.fail(error));
+    child.stdout.on("error", (error) => this.fail(error));
+    child.stderr.on("error", () => { /* drained */ });
     // stderr is drained, but not copied into conversation history or exposed as identity information.
     child.stderr.resume();
   }
@@ -241,6 +286,9 @@ export class AcpSession {
     if (this.closed) return;
     this.closed = true;
     this.reader.close();
+    try { this.child.stdin.destroy(); } catch { /* closed */ }
+    try { this.child.stdout.destroy(); } catch { /* closed */ }
+    try { this.child.stderr.destroy(); } catch { /* closed */ }
     for (const p of this.pending.values()) p.reject(error);
     this.pending.clear();
   }
@@ -263,7 +311,7 @@ export class AcpSession {
     return { percentUsed, readAt: new Date().toISOString(), ...(Number.isFinite(end) ? { resetsAt: new Date(end).toISOString() } : {}) };
   }
   async open(cwd: string, resumeId?: string, mcpServers: { name: string; command: string; args: string[]; env: { name: string; value: string }[] }[] = []): Promise<string> {
-    const timer = setTimeout(() => { this.fail(new Error("Agent did not initialize within 30 seconds.")); this.child.kill(); }, 30_000);
+    const timer = setTimeout(() => { this.fail(new Error("Agent did not initialize within 30 seconds.")); killAcpChild(this.child, this.detached); }, 30_000);
     timer.unref?.();
     try {
     const init = await this.initialize();
@@ -323,10 +371,11 @@ export class AcpSession {
       return result.stopReason;
     } finally { this.busy = false; }
   }
-  cancel() { if (this.sessionId && this.busy) this.write({ method: "session/cancel", params: { sessionId: this.sessionId } }); }
+  cancel() { if (this.sessionId && this.busy) try { this.write({ method: "session/cancel", params: { sessionId: this.sessionId } }); } catch { /* closed */ } }
   close(killChild = true) {
+    if (killChild) try { this.child.stdin.end(); } catch { /* closed */ }
     this.fail(new Error("Agent connection closed."));
-    if (killChild) this.child.kill();
+    if (killChild) killAcpChild(this.child, this.detached);
   }
 }
 
@@ -361,16 +410,17 @@ export function noAskMode(account: string | undefined, options: AcpOption[] | un
 export function startAcp(provider: AcpProvider, cwd: string, grokHome?: string, onUpdate?: (update: JsonObject) => void,
   onPermission?: (request: JsonObject) => Promise<string | undefined>, env: NodeJS.ProcessEnv = process.env): AcpSession {
   const run = acpCommand(provider, grokHome, env);
-  const child = spawn(run.file, run.args, { cwd, env: run.env, windowsHide: true, detached: process.platform !== "win32" });
+  const detached = process.platform !== "win32";
+  const child = spawn(run.file, run.args, { cwd, env: run.env, windowsHide: true, detached });
   const pid = child.pid;
   if (pid) { ownPids.add(pid); child.on("exit", () => ownPids.delete(pid)); } // the board's own session, never a found one
-  return new AcpSession(child, onUpdate, onPermission);
+  return new AcpSession(child, onUpdate, onPermission, detached);
 }
 
 export async function queryGrokWeeklyQuota(dir: string, signal: AbortSignal): Promise<GrokWeeklyQuota | undefined> {
   signal.throwIfAborted();
   const session = startAcp("grok", dir, dir);
-  const stop = () => { session.child.stdin.end(); session.close(); };
+  const stop = () => { try { session.child.stdin.end(); } catch { /* closed */ } session.close(); };
   const timer = setTimeout(stop, 20_000);
   signal.addEventListener("abort", stop, { once: true });
   try { return await session.grokWeeklyQuota(); }

@@ -5,8 +5,12 @@ import type { CardTerminals } from "./cardTerminal";
 export function cardTerminalTab(terms: CardTerminals, id: string, generation: string, title: string) {
   const write = new vscode.EventEmitter<string>(), exit = new vscode.EventEmitter<number | void>();
   const subscriptions: vscode.Disposable[] = [write, exit];
-  const resize = ({ columns, rows }: vscode.TerminalDimensions) =>
-    terms.resize(id, generation, Math.min(500, Math.max(2, columns)), Math.min(500, Math.max(2, rows)));
+  const resize = ({ columns, rows }: vscode.TerminalDimensions) => {
+    const c = Math.min(500, Math.max(2, Math.floor(columns)));
+    const r = Math.min(500, Math.max(2, Math.floor(rows)));
+    if (!Number.isInteger(c) || !Number.isInteger(r)) return;
+    try { terms.resize(id, generation, c, r); } catch { /* ended, replaced, or board moved */ }
+  };
   const dispose = () => { for (const sub of subscriptions.splice(0)) sub.dispose(); };
   try {
     return vscode.window.createTerminal({
@@ -14,7 +18,8 @@ export function cardTerminalTab(terms: CardTerminals, id: string, generation: st
       pty: {
         onDidWrite: write.event, onDidClose: exit.event,
         open(size: vscode.TerminalDimensions | undefined) {
-          const snapshot = terms.attach(id);
+          let snapshot;
+          try { snapshot = terms.attach(id); } catch { exit.fire(); dispose(); return; }
           if (!snapshot || snapshot.generation !== generation || snapshot.state === "exited") {
             exit.fire(); dispose(); return;
           }
@@ -26,7 +31,9 @@ export function cardTerminalTab(terms: CardTerminals, id: string, generation: st
           write.fire(snapshot.snapshot);
           if (size && snapshot.state === "running") resize(size);
         },
-        handleInput: (data: string) => terms.input(id, generation, data),
+        handleInput(data: string) {
+          try { terms.input(id, generation, data); } catch { /* ended, replaced, or input too large */ }
+        },
         setDimensions: resize,
         close() {
           dispose();

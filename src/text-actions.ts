@@ -1,5 +1,5 @@
 import * as path from "path";
-import { spawn } from "child_process";
+import { execFile, spawn } from "child_process";
 import { createInterface } from "readline";
 import { claudeBinary, environment, newestModel, textCall, textJob, viaProvider, type AcpVia, type HelperOutput, type TextModel, type TextEffort, type TextVia } from "./worker";
 import type { CodexModel } from "./codex";
@@ -334,7 +334,7 @@ export function settleDone(value: any, input: DoneInput | undefined, withheld: b
 /** codexPath set: run on Codex with the model and effort helperPolicy picked from the CLI's own list. */
 /** fallbackConfigDirs: other signed-in Claude accounts to use when configDir's account hits a usage limit. */
 /** progress: the exact packet sent (prompt) and live lines from the provider call (line), for the Refine draft tab. */
-/** executor: who will carry out the result (a new session, or the live session of a follow-up box), as Improve's EXECUTOR line. */
+/** executor: the session that will carry out the result, as Improve's EXECUTOR line. */
 export async function generateText(dir: string, purpose: "title" | "refine", draft: string, configDir: string, model: string, answers: string, signal: AbortSignal, effort?: string, codexPath?: TextVia, fallbackConfigDirs: string[] = [], context = "",
   progress?: { prompt?: (text: string) => void; line?: HelperOutput }, executor = "", handoff?: HandoffSource, doneInput?: DoneInput) {
   // handoff: the host detected a handoff (src/handoffs.ts detectHandoff). Its text may be up to HANDOFF_LIMIT; the task prompt keeps DRAFT_LIMIT.
@@ -556,21 +556,65 @@ export function withRule(prompt: string, rule: CompletionRule) {
 }
 
 /** Independent, metadata-only CLI control connection. No prompt is sent to the working session. */
-export function renameSavedSession(cwd: string, configDir: string, sessionId: string, title: string): Promise<void> {
+export async function renameSavedSession(cwd: string, configDir: string, sessionId: string, title: string): Promise<void> {
   validTitle(title);
-  if (!/^[0-9a-f-]{36}$/i.test(sessionId)) return Promise.reject(new Error("The session ID is not valid."));
+  if (!/^[0-9a-f-]{36}$/i.test(sessionId)) throw new Error("The session ID is not valid.");
   return new Promise((resolve, reject) => {
     const env = environment(configDir);
+    const detachedPosix = process.platform !== "win32";
     const child = spawn(claudeBinary(),
-      ["--print", "--resume", sessionId, "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--safe-mode"], { cwd, env, windowsHide: true });
+      ["--print", "--resume", sessionId, "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--safe-mode"],
+      { cwd, env, windowsHide: true, detached: detachedPosix });
     const reader = createInterface({ input: child.stdout });
     let done = false;
-    const finish = (e?: Error) => { if (done) return; done = true; clearTimeout(timer); reader.close();
-      if (e) { child.stdin.destroy(); child.kill(); reject(e); }
-      else { child.stdin.end(); setTimeout(() => { child.kill(); resolve(); }, 500); } };
+    const isAlive = () => child.exitCode === null && child.signalCode === null;
+    const killChild = () => {
+      if (!isAlive()) return;
+      const pid = child.pid;
+      if (process.platform === "win32") {
+        if (pid) execFile("taskkill", ["/PID", String(pid), "/T", "/F"], { windowsHide: true }, () => {});
+        else try { child.kill(); } catch { /* already gone */ }
+        return;
+      }
+      const sendSig = (sig: NodeJS.Signals) => {
+        if (detachedPosix && pid) {
+          try { process.kill(-pid, sig); return; } catch { /* fall through */ }
+        }
+        try { child.kill(sig); } catch { /* already gone */ }
+      };
+      sendSig("SIGTERM");
+      const escalate = setTimeout(() => { if (isAlive()) sendSig("SIGKILL"); }, 1500);
+      escalate.unref?.();
+      child.once("exit", () => clearTimeout(escalate));
+    };
+    const onPrematureExit = () => finish(new Error("Claude exited before confirming the rename."));
+    const finish = (e?: Error) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      child.removeListener("exit", onPrematureExit);
+      reader.close();
+      if (e) {
+        child.stdin.destroy();
+        killChild();
+        reject(e);
+        return;
+      }
+      child.stdin.end();
+      if (!isAlive()) { resolve(); return; }
+      const onGraceExit = () => { clearTimeout(grace); resolve(); };
+      const grace = setTimeout(() => {
+        child.removeListener("exit", onGraceExit);
+        killChild();
+        resolve();
+      }, 500);
+      grace.unref?.();
+      child.once("exit", onGraceExit);
+    };
     const timer = setTimeout(() => finish(new Error("Native rename timed out; use manual Rename.")), 30_000);
+    timer.unref?.();
     const send = (id: string, request: unknown) => child.stdin.write(JSON.stringify({ type: "control_request", request_id: id, request }) + "\n");
-    child.once("error", e => finish(e)); child.once("exit", () => finish(new Error("Claude exited before confirming the rename.")));
+    child.once("error", e => finish(e)); child.once("exit", onPrematureExit);
     child.stdin.on("error", e => finish(e)); child.stderr.resume();
     reader.on("line", line => {
       try {

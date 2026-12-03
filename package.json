@@ -3,7 +3,7 @@
   "displayName": "Entomatical",
   "description": "Manage Claude Code, Codex, Grok and Antigravity tasks in Git worktrees, with checks, orchestration and optional dictation.",
   "publisher": "r-spring",
-  "version": "0.8.37",
+  "version": "0.8.39",
   "license": "SEE LICENSE IN LICENSE",
   "repository": {
     "type": "git",
@@ -85,10 +85,6 @@
       {
         "command": "entomatical.task.generateTitle",
         "title": "Generate title with Haiku"
-      },
-      {
-        "command": "entomatical.task.followUp",
-        "title": "Follow-up"
       },
       {
         "command": "entomatical.task.writeHandoff",
@@ -273,6 +269,26 @@
             "default": "",
             "scope": "machine",
             "description": "The Codex CLI that runs Codex tasks, sign-in and usage reads. Empty: in WSL when chatgpt.runCodexInWindowsSubsystemForLinux is on (the `codex` on the Ubuntu distro's PATH), else chatgpt.cliExecutable, else the `codex` installed on PATH (for example `npm i -g @openai/codex`). Never the Codex extension's bundled copy. Takes effect after a window reload."
+          },
+          "entomatical.antigravity.terminal.shellPath": {
+            "type": "string",
+            "default": "",
+            "scope": "machine",
+            "description": "Shell executable for Antigravity tasks opened with Terminal. Leave empty to use VS Code's default terminal profile. The shell needs Node.js on PATH."
+          },
+          "entomatical.antigravity.terminal.shellArgs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "default": [],
+            "scope": "machine",
+            "description": "Arguments for the Antigravity terminal shell override, such as -NoProfile for PowerShell. Applies when Shell Path is set."
+          },
+          "entomatical.antigravity.terminal.preserveFocus": {
+            "type": "boolean",
+            "default": false,
+            "description": "Reveal the VS Code Terminal panel when Antigravity starts and keep keyboard focus where it was."
           },
           "entomatical.autoStart": {
             "type": "boolean",
@@ -509,7 +525,7 @@
           "entomatical.cards.sessionDetails": {
             "type": "boolean",
             "default": false,
-            "description": "Show the collapsible Session details on each card: its id, account, model, effort, permission mode and age, a run's permissions, and a Grok or Antigravity card's model and effort choices for its next follow-up.",
+            "description": "Show the collapsible Session details on each card: its id, account, model, effort, permission mode and age, a run's permissions, and a Grok or Antigravity card's model and effort choices for its next board-run turn.",
             "order": 3
           },
           "entomatical.cards.timeline": {
@@ -559,12 +575,6 @@
             "default": false,
             "description": "Show the collapsible reason under each blocked profile where a card asks you to approve a governed run. Off: the reason is the mouse-over of that profile's box.",
             "order": 11
-          },
-          "entomatical.cards.improveHeldBack": {
-            "type": "boolean",
-            "default": false,
-            "description": "Show the collapsible list of what the model assumed and did not send, under an Improve prompt result in a card's follow-up box. Off: the result keeps the count of what was held back. The new-task form always shows the list.",
-            "order": 12
           }
         }
       },
@@ -695,6 +705,56 @@
             "order": 15
           }
         }
+      },
+      {
+        "title": "Logging",
+        "properties": {
+          "entomatical.errorLog.enabled": {
+            "type": "boolean",
+            "default": true,
+            "description": "Write each Start, Review or Finish that does not complete to the error log: the card, the step it reached and the error. Off: no file is written; the Entomatical Output channel still shows each failure. Open the log with Entomatical: Open error log.",
+            "order": 1
+          },
+          "entomatical.errorLog.folder": {
+            "type": "string",
+            "default": "",
+            "scope": "machine-overridable",
+            "markdownDescription": "Folder for the error logs. Empty: each board keeps `errors.jsonl` in its own `.entomatical` folder. Set: each board gets a subfolder named after its repository, for example `<folder>/BookingTracker/errors.jsonl`. `~` is your home folder; a relative path is taken from the repository.",
+            "order": 2
+          },
+          "entomatical.errorLog.maxSizeMB": {
+            "type": "number",
+            "default": 2,
+            "minimum": 0.1,
+            "maximum": 1024,
+            "markdownDescription": "How large the error log may grow, in MB, before **When Full** applies.",
+            "order": 3
+          },
+          "entomatical.errorLog.whenFull": {
+            "type": "string",
+            "enum": [
+              "trim",
+              "rotate",
+              "grow"
+            ],
+            "enumDescriptions": [
+              "Keep one file: drop its oldest entries, keeping the newest half.",
+              "Rotate: the full file becomes errors.1.jsonl (older ones move up to errors.2.jsonl and so on) and a new file starts. Rotated Files sets how many are kept.",
+              "No limit: the file keeps growing and Max Size is ignored."
+            ],
+            "default": "trim",
+            "description": "What happens when the error log reaches its maximum size.",
+            "order": 4
+          },
+          "entomatical.errorLog.rotatedFiles": {
+            "type": "integer",
+            "default": 3,
+            "minimum": 1,
+            "maximum": 50,
+            "markdownDescription": "With **When Full** set to `rotate`: how many full logs to keep (`errors.1.jsonl` is the newest). The oldest is deleted when another is added.",
+            "order": 5
+          }
+        }
       }
     ],
     "menus": {
@@ -708,11 +768,6 @@
           "command": "entomatical.task.generateTitle",
           "when": "webviewId =~ /^entomatical\\.board/ && webviewSection == 'entomaticalTask'",
           "group": "entomatical@1"
-        },
-        {
-          "command": "entomatical.task.followUp",
-          "when": "webviewId =~ /^entomatical\\.board/ && webviewSection == 'entomaticalTask' && entomaticalOwn",
-          "group": "entomatical@2"
         },
         {
           "command": "entomatical.task.writeHandoff",
@@ -802,10 +857,6 @@
         },
         {
           "command": "entomatical.task.generateTitle",
-          "when": "false"
-        },
-        {
-          "command": "entomatical.task.followUp",
           "when": "false"
         },
         {

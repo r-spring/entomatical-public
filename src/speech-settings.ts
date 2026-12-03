@@ -17,9 +17,25 @@ const valid = (p: unknown): p is SpeechProvider => SPEECH_PROVIDERS.some(v => v.
 const storedProvider = (config: vscode.WorkspaceConfiguration): SpeechProvider => { const p = config.get<string>("provider", "local"); return valid(p) ? p : "local"; };
 const keyName = (p: Provider) => `speech.apiKey.${p}`;
 
+const DISCOVER_CACHE_MS = 5_000;
+const DISCOVER_CACHE_MAX = 16;
+type DiscoverResult = { executable?: string; models: { label: string; path: string }[] };
+const discoverCache = new Map<string, { at: number; mtimeMs: number; result: DiscoverResult }>();
+const cloneDiscover = (r: DiscoverResult): DiscoverResult => ({ executable: r.executable, models: r.models.map(m => ({ ...m })) });
+
 /** Bounded discovery, skipping symlinks and dependency/source-control trees. */
-export function discoverWhisper(folder: string, engine: "local" | "parakeet" = "local"): { executable?: string; models: { label: string; path: string }[] } {
+export function discoverWhisper(folder: string, engine: "local" | "parakeet" = "local"): DiscoverResult {
   if (!folder || !path.isAbsolute(folder)) return { models: [] };
+  let mtimeMs: number;
+  try {
+    const stat = fs.statSync(folder);
+    if (!stat.isDirectory()) return { models: [] };
+    mtimeMs = stat.mtimeMs;
+  } catch { return { models: [] }; }
+  const cacheKey = `${engine}\0${folder}`;
+  const now = Date.now();
+  const cached = discoverCache.get(cacheKey);
+  if (cached && now - cached.at < DISCOVER_CACHE_MS && cached.mtimeMs === mtimeMs) return cloneDiscover(cached.result);
   const files: string[] = [], queue = [{ dir: folder, depth: 0 }];
   let entries = 0;
   while (queue.length && entries < 5000) {
@@ -33,12 +49,18 @@ export function discoverWhisper(folder: string, engine: "local" | "parakeet" = "
       else if (child.isDirectory() && depth < 4 && !child.name.startsWith(".") && child.name !== "node_modules") queue.push({ dir: name, depth: depth + 1 });
     }
   }
-  const executable = files.filter(f => path.basename(f) === (`${engine === "parakeet" ? "parakeet" : "whisper"}-cli${process.platform === "win32" ? ".exe" : ""}`))
-    .sort((a, b) => a.length - b.length)[0];
+  const targetName = `${engine === "parakeet" ? "parakeet" : "whisper"}-cli${process.platform === "win32" ? ".exe" : ""}`;
+  const executable = files.filter(f => {
+    const base = path.basename(f);
+    return process.platform === "win32" ? base.toLowerCase() === targetName : base === targetName;
+  }).sort((a, b) => a.length - b.length)[0];
   const models = files.filter(f => /^ggml-.+\.bin$/i.test(path.basename(f)) && (engine === "parakeet" ? hasParakeetHeader(f) : hasWhisperHeader(f))).map(f => ({
     label: path.basename(f).replace(/^ggml-/, "").replace(/\.bin$/i, ""), path: f,
   })).sort((a, b) => a.label.localeCompare(b.label) || a.path.localeCompare(b.path));
-  return { executable, models };
+  const result: DiscoverResult = { executable, models };
+  if (discoverCache.size >= DISCOVER_CACHE_MAX) discoverCache.delete(discoverCache.keys().next().value!);
+  discoverCache.set(cacheKey, { at: now, mtimeMs, result });
+  return cloneDiscover(result);
 }
 
 export function commonWhisperFolder(executable: string, model: string): string {
@@ -85,11 +107,10 @@ export function speechSnapshot() {
   return { provider, providers: SPEECH_PROVIDERS, ...local, ready: !!local.executable && local.models.length > 0 };
 }
 
-export async function speechOptions(secrets: vscode.SecretStorage, selectedProvider?: SpeechProvider): Promise<SpeechSelection> {
-  const config = vscode.workspace.getConfiguration(PREFIX), provider = selectedProvider ?? storedProvider(config);
+async function buildSpeechOptions(config: vscode.WorkspaceConfiguration, secrets: vscode.SecretStorage, provider: SpeechProvider, prefound?: ReturnType<typeof localSelection>): Promise<SpeechSelection> {
   if (!valid(provider)) throw new Error("Choose a speech provider in Speech Settings.");
   const isLocal = provider === "local" || provider === "parakeet";
-  const local = localSelection(config, provider);
+  const local = isLocal ? (prefound ?? localSelection(config, provider)) : { executable: "", folder: "", modelPath: "", models: [] };
   if (isLocal && local.folder && !local.models.some(m => m.path === local.modelPath)) throw new Error(`Choose a ${provider === "parakeet" ? "Parakeet" : "Whisper"} model in Speech settings.`);
   return { provider, executable: local.executable, modelPath: local.modelPath,
     language: config.get<string>("language", "en"), model: config.get<string>("model", ""),
@@ -102,17 +123,20 @@ export async function speechOptions(secrets: vscode.SecretStorage, selectedProvi
     apiKey: isLocal ? undefined : await secrets.get(keyName(provider)) };
 }
 
+export async function speechOptions(secrets: vscode.SecretStorage, selectedProvider?: SpeechProvider): Promise<SpeechSelection> {
+  const config = vscode.workspace.getConfiguration(PREFIX), provider = selectedProvider ?? storedProvider(config);
+  return buildSpeechOptions(config, secrets, provider);
+}
+
 /**
  * Why dictation cannot start on the saved speech settings, saying what to set, or undefined when it can. The board's Mic then opens
  * Speech settings (26 November 2026). The same checks dictation itself makes (speechOptions, validateSpeech), before any microphone.
  */
 export async function speechSetupProblem(secrets: vscode.SecretStorage): Promise<string | undefined> {
   const config = vscode.workspace.getConfiguration(PREFIX), provider = storedProvider(config);
-  if (provider === "local" || provider === "parakeet") {
-    const found = localSelection(config, provider);
-    if (!found.folder && !found.executable) return `Choose the ${provider === "parakeet" ? "Parakeet" : "Whisper"} folder, or a cloud provider.`;
-  }
-  try { validateSpeech(await speechOptions(secrets, provider)); return undefined; }
+  const found = provider === "local" || provider === "parakeet" ? localSelection(config, provider) : undefined;
+  if (found && !found.folder && !found.executable) return `Choose the ${provider === "parakeet" ? "Parakeet" : "Whisper"} folder, or a cloud provider.`;
+  try { validateSpeech(await buildSpeechOptions(config, secrets, provider, found)); return undefined; }
   catch (e) { return e instanceof Error ? e.message : String(e); }
 }
 
@@ -186,7 +210,7 @@ export function registerSpeechSettings(context: vscode.ExtensionContext) {
                 const text = await fs.promises.readFile(prefix + ".txt");
                 controller.signal.throwIfAborted();
                 await fs.promises.writeFile(output, text, { flag: "wx", mode: 0o600 });
-              } finally { await fs.promises.rm(dir, { recursive: true, force: true }); }
+              } finally { await fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }).catch(() => {}); }
             }
             void vscode.window.showInformationMessage(`Saved ${files.length} Parakeet transcript(s).`);
           }
@@ -200,7 +224,9 @@ export function registerSpeechSettings(context: vscode.ExtensionContext) {
       const parakeet = engineOf(config, engine) === "parakeet", name = parakeet ? "Parakeet" : "Whisper";
       const chosen = await vscode.window.showOpenDialog({ title: `Choose the ${name} folder (containing its programs and models)`, canSelectMany: false, canSelectFiles: false, canSelectFolders: true });
       if (!chosen?.[0]) return;
-      const folder = chosen[0].fsPath, local = discoverWhisper(folder, parakeet ? "parakeet" : "local");
+      const folder = chosen[0].fsPath, engineKey = parakeet ? "parakeet" : "local";
+      discoverCache.delete(`${engineKey}\0${folder}`);
+      const local = discoverWhisper(folder, engineKey);
       if (!local.executable || !local.models.length) throw new Error(`This folder needs ${name.toLowerCase()}-cli and at least one compatible ${name} GGML model, in it or its subfolders.`);
       const key = parakeet ? "parakeetModelPath" : "modelPath", previous = config.get<string>(key, "");
       await config.update(parakeet ? "parakeetFolder" : "whisperFolder", folder, vscode.ConfigurationTarget.Global);
@@ -210,6 +236,7 @@ export function registerSpeechSettings(context: vscode.ExtensionContext) {
     }),
     vscode.commands.registerCommand("entomatical.chooseWhisperModel", async (engine?: unknown) => {
       const config = vscode.workspace.getConfiguration(PREFIX), chosen = engineOf(config, engine);
+      discoverCache.clear();
       const items = localSelection(config, chosen).models.map(m => ({ label: m.label, description: m.path, path: m.path }));
       if (!items.length) return vscode.commands.executeCommand("entomatical.configureLocalSpeech", chosen);
       const selected = await vscode.window.showQuickPick(items, { title: chosen === "parakeet" ? "Parakeet model" : "Whisper model" });

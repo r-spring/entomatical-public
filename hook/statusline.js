@@ -5,9 +5,24 @@
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
+const writeAtomic = (file, text) => {
+  const tmp = `${file}.${process.pid}.tmp`;
+  try {
+    fs.writeFileSync(tmp, text);
+    for (let attempt = 1; ; attempt++) {
+      try { fs.renameSync(tmp, file); return; } catch (e) {
+        if (attempt >= 5 || (e.code !== "EPERM" && e.code !== "EBUSY")) throw e;
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+      }
+    }
+  } catch (e) {
+    try { fs.rmSync(tmp, { force: true }); } catch { /* gone */ }
+    throw e;
+  }
+};
 let data = "";
 process.stdin.setEncoding("utf8");
-process.stdin.on("data", (c) => (data += c)).on("end", () => {
+process.stdin.on("error", () => {}).on("data", (c) => (data += c)).on("end", () => {
   let status = {};
   try { status = JSON.parse(data); } catch { /* print nothing */ }
   // Context is a snapshot, not lifetime consumption. Never sum these fields.
@@ -16,9 +31,7 @@ process.stdin.on("data", (c) => (data += c)).on("end", () => {
   if (contextFile && context && typeof context.used_percentage === "number" && Number.isFinite(context.used_percentage) && context.used_percentage >= 0 && context.used_percentage <= 100) {
     try {
       fs.mkdirSync(path.dirname(contextFile), { recursive: true });
-      const tmp = `${contextFile}.${process.pid}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify({ usedPercent: context.used_percentage, capacity: context.context_window_size, at: Date.now(), sessionId: status.session_id }));
-      fs.renameSync(tmp, contextFile);
+      writeAtomic(contextFile, JSON.stringify({ usedPercent: context.used_percentage, capacity: context.context_window_size, at: Date.now(), sessionId: status.session_id }));
     } catch { /* monitoring never interrupts the working session */ }
   }
   const r = status.rate_limits;
@@ -43,9 +56,16 @@ process.stdin.on("data", (c) => (data += c)).on("end", () => {
     if (["fiveHour", "week", "fiveHourResets", "weekResets"].some((k) => last[k] !== next[k])) {
       fs.appendFileSync(path.join(dir, `${process.argv[2] || "main"}.readings.jsonl`), JSON.stringify({ ...next, sessionId: status.session_id }) + "\n");
     }
-    const tmp = `${file}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify({ ...next, scoped }));
-    fs.renameSync(tmp, file);
+    // Re-read just before replacing so concurrent updates to scoped or fresher readings are not clobbered.
+    let shouldWrite = true;
+    try {
+      const fresh = JSON.parse(fs.readFileSync(file, "utf8"));
+      if (fresh && typeof fresh === "object") {
+        if (Array.isArray(fresh.scoped)) scoped = fresh.scoped;
+        if (typeof fresh.at === "number" && fresh.at > next.at) shouldWrite = false;
+      }
+    } catch { /* no earlier reading */ }
+    if (shouldWrite) writeAtomic(file, JSON.stringify({ ...next, scoped }));
   } catch { /* locked or unwritable: the summary still prints */ }
   process.stdout.write(`5h ${five === undefined ? "?" : five}% · week ${week === undefined ? "?" : week}%`);
 });

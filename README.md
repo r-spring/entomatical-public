@@ -8,12 +8,12 @@ Entomatical was previously called AgentBoard. Its settings and data folders used
 
 Connect Claude Code, Codex, Grok or Antigravity. Keep a small fix on one card, split a larger job into subtasks, or approve a coordinated run with a defined scope and limits. The board keeps the task, session status and review controls together while you work.
 
-On Linux, a follow-up sent from an Antigravity panel card opens its saved conversation with the model selected on that card. [Release notes](https://github.com/r-spring/entomatical-public/releases/tag/v0.8.37)
+[Release notes for 0.8.39](https://github.com/r-spring/entomatical-public/releases/tag/v0.8.39)
 
 ## From prompt to reviewed change
 
 - **Separate working copies.** Starting a board task creates or reuses its branch and worktree. Subtasks branch from their parent, so related work can build on the same starting point.
-- **Sessions you can follow.** Open a card's editor session or terminal, send a follow-up, stop work, or see which card needs input. Session and resume behavior varies by provider.
+- **Sessions you can follow.** Open a card's editor session or terminal to continue the conversation, stop work, or see which card needs input. Session and resume behavior varies by provider.
 - **Provider choice per task.** Choose a connected provider and its available model and effort options. Entomatical uses the provider's CLI and your sign-in.
 - **A review step.** Read the reply, inspect changes in source control and examine any configured checks. Review means the session's turn ended; you decide whether the result meets the task.
 - **Coordination when you need it.** Run saved assignments with dependencies and checks, or enable delegation on a card and approve its plan and limits. Optional review roles and watchers support larger runs.

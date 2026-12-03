@@ -3,7 +3,7 @@ import * as fs from "fs";
 import * as path from "path";
 import { finishComment } from "./asana";
 
-const NOTES_CAP = 6000, MAX_NOTES = 500;
+const NOTES_CAP = 6000, MAX_NOTES = 500, MAX_DIRS = 1000;
 export interface ObsidianLink { folder: string; note: string }
 const inside = (root: string, file: string) => {
   const relative = path.relative(root, file);
@@ -14,19 +14,31 @@ const inside = (root: string, file: string) => {
 export async function listNotes(folder: string): Promise<{ notes: string[]; truncated: boolean }> {
   const root = await fs.promises.realpath(folder);
   const notes: string[] = [], pending = [""];
+  let visitedDirs = 0;
   while (pending.length) {
+    if (visitedDirs >= MAX_DIRS) return { notes: notes.sort(), truncated: true };
     const dir = pending.pop()!;
-    const entries = await fs.promises.readdir(path.join(root, dir), { withFileTypes: true });
+    visitedDirs++;
+    let entries: fs.Dirent[];
+    try {
+      entries = await fs.promises.readdir(path.join(root, dir), { withFileTypes: true });
+    } catch (e) {
+      if (dir === "") throw e;
+      continue; // isolate unreadable or vanished subdirectories
+    }
     entries.sort((a, b) => a.name.localeCompare(b.name));
+    const subdirs: string[] = [];
     for (const entry of entries) {
       if (entry.name.startsWith(".")) continue;
       const relative = path.join(dir, entry.name);
-      if (entry.isDirectory()) pending.push(relative);
+      if (entry.isDirectory()) subdirs.push(relative);
       else if (entry.isFile() && /\.md$/i.test(entry.name)) {
         if (notes.length === MAX_NOTES) return { notes: notes.sort(), truncated: true };
         notes.push(relative);
       }
     }
+    // Push in reverse alphabetical order so stack pop visits subdirectories A→Z.
+    for (let i = subdirs.length - 1; i >= 0; i--) pending.push(subdirs[i]);
   }
   return { notes: notes.sort(), truncated: false };
 }

@@ -7,12 +7,17 @@
  * A run in flight is a small run record in <board dir>/runs/ (startRun), removed when the run ends. One still there when a window
  * activates, whose extension host is gone, was cut off by a reload or a crash: logInterrupted logs it as interrupted.
  * Never logged: prompts, diffs, environment variables, tokens. Text fields are cut and pass through redact().
+ *
+ * F144 (the user, 3 December 2026: "we need to log failures from now on"): a Start that does not complete is logged the same way, with
+ * the step it reached. Settings under Entomatical › Logging (setLogSettings): whether the file is written, its folder, its size, and
+ * what happens when it is full (trim, rotate or no limit).
  */
 import * as fs from "fs";
+import * as os from "os";
 import * as path from "path";
 
 export type Level = "error" | "warn" | "info";
-export type Action = "review" | "finish";
+export type Action = "review" | "finish" | "start";
 export type Outcome = "failed" | "runner-error" | "limit" | "timeout" | "refused" | "remote-refused" | "invalid-reply" | "cancelled"
   | "interrupted" | "waiting" | "fallback";
 export interface LogEntry {
@@ -25,7 +30,38 @@ export type RunMeta = Pick<LogEntry, "provider" | "account" | "model" | "effort"
 export const LOG_NAME = "errors.jsonl";
 export const LOG_CAP = 2 * 1024 * 1024;
 const MESSAGE_MAX = 2000, STDERR_MAX = 2048;
-export const logFile = (boardDir: string) => path.join(boardDir, LOG_NAME);
+
+/** What happens when the log reaches its size: trim drops the oldest half, rotate starts a new file, grow has no limit. */
+export type WhenFull = "trim" | "rotate" | "grow";
+export interface LogSettings { enabled: boolean; folder: string; maxBytes: number; whenFull: WhenFull; rotatedFiles: number }
+const DEFAULT_SETTINGS: LogSettings = { enabled: true, folder: "", maxBytes: LOG_CAP, whenFull: "trim", rotatedFiles: 3 };
+let settings: LogSettings = { ...DEFAULT_SETTINGS };
+/** The extension's Logging settings; a value missing or out of range keeps its default. */
+export function setLogSettings(s: Partial<LogSettings> = {}) {
+  const num = (v: unknown, min: number, max: number, d: number) => (typeof v === "number" && Number.isFinite(v) ? Math.min(max, Math.max(min, v)) : d);
+  settings = {
+    enabled: typeof s.enabled === "boolean" ? s.enabled : DEFAULT_SETTINGS.enabled,
+    folder: typeof s.folder === "string" ? s.folder.trim() : "",
+    maxBytes: Math.round(num(s.maxBytes, 64 * 1024, 1024 ** 3, DEFAULT_SETTINGS.maxBytes)),
+    whenFull: s.whenFull === "rotate" || s.whenFull === "grow" ? s.whenFull : "trim",
+    rotatedFiles: Math.round(num(s.rotatedFiles, 1, 50, DEFAULT_SETTINGS.rotatedFiles)),
+  };
+}
+export const logSettings = (): Readonly<LogSettings> => settings;
+
+/** The repository a board folder belongs to (<repo>/.entomatical), or the folder itself (a test's board). */
+const repoOf = (boardDir: string) => (path.basename(boardDir) === ".entomatical" ? path.dirname(boardDir) : boardDir);
+/**
+ * The board's error log: errors.jsonl in the board's folder, or, with Logging › Folder set, in a subfolder of it named after the board's
+ * repository (<folder>/BookingTracker/errors.jsonl). ~ is the home folder; a relative folder is taken from the repository.
+ */
+export function logFile(boardDir: string): string {
+  if (!settings.folder) return path.join(boardDir, LOG_NAME);
+  const home = settings.folder === "~" || /^~[\\/]/.test(settings.folder) ? path.join(os.homedir(), settings.folder.slice(1)) : settings.folder;
+  return path.join(path.resolve(repoOf(boardDir), home), path.basename(repoOf(boardDir)), LOG_NAME);
+}
+/** errors.1.jsonl … the rotated files beside the log, newest first. */
+export const rotatedFile = (file: string, n: number) => file.replace(/\.jsonl$/, `.${n}.jsonl`);
 
 let sink: ((line: string) => void) | undefined;
 /** Where each entry's one-line summary goes as well (the Output channel); undefined: only the file. */
@@ -41,8 +77,16 @@ export function redact(text: string): string {
     .replace(/\b([A-Za-z0-9_.-]*(?:token|secret|passw(?:or)?d|api[_-]?key|access[_-]?key|private[_-]?key|auth|credential|cookie)[A-Za-z0-9_.-]*)(["']?\s*[=:]\s*)("[^"]*"|'[^']*'|[^\s,;]+)/gi, "$1$2[redacted]")
     .replace(/\b(sk-[A-Za-z0-9_-]{8,}|xai-[A-Za-z0-9_-]{8,}|gsk_[A-Za-z0-9]{8,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|xox[abprs]-[A-Za-z0-9-]{8,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,})/g, "[redacted]");
 }
+const REDACT_PAD = 512;
 const clip = (s: string, max: number, end = false) => (s.length <= max ? s : end ? `…${s.slice(-max)}` : `${s.slice(0, max)}…`);
-const str = (v: unknown, max = 300) => (typeof v === "string" && v ? redact(clip(v, max)) : undefined);
+/** Redacts a bounded window slightly larger than `max` before clipping, so credentials straddling the cut boundary do not lose their prefix. */
+function redactAndClip(s: string, max: number, end = false): string {
+  if (s.length <= max) return redact(s);
+  const slice = end ? s.slice(-(max + REDACT_PAD)) : s.slice(0, max + REDACT_PAD);
+  const redacted = redact(slice);
+  return redacted.length <= max ? (end ? `…${redacted}` : `${redacted}…`) : clip(redacted, max, end);
+}
+const str = (v: unknown, max = 300) => (typeof v === "string" && v ? redactAndClip(v, max) : undefined);
 
 /** One line for the Output channel. */
 export function summary(e: LogEntry): string {
@@ -52,35 +96,75 @@ export function summary(e: LogEntry): string {
     + `${e.exitCode !== undefined ? ` (exit ${e.exitCode})` : ""}`;
 }
 
+let tmpSeq = 0;
+const ROTATE_BACKOFF_MS = 5_000;
+const rotateBackoffUntil = new Map<string, number>();
+
+function setRotateBackoff(file: string, until: number) {
+  rotateBackoffUntil.delete(file);
+  rotateBackoffUntil.set(file, until);
+  while (rotateBackoffUntil.size > 32) {
+    const oldest = rotateBackoffUntil.keys().next().value;
+    if (oldest === undefined) break;
+    rotateBackoffUntil.delete(oldest);
+  }
+}
+
+/** Rotate: errors.jsonl becomes errors.1.jsonl, each older one moves up one, and the one past rotatedFiles is deleted. */
+function rotate(file: string) {
+  const keep = settings.rotatedFiles;
+  fs.rmSync(rotatedFile(file, keep), { force: true });
+  for (let n = keep - 1; n >= 1; n--) if (fs.existsSync(rotatedFile(file, n))) fs.renameSync(rotatedFile(file, n), rotatedFile(file, n + 1));
+  fs.renameSync(file, rotatedFile(file, 1));
+}
+
 /**
  * Appends one entry: only LogEntry's own fields are kept (anything else the caller passes, an env or a prompt, is dropped), text is
- * cut and redacted. Past cap the oldest lines go, keeping the newest half. Never throws: the log must not break Review or Finish.
+ * cut and redacted. Past cap (Logging › Max Size unless given) the file is trimmed to its newest half, rotated, or left to grow, as
+ * Logging › When Full says. With Logging › Enabled off only the Output channel gets the line. Never throws: the log must not break
+ * Start, Review or Finish.
  */
-export function appendEntry(boardDir: string, raw: Partial<LogEntry> & Pick<LogEntry, "action" | "card" | "message">, cap = LOG_CAP): LogEntry {
+export function appendEntry(boardDir: string, raw: Partial<LogEntry> & Pick<LogEntry, "action" | "card" | "message">, cap = settings.maxBytes): LogEntry {
   const e: LogEntry = {
     at: typeof raw.at === "string" ? raw.at : new Date().toISOString(), level: raw.level ?? "error", action: raw.action, outcome: raw.outcome ?? "failed",
     stage: str(raw.stage, 200) ?? "(unknown)", card: { id: String(raw.card?.id ?? ""), title: str(raw.card?.title, 200) ?? "" },
     ...Object.fromEntries((["provider", "account", "model", "effort", "permission", "receipt", "file"] as const).flatMap((k) => (str(raw[k]) ? [[k, str(raw[k])]] : []))),
     ...(typeof raw.durationMs === "number" ? { durationMs: Math.round(raw.durationMs) } : {}),
-    message: redact(clip(String(raw.message ?? ""), MESSAGE_MAX)),
+    message: redactAndClip(String(raw.message ?? ""), MESSAGE_MAX),
     ...(raw.exitCode !== undefined ? { exitCode: typeof raw.exitCode === "number" ? raw.exitCode : null } : {}),
-    ...(typeof raw.stderr === "string" && raw.stderr.trim() ? { stderr: redact(clip(raw.stderr.trim(), STDERR_MAX, true)) } : {}),
+    ...(typeof raw.stderr === "string" && raw.stderr.trim() ? { stderr: redactAndClip(raw.stderr.trim(), STDERR_MAX, true) } : {}),
   };
   const line = JSON.stringify(e) + "\n", file = logFile(boardDir);
-  try {
-    fs.mkdirSync(boardDir, { recursive: true });
+  if (settings.enabled) try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
     let size = 0;
     try { size = fs.statSync(file).size; } catch { /* no log yet */ }
-    if (size + Buffer.byteLength(line) > cap) {
-      const lines = fs.readFileSync(file, "utf8").split("\n").filter(Boolean), kept: string[] = [];
-      for (let i = lines.length - 1, used = 0; i >= 0; i--) {
-        const n = Buffer.byteLength(lines[i]) + 1;
-        if (used + n > cap / 2) break;
-        kept.unshift(lines[i]); used += n;
+    const now = Date.now();
+    const backoffUntil = rotateBackoffUntil.get(file) ?? 0;
+    if (settings.whenFull === "rotate" && size > 0 && size + Buffer.byteLength(line) > cap && now >= backoffUntil) {
+      try { rotate(file); rotateBackoffUntil.delete(file); }
+      catch { setRotateBackoff(file, Date.now() + ROTATE_BACKOFF_MS); } // a file held open on Windows: append, and try again later
+    } else if (settings.whenFull === "trim" && size > 0 && size + Buffer.byteLength(line) > cap && now >= backoffUntil) {
+      const tmp = `${file}.${process.pid}.${++tmpSeq}.tmp`;
+      let renamed = false;
+      try {
+        const lines = fs.readFileSync(file, "utf8").split("\n").filter(Boolean), kept: string[] = [];
+        for (let i = lines.length - 1, used = 0; i >= 0; i--) {
+          const n = Buffer.byteLength(lines[i]) + 1;
+          if (used + n > cap / 2) break;
+          kept.push(lines[i]); used += n;
+        }
+        kept.reverse();
+        fs.writeFileSync(tmp, kept.length ? kept.join("\n") + "\n" : "");
+        fs.renameSync(tmp, file);
+        renamed = true;
+        rotateBackoffUntil.delete(file);
+      } catch {
+        // Windows handle contention (EPERM/EBUSY) or transient I/O error: back off briefly and still append the new entry.
+        setRotateBackoff(file, Date.now() + ROTATE_BACKOFF_MS);
+      } finally {
+        if (!renamed) try { fs.rmSync(tmp, { force: true }); } catch { /* */ }
       }
-      const tmp = `${file}.${process.pid}.tmp`;
-      fs.writeFileSync(tmp, kept.length ? kept.join("\n") + "\n" : "");
-      fs.renameSync(tmp, file);
     }
     fs.appendFileSync(file, line);
   } catch { /* the log is evidence, never a blocker */ }
@@ -138,11 +222,18 @@ export function startRun(boardDir: string, action: Action, card: { id: string; t
   let stage = firstStage, m: RunMeta = { ...meta }, ended = false;
   const write = () => {
     if (ended) return;
+    const tmp = `${file}.${process.pid}.${++tmpSeq}.tmp`;
+    let renamed = false;
     try {
       fs.mkdirSync(path.dirname(file), { recursive: true });
       const record: RunRecord = { action, card: { id: card.id, title: card.title }, pid: process.pid, startedAt: new Date(startedAt).toISOString(), stage, ...m };
-      fs.writeFileSync(file, JSON.stringify(record));
+      fs.writeFileSync(tmp, JSON.stringify(record));
+      fs.renameSync(tmp, file);
+      renamed = true;
     } catch { /* evidence only */ }
+    finally {
+      if (!renamed) try { fs.rmSync(tmp, { force: true }); } catch { /* */ }
+    }
   };
   write();
   const entry = (level: Level, outcome: Outcome, message: string, err?: unknown) => {
@@ -181,16 +272,36 @@ export function logInterrupted(boardDir: string, alive: (pid: number) => boolean
   try { names = fs.readdirSync(dir).filter((n) => n.endsWith(".json")); } catch { return logged; }
   for (const name of names) {
     const file = path.join(dir, name);
-    let r: RunRecord;
-    try { r = JSON.parse(fs.readFileSync(file, "utf8")); } catch { try { fs.rmSync(file, { force: true }); } catch { /* */ } continue; }
+    let rawText: string;
+    try { rawText = fs.readFileSync(file, "utf8"); } catch { continue; } // claimed/removed by another window, or momentarily busy
+    let parsed: unknown;
+    try { parsed = JSON.parse(rawText); } catch {
+      // Avoid deleting a freshly truncated file if another build wrote non-atomically; non-empty corrupt JSON is removed immediately.
+      if (!rawText) {
+        try { if (Date.now() - fs.statSync(file).mtimeMs < 5_000) continue; } catch { continue; }
+      }
+      try { fs.rmSync(file, { force: true }); } catch { /* */ }
+      continue;
+    }
+    if (!parsed || typeof parsed !== "object") {
+      try { fs.rmSync(file, { force: true }); } catch { /* */ }
+      continue;
+    }
+    const r = parsed as RunRecord;
     if (typeof r.pid === "number" && r.pid !== process.pid && alive(r.pid)) continue;
     if (r.pid === process.pid) continue; // this window's own run
-    const started = Date.parse(r.startedAt);
-    logged.push(appendEntry(boardDir, { level: "warn", action: r.action === "finish" ? "finish" : "review", outcome: "interrupted", stage: r.stage, card: r.card ?? { id: "", title: "" },
-      provider: r.provider, account: r.account, model: r.model, effort: r.effort, permission: r.permission, receipt: r.receipt, file: r.file,
-      ...(Number.isFinite(started) ? { durationMs: Date.now() - started } : {}),
-      message: `The ${r.action === "finish" ? "Finish" : "review"} was cut off when its window reloaded or closed (extension host ${r.pid} is gone).` }));
-    try { fs.rmSync(file, { force: true }); } catch { /* */ }
+    const claim = `${file}.${process.pid}.${++tmpSeq}.claim`;
+    try { fs.renameSync(file, claim); } catch { continue; } // another window claimed or removed it first
+    try {
+      const started = Date.parse(r.startedAt);
+      const action: Action = r.action === "finish" || r.action === "start" ? r.action : "review";
+      logged.push(appendEntry(boardDir, { level: "warn", action, outcome: "interrupted", stage: r.stage, card: r.card ?? { id: "", title: "" },
+        provider: r.provider, account: r.account, model: r.model, effort: r.effort, permission: r.permission, receipt: r.receipt, file: r.file,
+        ...(Number.isFinite(started) ? { durationMs: Date.now() - started } : {}),
+        message: `The ${{ finish: "Finish", start: "Start", review: "review" }[action]} was cut off when its window reloaded or closed (extension host ${r.pid} is gone).` }));
+    } finally {
+      try { fs.rmSync(claim, { force: true }); } catch { /* */ }
+    }
   }
   return logged;
 }

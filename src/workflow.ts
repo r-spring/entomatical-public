@@ -83,9 +83,12 @@ export const scopeHash = (s: Scope) => crypto.createHash("sha256").update(JSON.s
 const safe = (s: string) => s.replace(/[^A-Za-z0-9._-]/g, "_");
 export const bootTime = () => Date.now() - os.uptime() * 1000;
 
-/** Counts this process's attempt and claim writes: a write starts a fresh key in WorkflowStore.listed. */
-let written = 0;
+/** Counts this process's attempt and claim writes separately: a claim write does not invalidate cached attempts. */
+let attemptsWritten = 0;
+let claimsWritten = 0;
 export class WorkflowStore {
+  /** Per-file (dev:ino:size:mtimeNs) cache of parsed attempt records so unchanged historical files are not re-parsed on every pass. */
+  private readonly attemptCache = new Map<string, { stamp: string; value: Attempt }>();
   constructor(readonly dir: string) {}
   private file(kind: string, id: string) { return path.join(this.dir, kind, `${safe(id)}.json`); }
   private read<T>(kind: string, id: string): T | undefined { try { return readJson<T>(this.file(kind, id)); } catch { return undefined; } }
@@ -95,18 +98,46 @@ export class WorkflowStore {
     // The runner's active-phase mutex is metadata beside attempt records, not an attempt snapshot.
     return fs.readdirSync(dir).filter((f) => f.endsWith(".json") && !(kind === "attempts" && f.endsWith(".active-phase.json"))).flatMap((f) => { try { return [readJson<T>(path.join(dir, f))]; } catch { return []; } });
   }
+  private listAttempts(): Attempt[] {
+    const dir = path.join(this.dir, "attempts");
+    if (!fs.existsSync(dir)) { this.attemptCache.clear(); return []; }
+    const out: Attempt[] = [], seen = new Set<string>();
+    for (const f of fs.readdirSync(dir)) {
+      if (!f.endsWith(".json") || f.endsWith(".active-phase.json")) continue;
+      const full = path.join(dir, f);
+      seen.add(full);
+      try {
+        const st = fs.statSync(full, { bigint: true });
+        const stamp = `${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}`;
+        const hit = this.attemptCache.get(full);
+        if (hit && hit.stamp === stamp) { out.push(hit.value); continue; }
+        const value = readJson<Attempt>(full);
+        this.attemptCache.set(full, { stamp, value });
+        out.push(value);
+      } catch {
+        this.attemptCache.delete(full);
+      }
+    }
+    for (const key of this.attemptCache.keys()) if (!seen.has(key)) this.attemptCache.delete(key);
+    return out;
+  }
   /**
    * Attempt and claim records, read once per read pass (sessions.ts readPass): a redraw asks readiness of every workflow card, and attempt
-   * files are never deleted. The key carries `written`, so this process's own saveAttempt, claim and release are seen in the same pass.
+   * files are never deleted. Separate write counters ensure claim/release writes do not invalidate cached attempts.
    */
   private readonly listed = perPass((key: string): unknown[] => {
-    if (!key.endsWith(" claims")) return this.list("attempts");
+    if (!key.endsWith(" claims")) return this.listAttempts();
     const dir = path.join(this.dir, "claims");
     return fs.existsSync(dir) ? fs.readdirSync(dir).flatMap((r) => this.list<Claim>(path.join("claims", r))) : [];
   });
   attempt(id: string) { return this.read<Attempt>("attempts", id); }
-  saveAttempt(a: Attempt) { written++; saveJson(this.file("attempts", a.id), a); }
-  attempts() { return this.listed(`${written} attempts`) as Attempt[]; }
+  saveAttempt(a: Attempt) {
+    attemptsWritten++;
+    const file = this.file("attempts", a.id);
+    this.attemptCache.delete(file);
+    saveJson(file, a);
+  }
+  attempts() { return this.listed(`${attemptsWritten} attempts`) as Attempt[]; }
   receipt(id: string) { return this.read<RunReceipt>("receipts", id); }
   saveReceipt(r: RunReceipt) { saveJson(this.file("receipts", r.attempt), r); }
   approval(scope: Scope) { return this.read<Approval>("approvals", scopeHash(scope)); }
@@ -117,11 +148,11 @@ export class WorkflowStore {
     return !!a && a.expires > now && Math.abs(a.bootTime - boot) < 120_000;
   }
   admit(name: string, ttlMs: number, now = Date.now(), boot = bootTime()) { saveJson(this.file("admission", name), { name, at: now, expires: now + ttlMs, bootTime: boot } satisfies Admission); }
-  claims(): Claim[] { return this.listed(`${written} claims`) as Claim[]; }
+  claims(): Claim[] { return this.listed(`${claimsWritten} claims`) as Claim[]; }
   /** Takes one free slot of a compatible resource. Exclusive file creation makes it atomic across windows. */
-  claim(resource: string, slots: number, attempt: Attempt): boolean {
-    if (!resourceOk(resource) || resourceProblem([], this)) return false;
-    written++;
+  claim(resource: string, slots: number, attempt: Attempt, skipResourceCheck = false): boolean {
+    if (!resourceOk(resource) || (!skipResourceCheck && resourceProblem([], this))) return false;
+    claimsWritten++;
     const dir = path.join(this.dir, "claims", safe(resource));
     fs.mkdirSync(dir, { recursive: true });
     for (let slot = 0; slot < slots; slot++) {
@@ -141,7 +172,7 @@ export class WorkflowStore {
   /** Releases the attempt's claims (all, or one resource's). */
   release(attempt: string, resource?: string) {
     const claims = this.claims();
-    written++;
+    claimsWritten++;
     for (const c of claims) if (c.attempt === attempt && (!resource || c.resource === resource)) fs.rmSync(path.join(this.dir, "claims", safe(c.resource), `${c.slot}.json`), { force: true });
   }
 }
@@ -229,13 +260,18 @@ export function readiness(task: StepTask, tasks: StepTask[], store: WorkflowStor
   return { state: "ready", text: "Ready" };
 }
 
+const sameRoot = (a: string, b: string) => {
+  const ra = path.resolve(a), rb = path.resolve(b);
+  return process.platform === "win32" ? ra.toLowerCase() === rb.toLowerCase() : ra === rb;
+};
+
 /** Checks a live attempt again at its execution boundary: its claims, approval, admissions and dependencies must still hold. */
 export function validateAttempt(task: StepTask, tasks: StepTask[], store: WorkflowStore, ctx: Context): string | undefined {
   const resources = resourceProblem([task, ...tasks], store);
   if (resources) return resources;
   const s = task.workflow, a = s?.attempt ? store.attempt(s.attempt) : undefined;
   if (!s || !a) return "No attempt to continue";
-  if (a.task !== task.id || a.boardRoot && ctx.boardRoot && a.boardRoot !== ctx.boardRoot) return "This attempt belongs to a different card or workspace.";
+  if (a.task !== task.id || a.boardRoot && ctx.boardRoot && !sameRoot(a.boardRoot, ctx.boardRoot)) return "This attempt belongs to a different card or workspace.";
   const changedOwner = s.evidenceRequired && a.owner !== ctx.owner;
   const continuing = () => !!s.evidenceRequired && !!task.sessionId && (!a.sessionId || a.sessionId === task.sessionId) && !!ctx.confirmedSession?.(a);
   if (changedOwner && !continuing()) return "An earlier board owner dispatched this attempt. No confirmed conversation is available to continue; record its result before a new dispatch; no replay.";
@@ -275,17 +311,32 @@ export function admit(task: StepTask, store: WorkflowStore, ctx: Context, window
   const s = task.workflow!;
   const a: Attempt = { id: crypto.randomBytes(4).toString("hex"), task: task.id, title: task.title, state: "launching", startedAt: new Date().toISOString(),
     resources: s.resources, scope: s.scope, scopeHash: s.scope && scopeHash(s.scope), admission: s.admission?.slice(), refs: s.refs, window, owner: ctx.owner, boardRoot: ctx.boardRoot };
-  // Any throw after the first claim (a claim, the touch, the attempt record) gives every claim back: no record would ever release them.
+  // Any throw after the first claim (a claim, the touch, the attempt record) gives every claim and spent touch back: no record would ever release them.
+  let spentApproval: { file: string; scope: Scope } | undefined;
   try {
-    for (const r of s.resources) if (!store.claim(r, capacity(r, ctx.localBudget), a)) { store.release(a.id); return undefined; }
+    for (const r of s.resources) if (!store.claim(r, capacity(r, ctx.localBudget), a, true)) { store.release(a.id); return undefined; }
     if (s.scope) {
       // Another window can spend a touch of the same approval since readiness looked: it is read, checked and written under one lock.
       const file = path.join(store.dir, "approvals", `${scopeHash(s.scope)}.json`), scope = s.scope;
       const spent = withLock(file, () => { const ap = store.approval(scope); if (!ap || ap.used.length >= ap.touches) return false; ap.used.push(a.id); saveJson(file, ap); return true; });
       if (!spent) { store.release(a.id); return undefined; }
+      spentApproval = { file, scope };
     }
     store.saveAttempt(a);
-  } catch (e) { store.release(a.id); throw e; }
+  } catch (e) {
+    if (spentApproval) {
+      try {
+        withLock(spentApproval.file, () => {
+          const ap = store.approval(spentApproval!.scope);
+          if (!ap) return;
+          const idx = ap.used.indexOf(a.id);
+          if (idx >= 0) { ap.used.splice(idx, 1); saveJson(spentApproval!.file, ap); }
+        });
+      } catch { /* best-effort rollback; preserve original error */ }
+    }
+    store.release(a.id);
+    throw e;
+  }
   s.attempt = a.id; s.outcome = "pending"; s.receipt = undefined;
   return a;
 }
@@ -296,10 +347,15 @@ export function admit(task: StepTask, store: WorkflowStore, ctx: Context, window
  * recorded before boardRoot was (the main checkout's board).
  */
 export function releaseStranded(store: WorkflowStore, boardRoot: string, onBoard: (task: string) => boolean, legacy: boolean, now = Date.now()) {
+  const root = path.resolve(boardRoot);
   for (const c of store.claims()) {
-    if (!fs.existsSync(path.join(store.dir, "attempts", `${safe(c.attempt)}.json`))) { if (now - Date.parse(c.at) > 60_000) store.release(c.attempt); continue; }
+    if (!fs.existsSync(path.join(store.dir, "attempts", `${safe(c.attempt)}.json`))) {
+      const at = Date.parse(c.at);
+      if (!Number.isFinite(at) || now - at > 60_000) store.release(c.attempt);
+      continue;
+    }
     const a = store.attempt(c.attempt);
-    if (a && (a.boardRoot ? path.resolve(a.boardRoot) === boardRoot : legacy) && !onBoard(a.task)) store.release(c.attempt);
+    if (a && (a.boardRoot ? sameRoot(a.boardRoot, root) : legacy) && !onBoard(a.task)) store.release(c.attempt);
   }
 }
 
@@ -315,12 +371,13 @@ export function mark(task: StepTask, store: WorkflowStore, state: "running" | "e
 
 /** Resumes an ended attempt's conversation: the same attempt, holding the same exclusive resources, with a local slot taken again. */
 export function reopen(task: StepTask, store: WorkflowStore, ctx: Context): string | undefined {
-  const a = store.attempt(task.workflow!.attempt!)!;
+  const s = task.workflow, a = s?.attempt ? store.attempt(s.attempt) : undefined;
+  if (!s || !a) return "No attempt to reopen";
   const betweenTurns = a.state === "ended" || a.state === "awaiting-result";
-  if (!betweenTurns && (!task.workflow!.evidenceRequired || a.owner === ctx.owner)) return undefined;
+  if (!betweenTurns && (!s.evidenceRequired || a.owner === ctx.owner)) return undefined;
   if (a.resources.includes("local") && !store.claims().some((c) => c.attempt === a.id && c.resource === "local") && !store.claim("local", ctx.localBudget, a)) return "Waiting for a local session slot";
   Object.assign(a, { state: "running", endedAt: undefined, owner: ctx.owner, window: process.pid });
-  if (task.workflow!.outcome === "unknown" || a.outcome === "unknown") { task.workflow!.outcome = "pending"; a.outcome = undefined; a.reason = undefined; }
+  if (s.outcome === "unknown" || a.outcome === "unknown") { s.outcome = "pending"; a.outcome = undefined; a.reason = undefined; }
   store.saveAttempt(a);
   return undefined;
 }
@@ -332,7 +389,8 @@ const sha = (f: string) => { try { return crypto.createHash("sha256").update(fs.
  * checks, limitations) that survives Finish removing the worktree. Only accepted releases dependents; every outcome releases the claims.
  */
 export function close(task: StepTask, store: WorkflowStore, outcome: RunReceipt["outcome"], limitations: string, checksPassed = true, evidence?: { revision: string; evidence: Record<string, string> }): RunReceipt {
-  const s = task.workflow!, a = store.attempt(s.attempt!)!;
+  const s = task.workflow, a = s?.attempt ? store.attempt(s.attempt) : undefined;
+  if (!s || !a) throw new Error("No attempt record found for this card.");
   if (!OUTCOMES.includes(outcome) || ["pending", "unknown"].includes(outcome)) throw new Error("Invalid result outcome.");
   if (["blocked", "deferred", "not-applicable"].includes(outcome) && !limitations.trim()) throw new Error("This outcome requires a reason or applicability decision; it is not an accepted result.");
   if (outcome === "accepted" && s.evidenceRequired && (!evidence?.revision || !Object.keys(evidence.evidence).length)) throw new Error("Accepted plan results need exact commit and artifact evidence.");

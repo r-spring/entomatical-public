@@ -103,19 +103,45 @@ const readEvents = (repo, id) => { try { return fs.readFileSync(eventsFile(repo,
  * is read next time). Bytes, not characters: the lines hold "·" and "…", so a character slice drifted off the file (seen live on
  * 4 November 2026: a master's `wait` missed its child's settle). The file is truncated when a window takes the board over.
  */
-function readStatus(repo, from = 0) {
+function readStatus(repo, from = 0, { latestOnly = false } = {}) {
   let fd;
   try { fd = fs.openSync(statusFile(repo), "r"); } catch { return { records: [], offset: 0 }; }
   try {
     const size = fs.fstatSync(fd).size;
     if (size < from) from = 0;
     if (size === from) return { records: [], offset: from };
-    const buf = Buffer.alloc(size - from);
-    fs.readSync(fd, buf, 0, buf.length, from);
-    const text = buf.toString("utf8"), end = text.lastIndexOf("\n");
-    const complete = end < 0 ? "" : text.slice(0, end + 1);
-    const records = complete.split("\n").filter(Boolean).flatMap((l) => { try { return [JSON.parse(l)]; } catch { return []; } });
-    return { records, offset: from + Buffer.byteLength(complete, "utf8") };
+    const CHUNK = 64 * 1024;
+    const buf = Buffer.alloc(Math.min(CHUNK, size - from));
+    const records = [];
+    const byId = latestOnly ? new Map() : null;
+    let pos = from;
+    let offset = from;
+    let carry = Buffer.alloc(0);
+    while (pos < size) {
+      const want = Math.min(buf.length, size - pos);
+      const bytesRead = fs.readSync(fd, buf, 0, want, pos);
+      if (bytesRead <= 0) break; // truncated mid-read
+      pos += bytesRead;
+      let start = 0;
+      for (let nl; (nl = buf.indexOf(10, start)) >= 0 && nl < bytesRead; start = nl + 1) {
+        const part = buf.subarray(start, nl);
+        const lineBuf = carry.length ? Buffer.concat([carry, part]) : part;
+        offset += lineBuf.length + 1;
+        carry = Buffer.alloc(0);
+        if (lineBuf.length) {
+          try {
+            const rec = JSON.parse(lineBuf.toString("utf8"));
+            if (byId) { if (rec && typeof rec.id === "string") byId.set(rec.id, rec); }
+            else records.push(rec);
+          } catch { /* skip malformed line */ }
+        }
+      }
+      if (start < bytesRead) {
+        const rem = Buffer.from(buf.subarray(start, bytesRead));
+        carry = carry.length ? Buffer.concat([carry, rem]) : rem;
+      }
+    }
+    return { records: byId ? [...byId.values()] : records, offset };
   } finally { fs.closeSync(fd); }
 }
 /** The latest record per card. */
@@ -159,7 +185,7 @@ function showText(repo, id, now = Date.now(), lastCount = 5) {
     root = parent;
   }
   const events = readEvents(repo, id);
-  const record = latest(readStatus(repo).records).get(id);
+  const record = latest(readStatus(repo, 0, { latestOnly: true }).records).get(id);
   const stop = events.findLast((e) => e.hook_event_name === "Stop" && typeof e.last_assistant_message === "string");
   const reply = stop ? stop.last_assistant_message.trim().slice(0, 600) : undefined;
   const since = Date.parse(task.statusAt ?? task.updatedAt);
@@ -256,7 +282,7 @@ function showText(repo, id, now = Date.now(), lastCount = 5) {
 /** Lines for `list`: the latest status line per card from status.jsonl, else a plain line built from tasks.json (no owner yet). */
 function listLines(repo, keep, all) {
   const tasks = readTasks(repo);
-  const records = latest(readStatus(repo).records);
+  const records = latest(readStatus(repo, 0, { latestOnly: true }).records);
   const lines = [];
   for (const t of tasks) {
     if (!all && t.status === "done") continue;
@@ -269,10 +295,10 @@ function listLines(repo, keep, all) {
 }
 
 /** A card's waits share observed states, so completion between separate CLI calls cannot disappear into the next baseline. */
-async function waitFor(repo, keep, timeoutMs, once, write, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), observationFile, priority) {
+async function waitFor(repo, keep, timeoutMs, once, write, sleep, observationFile, priority) {
   const waiting = priority?.();
   if (waiting) { write(waiting.hint + "\n"); return 0; }
-  const initial = readStatus(repo);
+  const initial = readStatus(repo, 0, { latestOnly: true });
   let { offset } = initial;
   const settled = (r) => ["review", "needs-input", "done"].includes(r.status);
   const stateKey = (r) => JSON.stringify([r.status, r.checks, r.chips?.filter((c) => /interrupted|input|cancelled|ready|taken over|handed to|takeover/.test(c)), settled(r) ? [r.last, r.since] : null, r.status === "needs-input" ? r.asks : null]);
@@ -280,6 +306,25 @@ async function waitFor(repo, keep, timeoutMs, once, write, sleep = (ms) => new P
   if (observationFile) try { observed = JSON.parse(fs.readFileSync(observationFile, "utf8")); } catch { /* first wait or damaged cursor: report settled cards again */ }
   const states = new Map(observationFile ? Object.entries(observed && typeof observed === "object" ? observed : {}) : [...latest(initial.records)].map(([id, r]) => [id, stateKey(r)]));
   let dirty = false;
+  let lastPrune = Date.now();
+  const pruneStates = (recentIds) => {
+    if (states.size <= 64) return;
+    const tasks = readTasks(repo);
+    if (Array.isArray(tasks) && tasks.length > 0) {
+      const live = new Set(tasks.map((t) => t?.id).filter(Boolean));
+      if (recentIds) for (const id of recentIds) live.add(id);
+      for (const id of [...states.keys()]) {
+        if (!live.has(id)) { states.delete(id); dirty = true; }
+      }
+    }
+    while (states.size > 1000) {
+      const oldest = states.keys().next().value;
+      if (oldest === undefined) break;
+      states.delete(oldest);
+      dirty = true;
+    }
+    lastPrune = Date.now();
+  };
   const changedSinceSeen = (records, first = false) => records.filter((r) => {
     if (!keep(r)) return false;
     const previous = states.get(r.id), key = stateKey(r);
@@ -291,10 +336,20 @@ async function waitFor(repo, keep, timeoutMs, once, write, sleep = (ms) => new P
     if (!observationFile || !dirty) return;
     fs.mkdirSync(path.dirname(observationFile), { recursive: true });
     const tmp = `${observationFile}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(Object.fromEntries(states)));
-    fs.renameSync(tmp, observationFile);
-    dirty = false;
+    try {
+      fs.writeFileSync(tmp, JSON.stringify(Object.fromEntries(states)));
+      for (let attempt = 1; ; attempt++) {
+        try { fs.renameSync(tmp, observationFile); break; } catch (e) {
+          if (attempt >= 5 || (e.code !== "EPERM" && e.code !== "EBUSY")) throw e;
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+        }
+      }
+      dirty = false;
+    } catch {
+      try { fs.rmSync(tmp, { force: true }); } catch { /* gone */ }
+    }
   };
+  pruneStates(initial.records.map((r) => r.id));
   if (observationFile) {
     const unseen = changedSinceSeen([...latest(initial.records).values()], true);
     for (const r of unseen) write(`${r.line ?? JSON.stringify(r)}\n`);
@@ -303,23 +358,42 @@ async function waitFor(repo, keep, timeoutMs, once, write, sleep = (ms) => new P
   }
   let seenAt = offset;
   const dir = path.join(repo, ".entomatical");
-  let poke = false;
+  let poke = false, wakeResolve;
+  const triggerWake = () => { poke = true; if (wakeResolve) { const r = wakeResolve; wakeResolve = undefined; r(); } };
+  const waitUntilPoke = (ms) => {
+    if (poke) return Promise.resolve();
+    return new Promise((resolve) => {
+      let settledWait = false, timer;
+      const done = () => {
+        if (settledWait) return;
+        settledWait = true;
+        if (timer) clearTimeout(timer);
+        if (wakeResolve === done) wakeResolve = undefined;
+        resolve();
+      };
+      wakeResolve = done;
+      if (sleep) Promise.resolve(sleep(ms)).then(done, done);
+      else timer = setTimeout(done, ms);
+    });
+  };
   let watcher;
-  try { watcher = fs.watch(dir, (_e, f) => { if (f === "status.jsonl" || priority && f === "notifications.json") poke = true; }); watcher.on("error", () => {}); } catch { /* the poll still runs */ }
+  try { watcher = fs.watch(dir, (_e, f) => { if (f === "status.jsonl" || priority && f === "notifications.json") triggerWake(); }); watcher.on("error", () => {}); } catch { /* the poll still runs */ }
   const end = Date.now() + timeoutMs;
   try {
     for (;;) {
+      poke = false;
       const mail = priority?.();
       if (mail) { write(mail.hint + "\n"); return 0; }
       const { records, offset: next } = readStatus(repo, offset);
       if (next < seenAt) { offset = 0; } // truncated by a new owner: its first lines are the whole board, not changes
       const changed = changedSinceSeen(records);
       offset = next; seenAt = next;
+      if (states.size > 64 && Date.now() - lastPrune >= 60_000) pruneStates(records.map((r) => r.id));
       if (changed.length) { for (const r of changed) write(`${r.line ?? JSON.stringify(r)}\n`); saveObserved(); if (once) return 0; }
       saveObserved();
       if (once && Date.now() >= end) return 2;
-      poke = false;
-      for (let waited = 0; waited < WAIT_POLL_MS && !poke; waited += 100) await sleep(100);
+      const waitMs = once ? Math.min(WAIT_POLL_MS, Math.max(1, end - Date.now())) : WAIT_POLL_MS;
+      await waitUntilPoke(waitMs);
     }
   } finally { watcher?.close(); }
 }
@@ -379,7 +453,8 @@ function priorityMail(dir, session) {
  */
 const LISTEN_FRESH_MS = 10_000;
 const NOTICE_FILE = /^\d{15}-\d{4}\.txt$/;
-async function listen(repo, env, write, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), stop = () => false) {
+async function listen(repo, env, write, sleep, stop = () => false) {
+  const delay = sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
   const me = env.ENTOMATICAL_TASK;
   if (!me || !ID.test(me)) throw new Error("listen prints the notices of this session's own card, and there is no ENTOMATICAL_TASK here.");
   const dir = path.join(repo, ".entomatical", "notices", me), mark = path.join(dir, "listening.json"), started = Date.now();
@@ -388,33 +463,49 @@ async function listen(repo, env, write, sleep = (ms) => new Promise((r) => setTi
   const marked = () => { try { return JSON.parse(fs.readFileSync(mark, "utf8")); } catch { return undefined; } }; // none yet, or being written
   const another = (m) => !!m && m.pid !== process.pid && alive(m.pid);
   // Written aside and renamed in, as saveObserved does: the board reading it halfway took it for no listener and took a notice back.
-  const beat = () => {
+  const beat = async () => {
     const tmp = `${mark}.${process.pid}.tmp`;
     try {
       fs.writeFileSync(tmp, JSON.stringify({ session: sessionOf(env) || null, pid: process.pid, started, at: Date.now() }));
       for (let attempt = 1; ; attempt++) { // as writeFileAtomic (src/sessions.ts): Windows refuses the rename while the board has the file open
         try { fs.renameSync(tmp, mark); return; } catch (e) {
           if (attempt >= 3 || (e.code !== "EPERM" && e.code !== "EBUSY")) throw e;
-          const until = Date.now() + 50 * attempt;
-          while (Date.now() < until); // brief busy-wait keeps the beat synchronous; at most 150 ms
+          await delay(50 * attempt);
         }
       }
     } catch { try { fs.rmSync(tmp, { force: true }); } catch { /* the next beat overwrites it */ } } // the board is reading it: the next poll writes it
   };
   const names = () => { try { return fs.readdirSync(dir); } catch { return []; } };
   const before = marked();
-  beat();
+  await beat();
   // An older listener that still runs may be printing a notice right now: it gets one poll to finish and to see this mark.
-  if (another(before) && Date.now() - before.at < LISTEN_FRESH_MS) for (let waited = 0; waited < WAIT_POLL_MS + 500; waited += 100) await sleep(100);
+  if (another(before) && Date.now() - before.at < LISTEN_FRESH_MS) await delay(WAIT_POLL_MS + 500);
   // What a killed listener had taken but perhaps not printed is printed again, in its place.
   for (const f of names().filter((n) => n.endsWith(".txt.printing"))) try { fs.renameSync(path.join(dir, f), path.join(dir, f.slice(0, -9))); } catch { /* the board took it back to the inbox */ }
-  let poke = false, watcher, lastPriority;
-  try { watcher = fs.watch(dir, (_e, f) => { if (f === "priority.json" || f && NOTICE_FILE.test(f)) poke = true; }); watcher.on("error", () => {}); } catch { /* the poll still runs */ }
+  let poke = false, wakeResolve, watcher, lastPriority;
+  const triggerWake = () => { poke = true; if (wakeResolve) { const r = wakeResolve; wakeResolve = undefined; r(); } };
+  const waitUntilPoke = (ms) => {
+    if (poke) return Promise.resolve();
+    return new Promise((resolve) => {
+      let settledWait = false, timer;
+      const done = () => {
+        if (settledWait) return;
+        settledWait = true;
+        if (timer) clearTimeout(timer);
+        if (wakeResolve === done) wakeResolve = undefined;
+        resolve();
+      };
+      wakeResolve = done;
+      if (sleep) Promise.resolve(sleep(ms)).then(done, done);
+      else timer = setTimeout(done, ms);
+    });
+  };
+  try { watcher = fs.watch(dir, (_e, f) => { if (f === "priority.json" || f && NOTICE_FILE.test(f)) triggerWake(); }); watcher.on("error", () => {}); } catch { /* the poll still runs */ }
   try {
     for (;;) {
       const now = marked();
       if (another(now) && now.started > started) return 0; // a newer listener is the card's now
-      beat();
+      await beat();
       poke = false;
       const mail = priorityMail(dir, sessionOf(env));
       if (mail && mail.key !== lastPriority) await write(mail.hint + "\n");
@@ -428,9 +519,58 @@ async function listen(repo, env, write, sleep = (ms) => new Promise((r) => setTi
         fs.rmSync(taken, { force: true });
       }
       if (stop()) return 0;
-      for (let waited = 0; waited < WAIT_POLL_MS && !poke; waited += 100) await sleep(100);
+      await waitUntilPoke(WAIT_POLL_MS);
     }
   } finally { watcher?.close(); }
+}
+
+const PENDING_ADD_ACK_TTL_MS = 5 * 60_000;
+const PENDING_ADD_MAX_DIRS = 32;
+function prunePendingAdds(rootDir, keepKey) {
+  let keys;
+  try { keys = fs.readdirSync(rootDir); } catch { return; }
+  const now = Date.now();
+  const ackedDirs = [];
+  for (const k of keys) {
+    if (k === keepKey) continue;
+    const d = path.join(rootDir, k);
+    let files;
+    try { files = fs.readdirSync(d); } catch { continue; }
+    const acks = new Set(files.filter((f) => /^\d+\.ack$/.test(f)).map((f) => f.slice(0, -4)));
+    let newestAck = 0;
+    let hasUnacked = false;
+    for (const f of files) {
+      if (/^\d+$/.test(f)) {
+        if (acks.has(f)) {
+          try {
+            const mt = fs.statSync(path.join(d, `${f}.ack`)).mtimeMs;
+            if (mt > newestAck) newestAck = mt;
+            if (now - mt >= PENDING_ADD_ACK_TTL_MS) {
+              fs.rmSync(path.join(d, f), { force: true });
+              fs.rmSync(path.join(d, `${f}.ack`), { force: true });
+            }
+          } catch { /* racing */ }
+        } else {
+          hasUnacked = true;
+        }
+      } else if (!/^\d+\.ack$/.test(f)) {
+        try {
+          if (now - fs.statSync(path.join(d, f)).mtimeMs >= PENDING_ADD_ACK_TTL_MS) fs.rmSync(path.join(d, f), { force: true });
+        } catch { /* gone */ }
+      }
+    }
+    try {
+      const left = fs.readdirSync(d);
+      if (!left.length) fs.rmdirSync(d);
+      else if (!hasUnacked) ackedDirs.push({ d, newestAck });
+    } catch { /* racing or non-empty */ }
+  }
+  if (ackedDirs.length > PENDING_ADD_MAX_DIRS) {
+    ackedDirs.sort((a, b) => a.newestAck - b.newestAck);
+    for (const entry of ackedDirs.slice(0, ackedDirs.length - PENDING_ADD_MAX_DIRS)) {
+      try { fs.rmSync(entry.d, { recursive: true, force: true }); } catch { /* racing */ }
+    }
+  }
 }
 
 /** Writes the request and waits for the owner window's answer. */
@@ -444,13 +584,17 @@ async function request(repo, body, env, timeoutMs = 20_000, sleep = (ms) => new 
   let req = { v: 1, by: env.ENTOMATICAL_TASK ?? null, session: session || null, at: new Date().toISOString(), ...(hostProtocol >= 3 && !token ? { protocol: PROTOCOL_VERSION } : {}), ...body };
   if (token) { req = { v: 1, by: "operator", session: null, at: new Date().toISOString(), ...body }; req = { ...req, mac: operatorMac(token, nonce, req) }; }
   // An add can outlive its sender. Keep the same journal nonce and envelope until that caller reads its answer.
-  let pending;
+  let pending, pendingDir, pendingRoot, pendingGen;
   if (body.op === "add" && !token) {
     const key = crypto.createHash("sha256").update(JSON.stringify([req.by, req.session, body])).digest("hex");
-    const dir = path.join(inbox, "pending-adds", key);
+    pendingRoot = path.join(inbox, "pending-adds");
+    const dir = path.join(pendingRoot, key);
+    pendingDir = dir;
     fs.mkdirSync(dir, { recursive: true });
+    prunePendingAdds(pendingRoot, key);
     // One slot per acknowledged repetition. Concurrent retries share an immutable nonce and can acknowledge only their own slot.
     const generation = fs.readdirSync(dir).reduce((n, file) => /^\d+\.ack$/.test(file) ? Math.max(n, parseInt(file, 10) + 1) : n, 0);
+    pendingGen = generation;
     const slot = path.join(dir, String(generation)), fresh = path.join(dir, nonce);
     pending = slot + ".ack";
     fs.writeFileSync(fresh, JSON.stringify({ nonce, at: req.at, protocol: req.protocol }), { flag: "wx", mode: 0o600 });
@@ -461,19 +605,44 @@ async function request(repo, body, env, timeoutMs = 20_000, sleep = (ms) => new 
       if (!/^[a-z0-9]+-[0-9a-f]{8}$/.test(prior.nonce) || !Number.isFinite(Date.parse(prior.at)))
         throw new Error("The unfinished add has an unreadable request record. Check board.js list --mine before retrying.");
       nonce = prior.nonce;
-      req = { v: 1, by: req.by, session: req.session, at: prior.at, ...(prior.protocol ? { protocol: prior.protocol } : {}), ...body };
+      const priorDone = path.join(inbox, "done", `${prior.nonce}.json`);
+      // Refresh `at` if the prior attempt timed out past the board's 2-minute staleness cutoff and has no done receipt.
+      // Keeping `prior.nonce` still lets the board's request journal reject duplicates if it was already handled.
+      const at = !fs.existsSync(priorDone) && Date.now() - Date.parse(prior.at) >= 110_000 ? new Date().toISOString() : prior.at;
+      req = { v: 1, by: req.by, session: req.session, at, ...(prior.protocol ? { protocol: prior.protocol } : {}), ...body };
     } finally { fs.rmSync(fresh, { force: true }); }
   }
   const file = path.join(inbox, `${nonce}.json`), tmp = `${file}.${crypto.randomUUID()}.tmp`;
   const done = path.join(inbox, "done", `${nonce}.json`);
   if (!fs.existsSync(done)) {
-    fs.writeFileSync(tmp, JSON.stringify(req, null, 2)); fs.renameSync(tmp, file);
+    try {
+      fs.writeFileSync(tmp, JSON.stringify(req, null, 2));
+      for (let attempt = 1; ; attempt++) {
+        try { fs.renameSync(tmp, file); break; } catch (e) {
+          if (attempt >= 5 || (e.code !== "EPERM" && e.code !== "EBUSY")) throw e;
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+        }
+      }
+    } catch (e) {
+      try { fs.rmSync(tmp, { force: true }); } catch { /* gone */ }
+      throw e;
+    }
   }
   for (const end = Date.now() + timeoutMs; Date.now() < end; await sleep(200)) {
     if (fs.existsSync(done)) {
       let answer;
       try { answer = JSON.parse(fs.readFileSync(done, "utf8")); } catch { continue; }
-      if (pending) fs.closeSync(fs.openSync(pending, "a", 0o600));
+      if (pending) {
+        fs.closeSync(fs.openSync(pending, "a", 0o600));
+        // Clean up earlier acknowledged slots in this key directory and sweep old pending-adds.
+        try {
+          for (const f of fs.readdirSync(pendingDir)) {
+            const m = /^(\d+)(?:\.ack)?$/.exec(f);
+            if (m && parseInt(m[1], 10) < pendingGen) fs.rmSync(path.join(pendingDir, f), { force: true });
+          }
+        } catch { /* best effort */ }
+        prunePendingAdds(pendingRoot);
+      }
       return answer;
     }
   }
@@ -580,14 +749,33 @@ async function submitRequest(repo, body, env, timeoutMs, token) {
 async function messagingServer(repo, io) {
   const env = io.env, me = messagingCardId(repo, env), launch = env.ENTOMATICAL_MCP_LAUNCH;
   if (!ID.test(me ?? "") || !(launch || sessionOf(env))) throw new Error("Board messaging tools need a bound card session.");
+  const tasksFile = path.join(repo, ".entomatical", "tasks.json");
+  let cachedTasksMtime = -1, cachedTasksSize = -1, cachedTasks = [];
+  const readTasksCached = () => {
+    try {
+      const st = fs.statSync(tasksFile);
+      if (st.mtimeMs !== cachedTasksMtime || st.size !== cachedTasksSize) {
+        cachedTasks = JSON.parse(fs.readFileSync(tasksFile, "utf8"));
+        cachedTasksMtime = st.mtimeMs;
+        cachedTasksSize = st.size;
+      }
+      return cachedTasks;
+    } catch { return []; }
+  };
   const session = () => {
     if (!launch) return env.ENTOMATICAL_SESSION || sessionOf(env);
-    const task = readTasks(repo).find(t => t.id === me);
+    const task = readTasksCached().find(t => t.id === me);
     if (task?.provider === "codex" && task.codexMessaging?.launch === launch && task.codexMessaging.threadId === task.sessionId
       && !task.cancelled && task.status !== "done" && !task.controller && !task.orchestrator?.session && !task.council && task.profile?.mode !== "strict") return task.sessionId;
   };
   const dir = path.join(repo, ".entomatical", "notices", me);
-  const send = msg => io.write(JSON.stringify({ jsonrpc: "2.0", ...msg }) + "\n");
+  const lines = require("node:readline").createInterface({ input: io.input ?? process.stdin, crlfDelay: Infinity });
+  const send = msg => {
+    try { io.write(JSON.stringify({ jsonrpc: "2.0", ...msg }) + "\n"); }
+    catch { lines.close(); }
+  };
+  const onStdoutError = () => lines.close();
+  if (!io.input) process.stdout.on("error", onStdoutError);
   const schema = properties => ({ type: "object", properties, required: Object.keys(properties), additionalProperties: false });
   const tools = [
     { name: "board_send", description: "Send a high-priority message to a board card on any provider.", inputSchema: schema({ id: { type: "string", pattern: ID.source }, text: { type: "string", minLength: 1, maxLength: 24000 } }) },
@@ -595,14 +783,33 @@ async function messagingServer(repo, io) {
   ];
   let initialized = false, ready = false, lastKey, logPriority = true;
   const logs = ["debug", "info", "notice", "warning", "error", "critical", "alert", "emergency"];
-  const wake = setInterval(() => {
+  let watcher;
+  const watchNotices = () => {
+    if (watcher) return;
+    try {
+      watcher = fs.watch(dir, (_e, f) => { if (!f || f === "priority.json") checkPriority(); });
+      watcher.on("error", () => { try { watcher?.close(); } catch {} watcher = undefined; });
+    } catch { /* dir may not exist yet; fallback interval retries */ }
+  };
+  const checkPriority = () => {
     if (!ready || !logPriority) return;
-    const mail = priorityMail(dir, session);
-    if (mail && mail.key !== lastKey) send({ method: "notifications/message", params: { level: "warning", logger: "entomatical", data: mail.hint } });
-    lastKey = mail?.key;
-  }, 1000);
+    watchNotices();
+    let raw;
+    try { raw = JSON.parse(fs.readFileSync(path.join(dir, "priority.json"), "utf8")); }
+    catch { lastKey = undefined; return; }
+    if (!raw || typeof raw.key !== "string" || typeof raw.hint !== "string") { lastKey = undefined; return; }
+    if (raw.key === lastKey) return; // already notified: avoid re-reading tasks.json
+    const bound = session();
+    if (bound && raw.session === bound) {
+      lastKey = raw.key;
+      send({ method: "notifications/message", params: { level: "warning", logger: "entomatical", data: raw.hint } });
+    }
+  };
+  watchNotices();
+  const wake = setInterval(checkPriority, 5000);
   wake.unref();
-  const lines = require("node:readline").createInterface({ input: io.input ?? process.stdin, crlfDelay: Infinity });
+  const MAX_INFLIGHT = 16;
+  const inflight = new Set();
   try {
     for await (const line of lines) {
       let msg;
@@ -610,7 +817,7 @@ async function messagingServer(repo, io) {
       const id = msg?.id, method = msg?.method, params = msg?.params;
       const error = (code, message) => send({ id: id ?? null, error: { code, message } });
       if (msg?.jsonrpc !== "2.0" || typeof method !== "string") { error(-32600, "Invalid request"); continue; }
-      if (id === undefined) { if (method === "notifications/initialized" && initialized) ready = true; continue; }
+      if (id === undefined) { if (method === "notifications/initialized" && initialized) { ready = true; checkPriority(); } continue; }
       if (method === "initialize") {
         initialized = true;
         send({ id, result: { protocolVersion: "2025-06-18", capabilities: { tools: {}, logging: {} }, serverInfo: { name: "entomatical-board", version: "1" } } });
@@ -621,6 +828,7 @@ async function messagingServer(repo, io) {
         if (!logs.includes(params?.level)) { error(-32602, "Invalid log level"); continue; }
         logPriority = logs.indexOf(params.level) <= logs.indexOf("warning");
         send({ id, result: {} });
+        if (logPriority) checkPriority();
       } else if (method === "tools/call") {
         const args = params?.arguments ?? {};
         if (typeof args !== "object" || Array.isArray(args)) { error(-32602, "Invalid tool arguments"); continue; }
@@ -628,17 +836,31 @@ async function messagingServer(repo, io) {
         const sending = params?.name === "board_send";
         if (sending ? keys.length !== 2 || typeof args.id !== "string" || !ID.test(args.id) || typeof args.text !== "string" || !args.text.trim() || args.text.length > 24000
           : params?.name !== "board_receive" || keys.length) { error(-32602, "Unknown tool or invalid arguments"); continue; }
-        try {
-          const body = sending ? { op: "send", id: args.id, text: args.text } : { op: "receive" };
-          const bound = session();
-          if (!bound) throw new Error("This messaging server is no longer bound to the card's session.");
-          const caller = env.ENTOMATICAL_TASK ? { ...env, CLAUDE_CODE_SESSION_ID: undefined, CODEX_THREAD_ID: undefined, ENTOMATICAL_SESSION: bound } : env;
-          const reply = await submitRequest(repo, body, caller, io.timeoutMs);
-          send({ id, result: { isError: !!reply.error, content: [{ type: "text", text: reply.error ?? (sending ? reply.note : JSON.stringify(reply.messages ?? [])) }] } });
-        } catch (e) { send({ id, result: { isError: true, content: [{ type: "text", text: e.message }] } }); }
+        if (inflight.size >= MAX_INFLIGHT) {
+          send({ id, result: { isError: true, content: [{ type: "text", text: "Too many concurrent board requests in flight." }] } });
+          continue;
+        }
+        const run = (async () => {
+          try {
+            const body = sending ? { op: "send", id: args.id, text: args.text } : { op: "receive" };
+            const bound = session();
+            if (!bound) throw new Error("This messaging server is no longer bound to the card's session.");
+            const caller = env.ENTOMATICAL_TASK ? { ...env, CLAUDE_CODE_SESSION_ID: undefined, CODEX_THREAD_ID: undefined, ENTOMATICAL_SESSION: bound } : env;
+            const reply = await submitRequest(repo, body, caller, io.timeoutMs);
+            send({ id, result: { isError: !!reply.error, content: [{ type: "text", text: reply.error ?? (sending ? reply.note : JSON.stringify(reply.messages ?? [])) }] } });
+          } catch (e) { send({ id, result: { isError: true, content: [{ type: "text", text: e.message }] } }); }
+        })();
+        inflight.add(run);
+        void run.finally(() => inflight.delete(run));
       } else error(-32601, "Unknown method");
     }
-  } finally { clearInterval(wake); lines.close(); }
+  } finally {
+    clearInterval(wake);
+    try { watcher?.close(); } catch { /* closing */ }
+    lines.close();
+    await Promise.allSettled([...inflight]);
+    if (!io.input) process.stdout.off("error", onStdoutError);
+  }
   return 0;
 }
 

@@ -28,6 +28,10 @@ export function useCodexWsl(distro: string | undefined, home: string) {
   if (distro) rememberCodexHome(distro, home);
   CODEX_DIR = home;
   SESSIONS = path.join(CODEX_DIR, "sessions");
+  rollouts.clear();
+  located.clear();
+  rolloutMetaCache.clear();
+  savedUsageAt = 0;
 }
 /**
  * The distro the Codex extension picks (its first distro whose name starts with "ubuntu", from `wsl.exe --list --quiet`, which
@@ -35,9 +39,10 @@ export function useCodexWsl(distro: string | undefined, home: string) {
  */
 export function findCodexWsl(): { distro: string; home: string } | undefined {
   try {
-    const distro = ubuntuIn(execFileSync("wsl.exe", WSL_LIST, { encoding: "utf16le", timeout: 15_000, windowsHide: true }));
+    // Keep the synchronous startup probe tightly bounded; if WSL is slow or hung, callers fall back to async findCodexWslLater().
+    const distro = ubuntuIn(execFileSync("wsl.exe", WSL_LIST, { encoding: "utf16le", timeout: 2_000, windowsHide: true }));
     if (!distro) return undefined;
-    const home = execFileSync("wsl.exe", wslHomeArgs(distro), { encoding: "utf8", timeout: 15_000, windowsHide: true }).trim();
+    const home = execFileSync("wsl.exe", wslHomeArgs(distro), { encoding: "utf8", timeout: 3_000, windowsHide: true }).trim();
     return home ? { distro, home } : undefined;
   } catch { return undefined; }
 }
@@ -180,13 +185,37 @@ export function rpcClient(child: ChildProcess, onNotification?: (method: string,
   onRequest?: (method: string, params: any) => void): RpcClient {
   const pending = new Map<number, { ok: (v: any) => void; fail: (e: Error) => void }>();
   let next = 1;
-  const write = (m: unknown) => { try { child.stdin?.write(JSON.stringify(m) + "\n"); } catch { /* ended */ } };
+  let closed = false;
+  const write = (m: unknown) => {
+    if (closed || !child.stdin || child.stdin.destroyed || !child.stdin.writable) return false;
+    try { child.stdin.write(JSON.stringify(m) + "\n"); return true; } catch { return false; }
+  };
   const request: Request = (method, params = {}) => new Promise((ok, fail) => {
+    if (closed || !child.stdin || child.stdin.destroyed || !child.stdin.writable) {
+      return fail(new Error("Codex connection is closed."));
+    }
     const id = next++;
     pending.set(id, { ok, fail });
-    write({ id, method, params });
+    try {
+      child.stdin.write(JSON.stringify({ id, method, params }) + "\n");
+    } catch (err) {
+      pending.delete(id);
+      fail(err instanceof Error ? err : new Error(String(err)));
+    }
   });
   const reader = createInterface({ input: child.stdout! });
+  const close = (error: Error) => {
+    if (closed) return;
+    closed = true;
+    reader.close();
+    for (const p of pending.values()) p.fail(error);
+    pending.clear();
+    try { child.stdin?.destroy(); } catch { /* closed */ }
+    try { child.stdout?.destroy(); } catch { /* closed */ }
+    try { child.stderr?.destroy(); } catch { /* closed */ }
+  };
+  child.stdout?.on("error", (e) => close(e instanceof Error ? e : new Error(String(e))));
+  child.stderr?.on("error", () => { /* ignored */ });
   reader.on("line", (line) => {
     let m;
     try { m = JSON.parse(line); } catch { return; }
@@ -201,8 +230,33 @@ export function rpcClient(child: ChildProcess, onNotification?: (method: string,
     }
     else if (m?.method) onNotification?.(m.method, m.params);
   });
-  const close = (error: Error) => { reader.close(); for (const p of pending.values()) p.fail(error); pending.clear(); };
-  return { request, notify: (method, params) => write(params === undefined ? { method } : { method, params }), close };
+  return { request, notify: (method, params) => { write(params === undefined ? { method } : { method, params }); }, close };
+}
+
+function killAppServerChild(child: ChildProcess, detached: boolean): void {
+  const pid = child.pid;
+  const aliveChild = () => child.exitCode === null && child.signalCode === null;
+  try { child.stdin?.end(); } catch { /* closed */ }
+  if (!pid || !aliveChild()) {
+    try { child.kill(); } catch { /* already gone */ }
+    return;
+  }
+  if (process.platform === "win32") {
+    execFile("taskkill", ["/PID", String(pid), "/T", "/F"], { windowsHide: true }, (error) => {
+      if (error && aliveChild()) try { child.kill(); } catch { /* already gone */ }
+    });
+    return;
+  }
+  const send = (sig: NodeJS.Signals) => {
+    if (detached) {
+      try { process.kill(-pid, sig); return; } catch { /* fall back to direct child */ }
+    }
+    try { child.kill(sig); } catch { /* already gone */ }
+  };
+  send("SIGTERM");
+  const escalate = setTimeout(() => { if (aliveChild()) send("SIGKILL"); }, 3000);
+  escalate.unref?.();
+  child.once("exit", () => clearTimeout(escalate));
 }
 
 /** One short app-server conversation: initialize, run `work`, then close the CLI. `args` are extra options, such as `-c` overrides. */
@@ -212,7 +266,8 @@ export function appServer<T>(work: (request: Request) => Promise<T>,
     if (signal?.aborted) return reject(new Error("Cancelled."));
     // An explicit file (tests' fake) runs as is; otherwise the configured Codex, in WSL when Codex runs there.
     const run = file ? { file, args: ["app-server", ...args], env } : codexCommand(["app-server", ...args], undefined, env);
-    const child = spawn(run.file, run.args, { env: run.env, windowsHide: true, stdio: ["pipe", "pipe", "ignore"] });
+    const detached = process.platform !== "win32";
+    const child = spawn(run.file, run.args, { env: run.env, windowsHide: true, stdio: ["pipe", "pipe", "ignore"], detached });
     const rpc = rpcClient(child);
     let done = false;
     const finish = (error?: Error, value?: T) => {
@@ -221,7 +276,9 @@ export function appServer<T>(work: (request: Request) => Promise<T>,
       clearTimeout(timer);
       signal?.removeEventListener("abort", cancel);
       rpc.close(error ?? new Error("Codex closed."));
-      child.kill();
+      killAppServerChild(child, detached);
+      try { child.stdin.destroy(); } catch { /* closed */ }
+      try { child.stdout.destroy(); } catch { /* closed */ }
       if (error) reject(error); else resolve(value as T);
     };
     const cancel = () => finish(new Error("Cancelled."));
@@ -230,6 +287,7 @@ export function appServer<T>(work: (request: Request) => Promise<T>,
     child.on("error", (e) => finish(e));
     child.on("exit", () => finish(new Error("Codex exited before answering.")));
     child.stdin.on("error", (e) => finish(e));
+    child.stdout.on("error", (e) => finish(e));
     rpc.request("initialize", { clientInfo: { name: "entomatical", version: "1" }, capabilities: {} })
       .then(() => { rpc.notify("initialized"); return work(rpc.request); })
       .then((value) => finish(undefined, value), (e) => finish(e instanceof Error ? e : new Error(String(e))));
@@ -250,15 +308,20 @@ export function nameCodexThread(threadId: string, name: string, opts: { file?: s
  * Asked plainly, codex-cli lists 10 models on 28 November 2026; with `includeHidden: true`, 12 (gpt-reserve and codex-auto-review,
  * both hidden). A CLI that refuses `includeHidden` is asked again plainly from the first page, so its models are still listed.
  */
+const MAX_MODEL_PAGES = 100;
 export async function listModels(request: Request): Promise<any[]> {
   const pages = async (extra: Record<string, unknown>) => {
     const all: any[] = [];
+    const seenCursors = new Set<string>();
     let cursor: string | undefined;
-    do {
+    for (let pageCount = 0; pageCount < MAX_MODEL_PAGES; pageCount++) {
       const page = await request("model/list", { ...extra, ...(cursor ? { cursor } : {}) });
       all.push(...(Array.isArray(page?.data) ? page.data : []));
-      cursor = typeof page?.nextCursor === "string" && page.nextCursor ? page.nextCursor : undefined;
-    } while (cursor);
+      const next = typeof page?.nextCursor === "string" && page.nextCursor ? page.nextCursor : undefined;
+      if (!next || seenCursors.has(next)) break;
+      seenCursors.add(next);
+      cursor = next;
+    }
     return all;
   };
   try { return await pages({ includeHidden: true }); } catch { return pages({}); }
@@ -629,10 +692,27 @@ export interface Rollout {
 }
 
 const ROLLOUT_SAMPLE = 1024;
-const rollouts = new Map<string, {
+const ROLLOUT_SLICE = 8 * 1024 * 1024;
+const MAX_ROLLOUT_LINE = 64 * 1024 * 1024;
+const ROLLOUT_CACHE_LIMIT = 256;
+const LOCATED_CACHE_LIMIT = 256;
+
+function lruGet<K, V>(map: Map<K, V>, key: K): V | undefined {
+  const v = map.get(key);
+  if (v !== undefined) { map.delete(key); map.set(key, v); }
+  return v;
+}
+function lruSet<K, V>(map: Map<K, V>, key: K, value: V, limit: number): void {
+  if (map.has(key)) map.delete(key);
+  map.set(key, value);
+  while (map.size > limit) map.delete(map.keys().next().value!);
+}
+
+interface RolloutEntry {
   identity: string; offset: number; modified: bigint; changed: bigint;
-  head: Buffer; end: Buffer; fragments: Buffer[]; state: Rollout;
-}>();
+  head: Buffer; end: Buffer; fragments: Buffer[]; fragmentBytes: number; skipping: boolean; state: Rollout;
+}
+const rollouts = new Map<string, RolloutEntry>();
 const rolloutIdentity = (st: fs.BigIntStats) => `${st.dev}:${st.ino}:${st.birthtimeNs}`;
 
 function readRolloutRange(fd: number, position: number, length: number): Buffer {
@@ -641,22 +721,45 @@ function readRolloutRange(fd: number, position: number, length: number): Buffer 
   return buffer.subarray(0, count);
 }
 
-function applyRolloutBytes(state: Rollout, fragments: Buffer[], bytes: Buffer) {
+function applyRolloutBytes(c: RolloutEntry, bytes: Buffer) {
   let start = 0;
   for (let end = bytes.indexOf(10); end >= 0; end = bytes.indexOf(10, start)) {
-    let record = bytes.subarray(start, end);
+    const piece = bytes.subarray(start, end);
     start = end + 1;
-    if (fragments.length) {
-      fragments.push(record);
-      record = Buffer.concat(fragments);
-      fragments.length = 0;
+    if (c.skipping) {
+      c.skipping = false;
+      continue;
+    }
+    let record: Buffer;
+    if (c.fragments.length) {
+      if (c.fragmentBytes + piece.length > MAX_ROLLOUT_LINE) {
+        c.fragments.length = 0;
+        c.fragmentBytes = 0;
+        continue;
+      }
+      c.fragments.push(piece);
+      record = Buffer.concat(c.fragments);
+      c.fragments.length = 0;
+      c.fragmentBytes = 0;
+    } else {
+      record = piece;
     }
     const line = record.toString("utf8");
     if (!line.trim()) continue;
-    try { apply(state, JSON.parse(line)); } catch { /* a damaged line is skipped */ }
+    try { apply(c.state, JSON.parse(line)); } catch { /* a damaged line is skipped */ }
   }
   // Keep only unfinished bytes, without pinning the overlap or completed records. Join the pieces once, at the newline.
-  if (start < bytes.length) fragments.push(Buffer.from(bytes.subarray(start)));
+  if (start < bytes.length && !c.skipping) {
+    const rem = bytes.subarray(start);
+    if (c.fragmentBytes + rem.length > MAX_ROLLOUT_LINE) {
+      c.fragments.length = 0;
+      c.fragmentBytes = 0;
+      c.skipping = true;
+    } else {
+      c.fragments.push(Buffer.from(rem));
+      c.fragmentBytes += rem.length;
+    }
+  }
 }
 
 const usageOf = (u: any): Tokens | undefined => {
@@ -684,7 +787,7 @@ function apply(s: Rollout, r: any) {
     else if (p.type === "task_complete") {
       if (p.turn_id && s.turnId && p.turn_id !== s.turnId) return;
       s.turn = "review"; s.done = true; s.pending.clear();
-      if (typeof p.last_agent_message === "string") { s.lastReply = p.last_agent_message; const last = s.exchanges.at(-1); if (last) last.reply = p.last_agent_message.trim().slice(0, REPLY_CAP); }
+      if (typeof p.last_agent_message === "string") { const reply = p.last_agent_message.trim().slice(0, REPLY_CAP); s.lastReply = reply; const last = s.exchanges.at(-1); if (last) last.reply = reply; }
     }
     else if (p.type === "turn_aborted") {
       if (p.turn_id && s.turnId && p.turn_id !== s.turnId) return;
@@ -746,7 +849,7 @@ export function readRollout(file: string): Rollout | undefined {
 }
 const rolloutOnce = perPass(readRolloutNow);
 function readRolloutNow(file: string): Rollout | undefined {
-  let c = rollouts.get(file);
+  let c = lruGet(rollouts, file);
   let fd: number | undefined;
   try {
     const seen = fs.statSync(file, { bigint: true });
@@ -757,27 +860,71 @@ function readRolloutNow(file: string): Rollout | undefined {
     // Rollouts normally append. Verify both ends of the consumed prefix on growth, including at a complete line.
     // An in-place rewrite confined to the unsampled middle would require rereading that middle or a writer generation ID.
     if (c && c.offset > c.end.length && !readRolloutRange(fd, 0, c.head.length).equals(c.head)) c = undefined;
-    const position = c ? c.offset - c.end.length : 0;
-    let bytes = readRolloutRange(fd, position, size - position);
-    if (c && !bytes.subarray(0, c.end.length).equals(c.end)) {
-      c = undefined;
-      if (position) bytes = readRolloutRange(fd, 0, size);
+    let position = c ? c.offset - c.end.length : 0;
+    let firstChunk: Buffer | undefined;
+    if (c && c.end.length > 0) {
+      const toRead = Math.min(ROLLOUT_SLICE, size - position);
+      const buf = readRolloutRange(fd, position, toRead);
+      if (!buf.subarray(0, c.end.length).equals(c.end)) {
+        c = undefined;
+        position = 0;
+      } else {
+        firstChunk = buf;
+      }
     }
     if (!c) {
-      c = { identity, offset: 0, modified: st.mtimeNs, changed: st.ctimeNs, head: Buffer.alloc(0), end: Buffer.alloc(0), fragments: [],
+      c = { identity, offset: 0, modified: st.mtimeNs, changed: st.ctimeNs, head: Buffer.alloc(0), end: Buffer.alloc(0), fragments: [], fragmentBytes: 0, skipping: false,
         state: { file, thread: path.basename(file, ".jsonl").slice(-36), exchanges: [], turns: 0, pending: new Map(), tokens: zero(), models: {}, agents: new Map(), steps: 0, doing: "starting", done: false } };
-      rollouts.set(file, c);
+      lruSet(rollouts, file, c, ROLLOUT_CACHE_LIMIT);
     }
-    const appended = bytes.subarray(c.end.length);
-    applyRolloutBytes(c.state, c.fragments, appended);
-    if (c.offset === c.end.length) c.head = Buffer.from(bytes.subarray(0, ROLLOUT_SAMPLE));
-    c.end = Buffer.from(bytes.subarray(-ROLLOUT_SAMPLE));
-    c.offset += appended.length;
+    const updateEnd = (bytes: Buffer) => {
+      if (bytes.length >= ROLLOUT_SAMPLE) {
+        c!.end = Buffer.from(bytes.subarray(-ROLLOUT_SAMPLE));
+      } else if (bytes.length > 0) {
+        const keep = Math.min(c!.end.length, ROLLOUT_SAMPLE - bytes.length);
+        const next = Buffer.alloc(keep + bytes.length);
+        if (keep) c!.end.copy(next, 0, c!.end.length - keep);
+        bytes.copy(next, keep);
+        c!.end = next;
+      }
+    };
+    const consume = (bytes: Buffer) => {
+      if (!bytes.length) return;
+      if (c!.head.length < ROLLOUT_SAMPLE) {
+        const need = Math.min(ROLLOUT_SAMPLE - c!.head.length, bytes.length);
+        const next = Buffer.alloc(c!.head.length + need);
+        if (c!.head.length) c!.head.copy(next, 0);
+        bytes.copy(next, c!.head.length, 0, need);
+        c!.head = next;
+      }
+      applyRolloutBytes(c!, bytes);
+      updateEnd(bytes);
+      c!.offset += bytes.length;
+    };
+    if (firstChunk) {
+      const appended = firstChunk.subarray(c.end.length);
+      position += firstChunk.length;
+      consume(appended);
+    }
+    if (position < size) {
+      const sliceBuf = Buffer.alloc(Math.min(ROLLOUT_SLICE, size - position));
+      while (position < size) {
+        const count = fs.readSync(fd, sliceBuf, 0, Math.min(sliceBuf.length, size - position), position);
+        if (!count) break;
+        position += count;
+        consume(sliceBuf.subarray(0, count));
+      }
+    }
     c.modified = st.mtimeNs;
     c.changed = st.ctimeNs;
     return c.state;
-  } catch { rollouts.delete(file); return undefined; }
-  finally { if (fd !== undefined) fs.closeSync(fd); }
+  } catch (e) {
+    rollouts.delete(file);
+    if ((e as NodeJS.ErrnoException)?.code === "ENOENT") {
+      for (const [thread, entry] of located) if (entry.file === file) located.delete(thread);
+    }
+    return undefined;
+  } finally { if (fd !== undefined) fs.closeSync(fd); }
 }
 
 /** A found session's card status from its rollout: Needs input while an escalated command or a patch waits for the user. */
@@ -822,27 +969,47 @@ const rolloutFiles = perPass((day: string) => { try { return fs.readdirSync(day)
 const located = new Map<string, { file?: string; at: number }>();
 /** The rollout file of a thread, found by its id in the file name. A miss is retried after 10 s. */
 export function rolloutFor(thread: string): string | undefined {
-  const hit = located.get(thread);
+  const hit = lruGet(located, thread);
   if (hit && (hit.file || Date.now() - hit.at < 10_000)) return hit.file;
   let file: string | undefined;
   for (const day of dayFolders("")) {
     const name = rolloutFiles(day).find((n) => n.endsWith(`-${thread}.jsonl`));
     if (name) { file = path.join(day, name); break; }
   }
-  located.set(thread, { file, at: Date.now() });
+  lruSet(located, thread, { file, at: Date.now() }, LOCATED_CACHE_LIMIT);
   return file;
 }
 
+const META_CACHE_LIMIT = 256;
+const rolloutMetaCache = new Map<string, { identity: string; payload: any }>();
+
 function firstRolloutMeta(file: string) {
-  const fd = fs.openSync(file, "r");
-  const buf = Buffer.alloc(1 << 18);
-  let length: number;
-  try { length = fs.readSync(fd, buf, 0, buf.length, 0); } finally { fs.closeSync(fd); }
-  const newline = buf.subarray(0, length).indexOf(10);
+  let fd: number | undefined;
   try {
-    const record = JSON.parse(buf.toString("utf8", 0, newline < 0 ? length : newline));
-    return record?.type === "session_meta" ? record.payload : undefined;
-  } catch { return undefined; }
+    const st = fs.statSync(file, { bigint: true });
+    const identity = rolloutIdentity(st);
+    const hit = lruGet(rolloutMetaCache, file);
+    if (hit && hit.identity === identity) return hit.payload;
+    fd = fs.openSync(file, "r");
+    const fst = fs.fstatSync(fd, { bigint: true });
+    const readLen = Math.min(Number(fst.size), 1 << 18);
+    if (!readLen) return undefined;
+    const buf = Buffer.alloc(readLen);
+    const length = fs.readSync(fd, buf, 0, readLen, 0);
+    const newline = buf.subarray(0, length).indexOf(10);
+    let payload: any;
+    try {
+      const record = JSON.parse(buf.toString("utf8", 0, newline < 0 ? length : newline));
+      payload = record?.type === "session_meta" ? record.payload : undefined;
+    } catch { payload = undefined; }
+    if (newline >= 0) lruSet(rolloutMetaCache, file, { identity: rolloutIdentity(fst), payload }, META_CACHE_LIMIT);
+    return payload;
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException)?.code === "ENOENT") rolloutMetaCache.delete(file);
+    throw e;
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+  }
 }
 
 /**
@@ -864,11 +1031,15 @@ let savedUsageAt = 0;
 /** The rollout's latest rate limits refresh the Codex account's usage file, as Claude's status line does for its accounts. */
 function saveRolloutUsage(r: Rollout) {
   if (!r.rateLimits || !r.at || r.at <= savedUsageAt) return;
-  savedUsageAt = r.at;
-  if ((readUsage(CODEX_DIR)?.at ?? 0) >= r.at) return;
+  if ((readUsage(CODEX_DIR)?.at ?? 0) >= r.at) {
+    savedUsageAt = r.at;
+    return;
+  }
   try {
+    const parsed = parseCodexUsage(r.rateLimits, r.at);
     fs.mkdirSync(USAGE_DIR, { recursive: true });
-    writeFileAtomic(path.join(USAGE_DIR, `${usageKey(CODEX_DIR)}.json`), JSON.stringify(parseCodexUsage(r.rateLimits, r.at)));
+    writeFileAtomic(path.join(USAGE_DIR, `${usageKey(CODEX_DIR)}.json`), JSON.stringify(parsed));
+    savedUsageAt = r.at;
   } catch { /* limits without a known window, or an unwritable folder: Refresh still works */ }
 }
 

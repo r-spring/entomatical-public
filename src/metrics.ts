@@ -120,7 +120,13 @@ export function summarizeStream(records: any[]): Measurement {
   result.complete = result.source === "stream" && !result.diagnostics.some(d => d.metric === "tokens");
   return result;
 }
-interface Cursor { identity: string; anchor: Buffer; offset: number; line: number; modified: number; rows: any[]; diagnostics: MeasurementDiagnostic[] }
+const READ_CHUNK = 1 << 20; // 1 MiB chunked reads so large unread transcripts never allocate a single huge buffer
+const MAX_LINE = 16 << 20; // cap single-line buffering against giant tool_result/base64 lines
+const MAX_CURSOR_DIAGNOSTICS = 200; // cap per-cursor diagnostics retained in memory
+interface Cursor {
+  identity: string; anchor: Buffer; offset: number; line: number; modified: number;
+  rows: any[]; byId?: Map<string, any>; diagnostics: MeasurementDiagnostic[]; diagnosticIds: Set<string>;
+}
 interface History { size: number; modified: number; entries: Map<string, MeasurementDiagnostic>; tail: boolean }
 export class UsageCollector {
   private cursors = new Map<string, Cursor>();
@@ -140,17 +146,24 @@ export class UsageCollector {
     this.touched.clear();
     for (const m of [this.saved, this.pending, this.failures, this.providerReadings]) for (const id of m.keys()) if (!ids.has(id)) m.delete(id);
     for (const [key, d] of this.known) if (d.taskId && !ids.has(d.taskId)) this.known.delete(key);
+    for (const file of this.histories.keys()) {
+      const base = path.basename(file);
+      const id = base.endsWith(".diagnostics.jsonl") ? base.slice(0, -".diagnostics.jsonl".length) : "";
+      if (!id || !ids.has(id)) this.histories.delete(file);
+    }
   }
-  private read(file: string, transcript = false): { rows: any[]; diagnostics: MeasurementDiagnostic[] } {
+  private read(file: string, transcript = false): { rows: Iterable<any>; diagnostics: MeasurementDiagnostic[] } {
     this.touched.add(file);
     let source: Source = { kind: transcript ? "transcript" : "stream", file };
     try {
-      const st = fs.statSync(file), identity = `${st.dev}:${st.ino}`;
+      const st = fs.statSync(file, { bigint: true });
+      const size = Number(st.size), mtimeMs = Number(st.mtimeNs) / 1e6;
+      const identity = `${st.dev}:${st.ino}`;
       source = { ...source, identity };
       if (!st.isFile()) throw Object.assign(new Error("Expected a file"), { code: "EISDIR", syscall: "read" });
       let c = this.cursors.get(file);
       let replaced = false;
-      if (c && c.identity === identity && st.size >= c.offset && (st.size !== c.offset || st.mtimeMs !== c.modified) && c.anchor.length) {
+      if (c && c.identity === identity && size >= c.offset && (size !== c.offset || mtimeMs !== c.modified) && c.anchor.length) {
         const fd = fs.openSync(file, "r");
         try {
           const anchor = Buffer.alloc(c.anchor.length);
@@ -158,38 +171,110 @@ export class UsageCollector {
           replaced = n !== anchor.length || !anchor.equals(c.anchor);
         } finally { fs.closeSync(fd); }
       }
-      if (!c || replaced || c.identity !== identity || st.size < c.offset || (st.size === c.offset && st.mtimeMs !== c.modified)) {
-        c = { identity, anchor: Buffer.alloc(0), offset: 0, line: 1, modified: 0, rows: [], diagnostics: [] }; this.cursors.set(file, c);
+      if (!c || replaced || c.identity !== identity || size < c.offset || (size === c.offset && mtimeMs !== c.modified) || (transcript && !c.byId)) {
+        c = { identity, anchor: Buffer.alloc(0), offset: 0, line: 1, modified: 0, rows: [], byId: transcript ? new Map() : undefined, diagnostics: [], diagnosticIds: new Set() };
+        this.cursors.set(file, c);
       }
-      if (st.size > c.offset) {
+      const addDiag = (d: MeasurementDiagnostic) => {
+        if (c!.diagnosticIds.has(d.id) || c!.diagnostics.length >= MAX_CURSOR_DIAGNOSTICS) return;
+        c!.diagnosticIds.add(d.id);
+        c!.diagnostics.push(d);
+      };
+      const processLine = (text: string, byteOffset: number) => {
+        const location = { ...source, line: c!.line, byteOffset };
+        if (text.trim()) {
+          if (transcript && !text.includes('"type":"assistant"') && !(text.length < 4096 && /"type"\s*:\s*"assistant"/.test(text))) {
+            c!.line++;
+            return;
+          }
+          try {
+            const r = JSON.parse(text);
+            if (!object(r)) addDiag(diagnostic("source_record_invalid", "A recorded JSON value is not an object.", location, recordIssues(r)));
+            else if (transcript) {
+              if (r.type === "assistant" && r.message?.usage) {
+                if (typeof r.message.id !== "string" || !r.message.id) addDiag(diagnostic("source_fields_invalid", "An assistant usage record has no request identity.", location, { missingFields: ["message.id"] }));
+                else {
+                  const rawUsage = r.message.usage;
+                  const usage = object(rawUsage)
+                    ? { input_tokens: rawUsage.input_tokens, cache_read_input_tokens: rawUsage.cache_read_input_tokens, cache_creation_input_tokens: rawUsage.cache_creation_input_tokens }
+                    : rawUsage;
+                  c!.byId!.set(r.message.id, { id: r.message.id, model: r.message.model, usage, at: Date.parse(r.timestamp), _source: location });
+                }
+              }
+            } else if (validRecord(r)) {
+              const row: Record<string, any> = { producer: r.producer, sequence: r.sequence, at: r.at, kind: r.kind, _source: location };
+              if (r.kind === "start") row.resumed = r.resumed;
+              if (r.kind === "result") { row.subtype = r.subtype; row.modelUsage = r.modelUsage; }
+              const last = c!.rows.at(-1);
+              if (r.kind === "activity" && last?.kind === "activity" && last.producer === r.producer && (r.at ?? 0) >= (last.at ?? 0)) {
+                c!.rows[c!.rows.length - 1] = row;
+              } else {
+                c!.rows.push(row);
+              }
+            } else {
+              c!.rows.push({ ...r, _source: location });
+            }
+          } catch (e) { addDiag(diagnostic("source_parse_failed", "JSON parsing failed for a measurement source record.", location, safeError(e))); }
+        }
+        c!.line++;
+      };
+      if (size > c.offset) {
         const fd = fs.openSync(file, "r");
         try {
-          const buffer = Buffer.alloc(st.size - c.offset); const length = fs.readSync(fd, buffer, 0, buffer.length, c.offset);
-          let start = 0;
-          for (let end = buffer.indexOf(10); end >= 0 && end < length; end = buffer.indexOf(10, start)) {
-            const location = { ...source, line: c.line, byteOffset: c.offset + start };
-            const text = buffer.subarray(start, end).toString("utf8");
-            if (text.trim()) {
-              try {
-                const r = JSON.parse(text);
-                if (!object(r)) c.diagnostics.push(diagnostic("source_record_invalid", "A recorded JSON value is not an object.", location, recordIssues(r)));
-                else if (transcript) {
-                  if (r.type === "assistant" && r.message?.usage) {
-                    if (typeof r.message.id !== "string" || !r.message.id) c.diagnostics.push(diagnostic("source_fields_invalid", "An assistant usage record has no request identity.", location, { missingFields: ["message.id"] }));
-                    else c.rows.push({ id: r.message.id, model: r.message.model, usage: r.message.usage, at: Date.parse(r.timestamp), _source: location });
-                  }
-                } else c.rows.push({ ...r, _source: location });
-              } catch (e) { c.diagnostics.push(diagnostic("source_parse_failed", "JSON parsing failed for a measurement source record.", location, safeError(e))); }
+          const prevOffset = c.offset;
+          const buf = Buffer.allocUnsafe(Math.min(READ_CHUNK, size - c.offset));
+          let cursor = c.offset, lineStart = c.offset;
+          let pieces: Buffer[] = [], pieceBytes = 0, oversized = false;
+          while (cursor < size) {
+            const toRead = Math.min(buf.length, size - cursor);
+            const length = fs.readSync(fd, buf, 0, toRead, cursor);
+            if (!length) break;
+            let start = 0;
+            for (let end = buf.indexOf(10, start); end >= 0 && end < length; end = buf.indexOf(10, start)) {
+              if (!pieces.length && !oversized) {
+                processLine(buf.subarray(start, end).toString("utf8"), cursor + start);
+              } else if (!oversized) {
+                const segLen = end - start;
+                if (pieceBytes + segLen <= MAX_LINE) {
+                  if (segLen) pieces.push(Buffer.from(buf.subarray(start, end)));
+                  processLine(Buffer.concat(pieces).toString("utf8"), lineStart);
+                } else {
+                  c.line++; // skip oversized line without OOM
+                }
+              } else {
+                c.line++; // end of oversized line
+              }
+              pieces = []; pieceBytes = 0; oversized = false;
+              start = end + 1;
+              lineStart = cursor + start;
+              c.offset = lineStart;
             }
-            c.line++; start = end + 1;
+            if (start < length) {
+              const rem = length - start;
+              if (!oversized) {
+                if (pieceBytes + rem <= MAX_LINE) {
+                  pieces.push(Buffer.from(buf.subarray(start, length)));
+                  pieceBytes += rem;
+                } else {
+                  oversized = true;
+                  pieces = []; pieceBytes = 0;
+                }
+              }
+            }
+            cursor += length;
           }
-          if (start) c.anchor = Buffer.from(Buffer.concat([c.anchor, buffer.subarray(Math.max(0, start - 64), start)]).subarray(-64));
-          c.offset += start; c.modified = st.mtimeMs;
+          if (c.offset > prevOffset) {
+            const anchorLen = Math.min(64, c.offset);
+            const anchorBuf = Buffer.alloc(anchorLen);
+            const readAnchor = fs.readSync(fd, anchorBuf, 0, anchorLen, c.offset - anchorLen);
+            c.anchor = readAnchor === anchorLen ? anchorBuf : anchorBuf.subarray(0, readAnchor);
+          }
+          c.modified = mtimeMs;
         } finally { fs.closeSync(fd); }
       }
       const diagnostics = [...c.diagnostics];
-      if (st.size > c.offset) diagnostics.push(diagnostic("source_record_partial", "The source ends with an unfinished JSONL record.", { ...source, line: c.line, byteOffset: c.offset }));
-      return { rows: c.rows, diagnostics };
+      if (size > c.offset) diagnostics.push(diagnostic("source_record_partial", "The source ends with an unfinished JSONL record.", { ...source, line: c.line, byteOffset: c.offset }));
+      return { rows: c.byId ? c.byId.values() : c.rows, diagnostics };
     } catch (e) { return { rows: [], diagnostics: [diagnostic("source_read_failed", "A measurement source could not be read.", source, safeError(e))] }; }
   }
   session(task: Task): Measurement {
@@ -210,7 +295,7 @@ export class UsageCollector {
     try { files = streamNames(dir).filter(f => task.sessionId && f.startsWith(task.sessionId + ".") && f.endsWith(".jsonl")); }
     catch (e) { errors.push(diagnostic("source_read_failed", "The stream directory could not be read.", { kind: "stream", file: dir }, safeError(e))); }
     const records = files.map(f => this.read(path.join(dir, f)));
-    const stream = summarizeStream(records.flatMap(r => r.rows).sort((a, b) => (a.at || 0) - (b.at || 0) || (a.sequence || 0) - (b.sequence || 0)));
+    const stream = summarizeStream(records.flatMap(r => [...r.rows]).sort((a, b) => (a.at || 0) - (b.at || 0) || (a.sequence || 0) - (b.sequence || 0)));
     if (!files.length) note(stream, diagnostic("source_unavailable", "No captured usage stream exists for this session.", { kind: "stream", file: dir }));
     for (const d of [...errors, ...records.flatMap(r => r.diagnostics)]) note(stream, d);
     const lastWork = this.board.events(task.id).filter(e => e.hook_event_name === "UserPromptSubmit" || e.hook_event_name === "PostToolUse").reduce((n, e) => Math.max(n, e.t), 0);
@@ -299,8 +384,9 @@ export class UsageCollector {
       for (const d of pending.values()) { const prior = history.entries.get(d.id)!; d.firstObservedAt = prior.firstObservedAt; d.stored = true; this.known.set(d.id, d); }
       for (const d of measurement.diagnostics) { d.firstObservedAt = history.entries.get(d.id)!.firstObservedAt; d.stored = true; }
       const json = JSON.stringify({ version: 1, taskId: task.id, sessionId: task.sessionId, account: task.account, ...measurement });
+      const digest = crypto.createHash("sha256").update(json).digest("hex");
       target = path.join(dir, `${task.id}.json`);
-      if (this.saved.get(task.id) !== json) { writeFileAtomic(target, json); this.saved.set(task.id, json); }
+      if (this.saved.get(task.id) !== digest) { writeFileAtomic(target, json); this.saved.set(task.id, digest); }
       this.pending.delete(task.id);
     } catch (e) {
       const d = diagnostic("diagnostic_write_failed", (target === file ? "Diagnostic evidence could not be persisted; unsaved evidence remains in memory until writing succeeds." : "The measurement snapshot could not be saved; the diagnostic journal was written."), { kind: "diagnostics", file: target }, safeError(e), "diagnostics");

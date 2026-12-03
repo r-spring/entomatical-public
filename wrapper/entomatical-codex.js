@@ -1,16 +1,26 @@
 #!/usr/bin/env node
-// The Codex relay (F37, Linux and macOS): chatgpt.cliExecutable names this file (placed at ~/.entomatical/entomatical-codex), so the
+// The Codex relay (F37): chatgpt.cliExecutable names this script or its Windows launcher, so the
 // Codex extension starts it as its CLI. Anything but `app-server` passes through directly. For `app-server` it passes every
 // JSON-RPC line both ways and opens a socket on which Entomatical (this window's extension host, our parent) reads both directions
 // and adds its own requests to the same server; answers to those (ids "ento-...") never reach the Codex extension.
 // Node built-ins only: it runs before Entomatical's own code is loaded.
 "use strict";
 const fs = require("fs"), net = require("net"), os = require("os"), path = require("path"), { spawn } = require("child_process");
+const { createHash, randomBytes } = require("crypto");
+const win = process.platform === "win32";
+const hostPid = win ? Number(process.env.ENTOMATICAL_CODEX_HOST_PID) : process.ppid;
+delete process.env.ENTOMATICAL_CODEX_HOST_PID;
 
 const self = fs.realpathSync(__filename);
 const real = (f) => { try { return fs.realpathSync(f); } catch { return undefined; } };
+const launcher = win ? real(path.join(path.dirname(self), "entomatical-codex.exe"))?.toLowerCase() : undefined;
 const runnable = (f) => {
-  try { if (!fs.statSync(f).isFile()) return false; fs.accessSync(f, fs.constants.X_OK); return real(f) !== self; } catch { return false; }
+  try {
+    if (!fs.statSync(f).isFile()) return false;
+    fs.accessSync(f, fs.constants.X_OK);
+    const resolved = real(f);
+    return !!resolved && resolved !== self && (!launcher || resolved.toLowerCase() !== launcher);
+  } catch { return false; }
 };
 function readInner() {
   try { return fs.readFileSync(path.join(os.homedir(), ".entomatical", "codex-inner"), "utf8").split(/\r?\n/, 2); } catch { return []; }
@@ -18,20 +28,81 @@ function readInner() {
 /** ~/.entomatical/codex-inner's first line, else the first runnable codex on PATH that is not this relay. */
 function realCodex(inner) {
   if (inner && runnable(inner)) return inner;
-  for (const dir of (process.env.PATH ?? "").split(":")) {
-    if (path.isAbsolute(dir) && runnable(path.join(dir, "codex"))) return path.join(dir, "codex");
+  for (const dir of (process.env.PATH ?? "").split(path.delimiter)) {
+    if (!path.isAbsolute(dir)) continue;
+    const file = path.join(dir, win ? "codex.exe" : "codex");
+    if (runnable(file)) return file;
   }
   return undefined;
 }
 
-function lines(stream, on) {
-  let buf = "";
+const MAX_STDIO_LINE = 64 * 1024 * 1024;
+const MAX_CLIENT_LINE = 16 * 1024 * 1024;
+
+function lines(stream, on, { maxLen = Infinity, authenticating, onOverflow } = {}) {
+  const parts = [];
+  let len = 0, skipping = false;
   stream.setEncoding("utf8");
   stream.on("data", (d) => {
-    buf += d;
-    for (let i; (i = buf.indexOf("\n")) >= 0; buf = buf.slice(i + 1)) on(buf.slice(0, i));
+    let from = 0;
+    for (let nl; (nl = d.indexOf("\n", from)) >= 0; from = nl + 1) {
+      const tail = d.slice(from, nl);
+      if (skipping) {
+        onOverflow(tail + "\n");
+        skipping = false;
+        continue;
+      }
+      if (len + tail.length > maxLen) {
+        if (onOverflow) {
+          for (const p of parts) onOverflow(p);
+          parts.length = 0;
+          len = 0;
+          onOverflow(tail + "\n");
+          continue;
+        }
+        stream.destroy();
+        return;
+      }
+      const line = parts.length ? (parts.push(tail), parts.join("")) : tail;
+      parts.length = 0;
+      len = 0;
+      on(line);
+      if (stream.destroyed) return;
+    }
+    if (from < d.length) {
+      const rest = from === 0 ? d : d.slice(from);
+      if (skipping) { onOverflow(rest); return; }
+      len += rest.length;
+      if ((authenticating?.() && len > 64) || len > maxLen) {
+        if (onOverflow && !(authenticating?.())) {
+          for (const p of parts) onOverflow(p);
+          parts.length = 0;
+          len = 0;
+          skipping = true;
+          onOverflow(rest);
+          return;
+        }
+        stream.destroy();
+        return;
+      }
+      parts.push(rest);
+    }
   });
 }
+const makeWriter = (src, dst) => {
+  let paused = false;
+  return (data) => {
+    if (dst.destroyed || dst.writableEnded) return;
+    if (!dst.write(data) && !paused) {
+      paused = true;
+      src.pause();
+      dst.once("drain", () => {
+        paused = false;
+        if (!src.destroyed) src.resume();
+      });
+    }
+  };
+};
 const parse = (line) => { try { const m = JSON.parse(line); return m && typeof m === "object" ? m : {}; } catch { return {}; } };
 
 const args = process.argv.slice(2);
@@ -48,58 +119,137 @@ if (!args.includes("app-server")) { // --version, login and the like: straight t
   const child = spawn(codex, args, { env, stdio: "inherit" });
   child.on("error", (e) => { process.stderr.write(`entomatical-codex: ${e.message}\n`); process.exit(127); });
   child.on("exit", (code, signal) => process.exit(code ?? (signal ? 128 + (os.constants.signals[signal] ?? 0) : 1)));
-  for (const s of ["SIGTERM", "SIGINT"]) process.on(s, () => child.kill(s));
+  for (const s of win ? ["SIGTERM", "SIGINT"] : ["SIGTERM", "SIGINT", "SIGHUP"]) process.on(s, () => child.kill(s));
 } else {
-  const child = spawn(codex, args, { env, stdio: ["pipe", "pipe", "inherit"] });
+  const child = spawn(codex, args, { env, stdio: ["pipe", "pipe", "inherit"], detached: !win });
   child.on("error", (e) => { process.stderr.write(`entomatical-codex: ${e.message}\n`); process.exit(127); });
   child.stdin.on("error", () => { /* the server ended; its exit ends us */ });
+  process.stdin.on("error", () => { /* extension closed stdin */ });
   const clients = new Set();
   let ready = false, initId;
-  const send = (c, msg) => {
+  const sendRaw = (c, payload) => {
     // A client that stops reading is dropped rather than holding memory for the extension's traffic.
     if (c.writableLength > 16 * 1024 * 1024) return void c.destroy();
-    c.write(JSON.stringify(msg) + "\n");
+    c.write(payload);
   };
-  const tell = (msg) => { for (const c of clients) send(c, msg); };
+  const send = (c, msg) => sendRaw(c, JSON.stringify(msg) + "\n");
+  const tell = (msg) => {
+    if (!clients.size) return;
+    const payload = JSON.stringify(msg) + "\n";
+    for (const c of clients) sendRaw(c, payload);
+  };
+
+  const toChild = makeWriter(process.stdin, child.stdin);
+  const toStdout = makeWriter(child.stdout, process.stdout);
 
   lines(process.stdin, (line) => {
-    const m = parse(line);
-    if (m.method === "initialize" && m.id !== undefined) initId = m.id;
+    if (!ready && line.includes('"initialize"')) {
+      const m = parse(line);
+      if (m.method === "initialize" && m.id !== undefined) initId = m.id;
+    }
     tell({ dir: "ext>", line });
-    child.stdin.write(line + "\n");
-  });
+    toChild(line + "\n");
+  }, { maxLen: MAX_STDIO_LINE, onOverflow: toChild });
   process.stdin.on("end", () => child.stdin.end());
   lines(child.stdout, (line) => {
-    const m = parse(line);
     tell({ dir: "srv>", line });
-    if (!("method" in m) && typeof m.id === "string" && m.id.startsWith("ento-")) return; // Entomatical's own answer
-    process.stdout.write(line + "\n");
-    if (!ready && initId !== undefined && !("method" in m) && m.id === initId && "result" in m) {
-      ready = true;
-      tell({ dir: "relay", ready });
+    const maybeEnto = line.includes('"ento-');
+    const maybeInit = !ready && initId !== undefined && line.includes('"result"');
+    if (maybeEnto || maybeInit) {
+      const m = parse(line);
+      if (maybeEnto && !("method" in m) && typeof m.id === "string" && m.id.startsWith("ento-")) return; // Entomatical's own answer
+      toStdout(line + "\n");
+      if (maybeInit && !("method" in m) && m.id === initId && "result" in m) {
+        ready = true;
+        tell({ dir: "relay", ready });
+      }
+    } else {
+      toStdout(line + "\n");
     }
-  });
+  }, { maxLen: MAX_STDIO_LINE, onOverflow: toStdout });
 
   const dir = path.join(os.homedir(), ".entomatical", "codex-relay");
-  const sock = path.join(dir, `${process.ppid}.sock`);
-  let ino;
+  const endpoint = path.join(dir, `${hostPid}.${win ? "endpoint" : "sock"}`);
+  // Windows pipes are discoverable outside the user's profile. Require proof from the per-user file before exposing any traffic.
+  const proof = win ? randomBytes(32).toString("hex") : undefined;
+  const sock = proof ? `\\\\.\\pipe\\entomatical-codex-${createHash("sha256").update(proof).digest("hex")}` : endpoint;
+  let ino, server;
   try {
+    if (!Number.isSafeInteger(hostPid) || hostPid <= 0) throw new Error("the Windows launcher did not supply its parent PID");
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-    fs.chmodSync(dir, 0o700);
-    fs.rmSync(sock, { force: true }); // stale, from a server this window ran before
-    const server = net.createServer((c) => {
-      clients.add(c);
+    if (!win) {
+      fs.chmodSync(dir, 0o700);
+      fs.rmSync(sock, { force: true }); // stale, from a server this window ran before
+    }
+    server = net.createServer((c) => {
       const drop = () => clients.delete(c);
       c.on("close", drop);
       c.on("error", drop);
-      lines(c, (line) => child.stdin.write(line + "\n"));
-      send(c, { dir: "relay", ready });
+      const admit = () => { c.setTimeout(0); clients.add(c); send(c, { dir: "relay", ready }); };
+      if (proof) c.setTimeout(1000, () => c.destroy());
+      else admit();
+      const fromClient = makeWriter(c, child.stdin);
+      lines(c, (line) => {
+        if (clients.has(c)) fromClient(line + "\n");
+        else if (line === proof) admit();
+        else c.destroy();
+      }, { maxLen: MAX_CLIENT_LINE, authenticating: proof ? () => !clients.has(c) : undefined });
     });
     server.on("error", (e) => process.stderr.write(`entomatical-codex: socket ${sock}: ${e.message}\n`));
-    server.listen(sock, () => { try { ino = fs.statSync(sock).ino; } catch { /* gone */ } });
+    server.listen(sock, () => {
+      try {
+        if (proof) {
+          const tmp = `${endpoint}.${process.pid}.tmp`;
+          try {
+            fs.writeFileSync(tmp, proof, { mode: 0o600 });
+            for (let attempt = 1; ; attempt++) {
+              try { fs.renameSync(tmp, endpoint); break; } catch (e) {
+                if (attempt >= 5 || (e.code !== "EPERM" && e.code !== "EBUSY")) throw e;
+                Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+              }
+            }
+          } catch (e) {
+            try { fs.rmSync(tmp, { force: true }); } catch { /* gone */ }
+            throw e;
+          }
+        } else ino = fs.statSync(sock).ino;
+      } catch (e) { process.stderr.write(`entomatical-codex: could not announce the panel relay: ${e.message}\n`); }
+    });
   } catch (e) { process.stderr.write(`entomatical-codex: socket ${sock}: ${e.message}\n`); } // the extension's traffic still passes
   // Only our own socket: a server the extension started after us may already have replaced it.
-  process.on("exit", () => { try { if (ino !== undefined && fs.statSync(sock).ino === ino) fs.rmSync(sock); } catch { /* gone */ } });
-  for (const s of ["SIGTERM", "SIGINT"]) process.on(s, () => child.kill(s));
-  child.on("close", (code, signal) => process.exit(code ?? (signal ? 128 + (os.constants.signals[signal] ?? 0) : 1)));
+  let cleaned = false;
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    try { server?.close(); } catch { /* closing */ }
+    try {
+      if (proof ? fs.readFileSync(endpoint, "utf8") === proof : ino !== undefined && fs.statSync(endpoint).ino === ino) fs.rmSync(endpoint);
+    } catch { /* gone */ }
+  };
+  process.on("exit", cleanup);
+  let stopping = false;
+  const killGroup = (sig) => {
+    try { process.kill(win ? child.pid : -child.pid, sig); } catch { /* already gone */ }
+  };
+  const stop = (sig) => {
+    if (stopping) return;
+    stopping = true;
+    cleanup();
+    if (win) {
+      killGroup(sig);
+      process.exit(128 + (os.constants.signals[sig] ?? 0));
+    }
+    killGroup(sig);
+    setTimeout(() => {
+      killGroup("SIGKILL");
+      process.exit(128 + (os.constants.signals[sig] ?? 0));
+    }, 3000).unref();
+  };
+  for (const s of win ? ["SIGTERM", "SIGINT"] : ["SIGTERM", "SIGINT", "SIGHUP"]) process.on(s, () => stop(s));
+  process.stdout.on("error", () => stop("SIGTERM"));
+  child.on("close", (code, signal) => {
+    if (stopping && !win) killGroup("SIGKILL");
+    cleanup();
+    process.exit(code ?? (signal ? 128 + (os.constants.signals[signal] ?? 0) : 1));
+  });
 }

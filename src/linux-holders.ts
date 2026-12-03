@@ -25,7 +25,10 @@ export function rememberChildren(pid: number, started: string, children: Map<num
       if (procStat(fs.readFileSync(`${dir}/stat`, "utf8")).started !== parent.started) continue;
       const found = [];
       for (const tid of fs.readdirSync(`${dir}/task`)) {
-        for (const id of fs.readFileSync(`${dir}/task/${tid}/children`, "utf8").trim().split(/\s+/).filter(Boolean)) {
+        let kids: string;
+        try { kids = fs.readFileSync(`${dir}/task/${tid}/children`, "utf8"); }
+        catch { continue; /* the thread exited */ }
+        for (const id of kids.trim().split(/\s+/).filter(Boolean)) {
           try {
             const child = procStat(fs.readFileSync(`/proc/${id}/stat`, "utf8"));
             if (child.parent === parent.pid) found.push({ pid: Number(id), started: child.started });

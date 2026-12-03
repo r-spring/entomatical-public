@@ -3,8 +3,7 @@
 import * as crypto from "crypto";
 import * as fs from "fs";
 import * as path from "path";
-import { execFileSync } from "child_process";
-import { writeFileAtomic } from "./sessions";
+import { execFileSync, spawnSync } from "child_process";
 import type { PlanFile, PlanCard } from "./plan";
 import type { Catalogue } from "./checks";
 import type { Governance } from "./orchestrator";
@@ -63,22 +62,117 @@ export interface Manifest {
   governance: Governance;
 }
 export interface PlanApproval { id: string; hash: string; manifest: Manifest }
+const HASH_CHUNK = 1 << 20; // 1 MiB chunked reads/copies so large plan inputs never allocate a single huge buffer
+const MAX_PLAN_INPUT_BYTES = 50 << 20; // 50 MiB cap for synchronous plan input retention
+const GIT_TIMEOUT_MS = 20_000;
+
+class InputSizeError extends Error {}
+
 /** Never follow a source symlink outside the repository or accept a missing input as an approved value. */
-function sourceBytes(repo: string, rel: string): Buffer {
+function resolveSourceFile(repo: string, rel: string): string {
   if (!safePath(rel)) throw new Error(`Unsafe plan source: ${rel}`);
   const root = fs.realpathSync(repo), real = fs.realpathSync(path.join(repo, rel));
   if (!real.startsWith(root + path.sep) || !fs.statSync(real).isFile()) throw new Error(`Plan source is not a file in the repository: ${rel}`);
-  return fs.readFileSync(real);
+  return real;
 }
-const bytesHash = (bytes: Buffer) => crypto.createHash("sha256").update(bytes).digest("hex");
-export const sourceHash = (repo: string, rel: string) => bytesHash(sourceBytes(repo, rel));
+function hashFile(file: string): string {
+  const h = crypto.createHash("sha256");
+  const fd = fs.openSync(file, "r");
+  try {
+    const buf = Buffer.allocUnsafe(HASH_CHUNK);
+    for (;;) {
+      const n = fs.readSync(fd, buf, 0, buf.length, null);
+      if (!n) break;
+      h.update(n === buf.length ? buf : buf.subarray(0, n));
+    }
+  } finally { fs.closeSync(fd); }
+  return h.digest("hex");
+}
+export const sourceHash = (repo: string, rel: string) => hashFile(resolveSourceFile(repo, rel));
+
+function writeChunk(fd: number, buf: Buffer, len: number) {
+  let pos = 0;
+  while (pos < len) pos += fs.writeSync(fd, buf, pos, len - pos);
+}
+function atomicRename(tmp: string, target: string) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      fs.renameSync(tmp, target);
+      return;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (attempt >= 4 || (code !== "EPERM" && code !== "EBUSY")) throw err;
+      const until = Date.now() + 50 * attempt;
+      while (Date.now() < until);
+    }
+  }
+}
+function copyFileChecked(src: string, target: string, expectedHash: string, name: string): boolean {
+  const tmp = `${target}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+  const srcFd = fs.openSync(src, "r");
+  let dstFd: number | undefined;
+  try {
+    if (fs.fstatSync(srcFd).size > MAX_PLAN_INPUT_BYTES) {
+      throw new InputSizeError(`Plan input ${name} exceeds the 50 MiB retention limit.`);
+    }
+    dstFd = fs.openSync(tmp, "w");
+    const h = crypto.createHash("sha256");
+    const buf = Buffer.allocUnsafe(HASH_CHUNK);
+    for (;;) {
+      const n = fs.readSync(srcFd, buf, 0, buf.length, null);
+      if (!n) break;
+      h.update(n === buf.length ? buf : buf.subarray(0, n));
+      writeChunk(dstFd, buf, n);
+    }
+    fs.fsyncSync(dstFd);
+    fs.closeSync(dstFd); dstFd = undefined;
+    if (h.digest("hex") !== expectedHash) { fs.rmSync(tmp, { force: true }); return false; }
+    atomicRename(tmp, target);
+    return true;
+  } catch (err) {
+    if (dstFd !== undefined) { try { fs.closeSync(dstFd); } catch { /* ignore */ } }
+    fs.rmSync(tmp, { force: true });
+    throw err;
+  } finally {
+    fs.closeSync(srcFd);
+  }
+}
+function gitCatFileChecked(repo: string, object: string, target: string, expectedHash: string, name: string): boolean {
+  const sizeText = execFileSync("git", ["cat-file", "-s", object], { cwd: repo, windowsHide: true, timeout: GIT_TIMEOUT_MS, stdio: ["ignore", "pipe", "ignore"] }).toString("utf8").trim();
+  const size = Number(sizeText);
+  if (!Number.isFinite(size) || size < 0) return false;
+  if (size > MAX_PLAN_INPUT_BYTES) throw new InputSizeError(`Plan input ${name} exceeds the 50 MiB retention limit.`);
+  const tmp = `${target}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+  let dstFd: number | undefined;
+  try {
+    dstFd = fs.openSync(tmp, "w");
+    const res = spawnSync("git", ["cat-file", "blob", object], { cwd: repo, windowsHide: true, timeout: GIT_TIMEOUT_MS, stdio: ["ignore", dstFd, "ignore"] });
+    if (res.error || res.status !== 0) {
+      fs.closeSync(dstFd); dstFd = undefined;
+      fs.rmSync(tmp, { force: true });
+      return false;
+    }
+    fs.fsyncSync(dstFd);
+    fs.closeSync(dstFd); dstFd = undefined;
+    if (hashFile(tmp) !== expectedHash) { fs.rmSync(tmp, { force: true }); return false; }
+    atomicRename(tmp, target);
+    return true;
+  } catch (err) {
+    if (dstFd !== undefined) { try { fs.closeSync(dstFd); } catch { /* ignore */ } }
+    fs.rmSync(tmp, { force: true });
+    throw err;
+  }
+}
 
 /** Keep the approved bytes outside the mutable project. Older runs can recover a matching copy from their original commit. */
 export function retainPlanInputs(repo: string, directory: string, m: Manifest): void {
+  directory = path.resolve(directory);
   const directories = new Set([path.dirname(path.dirname(directory))]); // the board's existing storage directory
   function ensureDirectory(dir: string) {
+    dir = path.resolve(dir);
     if (directories.has(dir)) return;
-    ensureDirectory(path.dirname(dir));
+    const parent = path.dirname(dir);
+    if (parent !== dir) ensureDirectory(parent);
     const entry = fs.lstatSync(dir, { throwIfNoEntry: false });
     if (entry && !entry.isDirectory()) throw new Error(`The saved plan input directory is not an ordinary directory: ${dir}`);
     if (!entry) fs.mkdirSync(dir, { recursive: true });
@@ -93,30 +187,37 @@ export function retainPlanInputs(repo: string, directory: string, m: Manifest): 
       if (!entry.isFile() || sourceHash(directory, name) !== hash) throw new Error(`The saved copy of plan input ${name} differs from its approved hash. Restore that copy before continuing.`);
       continue;
     }
-    let bytes: Buffer | undefined;
-    try { bytes = sourceBytes(repo, name); } catch { /* a file from an older run may have moved */ }
-    if (!bytes || bytesHash(bytes) !== hash) {
+    let retained = false;
+    try {
+      const src = resolveSourceFile(repo, name);
+      retained = copyFileChecked(src, target, hash, name);
+    } catch (err) {
+      if (err instanceof InputSizeError) throw err;
+      /* a file from an older run may have moved */
+    }
+    if (!retained) {
       const commit = m.governance.target?.sha;
       if (commit && /^[0-9a-f]{40,64}$/.test(commit)) {
         try {
-          const object = `${commit}:${name}`, size = Number(execFileSync("git", ["cat-file", "-s", object], { cwd: repo, stdio: ["ignore", "pipe", "ignore"] }));
-          bytes = execFileSync("git", ["cat-file", "blob", object], { cwd: repo, maxBuffer: size + 1, stdio: ["ignore", "pipe", "ignore"] });
-        } catch { /* a previously uncommitted input might exist only in its original working copy */ }
+          retained = gitCatFileChecked(repo, `${commit}:${name}`, target, hash, name);
+        } catch (err) {
+          if (err instanceof InputSizeError) throw err;
+          /* a previously uncommitted input might exist only in its original working copy */
+        }
       }
     }
-    if (!bytes || bytesHash(bytes) !== hash) throw new Error(`Cannot recover the approved bytes of plan input ${name}. Restore the file with SHA-256 ${hash} to continue this run.`);
-    writeFileAtomic(target, bytes, true);
+    if (!retained) throw new Error(`Cannot recover the approved bytes of plan input ${name}. Restore the file with SHA-256 ${hash} to continue this run.`);
   }
 }
 export function manifest(repo: string, file: string, plan: PlanFile, cards: PlanCard[], catalogue: Catalogue | undefined, governance: Governance): Manifest {
   const names = [...new Set(cards.flatMap(({ step: s }) => [...(s.source ? [s.source] : []), ...(s.contract?.reads ?? []), ...(s.contract?.gate?.evidence ?? [])]))].sort();
   const checks = Object.fromEntries([...new Set([...cards.flatMap((c) => c.step.checks ?? []), ...(plan.deliveryChecks ?? [])])].sort().map((n) => [n, catalogue![n]]));
   return { plan, cards, checks, sources: Object.fromEntries(names.map((n) => [n, sourceHash(repo, n)])), file,
-    fileHash: crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex"), governance };
+    fileHash: hashFile(file), governance };
 }
 export function manifestProblem(repo: string, m: Manifest, catalogue: Catalogue | undefined): string | undefined {
   try {
-    if (crypto.createHash("sha256").update(fs.readFileSync(m.file)).digest("hex") !== m.fileHash) return "The plan file changed after preview; preview and approve it again.";
+    if (hashFile(m.file) !== m.fileHash) return "The plan file changed after preview; preview and approve it again.";
     for (const [name, hash] of Object.entries(m.sources)) if (sourceHash(repo, name) !== hash) return `Plan source ${name} changed after approval; preview and approve a new run.`;
     for (const [name, check] of Object.entries(m.checks)) if (digest(catalogue?.[name]) !== digest(check)) return `Check ${name} changed after approval; preview and approve a new run.`;
   } catch (e) { return `Approved plan input is unavailable: ${e instanceof Error ? e.message : e}`; }

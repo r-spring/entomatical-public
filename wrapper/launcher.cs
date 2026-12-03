@@ -1,5 +1,5 @@
-// Entomatical panel wrapper launcher for Windows (user setting claudeCode.claudeProcessWrapper).
-// The extension runs: entomatical-claude.exe <path to claude.exe> <cli args...>
+// Entomatical panel wrapper launcher for Windows. The same binary is placed as entomatical-claude.exe
+// (claudeProcessWrapper) and entomatical-codex.exe (cliExecutable).
 //
 // The wrapper itself is entomatical-claude.js beside this file, the same one Linux runs; read its header for what it does.
 // This only starts it with node, because Claude Code starts the wrapper as a program and Windows cannot start a .js file
@@ -20,14 +20,24 @@ static class Program
     static int Main(string[] argv)
     {
         KillChildrenWithMe();
-        var script = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "entomatical-claude.js");
+        var codex = string.Equals(Path.GetFileNameWithoutExtension(Environment.GetCommandLineArgs()[0]), "entomatical-codex", StringComparison.OrdinalIgnoreCase);
+        var name = codex ? "entomatical-codex" : "entomatical-claude";
+        var script = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, name + ".js");
         var node = FindNode();
         if (node == null)
         {
-            Console.Error.WriteLine("entomatical-claude: node.exe is not on PATH. Install Node.js, or run 'Entomatical: Use Terminal Instead'.");
+            Console.Error.WriteLine(name + ": node.exe is not on PATH. Install Node.js or choose Terminal when starting the card.");
             return 127;
         }
         var psi = new ProcessStartInfo(node, string.Join(" ", new[] { script }.Concat(argv).Select(Quote))) { UseShellExecute = false };
+        // Node's parent is this launcher. The relay belongs to the extension host that started us.
+        if (codex)
+        {
+            var info = new IntPtr[6];
+            int length;
+            if (NtQueryInformationProcess(GetCurrentProcess(), 0, info, info.Length * IntPtr.Size, out length) == 0)
+                psi.EnvironmentVariables["ENTOMATICAL_CODEX_HOST_PID"] = info[5].ToInt64().ToString();
+        }
         using (var child = Process.Start(psi))
         {
             child.WaitForExit();
@@ -39,7 +49,8 @@ static class Program
     // "C:tools") would be read against the current folder, which is the task's repo, so only full paths count (review, 5 Nov 2026).
     static string FindNode()
     {
-        foreach (var dir in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(';'))
+        // The char-array overload is available on both .NET Framework and Mono.
+        foreach (var dir in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(new[] { ';' }))
         {
             try
             {
@@ -95,6 +106,7 @@ static class Program
     [DllImport("kernel32.dll")] static extern bool SetInformationJobObject(IntPtr job, int infoClass, ref ExtendedLimits info, int length);
     [DllImport("kernel32.dll")] static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
     [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
+    [DllImport("ntdll.dll")] static extern int NtQueryInformationProcess(IntPtr process, int infoClass, [Out] IntPtr[] info, int size, out int length);
     static IntPtr job; // held open for the life of the process
 
     static void KillChildrenWithMe()

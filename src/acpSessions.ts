@@ -50,48 +50,146 @@ export function acpOpenFiles(repo: string, procDir = "/proc"): AcpOpenFile[] {
   return out;
 }
 
+const FIRST_PROMPT_CHUNK = 64 * 1024;
+const FIRST_PROMPT_MAX_SCAN = 16 * 1024 * 1024;
+const FIRST_PROMPT_MAX_LINE = 4 * 1024 * 1024;
+
+function parseGrokPromptLine(line: string): string | undefined {
+  if (!line.includes('"prompt_index"')) return undefined;
+  let j: any;
+  try { j = JSON.parse(line); } catch { return undefined; }
+  if (j?.type !== "user" || j.prompt_index === undefined) return undefined;
+  const parts = typeof j.content === "string" ? [j.content] : Array.isArray(j.content) ? j.content.map((c: any) => (typeof c?.text === "string" ? c.text : "")) : [];
+  const prompt = parts.join("\n").replace(/^\s*<user_query>\s*/, "").replace(/\s*<\/user_query>\s*$/, "").trim();
+  return prompt || undefined;
+}
+
 /** The first prompt of a Grok session (its chat_history.jsonl): the first user entry Grok numbered, without its <user_query> tags. */
 export function grokFirstPrompt(history: string): string | undefined {
-  const text = read(history);
-  for (const line of text.split("\n")) {
-    if (!line.includes('"prompt_index"')) continue;
-    let j: any;
-    try { j = JSON.parse(line); } catch { continue; }
-    if (j?.type !== "user" || j.prompt_index === undefined) continue;
-    const parts = typeof j.content === "string" ? [j.content] : Array.isArray(j.content) ? j.content.map((c: any) => (typeof c?.text === "string" ? c.text : "")) : [];
-    const prompt = parts.join("\n").replace(/^\s*<user_query>\s*/, "").replace(/\s*<\/user_query>\s*$/, "").trim();
-    if (prompt) return prompt;
-  }
-  return undefined;
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(history, "r");
+    const size = Math.min(fs.fstatSync(fd).size, FIRST_PROMPT_MAX_SCAN);
+    if (!size) return undefined;
+    const chunk = Buffer.alloc(Math.min(FIRST_PROMPT_CHUNK, size));
+    let position = 0;
+    let fragments: Buffer[] = [];
+    let fragmentBytes = 0;
+    let skipping = false;
+    while (position < size) {
+      const count = fs.readSync(fd, chunk, 0, Math.min(chunk.length, size - position), position);
+      if (!count) break;
+      position += count;
+      const slice = chunk.subarray(0, count);
+      let start = 0;
+      for (let end = slice.indexOf(10); end >= 0; end = slice.indexOf(10, start)) {
+        const piece = slice.subarray(start, end);
+        start = end + 1;
+        if (skipping) { skipping = false; continue; }
+        let record: Buffer;
+        if (fragments.length) {
+          fragments.push(piece);
+          record = Buffer.concat(fragments);
+          fragments = [];
+          fragmentBytes = 0;
+        } else {
+          record = piece;
+        }
+        const prompt = parseGrokPromptLine(record.toString("utf8"));
+        if (prompt) return prompt;
+      }
+      if (start < count && !skipping) {
+        const rem = slice.subarray(start);
+        if (fragmentBytes + rem.length > FIRST_PROMPT_MAX_LINE) {
+          fragments = [];
+          fragmentBytes = 0;
+          skipping = true;
+        } else {
+          fragments.push(Buffer.from(rem));
+          fragmentBytes += rem.length;
+        }
+      }
+    }
+    if (!skipping && fragments.length) {
+      const prompt = parseGrokPromptLine(Buffer.concat(fragments).toString("utf8"));
+      if (prompt) return prompt;
+    }
+    return undefined;
+  } catch { return undefined; }
+  finally { if (fd !== undefined) fs.closeSync(fd); }
 }
+
+const GROK_STATUS_CACHE_LIMIT = 256;
+const grokStatusCache = new Map<string, { stamp: string; status: Status }>();
 
 /**
  * A Grok session's card status from its last history entry: Review after an answer with no tool call, else Running.
  * shortcut: a turn cancelled before Grok answered reads Running until the session closes; Grok writes no turn state to read instead.
  */
 function grokStatus(history: string): Status {
+  let st: fs.Stats;
+  try {
+    st = fs.statSync(history);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException)?.code === "ENOENT") grokStatusCache.delete(history);
+    return "running";
+  }
+  const stamp = `${st.dev}:${st.ino}:${st.size}:${st.mtimeMs}`;
+  const hit = grokStatusCache.get(history);
+  if (hit && hit.stamp === stamp) {
+    grokStatusCache.delete(history);
+    grokStatusCache.set(history, hit);
+    return hit.status;
+  }
   let fd: number | undefined;
   try {
     fd = fs.openSync(history, "r");
     const size = fs.fstatSync(fd).size, n = Math.min(size, 1 << 20), buf = Buffer.alloc(n);
-    fs.readSync(fd, buf, 0, n, size - n);
-    const lines = buf.toString("utf8").trimEnd().split("\n"), last = lines.length > 1 || n === size ? lines.at(-1) : undefined;
+    const count = n ? fs.readSync(fd, buf, 0, n, size - n) : 0;
+    const lines = buf.subarray(0, count).toString("utf8").trimEnd().split("\n"), last = lines.length > 1 || n === size ? lines.at(-1) : undefined;
     const j = last ? JSON.parse(last) : undefined;
-    return j?.type === "assistant" && !j.tool_calls?.length ? "review" : "running";
-  } catch { return "running"; } finally { if (fd !== undefined) fs.closeSync(fd); }
+    const status: Status = j?.type === "assistant" && !j.tool_calls?.length ? "review" : "running";
+    if (grokStatusCache.has(history)) grokStatusCache.delete(history);
+    grokStatusCache.set(history, { stamp, status });
+    while (grokStatusCache.size > GROK_STATUS_CACHE_LIMIT) grokStatusCache.delete(grokStatusCache.keys().next().value!);
+    return status;
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException)?.code === "ENOENT") grokStatusCache.delete(history);
+    return "running";
+  } finally { if (fd !== undefined) fs.closeSync(fd); }
+}
+
+type AgySummary = { title: string; preview: string; status: string };
+
+function agySummaries(conversations: string[]): Map<string, AgySummary> {
+  const out = new Map<string, AgySummary>();
+  const Db = sqlite()?.DatabaseSync;
+  if (!Db || !conversations.length) return out;
+  const byDb = new Map<string, { file: string; id: string }[]>();
+  for (const file of conversations) {
+    const dbPath = path.join(path.dirname(path.dirname(file)), "conversation_summaries.db");
+    let group = byDb.get(dbPath);
+    if (!group) byDb.set(dbPath, group = []);
+    group.push({ file, id: path.basename(file, ".db") });
+  }
+  for (const [dbPath, items] of byDb) {
+    try {
+      const db = new Db(dbPath, { readOnly: true });
+      try {
+        const stmt = db.prepare("SELECT title, preview, status FROM conversation_summaries WHERE conversation_id = ?");
+        for (const { file, id } of items) {
+          const r = stmt.get(id);
+          if (r) out.set(file, { title: String(r.title ?? ""), preview: String(r.preview ?? ""), status: String(r.status ?? "") });
+        }
+      } finally { db.close(); }
+    } catch { /* unreadable or missing summary DB */ }
+  }
+  return out;
 }
 
 /** agy's own summary of a conversation (conversation_summaries.db beside its conversations folder), or undefined before agy wrote one. */
 export function agySummary(conversation: string): { title: string; preview: string; status: string } | undefined {
-  const id = path.basename(conversation, ".db"), Db = sqlite()?.DatabaseSync;
-  if (!Db) return undefined;
-  try {
-    const db = new Db(path.join(path.dirname(path.dirname(conversation)), "conversation_summaries.db"), { readOnly: true });
-    try {
-      const r = db.prepare("SELECT title, preview, status FROM conversation_summaries WHERE conversation_id = ?").get(id);
-      return r ? { title: String(r.title ?? ""), preview: String(r.preview ?? ""), status: String(r.status ?? "") } : undefined;
-    } finally { db.close(); }
-  } catch { return undefined; }
+  return agySummaries([conversation]).get(conversation);
 }
 
 /**
@@ -106,15 +204,17 @@ export function acpFirstPrompt(provider: "grok" | "antigravity", transcript: str
 
 /** Live Grok and Antigravity sessions in this repo that the board did not start, with the account each belongs to. */
 export function liveAcpSessions(repo: string, accounts: { name: string; configDir?: string; provider?: string }[] = [], procDir = "/proc"): LiveSession[] {
+  const openFiles = acpOpenFiles(repo, procDir);
+  const agyMap = agySummaries(openFiles.filter((f) => f.provider === "antigravity").map((f) => f.file));
   const out: LiveSession[] = [];
-  for (const f of acpOpenFiles(repo, procDir)) {
+  for (const f of openFiles) {
     if (f.provider === "grok") {
       const dir = path.dirname(f.file), home = path.dirname(path.dirname(path.dirname(dir))), transcript = path.join(dir, "chat_history.jsonl");
       const account = accounts.find((a) => a.provider === "grok" && !!a.configDir && samePath(a.configDir, home))?.name;
       out.push({ pid: f.pid, sessionId: f.id, cwd: f.cwd, configDir: home, account, provider: "grok", transcript,
         name: json(path.join(dir, "summary.json"))?.session_summary || undefined, cardStatus: grokStatus(transcript) });
     } else {
-      const s = agySummary(f.file);
+      const s = agyMap.get(f.file);
       const busy = /RUNNING|BUSY|CANCELING/.test(s?.status ?? ""); // agy's CASCADE_RUN_STATUS_*: IDLE, RUNNING, BUSY, CANCELING, UNSPECIFIED; none waits for the user
       out.push({ pid: f.pid, sessionId: f.id, cwd: f.cwd, configDir: "", account: accounts.find((a) => a.provider === "antigravity")?.name,
         provider: "antigravity", transcript: f.file, name: s?.title || undefined, cardStatus: busy ? "running" : "review" });

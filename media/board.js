@@ -19,10 +19,6 @@ const savedDrafts = vscode.getState?.() || {};
 // Undefined uses the form defaults (including older drafts). Null keeps Add blocked until an explicit replacement.
 let { parentId = "", account: draftAccount, profile: draftProfile } = savedDrafts;
 let snapshotReady = false;
-const drafts = new Map(savedDrafts.followUps || []); // task id -> follow-up text; present while the follow-up box is open
-const pendingSends = new Map(); // card -> request currently being handled by this webview's host
-// A reloaded view keeps an unconfirmed submission as an editable draft. It never resends it automatically.
-const bounced = new Set(savedDrafts.recoverFollowUps || []);
 
 const el = (tag, props = {}, ...kids) => {
   const e = Object.assign(document.createElement(tag), props);
@@ -31,6 +27,15 @@ const el = (tag, props = {}, ...kids) => {
 };
 const send = (type, extra = {}) => vscode.postMessage({ type, ...extra });
 const cardTerminals = window.createCardTerminals?.(send);
+// F142 copy on select (media/copy-select.js): a selection goes to the clipboard, and a host update waits while one is being made, then draws.
+let renderHeld = false, redrawHeld = false;
+const copyOnSelect = window.createCopyOnSelect?.((text) => send("copyText", { text }), () => {
+  if (renderHeld || redrawHeld) {
+    const force = redrawHeld;
+    renderHeld = redrawHeld = false;
+    render(!force);
+  }
+});
 const button = (label, onclick, title) => el("button", { textContent: label, onclick, title: title || "" });
 
 // The new-task form is built once so status updates never wipe what is being typed.
@@ -54,7 +59,18 @@ const defaultChoice = (account, unknown = "Default model") => ["", state.default
 // Codex's hidden models (the user, 28 November 2026: "list the hidden ones too") come last in every Codex list, each marked.
 const hiddenMark = (m, text) => m.hidden ? `${text} · hidden` : text;
 const codexChoices = () => (state.codex?.models || []).map((m) => [m.model, hiddenMark(m, m.label && m.label !== m.model ? `${m.label} (${m.model})` : m.model)]);
-const grokChoices = (account) => (state.grokModels?.[account] || []).map((id) => [id, id]);
+// Every Grok model menu (the user, 3 December 2026: "Anytime we're selecting Grok anything, we have to have a selection between its
+// different models", the task form, unattended or not, Refine draft, Improve prompt, Title, Review, Finish and the plan setup): what the
+// account last advertised in a session (state.acpCatalogs, with Grok's own names), then every other id `grok models` lists for its profile
+// (state.grokModels). The two name the same ids, so a pick runs in a terminal and over ACP alike; a Grok menu is never Default alone
+// because no session of the account has opened yet.
+const grokChoices = (account) => {
+  const seen = acpCatalog(account)?.models || [];
+  return [...seen, ...(state.grokModels?.[account] || []).filter((id) => !seen.some(([v]) => v === id)).map((id) => [id, id])];
+};
+// Every Grok effort menu (the user, 3 December 2026: "list the effort levels too"): the levels the host read for the picked model
+// (state.grokEfforts, Board.grokEfforts; "" is the default model's), so grok-4.5 offers no xhigh; else what the account last advertised.
+const grokEffortChoices = (account, model) => state.grokEfforts?.[account]?.[model || ""] || acpCatalog(account)?.efforts || [];
 const CLAUDE_EFFORTS = ["low", "medium", "high", "xhigh", "max"];
 // The effort levels the claude binary lists for a model (state.claudeEfforts): Haiku 4.5 lists none, Opus 4.6 no xhigh. All five for "" (the default model) and until it has answered.
 const claudeEffortsOf = (model) => (model && state.claudeEfforts?.[model]) || CLAUDE_EFFORTS;
@@ -68,6 +84,7 @@ const modelBox = choose("Model for new task", []);
 const effortBox = choose("Effort for new task", []);
 // Permission modes (PERMISSIONS in src/board.ts, CODEX_PERMISSIONS in src/codex.ts). Codex has no separate accept-edits mode.
 const PERMISSION_CHOICES = [["ask", "Ask permissions"], ["edits", "Accept edits"], ["auto", "Auto mode"], ["bypass", "Bypass permissions"]];
+const CODEX_PERMISSION_CHOICES = [["ask", "Ask for approvals"], ["auto", "Approve for me"], ["bypass", "Full access"]];
 // ACP_PERMISSIONS in src/board.ts: a Grok or Antigravity unattended card asks or allows once automatically; there is no edits or auto mode.
 const ACP_TERMINAL_DEFAULTS = "A card opened in the provider's own terminal uses the agent's default model and effort; this choice applies to its unattended runs and follow-ups.";
 const ACP_PERMISSION_CHOICES = PERMISSION_CHOICES.filter(([p]) => p === "ask" || p === "bypass");
@@ -99,10 +116,11 @@ function syncChoices() {
   // Unattended Grok or Antigravity (Orchestrator ticked) runs over ACP: the models, efforts and Ask its agent last advertised (run 0db6d1).
   // In the provider's own terminal: Antigravity's two models and agy's efforts, Grok's own defaults, every permission mode (F88).
   const unattended = !!acp && orchestrator.box.checked, seen = unattended ? acpCatalog(accountBox.value) : undefined;
-  const name = ACP_NAMES[acp] || "";
+  const name = ACP_NAMES[acp] || "", unattendedModels = !unattended ? [] : acp === "grok" ? grokChoices(accountBox.value) : seen?.models || [];
   if (unattended) {
-    setChoices(modelBox, [defaultChoice(accountBox.value, !seen?.models.length ? "Default model (none seen yet)" : undefined), ...(seen?.models || [])]);
-    setChoices(effortBox, [["", !seen?.efforts.length ? "Default effort (none seen yet)" : "Default effort"], ...(seen?.efforts || [])]);
+    setChoices(modelBox, [defaultChoice(accountBox.value, !unattendedModels.length ? "Default model (none seen yet)" : undefined), ...unattendedModels]);
+    const unattendedEfforts = acp === "grok" ? grokEffortChoices(accountBox.value, modelBox.value) : seen?.efforts || [];
+    setChoices(effortBox, [["", !unattendedEfforts.length ? "Default effort (none seen yet)" : "Default effort"], ...unattendedEfforts]);
     // Ask runs it in the mode its agent advertised as asking first (askMode in src/acp.ts); an account that advertised none offers no Ask.
     setChoices(permissionBox, ACP_PERMISSION_CHOICES.filter(([p]) => p !== "ask" || seen?.ask !== null), "bypass");
   } else if (acp === "antigravity") {
@@ -116,18 +134,17 @@ function syncChoices() {
     setChoices(modelBox, [["astra", astra ? `${astra.label} (${astra.id})` : "Astra (none listed)"]], "astra");
     setChoices(effortBox, [["ultra", "ultra effort"]], "ultra");
   } else {
-    // A Grok terminal card: every id `grok models` lists for the profile (the host passes the pick as --model); Grok keeps its own effort.
+    // A Grok terminal card: every Grok model (grokChoices; the host passes the pick as --model) and the picked model's effort levels
+    // (--reasoning-effort, since 3 December 2026).
     setChoices(modelBox, [defaultChoice(accountBox.value), ...(acp ? grokChoices(accountBox.value) : codex ? codexChoices() : claudeModels())]);
     const efforts = acp ? [] : !codex ? claudeEffortsOf(modelBox.value) : modelBox.value ? codexModel(codexShort(modelBox.value)?.id || modelBox.value)?.efforts || [] : [...new Set(models.flatMap((m) => m.efforts))];
-    setChoices(effortBox, [["", "Default effort"], ...efforts.map((e) => [e, `${e} effort`])]);
+    setChoices(effortBox, [["", "Default effort"], ...(acp ? grokEffortChoices(accountBox.value, modelBox.value) : efforts.map((e) => [e, `${e} effort`]))]);
   }
-  // Every provider starts on its most permissive mode, Bypass permissions, with no "Default permissions" entry (the user, 6 November
-  // 2026, F88): Claude's bypassPermissions, Codex's never-ask full access, Grok's bypassPermissions, Antigravity's
-  // --dangerously-skip-permissions. Codex has no separate Accept edits.
-  if (!unattended) setChoices(permissionBox, PERMISSION_CHOICES.filter(([p]) => !codex || p !== "edits"), "bypass");
+  // Every provider starts on its most permissive mode (F81, F88).
+  if (!unattended) setChoices(permissionBox, codex ? CODEX_PERMISSION_CHOICES : PERMISSION_CHOICES, "bypass");
   const astraPlan = codex && planFirst.box.checked && !orchestrator.box.checked;
   modelBox.disabled = effortBox.disabled = astraPlan;
-  modelBox.title = astraPlan ? PLAN_FIRST_ASTRA : !unattended ? "Model for new task" : seen?.models.length ? `Models ${accountBox.value} last advertised, ${stamp(seen.at)}` : `${name} lists no models until a session of this account has opened.`;
+  modelBox.title = astraPlan ? PLAN_FIRST_ASTRA : !unattended ? "Model for new task" : seen?.models.length ? `Models ${accountBox.value} last advertised, ${stamp(seen.at)}${acp === "grok" ? ", and the others grok models lists" : ""}` : unattendedModels.length ? "Models grok models lists for this profile" : `${name} lists no models until a session of this account has opened.`;
   effortBox.title = astraPlan ? PLAN_FIRST_ASTRA : !unattended ? "Effort for new task" : seen?.efforts.length ? `Effort levels ${accountBox.value} last advertised, ${stamp(seen.at)}` : `${name} lists no effort levels until a session of this account has opened.`;
   permissionBox.title = unattended ? "Permission mode for an unattended Grok or Antigravity card (orchestrator, plan step or worker). A card opened in the provider's own terminal uses that provider's permissions." + " " + (seen?.ask ? `Ask runs it in the agent's advertised mode ${seen.ask}.` : seen?.ask === null ? `${accountBox.value} advertises no mode that asks for approval, so Ask is not offered.` : "Ask runs it in a mode the agent advertises as asking first; an account that advertises none refuses Ask.") : "Permission mode for new task";
   // Plan first (F78): Claude's plan mode, or Astra at ultra effort on Codex; greyed out with the reason for a Grok or Antigravity account.
@@ -147,6 +164,7 @@ function syncChoices() {
   if (termOnly && !cardTerminal.box.disabled) { cardTerminal.box.dataset.was = String(cardTerminal.box.checked); cardTerminal.box.checked = true; cardTerminal.box.disabled = true; }
   else if (!termOnly && cardTerminal.box.disabled) { cardTerminal.box.checked = cardTerminal.box.dataset.was === "true"; cardTerminal.box.disabled = false; }
   cardTerminal.label.title = termOnly ? "Grok runs in the card's terminal." : providerPanel ? `Run this task in a terminal inside its card instead of ${providerPanel}.` : acp === "antigravity" && !unattended ? "Run agy inside the card. Leave unchecked to open agy in an editor tab." : CARD_TERMINAL_TIP;
+  launchBox.hidden = (orchestrator.box.checked && state.orchestratorEnabled !== false) || !!selectedPlan || cardTerminal.box.checked || !hasProviderPanel(acp || (codex ? "codex" : undefined));
   syncPlanPrompt();
 }
 // Beside Add task: Haiku names the task. A task's Done when comes from Refine draft or Improve prompt, applied with the draft (below);
@@ -158,7 +176,8 @@ const toggle = (id, label, title, on = false) => {
   return { box, label: el("label", { htmlFor: id, className: "toggle", title }, box, label) };
 };
 // Ticked by default: an untitled task is named before it starts (the user, 30 October 2026); unticking keeps the prompt's first line.
-const AUTO_TITLE_TIP = "When the title box is empty, the task is named from its prompt as it starts automatically: Haiku, Luna for a Codex task, or the agent's default model on the task's own Grok or Antigravity account.";
+// A Claude task takes the title Claude Code gives its own session instead (the user, 3 December 2026, card ca0778).
+const AUTO_TITLE_TIP = "When the title box is empty, a Claude task takes the title Claude Code gives its session after the first reply, and shows its prompt's first line until then. A Codex task is named by Luna, and a Grok or Antigravity task by the agent's default model on its own account, before it starts automatically.";
 const autoTitle = toggle("autoTitle", "Title: Haiku", AUTO_TITLE_TIP, true);
 // A split button (the user, 13 November 2026): the toggle, a 1 px line, then ▾. Since 28 November 2026 (the user, card 59eb1b: all four
 // providers, not Claude only) it is an F102 pick action, "title": ▾ and a right-click on either part open the shared action menu
@@ -199,6 +218,9 @@ const titleSplit = helperToggle(autoTitle, "title", "Title", { model: "haiku", e
 /** Title's label and mouse-over, after a pick, an account change or the host's state. */
 function drawHelperToggles() {
   titleSplit.draw(state.autoStart === false ? "Auto-start is off (entomatical.autoStart), so an untitled task is not named automatically. Type a title, or use Generate title with Haiku from the card's menu." : AUTO_TITLE_TIP);
+  // On a Claude account no helper names the task: Claude Code does (card ca0778). The pick still applies to Generate title and the
+  // other providers' tasks, so the mouse-over keeps naming it.
+  if (providerOf(accountBox.value) === "claude") autoTitle.label.lastChild.nodeValue = "Title: Claude Code";
 }
 /** The provider the helper runs on for the form's account: its pick's account's. */
 function helperProvider(action, own) {
@@ -243,14 +265,20 @@ const orchestrator = toggle("orchestrator", "Allow delegation", ORCHESTRATOR_TIP
 orchestrator.box.checked = false;
 // Ticking Orchestrator switches a Grok or Antigravity account between its terminal choices and its unattended ones.
 orchestrator.box.addEventListener("change", () => { syncChoices(); updateBindingNotes(); });
-// F132 (the user, 27 November 2026): where an orchestrator on a Claude account opens. Terminal, the default, is the terminal on its card,
-// where the board types its notices. Panel is the Claude Code panel, where its session hears them through board.js listen. Shown beside
-// Allow delegation while that is ticked on a Claude account (syncChoices), and beside Resume on such a card. Never remembered: Add task
-// puts it back to Terminal as it unticks Allow delegation.
-const OPEN_IN = [["terminal", "Terminal"], ["panel", "Panel"]];
+// F132 (the user, 27 November 2026): where an orchestrator on a Claude account opens. Terminal is the terminal on its card, where the
+// board types its notices. Panel is the Claude Code panel, where its session hears them through board.js listen. Shown beside
+// Allow delegation while that is ticked on a Claude account (syncChoices), and beside Resume on such a card.
+// the user, 3 December 2026: "I want panel to be the default. Always." Every Panel/Terminal pick (Add task, Start, Allow delegation,
+// Resume) starts on Panel and none is remembered: Add task puts them back to Panel.
+const OPEN_IN = [["panel", "Panel"], ["terminal", "Terminal"]];
 const OPEN_IN_TIP = "Where this card's session opens. Terminal: a terminal on the card, where the board types the card's notices. Panel: the Claude Code panel, where the session listens for them.";
 const openInChoice = (label) => Object.assign(choose(label, OPEN_IN), { title: OPEN_IN_TIP, className: "open-in" });
 const openInBox = openInChoice("Where the new task opens");
+const hasProviderPanel = (provider) => provider === "grok" || provider === "antigravity" ? !!state.providerPanels?.[provider] : !!state.nativePanels?.[provider ?? "claude"];
+const launchChoice = () => Object.assign(choose("Where the task opens", OPEN_IN), { className: "open-in" });
+const launchBox = launchChoice();
+launchBox.value = "panel";
+const startIn = new Map();
 // A card whose Resume offers the choice, and what the user picked there before pressing Resume (a redraw keeps it).
 const panelChoice = (t) => !!t.orchestrator && !t.provider && !t.headless && !t.openedBy && !t.battle && !t.planRun && !t.role && !t.council;
 const resumeIn = new Map();
@@ -281,6 +309,7 @@ function syncPlanPrompt() {
 // told when you type there. Grok without a provider panel always runs there.
 const CARD_TERMINAL_TIP = "Run this task in a terminal inside its card instead of a VS Code terminal or the Claude panel. Its parent card (and theirs) can read that terminal and type into it, and is told when you type there.";
 const cardTerminal = toggle("cardTerminal", "Card terminal", CARD_TERMINAL_TIP);
+cardTerminal.box.addEventListener("change", syncChoices);
 // Capability profile (phase 2, src/profiles.ts): shown only once a profile file exists. Provider defaults is its own explicit choice; a
 // profile is pinned when the card is added, and its line says why Start refuses it on the chosen account (no strict route is enabled yet).
 const profileBox = choose("Capability profile for new task", []);
@@ -356,13 +385,13 @@ function paintAsanaButton() {
 const newTaskFields = () => ({ title: pendingTitle, prompt: promptBox.value, account: accountBox.value, model: modelBox.value, effort: effortBox.value, permission: permissionBox.value, profile: profileBox.hidden ? "" : profileBox.value, parentId, helpers: helperChain("new"),
   autoTitle: autoTitle.box.checked && !autoTitle.box.disabled,
   mayOpen: orchestrator.box.checked && state.orchestratorEnabled !== false, openIn: openInBox.hidden ? "terminal" : openInBox.value, planFirst: planFirst.box.checked && !planFirst.box.disabled, cardTerminal: cardTerminal.box.checked && !cardTerminal.box.disabled,
+  ...(launchBox.hidden ? {} : { launchIn: launchBox.value }),
   asana: asanaBox.hidden ? "" : asanaBox.value, asanaProject: state.asana?.project, asanaGeneration: state.asana?.generation, obsidian: obsidianBox.hidden ? "" : obsidianBox.value,
   // Only a reference: the host keeps the criteria it saved under this request (src/extension.ts boundDone).
   ...(donePin ? { done: { requestId: donePin.requestId, kind: donePin.kind } } : {}) });
 // ---- The Done when applied with the new-task draft (plan "Redesign Done when", step 2) ----
 // Apply on a Refine or Improve result pins the box's text and the Done when proposed with it as one pair: { requestId, kind, text, goal,
 // conditions }. It is saved with the drafts, comes back with a refused Add task, and outlives the result's own view (Keep applied draft).
-// A follow-up box never pins: a proposal there is shown only, and the card keeps its Done when.
 let donePin = savedDrafts.donePin || undefined;
 /** Add task or Battle Royale was held back because the draft changed after its Done when was applied. */
 let pinRefused = false;
@@ -385,8 +414,20 @@ const acceptedOf = (target) => target === "new" && donePin
   ? { goal: donePin.goal, conditions: donePin.conditions.map(({ text, evidence, check }) => ({ text, evidence, check })) } : undefined;
 /** Sends the form as `type` and clears it, as Add task always has; the box always empties; the host refuses an empty prompt and a refusal puts the text back. */
 let battleSubmitted;
-const pendingCreates = new Map(savedDrafts.pendingCreates || []), refusedCreates = new Map(savedDrafts.refusedCreates || []);
-let latestCreate = savedDrafts.latestCreate;
+const MAX_SAVED_CREATES = 10;
+const PENDING_CREATE_TTL_MS = 10 * 60 * 1000;
+const capMap = (map, max = MAX_SAVED_CREATES) => {
+  while (map.size > max) map.delete(map.keys().next().value);
+};
+const initialNow = Date.now();
+const pendingCreates = new Map(
+  (savedDrafts.pendingCreates || [])
+    .filter(([, entry]) => !entry?.at || initialNow - entry.at < PENDING_CREATE_TTL_MS)
+    .map(([id, entry]) => [id, entry?.at ? entry : { ...entry, at: initialNow }])
+    .slice(-MAX_SAVED_CREATES)
+);
+const refusedCreates = new Map((savedDrafts.refusedCreates || []).slice(-MAX_SAVED_CREATES));
+let latestCreate = pendingCreates.has(savedDrafts.latestCreate) ? savedDrafts.latestCreate : undefined;
 // Compare the operator's draft choices. Snapshot-derived menu defaults can differ while the view loads.
 const createFormKey = () => JSON.stringify([
   promptBox.value, pendingTitle, parentId, draftAccount, draftProfile,
@@ -407,13 +448,16 @@ const submitTask = (type) => {
     // F140: the picks, not what a fixed menu shows (Plan first on Codex); the host keeps them for the next form in this workspace.
     fields.lastUsed = { model: modelBox.dataset.want || "", effort: effortBox.dataset.want || "", permission: permissionBox.dataset.want || "" };
   } else {
-    battleSubmitted = helpers;
+    battleSubmitted = { ...helpers, at: Date.now(), knownBattles: new Set((state.tasks || []).map((t) => t.battle).filter(Boolean)) };
     send(type, fields);
   }
   const filled = promptBox.value.trim(); promptBox.value = ""; grow(promptBox);
-  if (filled) { pendingTitle = ""; parentId = ""; draftAccount = draftProfile = undefined; asanaBox.value = asanaBox.dataset.want = ""; obsidianBox.value = obsidianBox.dataset.want = ""; orchestrator.box.checked = false; openInBox.value = "terminal"; donePin = undefined; pinRefused = false; clearRefinement("new"); clearCompilation("new"); }
+  // A Mic still running went with the task (the user, 3 December 2026): it is stopped, and its late text stays out of the emptied box.
+  if (recording) { dropDictation = true; liveText = ""; send("dictateCancel"); }
+  if (filled) { pendingTitle = ""; parentId = ""; draftAccount = draftProfile = undefined; asanaBox.value = asanaBox.dataset.want = ""; obsidianBox.value = obsidianBox.dataset.want = ""; orchestrator.box.checked = false; openInBox.value = launchBox.value = "panel"; donePin = undefined; pinRefused = false; clearRefinement("new"); clearCompilation("new"); }
   if (type === "create") {
-    pendingCreates.set(latestCreate, { message: { type, ...fields }, ...helpers, emptyForm: createFormKey() });
+    pendingCreates.set(latestCreate, { message: { type, ...fields }, ...helpers, emptyForm: createFormKey(), at: Date.now() });
+    capMap(pendingCreates);
     saveDrafts(); // Save the cleared composer and its pending submission together before dispatch.
     send(type, fields);
   } else if (filled) saveDrafts();
@@ -566,11 +610,9 @@ document.addEventListener("keydown", (e) => {
 // Handlers use statement bodies: a DOM0 handler that returns false cancels the keystroke.
 promptBox.onkeydown = (e) => { if (e.key === "Enter" && e.ctrlKey) addTask(); };
 // All providers use the same draft. Provider and local-model choices are persisted by the host.
-let dictateInto = "new";
 let recording = "";
 let liveText = ""; // the live transcript now at the end of the dictation box
-const micTask = box => state.tasks.find(t => t.id === box.dataset.draftTarget);
-const draftBox = target => target === "new" ? promptBox : document.querySelector(`textarea[data-draft-target="${target}"]`);
+let dropDictation = false; // Add task took the box while the Mic ran: that dictation's text is dropped until it ends
 const micOff = _box => "";
 // Speech settings left the board for the extension's own settings (26 November 2026): the gear in the board's title bar
 // opens them, and a Mic whose speech is not set up opens them at Speech (src/extension.ts dictateDirect). Sync models (F122) stayed
@@ -579,7 +621,7 @@ const syncProvider = el("select", { ariaLabel: "Provider to sync models for" }, 
 const syncRow = el("div", { className: "row" }, el("label", { textContent: "Models" }, syncProvider),
   button("Sync models", () => send("syncModels", { provider: syncProvider.value }), "Ask this provider which models it lists now and update its model list"));
 const paintMic = (b) => {
-  const on = recording && dictateInto === b.box.dataset.draftTarget, off = micOff(b.box);
+  const on = recording, off = micOff(b.box);
   b.textContent = on && recording !== "recording" ? "…" : on ? "Stop" : "Mic";
   b.disabled = !on && (!!off || !!recording); // one dictation at a time
   b.title = !on ? off || state.dictation || ""
@@ -589,10 +631,8 @@ const paintMic = (b) => {
 const paintMics = () => { document.querySelectorAll(".dictate button:not(.attach)").forEach(paintMic); };
 const mic = (box) => {
   const b = button("Mic", () => {
-    if (!recording) dictateInto = box.dataset.draftTarget;
     box.focus();
-    const t = micTask(box);
-    send("dictate", t ? { id: t.id } : { account: accountBox.value });
+    send("dictate", { account: accountBox.value });
   });
   b.box = box;
   paintMic(b);
@@ -617,8 +657,8 @@ async function attachPasted(box, files) {
   const read = await Promise.all(files.filter((f) => f.size <= ATTACH_MAX).map(async (f) => ({ name: f.name, data: await fileBase64(f) })));
   send("attachData", { target: box.dataset.draftTarget, files: read, tooLarge: files.filter((f) => f.size > ATTACH_MAX).map((f) => f.name) });
 }
-function insertAttached(target, text) {
-  const box = draftBox(target) || promptBox; // its follow-up box was closed meanwhile: keep the text where it can be seen
+function insertAttached(text) {
+  const box = promptBox;
   // After the caret or the selection, on lines of its own; nothing typed is replaced.
   const at = box.selectionEnd ?? box.value.length, before = box.value.slice(0, at);
   const head = `${before}${before && !before.endsWith("\n") ? "\n" : ""}${text}\n`;
@@ -706,9 +746,9 @@ function grokWeeklyReading(row) {
   const q = row.weeklyQuota;
   return q && { at: Date.parse(q.readAt), week: q.percentUsed, weekResets: Date.parse(q.resetsAt) / 1000 };
 }
-function renderAccounts() {
-  const focused = accountList.contains(document.activeElement) ? document.activeElement : undefined;
-  const focusKey = focused?.dataset.focusKey;
+let lastAccountListKey = "", lastAccountListMin = -1, accountListDirty = false;
+function renderAccounts(fromTimer = false) {
+  if (fromTimer && copyOnSelect?.holding()) { renderHeld = true; return; }
   const rows = state.accountRows || [];
   refreshAccounts.disabled = rows.some((r) => r.usageRefreshing);
   refreshAccounts.textContent = refreshAccounts.disabled ? "Refreshing…" : "Refresh";
@@ -716,46 +756,73 @@ function renderAccounts() {
   const busy = state.tasks.some((t) => t.status === "running" || t.status === "needs-input");
   const want = accountsChoice ?? !busy;
   if (accountsBox.open !== want) accountsBox.open = accountsKnownOpen = want;
+  const now = Date.now();
   // Collapsed, the summary still shows each signed-in account's usage, the one thing needed while tasks run.
   const chip = (r) => {
     if (r.provider === "grok") {
-      const reading = usageWindow(grokWeeklyReading(r), "week");
+      const reading = usageWindow(grokWeeklyReading(r), "week", now, state.hostTimezone, state.hostTimeOffsets, true);
       return el("span", { className: "usage-chip", textContent: `${r.email || r.folder}: weekly ${reading.value === undefined ? reading.text : `${Math.round(reading.value)}%`}`, title: "Grok weekly usage" });
     }
     if (r.provider === "antigravity")
       return el("span", { className: "usage-chip", textContent: `${r.email || r.folder}: 24 h ${tokensShort(r.recent?.day || 0)} tokens`,
         title: "Antigravity: conversations active in the last 24 hours" });
     const parts = accountWindows(r.usage, r.plan).flatMap(([minutes, reading, key, model]) => {
-      const { value } = usageWindow(reading, key);
+      const { value } = usageWindow(reading, key, now, state.hostTimezone, state.hostTimeOffsets, true);
       return value === undefined ? [] : [`${model || windowShort(minutes)} ${Math.round(value)}%`];
     }).join(" · ");
     return el("span", { className: "usage-chip", textContent: `${r.email || r.folder}: ${parts || "usage not reported"}`, title: r.provider === "codex" ? "Codex" : "Claude" });
   };
   accountSummary.replaceChildren(`Accounts · Claude IDE default: ${active?.email || "none selected"}`,
     ...(accountsBox.open ? [] : rows.filter((r) => r.loggedIn).map(chip)));
+  const minute = Math.floor(now / 60_000);
+  const listKey = typeof stateHash === "function"
+    ? stateHash([rows, state.hostTimezone, state.hostTimeOffsets, switchingAccount, [...loginOpen]])
+    : "";
+  if (!accountsBox.open) {
+    if (fromTimer || (listKey && listKey === lastAccountListKey)) {
+      if (minute !== lastAccountListMin) accountListDirty = true;
+      return;
+    }
+  } else if (!fromTimer && listKey && listKey === lastAccountListKey && minute === lastAccountListMin && !accountListDirty) {
+    return;
+  }
+  const focused = accountList.contains(document.activeElement) ? document.activeElement : undefined;
+  const focusKey = focused?.dataset.focusKey;
+  lastAccountListKey = listKey;
+  lastAccountListMin = minute;
+  accountListDirty = false;
   accountList.replaceChildren(...rows.map((r) => {
+    const id = `${r.provider || "claude"}:${r.configDir}`;
+    const act = (label, type, title) => {
+      const b = button(label, () => send(type, { configDir: r.configDir, provider: r.provider }), title);
+      b.dataset.focusKey = `${id}:${type}`;
+      return b;
+    };
+    const manageLogin = (...actions) => {
+      const summary = el("summary", { textContent: "Manage login" });
+      summary.dataset.focusKey = `${id}:manage`;
+      const login = el("details", { className: "account-login", open: loginOpen.has(id) }, summary, el("div", { className: "row" }, ...actions));
+      login.ontoggle = () => { if (login.open) loginOpen.add(id); else loginOpen.delete(id); };
+      return login;
+    };
     if (r.provider === "grok" || r.provider === "antigravity") {
       const grok = r.provider === "grok", name = grok ? "Grok" : "Antigravity";
-      const act = (label, type, title) => {
-        const b = button(label, () => send(type, { configDir: r.configDir, provider: r.provider }), title);
-        b.dataset.focusKey = "provider-" + r.provider + ":" + r.configDir + ":" + type;
-        return b;
-      };
       // F93: the email from the CLI's own sign-in record (Grok's auth.json, agy's log), and the tokens its sessions used on this computer.
       const rc = r.recent, signed = r.loggedIn ? (r.email || "Signed in") : "Not signed in";
       const where = grok ? `Profile ${r.folder}` : `Shared Google sign-in${r.seenAt ? ` · from Antigravity's log written ${stamp(r.seenAt)}` : ""}`;
+      const info = rc ? el("span", { textContent: grok
+        ? `This computer: 24 h ${tokensShort(rc.day)} tokens (${tokensShort(rc.dayOutput)} output) · 7 days ${tokensShort(rc.week)} (${tokensShort(rc.weekOutput)} output)`
+        : `This computer, conversations active in the last 24 h: ${tokensShort(rc.day)} tokens (${tokensShort(rc.dayOutput)} output) · 7 days ${tokensShort(rc.week)} (${tokensShort(rc.weekOutput)} output)`,
+        title: grok ? "Tokens from this profile's local sessions, counted when each turn ended."
+          : "Each Antigravity conversation's whole total, counted when it last changed. Antigravity records no time per call." }) : el("span", { textContent: where });
+      const login = manageLogin(act(r.loggedIn ? "Sign in again" : "Sign in", "accountLogin"), act(`Open ${name}`, "accountOpen"),
+        !grok || r.removable ? act(grok ? "Remove" : "Hide", "accountRemove", grok ? "Move this profile and its history to the trash" : "Hide this row without changing the Google sign-in") : null);
       return el("div", { className: "account" },
-        el("div", { className: "account-who" }, el("span", { className: "provider", textContent: name }), ` · ${signed}`),
-        el("div", { className: "muted", textContent: where }),
+        el("div", { className: "account-who" }, el("span", { className: `provider ${r.provider}`, textContent: name }), ` · ${signed}`),
+        rc ? el("div", { className: "muted", textContent: where }) : null,
         grok && r.loggedIn ? quota("Weekly limit", grokWeeklyReading(r), "week", r.weeklyQuota ? `Reported ${stamp(r.weeklyQuota.readAt)}` : "", "Usage shared across Grok products, including Build.") : null,
         grok && r.usageError ? el("div", { className: "warning", textContent: r.usageError }) : null,
-        rc ? el("div", { className: "usage", textContent: grok
-          ? `This computer: 24 h ${tokensShort(rc.day)} tokens (${tokensShort(rc.dayOutput)} output) · 7 days ${tokensShort(rc.week)} (${tokensShort(rc.weekOutput)} output)`
-          : `This computer, conversations active in the last 24 h: ${tokensShort(rc.day)} tokens (${tokensShort(rc.dayOutput)} output) · 7 days ${tokensShort(rc.week)} (${tokensShort(rc.weekOutput)} output)`,
-          title: grok ? "Tokens from this profile's local sessions, counted when each turn ended."
-            : "Each Antigravity conversation's whole total, counted when it last changed. Antigravity records no time per call." }) : null,
-        el("div", { className: "row" }, act(r.loggedIn ? "Sign in again" : "Sign in", "accountLogin"), act(`Open ${name}`, "accountOpen"),
-          !grok || r.removable ? act(grok ? "Remove" : "Hide", "accountRemove", grok ? "Move this profile and its history to the trash" : "Hide this row without changing the Google sign-in") : null));
+        el("div", { className: "usage account-status" }, info, login));
     }
     const codex = r.provider === "codex";
     const u = r.usage;
@@ -769,12 +836,6 @@ function renderAccounts() {
       r.expected && `Meant for ${r.expected}. Log in again to fix.`,
       r.sameAs && `Same login as folder ${r.sameAs}; these folders share a quota.`,
     ].filter(Boolean);
-    const id = `${r.provider}:${r.configDir}`; // both providers have a main folder ""
-    const act = (label, type, title) => {
-      const b = button(label, () => send(type, { configDir: r.configDir, provider: r.provider }), title);
-      b.dataset.focusKey = `${r.configDir}:${type}`;
-      return b;
-    };
     const use = act(switchingAccount === r.configDir ? "Switching…" : r.active ? "IDE default" : "Use in IDE", "accountUse", "Choose the default for new Claude chats and board tasks");
     use.disabled = switchingAccount !== undefined || r.active || !r.loggedIn || !!r.expected;
     use.onclick = () => { switchingAccount = r.configDir; renderAccounts(); send("accountUse", { configDir: r.configDir }); };
@@ -788,11 +849,8 @@ function renderAccounts() {
     const site = r.provider === "codex" ? "chatgpt.com" : "claude.ai";
     const settings = r.loggedIn ? act("⚙", "accountSettings", `Open settings on ${site}${r.email ? ` for ${r.email}` : ""}. Your browser shows the account it is signed into.`) : null;
     if (settings) settings.ariaLabel = `Account settings on ${site}`;
-    const login = el("details", { className: "account-login", open: loginOpen.has(r.configDir) }, el("summary", { textContent: "Manage login" }),
-      el("div", { className: "row" }, settings, act(r.loggedIn ? "Sign in again" : "Log in", "accountLogin"), r.loggedIn ? act("Log out", "accountLogout") : null,
-        r.configDir && !r.provider && !r.active ? act("Remove", "accountRemove", "Move this account folder to the trash") : null)); // not ~/.claude, Codex or the IDE default
-    login.ontoggle = () => { if (login.open) loginOpen.add(r.configDir); else loginOpen.delete(r.configDir); };
-    login.firstChild.dataset.focusKey = `${r.configDir}:manage`;
+    const login = manageLogin(settings, act(r.loggedIn ? "Sign in again" : "Log in", "accountLogin"), r.loggedIn ? act("Log out", "accountLogout") : null,
+      r.configDir && !r.provider && !r.active ? act("Remove", "accountRemove", "Move this account folder to the trash") : null);
     const quotas = windows.map(([minutes, reading, key, model], i) =>
       quota(model ? `${model} weekly limit` : windowLabel(minutes), reading, key, i === windows.length - 1 ? age : "", tip));
     const status = quotas.at(-1)?.querySelector(".usage-age")
@@ -811,15 +869,15 @@ function renderAccounts() {
   if (focusKey !== undefined) [...accountList.querySelectorAll("[data-focus-key]")].find((e) => e.dataset.focusKey === focusKey)?.focus({ preventScroll: true });
 }
 // The board posts only when a task or session changes, so an idle board would show "just now" forever. Redraw each minute.
-setInterval(renderAccounts, 60_000);
+setInterval(() => renderAccounts(true), 60_000);
 
-const refinements = new Map((savedDrafts.refinements || []).map(([id, { deep, ...r }]) => [id, !r.pending ? r
+const refinements = new Map((savedDrafts.refinements || []).filter(([id]) => id === "new").map(([id, { deep, ...r }]) => [id, !r.pending ? r
   // A "Use answers" round interrupted by a reload gives its questions and typed answers back (F59-6 in session 3482f4's review).
   : r.previous ? { ...r.previous, notice: "Refinement interrupted. Your answers are kept; send them again." }
   : { ...r, pending: false, error: "Refinement interrupted. Your draft is preserved; try again." }]));
 // target -> compile state. A compilation never edits the task box until the user applies it; the box text is always authoritative.
 // A Review prompt result saved before that command was removed (26 November 2026) is dropped: it has no improved prompt to show.
-const compilations = new Map((savedDrafts.compilations || []).filter(([, c]) => c?.kind !== "review").map(([id, { deep, ...c }]) => [id, c.pending ? { ...c, pending: false,
+const compilations = new Map((savedDrafts.compilations || []).filter(([id, c]) => id === "new" && c?.kind !== "review").map(([id, { deep, ...c }]) => [id, c.pending ? { ...c, pending: false,
   error: "Improvement interrupted. Your draft is preserved; try again." } : c]));
 promptBox.value = savedDrafts.prompt || "";
 pendingTitle = typeof savedDrafts.title === "string" ? savedDrafts.title : "";
@@ -828,18 +886,17 @@ effortBox.dataset.want = savedDrafts.effort || "";
 permissionBox.dataset.want = savedDrafts.permission || "";
 syncChoices();
 promptBox.dataset.draftTarget = "new";
-// Right-click in a draft box ("draft" section): VS Code's own Cut, Copy and Paste, and not the card's menu around a follow-up box.
+// Use VS Code's Cut, Copy and Paste in the draft.
 promptBox.setAttribute("data-vscode-context", JSON.stringify({ webviewSection: "draft", draftTarget: "new", preventDefaultContextMenuItems: false }));
-promptBox.addEventListener("input", () => { saveDrafts(); updateBindingNotes(); });
-function saveDrafts() {
-  syncPlanPrompt();
-  paintRefusedCreates();
+const SAVE_DRAFTS_MS = 250;
+let saveDraftsTimer, lastDraftSaveAt = 0, lastSavedDraft;
+function draftSnapshot() {
   const prompt = selectedPlan ? selectedPlan.draft : promptBox.value;
   if (snapshotReady && prompt.trim()) {
     if (draftAccount === undefined && accountBox.value) draftAccount = accountBox.value;
     if (draftProfile === undefined && !profileBox.hidden) draftProfile = shownProfile();
   }
-  vscode.setState?.({
+  return {
     prompt, title: pendingTitle, parentId, account: draftAccount, profile: draftProfile,
     planSetupOpen: !!selectedPlan,
     model: selectedPlan ? selectedPlan.model : modelBox.dataset.want,
@@ -849,10 +906,45 @@ function saveDrafts() {
     autoTitle: autoTitle.box.checked,
     planFirst: selectedPlan ? selectedPlan.planFirst : planFirst.box.checked,
     cardTerminal: selectedPlan ? selectedPlan.cardTerminal : cardTerminal.box.disabled ? cardTerminal.box.dataset.was === "true" : cardTerminal.box.checked,
-    pendingCreates: [...pendingCreates], latestCreate: pendingCreates.size ? latestCreate : undefined, refusedCreates: [...refusedCreates],
-    followUps: [...drafts], recoverFollowUps: [...bounced, ...pendingSends.keys()], refinements: [...refinements], compilations: [...compilations], donePin,
+    latestCreate: pendingCreates.size ? latestCreate : undefined,
+    donePin,
+  };
+}
+function draftFieldsEqual(a, b) {
+  if (!a || !b) return false;
+  return a.prompt === b.prompt && a.title === b.title && a.parentId === b.parentId && a.account === b.account
+    && (a.profile === b.profile || (a.profile != null && b.profile != null && a.profile.ref === b.profile.ref && a.profile.revision === b.profile.revision))
+    && a.planSetupOpen === b.planSetupOpen && a.model === b.model && a.effort === b.effort && a.permission === b.permission
+    && a.accountsOpen === b.accountsOpen && a.autoTitle === b.autoTitle && a.planFirst === b.planFirst
+    && a.cardTerminal === b.cardTerminal && a.latestCreate === b.latestCreate && a.donePin === b.donePin;
+}
+function saveDrafts(onlyIfFieldsChanged = false) {
+  clearTimeout(saveDraftsTimer); saveDraftsTimer = undefined;
+  syncPlanPrompt();
+  paintRefusedCreates();
+  const snap = draftSnapshot();
+  if (onlyIfFieldsChanged && draftFieldsEqual(snap, lastSavedDraft)) return;
+  lastSavedDraft = snap;
+  lastDraftSaveAt = Date.now();
+  vscode.setState?.({
+    ...snap,
+    pendingCreates: [...pendingCreates], refusedCreates: [...refusedCreates],
+    refinements: [...refinements], compilations: [...compilations],
   });
 }
+function scheduleSaveDrafts() {
+  syncPlanPrompt();
+  paintRefusedCreates();
+  const now = Date.now();
+  if (!saveDraftsTimer && now - lastDraftSaveAt >= SAVE_DRAFTS_MS) { saveDrafts(); return; }
+  clearTimeout(saveDraftsTimer);
+  saveDraftsTimer = setTimeout(() => { saveDraftsTimer = undefined; saveDrafts(); }, SAVE_DRAFTS_MS);
+}
+const flushPendingDrafts = () => { if (saveDraftsTimer) saveDrafts(); };
+window.addEventListener("pagehide", flushPendingDrafts);
+window.addEventListener("beforeunload", flushPendingDrafts);
+promptBox.addEventListener("blur", flushPendingDrafts);
+promptBox.addEventListener("input", () => { scheduleSaveDrafts(); updateBindingNotes(); });
 for (const box of [modelBox, effortBox, permissionBox]) box.addEventListener("change", () => { box.dataset.want = box.value; });
 permissionBox.addEventListener("change", () => { saveDrafts(); updateBindingNotes(); });
 accountBox.addEventListener("change", () => {
@@ -899,13 +991,14 @@ function finishPermission(provider) {
 /** The pick's model and effort when they were picked for this provider (the host applies them only then), else undefined. */
 const pickedModel = (action, provider) => { const p = actionPick(action); return p.provider === provider && (p.model || p.effort) ? p : undefined; };
 // Every model the provider lists, as in the task menus (the user, 28 November 2026; until then one entry per name, and Claude's without Sonnet).
-const pickModels = (provider, account) => provider === "claude" ? claudeModels() : provider === "codex" ? (state.codex?.models || []).map((m) => [m.model, hiddenMark(m, m.label || m.model)]) : acpCatalog(account)?.models || [];
+const pickModels = (provider, account) => provider === "claude" ? claudeModels() : provider === "codex" ? (state.codex?.models || []).map((m) => [m.model, hiddenMark(m, m.label || m.model)]) : provider === "grok" ? grokChoices(account) : acpCatalog(account)?.models || [];
 /** The menu entry a pick's model stands for: a Codex pick made before every model was listed holds a short name (astra), the newest id
  *  of that name; a Claude pick saved by an exact id that a short name runs since a model sync is that short name (state.claudeIds). */
 const pickedId = (provider, model) => provider === "codex" && model ? codexShort(model)?.id || model : provider === "claude" && model ? state.claudeIds?.[model] || model : model;
 function pickEfforts(provider, account, model) {
   if (provider === "claude") return claudeEffortsOf(model).map((e) => [e, e]);
   if (provider === "codex") return (model ? codexModel(codexShort(model)?.id || model)?.efforts || [] : [...new Set((state.codex?.models || []).flatMap((m) => m.efforts))]).map((e) => [e, e]);
+  if (provider === "grok") return grokEffortChoices(account, model);
   return acpCatalog(account)?.efforts || [];
 }
 /** What a pick changes, for the button's mouse-over: its account, model and effort, permission mode. Empty when nothing applies. */
@@ -919,17 +1012,20 @@ function pickWords(action, own) {
     label || ""].filter(Boolean).join(" · ");
 }
 const pickHint = (action, own) => { const words = pickWords(action, own); return words ? `Your pick: ${words}. Right-click to change it.` : action === "finish" ? FINISH_PICK_HINT : PICK_HINT; };
-/** Refine draft's or Improve prompt's model and account for the line under them: the pick's, else the maximum policy (helperModel). */
+/** Refine draft's or Improve prompt's model for its button, short as Title's ("Title: Haiku"; the user, 3 December 2026: no line under them
+ *  naming model, effort and account): the pick's model, else the most capable one (helperModel: Fable on Claude, the newest Astra on
+ *  Codex, the agent's own on Grok or Antigravity); "·effort" only for a picked effort that is not Claude's default max. */
 function helperUses(action, own) {
   const account = pickedAccount(action, own), provider = providerOf(account), p = pickedModel(action, provider);
-  const words = !p ? helperModel(account) : provider === "claude" ? `${helperName(p.model || "fable")} · ${p.effort || "max"} effort`
-    : provider === "codex" ? `${codexShort(p.model || "astra")?.label || codexModel(p.model)?.label || p.model || "astra"} · ${p.effort || "highest"} effort` : [p.model || "the agent's default model", p.effort ? `${p.effort} effort` : ""].filter(Boolean).join(" · ");
-  return { words: words || "no model listed", account };
+  const fallback = provider === "claude" ? helperName("fable") : provider === "codex" ? codexShort("astra")?.label || "Astra" : ACP_NAMES[provider];
+  const model = p?.model ? pickModels(provider, account).find(([v]) => v === pickedId(provider, p.model))?.[1] || p.model : fallback;
+  return p?.effort && !(provider === "claude" && p.effort === "max") ? `${model}·${p.effort}` : model;
 }
 const actionMenu = attrs(el("div", { className: "split-menu action-menu", hidden: true }), { role: "menu" });
 document.body.append(actionMenu);
 let menuFor; // { action, anchor, own }: the button the menu was opened on
 function drawActionMenu() {
+  if (!menuFor) return;
   const { action, own } = menuFor, pick = actionPick(action);
   const account = pickedAccount(action, own), provider = helperProvider(action, own), p = pickedModel(action, provider) || {};
   const set = (next) => {
@@ -963,7 +1059,7 @@ function drawActionMenu() {
     const fits = !p.effort || pickEfforts(provider, account, value).some(([e]) => e === p.effort);
     set({ ...pick, provider, model: value, effort: fits ? p.effort : "" });
   };
-  const none = provider === "claude" || provider === "codex" ? undefined : `${ACP_NAMES[provider]} lists no models until a session of this account has opened.`;
+  const none = provider === "claude" || provider === "codex" ? undefined : provider === "grok" ? "grok models has listed no models for this profile yet; check its sign-in." : `${ACP_NAMES[provider]} lists no models until a session of this account has opened.`;
   actionMenu.setAttribute("aria-label", `Provider, model and effort for ${ACTION_NAMES[action]}`);
   actionMenu.replaceChildren(
     action === "finish" ? group("Provider", [item("account", "", providerOf(own) === "claude" ? "Card's Claude account" : "A Claude account", !finishPick, () => onFinishAccount("")),
@@ -992,7 +1088,14 @@ function openActionMenu(action, anchor, own, x, y) {
   actionMenu.style.top = `${Math.max(8, y + r.height > vh - 8 ? y - r.height : y)}px`;
   actionMenu.querySelector('[aria-checked="true"]')?.focus();
 }
-const shutActionMenu = (focus) => { if (actionMenu.hidden) return; actionMenu.hidden = true; if (focus && menuFor?.anchor.isConnected) menuFor.anchor.focus(); };
+const shutActionMenu = (focus) => {
+  if (actionMenu.hidden) return;
+  const anchor = menuFor?.anchor;
+  menuFor = undefined;
+  actionMenu.hidden = true;
+  actionMenu.replaceChildren();
+  if (focus && anchor?.isConnected) anchor.focus();
+};
 // The path is taken at dispatch, so a pick (which redraws the menu and detaches the clicked item) does not count as a click outside.
 document.addEventListener("click", (e) => { if (!e.composedPath().includes(actionMenu)) shutActionMenu(false); });
 document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !actionMenu.hidden) { e.preventDefault(); shutActionMenu(true); } });
@@ -1021,32 +1124,34 @@ function validRefinementSelection(s, action = "refine") {
 function updateRefinementControl(controls) {
   const r = refinements.get(controls.dataset.refineTarget), c = compilations.get(controls.dataset.refineTarget);
   const selection = refinementSelection(), ok = validRefinementSelection(selection), okImprove = validRefinementSelection(selection, "improve");
-  controls.querySelector('[data-refine-start]').disabled = !!r?.pending || !ok;
+  const start = controls.querySelector('[data-refine-start]'), compile = controls.querySelector('[data-compile-start]');
+  start.disabled = !!r?.pending || !ok;
   // A refinement running in its tab no longer holds Improve back (the user, 4 November 2026: the board stays usable meanwhile).
-  controls.querySelector('[data-compile-start]').disabled = !!c?.pending || !okImprove;
-  // F102: each one's pick is on its mouse-over and in this line; one line when both run on the same model and account.
-  const refine = helperUses("refine", selection.account), improve = helperUses("improve", selection.account);
-  controls.querySelector('[data-refine-selection]').textContent = !ok && !okImprove ? (selection.account && isCodex(selection.account) ? "The Codex CLI lists no Astra model, so Refine and Improve cannot run on Codex." : "Select an account above.")
-    : refine.words === improve.words && refine.account === improve.account ? `Uses ${refine.words} · ${refine.account}`
-    : `Refine draft uses ${refine.words} · ${refine.account}; Improve prompt uses ${improve.words} · ${improve.account}`;
+  compile.disabled = !!c?.pending || !okImprove;
+  // F102: each button names its model as Title does; a picked account is on its mouse-over. The line under them only says why neither runs.
+  start.textContent = `Refine draft: ${helperUses("refine", selection.account)}`;
+  compile.textContent = `Improve prompt: ${helperUses("improve", selection.account)}`;
+  const line = controls.querySelector('[data-refine-selection]');
+  line.textContent = ok || okImprove ? "" : selection.account && isCodex(selection.account) ? "The Codex CLI lists no Astra model, so Refine and Improve cannot run on Codex." : "Select an account above.";
+  line.hidden = !line.textContent;
   for (const b of controls.querySelectorAll('[data-pick-action]')) b.title = `${b.dataset.tip} ${pickHint(b.dataset.pickAction, selection.account)}`;
   for (const b of controls.querySelectorAll('[data-refine-answers]')) b.disabled = !validRefinementSelection(r?.selection, b.dataset.pickAction);
 }
 function updateRefinementControls() {
   for (const controls of document.querySelectorAll('[data-refine-target]')) updateRefinementControl(controls);
 }
-function draftValue(target) { return target === "new" ? promptBox.value : drafts.get(target) || ""; }
+function draftValue() { return promptBox.value; }
 function clearRefinement(target) {
   const r = refinements.get(target);
   if (r?.pending) send("cancelHelper", { requestId: r.requestId });
   refinements.delete(target);
   if (target === "new") refreshRefinement(target);
 }
-function refreshRefinement(target) {
-  if (target === "new") newRefinement.replaceChildren(refinementControls("new")); else render();
+function refreshRefinement() {
+  newRefinement.replaceChildren(refinementControls("new"));
 }
 function setDraft(target, value) {
-  if (target === "new") { promptBox.value = value; grow(promptBox); } else drafts.set(target, value);
+  promptBox.value = value; grow(promptBox);
   saveDrafts(); refreshRefinement(target);
 }
 const newRequestId = () => Array.from(crypto.getRandomValues(new Uint32Array(4))).join("-");
@@ -1070,7 +1175,7 @@ function requestRefinement(target, answers = "", boxes) {
   // A "Use answers" round keeps the questions and the typed answers, so a failure or cancel gives them back (F59-6).
   const previous = answers && prev?.kind === "questions" ? { ...prev, answerDrafts: boxes ? boxes.map((b) => b.value) : prev.answerDrafts, notice: undefined } : undefined;
   refinements.set(target, { requestId, original, pending: true, answers, answersFor: answers ? original : undefined, selection, previous, ...pinnedWith(target) }); saveDrafts(); refreshRefinement(target);
-  send("refine", { requestId, id: target === "new" ? undefined : target, ...selection, draft: original, answers, acceptedDone: acceptedOf(target), acceptedDoneRequestId: target === "new" ? donePin?.requestId : undefined });
+  send("refine", { requestId, ...selection, draft: original, answers, acceptedDone: acceptedOf(target), acceptedDoneRequestId: donePin?.requestId });
 }
 /** Which applied Done when the new request used. */
 const pinnedWith = (target) => (target === "new" && donePin ? { basedOn: donePin.requestId } : {});
@@ -1098,8 +1203,7 @@ function doneProposalView(entry, target) {
   if (!d) return entry.doneError ? [el("p", { className: "muted", textContent: `No Done when was proposed: ${entry.doneError}${doneApplyBlocked(entry, target) ? " The applied Done when is still in place. Run the helper again to refresh it with the draft." : ""}` })] : [];
   const kept = d.conditions.filter((c) => c.basis === "accepted").length, added = d.conditions.filter((c) => c.basis !== "accepted");
   const lines = [
-    target !== "new" ? "Shown only: sending a follow-up does not change the card's Done when."
-      : entry.doneBindable === false ? "This Done when could not be saved. Run the helper again to apply it with the draft."
+    entry.doneBindable === false ? "This Done when could not be saved. Run the helper again to apply it with the draft."
       : entry.applied ? "Applied with the draft." : "Apply pins it with the prompt; Add task then saves it on the card and sends it to the session.",
     // Improve after Refine, or a refreshed proposal: what the applied Done when keeps and what is new.
     ...(entry.basedOn ? [`Changes from the Done when you applied: ${kept} kept${added.length ? `, ${added.length} new (${added.map((c) => c.text).join(" · ")})` : ", none new"}.`] : []),
@@ -1223,11 +1327,9 @@ function clearCompilation(target) {
   if (c?.pending) send("cancelHelper", { requestId: c.requestId });
   compilations.delete(target);
 }
-/** The four settings an Improve result is bound to (phase 1): the form's for a new task, the card's own for a follow-up. */
-function currentControls(target) {
-  if (target === "new") return { account: accountBox.value, model: modelBox.value, effort: effortBox.value, permission: permissionBox.value };
-  const t = (state.tasks || []).find((x) => x.id === target) || {};
-  return { account: t.account || "", model: t.model || "", effort: t.effort || "", permission: t.permission || "" };
+/** The form settings an Improve result is bound to. */
+function currentControls() {
+  return { account: accountBox.value, model: modelBox.value, effort: effortBox.value, permission: permissionBox.value };
 }
 const controlDrift = (was, now) => !was ? [] : ["account", "model", "effort", "permission"].filter((k) => (was[k] || "") !== (now[k] || "")).map((k) => `${k}: ${was[k] || "default"} → ${now[k] || "default"}`);
 const controlWords = (c) => [c.account || "default account", c.model || "default model", c.effort ? `${c.effort} effort` : "default effort",
@@ -1274,7 +1376,7 @@ function requestCompilation(target, explicitAnswers) {
   const base = !acceptedOf(target) && prev?.applied && prev.rendered && draft === prev.rendered.text ? (prev.base ?? prev.original) : draft;
   clearCompilation(target);
   compilations.set(target, { requestId, original: draft, base, pending: true, selection, controls: currentControls(target), answersSent: !!answers, answersDropped, ...pinnedWith(target) }); saveDrafts(); refreshRefinement(target);
-  send("compile", { requestId, id: target === "new" ? undefined : target, ...selection, permission: permissionBox.value, draft, answers, acceptedDone: acceptedOf(target), acceptedDoneRequestId: target === "new" ? donePin?.requestId : undefined });
+  send("compile", { requestId, ...selection, permission: permissionBox.value, draft, answers, acceptedDone: acceptedOf(target), acceptedDoneRequestId: donePin?.requestId });
 }
 const firstOf = (list, n = 20) => list.slice(0, n).join(", ") + (list.length > n ? `, and ${list.length - n} more` : "");
 const KIND = { requirement: "Requirement", acceptance: "Check", authorized: "Authorized", confirm: "Requires confirmation", prohibited: "Not authorized" };
@@ -1325,8 +1427,7 @@ function compilationView(target) {
   if (c.answersSent) view.append(el("p", { className: "muted", textContent: "Sent with your clarification answers from Refine draft." }));
   if (c.answersDropped) view.append(el("p", { className: "muted", textContent: "Your clarification answers were not sent: the draft changed after you answered." }));
   view.append(el("textarea", { readOnly: true, rows: 8, value: c.rendered.text, ariaLabel: "Improved prompt" }), ...doneProposalView(c, target));
-  // On a card's follow-up this list is one of the card's collapsibles (F130); the tally line above still counts what was held back.
-  if (c.quarantined?.length && (target === "new" || shows("improveHeldBack"))) view.append(el("details", {}, el("summary", { textContent: "The model assumed these; not sent" }),
+  if (c.quarantined?.length) view.append(el("details", {}, el("summary", { textContent: "The model assumed these; not sent" }),
     ...c.quarantined.map((q) => el("p", { className: "muted", textContent: `${KIND[q.kind] || q.kind}: ${q.text}` }))));
   // One line per list: a pasted log gave hundreds of anchors, one paragraph each (Linux machine, 4 November 2026).
   // At most 20 anchors per line: a pasted log once gave 628 (the receipt keeps the whole list).
@@ -1335,7 +1436,7 @@ function compilationView(target) {
   for (const f of c.lint || []) view.append(el("p", { className: "muted", textContent: `Check: ${f.message} (${f.text})` }));
   return [view];
 }
-/** What helpers shaped a box's text, sent with Add task and Send so the host can record provenance (item 1.3): applied runs, and whether
+/** What helpers shaped the draft, sent with Add task so the host can record provenance: applied runs, and whether
  *  the text was edited after the last one. */
 function helperChain(target) {
   const text = draftValue(target), chain = [];
@@ -1361,7 +1462,6 @@ const errorBox = el("p");
 const taskButton = Object.assign(button("Add task", addTask, "Ctrl+Enter"), { className: "primary", disabled: true });
 const draftContextNote = el("p", { role: "alert", hidden: true });
 const refusedCreateBox = el("div", { hidden: true });
-const unsentFollowUps = el("div", { hidden: true });
 function restoreCreate({ message, issue, compilation, refinement, pin }) {
   if (pin && !donePin) donePin = pin; // the prompt and its Done when come back together
   pendingTitle = message.title;
@@ -1374,7 +1474,8 @@ function restoreCreate({ message, issue, compilation, refinement, pin }) {
     box.dataset.want = value; delete box.dataset.choices;
   }
   orchestrator.box.checked = (message.mayOpen ?? message.orchestrator) === true;
-  openInBox.value = message.openIn === "panel" ? "panel" : "terminal";
+  openInBox.value = message.openIn === "terminal" ? "terminal" : "panel";
+  if (message.launchIn) launchBox.value = message.launchIn;
   planFirst.box.checked = message.planFirst;
   if (!cardTerminal.box.disabled) cardTerminal.box.checked = message.cardTerminal;
   if (compilation && !compilations.has("new")) compilations.set("new", compilation);
@@ -1387,10 +1488,14 @@ function paintRefusedCreates() {
   const busy = !!selectedPlan || !!promptBox.value;
   refusedCreateBox.replaceChildren(
     ...(busy ? [el("p", { textContent: "Finish the current draft before restoring a refused draft." })] : []),
-    ...[...refusedCreates].map(([id, entry]) => Object.assign(button(`Restore refused draft: ${entry.message.prompt.split("\n")[0].slice(0, 80)}`, () => {
-      if (selectedPlan || promptBox.value) return;
-      refusedCreates.delete(id); restoreCreate(entry); promptBox.focus();
-    }), { disabled: busy })));
+    ...[...refusedCreates].map(([id, entry]) => el("div", { className: "row" },
+      Object.assign(button(`Restore refused draft: ${entry.message.prompt.split("\n")[0].slice(0, 80)}`, () => {
+        if (selectedPlan || promptBox.value) return;
+        refusedCreates.delete(id); restoreCreate(entry); promptBox.focus();
+      }), { disabled: busy }),
+      Object.assign(button("Dismiss", () => {
+        refusedCreates.delete(id); saveDrafts();
+      }), { className: "secondary small" }))));
 }
 function syncDraftBlock() {
   const issues = [];
@@ -1402,7 +1507,7 @@ function syncDraftBlock() {
   draftContextNote.hidden = !message;
   taskButton.disabled = !snapshotReady || !!message;
 }
-const taskActions = [battleButton, titleSplit.wrap, planFirst.label, cardTerminal.label, orchestrator.label, openInBox];
+const taskActions = [launchBox, battleButton, titleSplit.wrap, planFirst.label, cardTerminal.label, orchestrator.label, openInBox];
 const planSetup = window.createPlanSetup?.({ send, onCancel: () => { send("cancelPlan"); leavePlan(); } });
 function leavePlan() {
   if (!selectedPlan) return;
@@ -1413,7 +1518,7 @@ function leavePlan() {
   orchestrator.box.checked = previous.orchestrator; planFirst.box.checked = previous.planFirst;
   cardTerminal.box.disabled = false; cardTerminal.box.checked = previous.cardTerminal;
   profileBox.dataset.want = previous.profile || ""; profileBox.dataset.choices = "";
-  if (planSetup) planSetup.element.hidden = true;
+  if (planSetup) { planSetup.clear(); delete planSetup.element.dataset.choices; }
   taskForm.hidden = false;
   orchestrator.label.hidden = state.orchestratorEnabled === false;
   syncChoices(); syncProfiles(); grow(promptBox); saveDrafts(); promptBox.focus();
@@ -1428,7 +1533,7 @@ const taskForm = el("section", { className: "form" }, subtaskOf,
   withMic(promptBox),
   el("div", { className: "row" }, accountBox, modelBox, effortBox, permissionBox, profileBox, asanaBox, obsidianBox), profileNote, profileLists, draftContextNote, refusedCreateBox, newRefinement,
   el("div", { className: "row" }, taskButton, ...taskActions), battleNote, planPromptView);
-document.body.append(asanaBar, accountsBox, errorBox, taskForm, ...(planSetup ? [planSetup.element] : []), unsentFollowUps, columns, battleOverlay);
+document.body.append(asanaBar, accountsBox, errorBox, taskForm, ...(planSetup ? [planSetup.element] : []), columns, battleOverlay);
 paintRefusedCreates();
 
 // Times on a card: when it started, and how long since it last changed.
@@ -1459,52 +1564,59 @@ const deliveryLine = (t) => {
     : `Delivered ${stamp(d.at)}: ${d.files} files, commit ${d.sha}. ${DELIVERY_OFF}` });
 };
 // A card's muted line. Its own function so the timer below can redraw just this text.
-const meta = (t) => {
-  const parent = state.tasks.find((p) => p.id === t.parentId);
+const meta = (t, byId = renderTasksById) => {
+  const parent = t.parentId ? (byId.get(t.parentId) ?? state.tasks.find((p) => p.id === t.parentId)) : undefined;
   return [t.id, t.account || "~/.claude", modelText(t), t.effort && `${t.effort} effort`, t.permission && (PERMISSION_CHOICES.find(([p]) => p === t.permission)?.[1] || t.permission), t.adopted && "found running", t.merged && "merged", t.asana && `Asana: ${t.asana.name}`, t.obsidian && `Obsidian: ${t.obsidian.note}`, parent && `↳ ${parent.title}`, `started ${clock(t.createdAt)}`, ago(t.updatedAt)].filter(Boolean).join(" · ");
 };
-// Same reason as the Accounts rows: an idle board posts nothing, so card ages would freeze. Re-set only that text each minute (no rebuild, so a follow-up being typed is left alone).
+// An idle board posts nothing, so update the card ages each minute.
 setInterval(() => {
+  if (copyOnSelect?.holding()) { renderHeld = true; return; }
+  const byId = new Map(state.tasks.map((t) => [t.id, t]));
   let redraw = false;
   for (const t of state.tasks) {
-    const m = columns.querySelector(`.card[data-task="${t.id}"] .meta`);
-    if (m) m.textContent = meta(t);
+    const escaped = typeof CSS !== "undefined" && CSS.escape ? CSS.escape(t.id) : t.id;
+    const cardEl = columns.querySelector(`.card[data-task="${escaped}"]`);
+    if (!cardEl) continue;
+    const m = cardEl.querySelector(":scope > details > .meta, :scope > .meta");
+    if (m) m.textContent = meta(t, byId);
     // The Quiet chip (F80) counts up in place; appearing or going needs the card drawn again (render keeps focus and selection).
-    const shown = columns.querySelector(`.card[data-task="${t.id}"] .chip.quiet`), fresh = quietChip(t);
+    const shown = cardEl.querySelector(":scope > .chips > .chip.quiet"), fresh = quietChip(t);
     if (!!shown !== !!fresh) redraw = true;
     else if (shown && fresh) { shown.textContent = fresh.textContent; shown.className = fresh.className; }
   }
-  if (redraw) render();
+  if (redraw) {
+    if (copyOnSelect?.holding()) { redrawHeld = true; return; }
+    render();
+  }
 }, 60_000);
 
 // F91 (hook/hook.js refusalStop): a headless Claude run stops itself when the same call is refused twice in one prompt, or 8 in a row.
-const REFUSAL_STOP_TIP = "This headless run needed approval that nobody can give here. Send a follow-up with another way to do it, or resume it with Bypass permissions.";
+const REFUSAL_STOP_TIP = "This headless run needed approval. Open the session to give another instruction, or use Resume with Bypass.";
 const REFUSAL_RESUME_TIP = "Set this card to Bypass permissions and continue the same session: the calls refused before are allowed now.";
 const RUN_PLAN_NOW_TIP = "Run the plan this card wrote. It shows the steps first; nothing starts until you press Run.";
 const HAND_BACK_TIP = "Give this card back to the board. Its open session is closed, and the board sends it what was waiting.";
 const REVIEW_TIP = "Review this card's work against its Done when, on Fable or Astra at medium effort. Uses account usage.";
 const FINISH_TIP = "Close the session, commit, merge with the remote's latest, push, update the local branch, then delete the worktree. Stops the card's own work if it is still running, never another card's. Shows the plan first; stops and keeps the worktree if a step fails, and if the remote (GitHub) does not accept it, asks the task's session whether to fix the cause.";
-function canFollowUp(t) {
-  if (t?.codexPanelControls) return t.status !== "needs-input" && t.status !== "done";
-  // F131: a card whose conversation runs in an extension panel takes a follow-up there, running or at rest, while the board can type
-  // into that panel (the host's panelFollowUp: Antigravity's, not a panel known only by its manifest).
-  if (t?.providerPanel && !t.cardTerminalStarted) return !!t.panelFollowUp;
-  return t && !t.cardTerminalStarted && (((state.own || []).includes(t.id) && !(state.firstTurn || []).includes(t.id) && !(t.headless && !t.takenOver))
-    || (isAcpTask(t) && !state.live.includes(t.id) && t.sessionId && t.worktree));
-}
 function card(t) {
-  const live = state.live.includes(t.id);
-  const own = (state.own || []).includes(t.id); // running in a terminal this board opened
+  const live = renderLiveSet.has(t.id);
+  const own = renderOwnSet.has(t.id); // running in a terminal this board opened
   // A Codex first turn in the background can only be stopped: its conversation opens in Codex's editor when the turn ends.
-  const firstTurn = (state.firstTurn || []).includes(t.id);
-  const panelFirstTurn = (state.panelFirstTurn || []).includes(t.id);
+  const firstTurn = renderFirstTurnSet.has(t.id);
+  const panelFirstTurn = renderPanelFirstTurnSet.has(t.id);
   const column = columnOf(t);
-  // The saved Codex conversation can still be focused after its turn ends. Group that action with Resume in Review.
-  const reviewEditor = column === "review" && t.codexEditor && t.sessionId && t.worktree && !t.headless && !t.cardTerminal && !firstTurn;
-  const parent = state.tasks.find((p) => p.id === t.parentId);
+  const review = column === "review";
+  const reviewEditor = review && t.codexEditor && t.sessionId && t.worktree && !t.headless && !t.cardTerminal && !firstTurn;
+  const parent = t.parentId ? renderTasksById.get(t.parentId) : undefined;
   // Buttons by weight: primary is the one thing to do next, danger ends something, the rest are secondary (board.css).
-  const act = (label, type, weight = "secondary") => { const b = button(label, () => send(type, { id: t.id })); b.classList.add(weight); return b; };
+  // sentAt: the extension logs how long a Focus click waited before it was taken (3 December 2026).
+  const act = (label, type, weight = "secondary") => { const b = button(label, () => send(type, type === "open" ? { id: t.id, sentAt: Date.now() } : { id: t.id })); b.classList.add(weight); return b; };
   const actions = [];
+  if (review || live && (!firstTurn || panelFirstTurn)) {
+    const terminalLabel = review ? "Focus" : "Focus terminal";
+    if (t.cliEditorTab || t.vscodeTerminal) actions.push(act(terminalLabel, "open", "primary"));
+    else if ((isAcpTask(t) && t.cardTerminalStarted) || t.cardTerminal) actions.push(Object.assign(button(terminalLabel, () => cardTerminals?.focus(t.id)), { className: "primary" }));
+    else if (review || !t.idleBackground) actions.push(act("Focus", "open", "primary"));
+  }
   // O5: a blocked strict card offers the user's explicit switch; the host shows what would be inherited before it records the choice.
   if (t.profile?.mode === "strict" && t.profileBlocked && !live && t.status !== "done") actions.push(button("Run with Provider defaults instead", () => send("profileDefaults", { id: t.id }), "Drop this card's strict capability profile and inherit the account's own MCP servers, skills and plugins. You see the list first; the choice is recorded on the card."));
   // An in-card terminal that ended (Stop, exit, window reload): Resume continues the card in a new terminal; Start terminal starts over.
@@ -1513,45 +1625,33 @@ function card(t) {
   const inPanel = isAcpTask(t) && !!t.providerPanel && !t.cardTerminalStarted;
   // A checks-only plan card runs no session (F72): the board runs its steps and merges them into it; Finish is its one action.
   if (t.status !== "done" && !t.sessionId && !live && t.planRun?.review !== "checks" && !terminalResume && !inPanel) {
-    // F131: no Start terminal beside it (29 November 2026): Card terminal on Add task is the way to a card's own terminal.
-    actions.push(act("Start", "start", "primary"));
+    const choice = !t.headless && !t.orchestrator && !t.openedBy && !t.workflow && !t.battle && !t.cardTerminal && (t.launchIn || hasProviderPanel(t.provider)) ? launchChoice() : null;
+    if (choice) {
+      choice.value = startIn.get(t.id) ?? t.launchIn ?? "panel";
+      choice.onchange = () => startIn.set(t.id, choice.value);
+      actions.push(Object.assign(button("Start", () => { send("start", { id: t.id, launchIn: choice.value }); startIn.delete(t.id); }), { className: "primary" }), choice);
+    } else actions.push(act("Start", "start", "primary"));
   }
   if (terminalResume) actions.push(Object.assign(button("Resume", () => send("resume", { id: t.id }), "Continue this card in a new terminal on the same worktree. The provider's earlier terminal conversation is not reopened."), { className: "primary" }));
   if ((t.openedBy || t.orchestrator) && !live && !t.cancelled && !t.sessionId) actions.push(act("Cancel card", "cancel"));
-  if (live && (!firstTurn || panelFirstTurn)) {
-    if (t.cliEditorTab) actions.push(act("Focus terminal", "open", "primary"));
-    else if ((isAcpTask(t) && t.cardTerminalStarted) || t.cardTerminal) actions.push(Object.assign(button("Focus terminal", () => cardTerminals?.focus(t.id)), { className: "primary" }));
-    // F41: a live, idle Claude Code background session is in no window, so there is nothing to open: Resume (below) ends it and continues it here.
-    else if (!t.idleBackground && !reviewEditor) actions.push(act("Focus", "open", "primary"));
-  }
   if (own || t.codexPanelControls && (t.status === "running" || t.status === "needs-input")) actions.push(act("Stop", "stop", "danger"));
-  const follow = () => Object.assign(button("Follow-up", () => {
-    drafts.set(t.id, drafts.get(t.id) || ""); saveDrafts(); render(); draftBox(t.id)?.focus({ preventScroll: true });
-  }), { className: "secondary", disabled: pendingSends.has(t.id) });
-  if (t.codexPanelControls && canFollowUp(t)) actions.push(follow());
   if (inPanel) {
-    // F131: Focus shows the conversation in its panel; a follow-up goes to it where the board can type there; Start terminal starts over in the card's terminal.
-    if (!live) actions.push(act("Focus", "open"));
-    if (t.panelFollowUp && t.status !== "done") actions.push(follow());
+    // F131: Focus opens the conversation in its panel. Start terminal opens a new conversation.
+    if (!live && !review) actions.push(act("Focus", "open"));
     if (!live && t.worktree && t.status !== "done") actions.push(act("Start terminal", "startTerminal"));
   } else if (t.sessionId && t.worktree && isAcpTask(t)) {
-    if (!live) {
-      if (!t.cardTerminalStarted) actions.push(follow());
-      actions.push(act("Start terminal", "startTerminal"));
-    }
+    if (!live) actions.push(act("Start terminal", "startTerminal"));
   } else if (terminalResume) actions.push(act("Start terminal", "startTerminal"));
   else if (t.sessionId && t.worktree && (!live || reviewEditor || t.idleBackground || t.interrupted && t.status === "review" || t.resuming)) {
     // F91: a headless run its own hook stopped after refused calls continues in the same session with Bypass permissions.
     if (t.refusalStop && !live) actions.push(Object.assign(button("Resume with Bypass", () => send("resumeBypass", { id: t.id }), REFUSAL_RESUME_TIP), { className: "primary" }));
     // F132: an orchestrator the user added on a Claude account resumes in a terminal or in the Claude Code panel. The choice beside
-    // Resume starts on where the card resumes by itself: the panel when he chose it, or when its session is live there now (F117).
-    // Resume sends a pick only when he made one, so a card he leaves alone resumes as it always has (the host: resumeTask).
+    // Resume starts on Panel (the user, 3 December 2026) and Resume always sends it (the host: resumeTask).
     const where = panelChoice(t) ? openInChoice("Where the card resumes") : null;
-    if (where) { where.value = resumeIn.get(t.id) ?? (t.orchestrator.panel || (t.panel && !t.cardTerminal && live) ? "panel" : "terminal"); where.disabled = !!t.resuming; where.onchange = () => resumeIn.set(t.id, where.value); }
-    const resume = button(t.resuming ? "Resuming…" : "Resume", () => { send("resume", { id: t.id, ...(resumeIn.has(t.id) ? { openIn: resumeIn.get(t.id) } : {}) }); resumeIn.delete(t.id); });
+    if (where) { where.value = resumeIn.get(t.id) ?? "panel"; where.disabled = !!t.resuming; where.onchange = () => resumeIn.set(t.id, where.value); }
+    const resume = button(t.resuming ? "Resuming…" : "Resume", () => { send("resume", { id: t.id, ...(where ? { openIn: where.value } : {}) }); resumeIn.delete(t.id); });
     resume.classList.add("secondary");
     resume.disabled = !!t.resuming;
-    if (reviewEditor) actions.push(act("Focus", "open", "primary"));
     actions.push(resume);
     if (where) actions.push(where);
   }
@@ -1565,7 +1665,7 @@ function card(t) {
   // One press: close the session, commit, merge with the remote, push, update the local branch, delete the worktree. The extension confirms the plan first.
   // Never greyed out (the user, 6 November 2026): work still under way is stopped, after a warning in that dialog.
   if (t.worktree && !t.adopted) {
-    const finish = pickable(button("Finish", () => send("finish", { id: t.id })), "finish", () => t.account, FINISH_TIP);
+    const finish = pickable(button("Finish", () => send("finish", { id: t.id, sentAt: Date.now() })), "finish", () => t.account, FINISH_TIP);
     finish.classList.add("secondary");
     actions.push(finish);
   }
@@ -1576,24 +1676,6 @@ function card(t) {
   menuButton.setAttribute("aria-haspopup", "menu");
   actions.push(menuButton);
 
-  let followUp = null;
-  if (drafts.has(t.id) && !pendingSends.has(t.id) && canFollowUp(t)) {
-    const box = el("textarea", { rows: 3, placeholder: "Follow-up (Ctrl+Enter sends)", value: drafts.get(t.id) });
-    box.oninput = () => { drafts.set(t.id, box.value); saveDrafts(); updateBindingNotes(); };
-    box.dataset.draftTarget = t.id;
-    box.setAttribute("data-vscode-context", JSON.stringify({ webviewSection: "draft", draftTarget: t.id, preventDefaultContextMenuItems: false }));
-    // The box's refinement and Improve result stay until the host confirms the send ("sent"); a refused send gets the text back.
-    const go = () => {
-      if (pendingSends.has(t.id)) return;
-      const sendId = newRequestId();
-      drafts.set(t.id, box.value); bounced.delete(t.id); pendingSends.set(t.id, sendId);
-      saveDrafts();
-      send("send", { id: t.id, sendId, text: box.value, helpers: helperChain(t.id) });
-      render();
-    };
-    box.onkeydown = (e) => { if (e.key === "Enter" && e.ctrlKey) go(); };
-    followUp = el("div", {}, withMic(box), refinementControls(t.id), Object.assign(button("Send", go), { className: "primary" }));
-  }
   // Every prompt the session got, in full, each with the answer it got (its readout). Collapsed it shows the latest one's first line.
   // Newest first; expanded shows the latest RECENT, "Show all" reveals the rest.
   const prompts = (t.prompts || [{ text: t.prompt }]).map((p, i) => ({ ...p, n: i + 1 })).reverse();
@@ -1640,9 +1722,13 @@ function card(t) {
   // A plan step the board stopped acting on (F72): why it waits for the user.
   const held = t.stepHold && t.status !== "done" ? el("div", { className: "waiting", textContent: `Needs you: ${t.stepHold}` }) : null;
   const interrupted = t.resuming ? el("div", { className: "waiting", textContent: "Resuming: waiting for the session to start its next turn." })
-    // F131: a card in an extension panel has no Resume: a follow-up continues its conversation there.
-    : t.interrupted && t.status === "review" ? el("div", { className: "waiting", textContent: inPanel ? "Interrupted: the last turn ended without finishing. A follow-up continues it." : "Interrupted: the last turn ended without finishing. Resume to continue." }) : null;
+    : t.interrupted && t.status === "review" ? el("div", { className: "waiting", textContent: inPanel ? "Interrupted: the last turn ended without finishing. Open the panel to continue." : "Interrupted: the last turn ended without finishing. Resume to continue." }) : null;
   const waiting = t.waiting ? el("div", { className: "waiting", textContent: `Waiting for ${t.provider === "codex" ? "Codex" : ACP_NAMES[t.provider] || "Claude"} to start: answer the prompt in its terminal (Focus)` }) : null;
+  const providerName = t.provider === "codex" ? "Codex" : ACP_NAMES[t.provider] || "Claude";
+  const sessionId = (t.sessionId || t.providerPanel?.conversation)?.replace(/[^a-z0-9]/gi, "").slice(-6).toUpperCase();
+  const modelName = t.sessionModelLabel || providerName;
+  const sessionName = modelName === providerName || modelName.startsWith(`${providerName} `) ? modelName : `${providerName} ${modelName}`;
+  const sessionLabel = sessionId ? el("div", { className: "session-label", textContent: `${sessionName} Session ID: ${sessionId}` }) : null;
   // The dot goes by the column (the user, 28 November 2026): blue and pulsing in Running, solid green in Review, whether or not a
   // session is open; elsewhere filled while a session is open. Its tooltip still says which.
   const title = el("div", { className: "title" }, el("span", { className: column === "review" ? "dot review" : column === "running" || live ? "dot live" : "dot", title: live ? "Session running" : "No session" }), t.title);
@@ -1714,80 +1800,81 @@ function card(t) {
     el("span", { className: "muted", role: "status", textContent: `Council: ${cv.checkpoints.map((c) => `${c.checkpoint} ${c.state}${c.round ? ` (round ${c.round}${c.degraded ? ", degraded" : ""})` : ""}${c.decisionRequired ? ", decision required" : ""}`).join(" · ")}`,
       title: `${cv.council}. Members: ${cv.members.join("; ")}. At most ${cv.rounds} rounds per checkpoint without a pass; unavailable members: ${cv.passing.unavailable === "quorum" ? `a quorum of ${cv.passing.quorum} gives a degraded outcome` : "block"}. Finish re-checks every pass against the current candidate and target.` }),
     button("Council…", () => send("council", { id: t.id }), "Convene a checkpoint, read the full council record, or decide after the round limit")) : null;
-  const proposed = t.plan?.caps || caps;
-  const capInputs = [["open", "Open cards"], ["total", "Total cards"], ["depth", "Maximum depth"], ["pending", "Notices before a watcher"], ["watchers", "Maximum watchers"], ["perWatcher", "Cards per watcher"]].map(([key, title]) => ({ key, title, input: el("input", { type: "number", required: true, min: proposed[key] === 0 ? 0 : 1, ...(key === "depth" ? { max: 8 } : {}), value: proposed[key] ?? 1, ariaLabel: title }) }));
-  const PRESSURE_TIP = "Allow the board to open additional watcher cards when notices accumulate (uses run slots and model usage)";
-  const pressure = el("input", { type: "checkbox", checked: false, ariaLabel: "Allow automatic pressure watchers" });
-  // The on/off state sits right after the box and follows each click (F73, the user, 9 November 2026).
-  const pressureState = el("strong", { className: "pressure-state", textContent: "Watchers off" });
-  pressure.onchange = () => { pressureState.textContent = pressure.checked ? "Watchers on" : "Watchers off"; };
-  const policy = t.plan?.policy || t.runPolicy;
-  // Phase 3: the user may approve the run as governed. Off unless ticked; its limits have no defaults (O2 is undecided), and the profiles
-  // children may use are pinned at Approve. Phase 4: only the user's Finish on the root reaches the target, after the readiness check.
-  const governedBox = el("input", { type: "checkbox", checked: false, ariaLabel: "Approve as a governed run" });
-  const govInputs = [["active", "Active executions (root, coordinators, workers, judges)", 32], ["directChildren", "Direct active children per card", 32], ["depth", "Delegation depth", 8]]
-    .map(([key, title, max]) => ({ key, title, input: el("input", { type: "number", min: 1, max, required: true, placeholder: "required", ariaLabel: title }) }));
-  // A profile the board would refuse on the root's account says so, with the board's reason, as the new-task form does (src/profiles.ts).
-  const govProfiles = [["provider-defaults", "Provider defaults"], ...((state.profiles && state.profiles.entries) || []).map((e) => [`${e.ref}@${e.revision}`, `${e.name} (${e.scope}) r${e.revision}`, e.blocked?.[t.account]])]
-    .map(([ref, name, why]) => { const label = why ? `${name} · blocked` : name; return { ref, name, why, label, box: el("input", { type: "checkbox", ariaLabel: `Children may use ${label}` }) }; });
-  const GOV_PROFILE_TIP = "Children of this governed run may use this profile; it is pinned when you press Approve";
-  const govDefault = choose("Default child profile", [["", "No default (each add names one)"], ...govProfiles.map((p) => [p.ref, p.label])]);
-  // Phase 5: a saved council only when chosen here (no default council, members or rounds: O3 and O6 are open decisions).
-  const govCouncil = choose("Council", [["", "No council"], ...((state.councils && state.councils.entries) || []).map((e) => [`${e.ref}@${e.revision}`, `${e.name} r${e.revision} (${e.members} member${e.members === 1 ? "" : "s"})`])]);
-  const govSection = el("fieldset", { className: "governed", hidden: true },
-    el("legend", { textContent: "Governed run" }),
-    el("div", { className: "muted", textContent: "No defaults: the team limits are an open decision (O2). The master plan proposes 6 active, 3 direct children and depth 2; type your own." }),
-    ...govInputs.map(({ title, input }) => el("label", {}, title, input)),
-    el("div", { className: "muted", textContent: "Profiles children may use" }),
-    // With its setting off (F130) a blocked profile's reason is the mouse-over of its box.
-    ...govProfiles.flatMap(({ ref, box, label, name, why }) => [el("label", { className: "toggle", title: why && !shows("planProfileReasons") ? why : GOV_PROFILE_TIP }, box, label),
-      why && shows("planProfileReasons") ? el("details", { className: "waiting", open: openWhy.has(`${t.id} ${ref}`), ontoggle: (e) => openWhy[e.target.open ? "add" : "delete"](`${t.id} ${ref}`) },
-        el("summary", { textContent: `Why ${name} is blocked on ${t.account}` }), el("p", { textContent: why })) : null]),
-    el("label", {}, "Default child profile", govDefault),
-    el("label", { title: "A saved council (workflows/councils.json) reviews the checkpoints it lists, read-only, before your Finish; pinned when you press Approve" }, "Council", govCouncil),
-    state.councils && state.councils.error ? el("div", { className: "waiting", role: "alert", textContent: `Saved councils unreadable: ${state.councils.error}` }) : null,
-    el("div", { className: "muted", textContent: "Only your Finish on the root takes a governed run to the target, after the board's readiness check; push is a separate choice there. Children reach the root's branch by Integrate (Merge on the child). Delivery and finish self stay off." }));
-  governedBox.onchange = () => { govSection.hidden = !governedBox.checked; };
-  const governedChoice = () => {
-    if (!governedBox.checked) return undefined;
-    if (!govInputs.every(({ input }) => input.reportValidity())) return null;
-    const allowed = govProfiles.filter((p) => p.box.checked).map((p) => p.ref);
-    govProfiles[0].box.setCustomValidity(allowed.length ? "" : "Choose at least one profile children may use");
-    if (!allowed.length) { govProfiles[0].box.reportValidity(); return null; }
-    return { limits: Object.fromEntries(govInputs.map(({ key, input }) => [key, Number(input.value)])), allowed, ...(govDefault.value ? { defaultChild: govDefault.value } : {}), ...(govCouncil.value ? { council: govCouncil.value } : {}) };
-  };
-  const editedLimits = () => Object.fromEntries(capInputs.filter(({ key, input }) => input.value === "" || Number(input.value) !== proposed[key]).map(({ key, input }) => [key, Number(input.value)]));
-  const planControls = [...capInputs.map((c) => c.input), pressure, governedBox, ...govInputs.map((c) => c.input), ...govProfiles.map((p) => p.box), govDefault, govCouncil];
-  const saveDraft = (pending) => approvalDrafts.set(t.id, { preview: t.plan.preview, pending,
-    controls: Object.fromEntries(planControls.map((c) => [c.ariaLabel, c.type === "checkbox" ? c.checked : c.value])) });
-  const approve = Object.assign(button("Approve", () => {
-    const caps = editedLimits();
-    if (Object.keys(caps).length) {
-      if (capInputs.every(({ input }) => input.reportValidity())) {
-        saveDraft([...(approvalDrafts.get(t.id)?.pending ?? []), caps]);
-        send("previewPlanLimits", { id: t.id, preview: t.plan.preview, caps });
+  let planRow = null;
+  if (t.plan && !t.approved) {
+    const proposed = t.plan.caps || caps;
+    const capInputs = [["open", "Open cards"], ["total", "Total cards"], ["depth", "Maximum depth"], ["pending", "Notices before a watcher"], ["watchers", "Maximum watchers"], ["perWatcher", "Cards per watcher"]].map(([key, title]) => ({ key, title, input: el("input", { type: "number", required: true, min: proposed[key] === 0 ? 0 : 1, ...(key === "depth" ? { max: 8 } : {}), value: proposed[key] ?? 1, ariaLabel: title }) }));
+    const PRESSURE_TIP = "Allow the board to open additional watcher cards when notices accumulate (uses run slots and model usage)";
+    const pressure = el("input", { type: "checkbox", checked: false, ariaLabel: "Allow automatic pressure watchers" });
+    // The on/off state sits right after the box and follows each click (F73, the user, 9 November 2026).
+    const pressureState = el("strong", { className: "pressure-state", textContent: "Watchers off" });
+    pressure.onchange = () => { pressureState.textContent = pressure.checked ? "Watchers on" : "Watchers off"; };
+    const policy = t.plan.policy || t.runPolicy;
+    // Phase 3: the user may approve the run as governed. Off unless ticked; its limits have no defaults (O2 is undecided), and the profiles
+    // children may use are pinned at Approve. Phase 4: only the user's Finish on the root reaches the target, after the readiness check.
+    const governedBox = el("input", { type: "checkbox", checked: false, ariaLabel: "Approve as a governed run" });
+    const govInputs = [["active", "Active executions (root, coordinators, workers, judges)", 32], ["directChildren", "Direct active children per card", 32], ["depth", "Delegation depth", 8]]
+      .map(([key, title, max]) => ({ key, title, input: el("input", { type: "number", min: 1, max, required: true, placeholder: "required", ariaLabel: title }) }));
+    // A profile the board would refuse on the root's account says so, with the board's reason, as the new-task form does (src/profiles.ts).
+    const govProfiles = [["provider-defaults", "Provider defaults"], ...((state.profiles && state.profiles.entries) || []).map((e) => [`${e.ref}@${e.revision}`, `${e.name} (${e.scope}) r${e.revision}`, e.blocked?.[t.account]])]
+      .map(([ref, name, why]) => { const label = why ? `${name} · blocked` : name; return { ref, name, why, label, box: el("input", { type: "checkbox", ariaLabel: `Children may use ${label}` }) }; });
+    const GOV_PROFILE_TIP = "Children of this governed run may use this profile; it is pinned when you press Approve";
+    const govDefault = choose("Default child profile", [["", "No default (each add names one)"], ...govProfiles.map((p) => [p.ref, p.label])]);
+    // Phase 5: a saved council only when chosen here (no default council, members or rounds: O3 and O6 are open decisions).
+    const govCouncil = choose("Council", [["", "No council"], ...((state.councils && state.councils.entries) || []).map((e) => [`${e.ref}@${e.revision}`, `${e.name} r${e.revision} (${e.members} member${e.members === 1 ? "" : "s"})`])]);
+    const govSection = el("fieldset", { className: "governed", hidden: true },
+      el("legend", { textContent: "Governed run" }),
+      el("div", { className: "muted", textContent: "No defaults: the team limits are an open decision (O2). The master plan proposes 6 active, 3 direct children and depth 2; type your own." }),
+      ...govInputs.map(({ title, input }) => el("label", {}, title, input)),
+      el("div", { className: "muted", textContent: "Profiles children may use" }),
+      // With its setting off (F130) a blocked profile's reason is the mouse-over of its box.
+      ...govProfiles.flatMap(({ ref, box, label, name, why }) => [el("label", { className: "toggle", title: why && !shows("planProfileReasons") ? why : GOV_PROFILE_TIP }, box, label),
+        why && shows("planProfileReasons") ? el("details", { className: "waiting", open: openWhy.has(`${t.id} ${ref}`), ontoggle: (e) => openWhy[e.target.open ? "add" : "delete"](`${t.id} ${ref}`) },
+          el("summary", { textContent: `Why ${name} is blocked on ${t.account}` }), el("p", { textContent: why })) : null]),
+      el("label", {}, "Default child profile", govDefault),
+      el("label", { title: "A saved council (workflows/councils.json) reviews the checkpoints it lists, read-only, before your Finish; pinned when you press Approve" }, "Council", govCouncil),
+      state.councils && state.councils.error ? el("div", { className: "waiting", role: "alert", textContent: `Saved councils unreadable: ${state.councils.error}` }) : null,
+      el("div", { className: "muted", textContent: "Only your Finish on the root takes a governed run to the target, after the board's readiness check; push is a separate choice there. Children reach the root's branch by Integrate (Merge on the child). Delivery and finish self stay off." }));
+    governedBox.onchange = () => { govSection.hidden = !governedBox.checked; };
+    const governedChoice = () => {
+      if (!governedBox.checked) return undefined;
+      if (!govInputs.every(({ input }) => input.reportValidity())) return null;
+      const allowed = govProfiles.filter((p) => p.box.checked).map((p) => p.ref);
+      govProfiles[0].box.setCustomValidity(allowed.length ? "" : "Choose at least one profile children may use");
+      if (!allowed.length) { govProfiles[0].box.reportValidity(); return null; }
+      return { limits: Object.fromEntries(govInputs.map(({ key, input }) => [key, Number(input.value)])), allowed, ...(govDefault.value ? { defaultChild: govDefault.value } : {}), ...(govCouncil.value ? { council: govCouncil.value } : {}) };
+    };
+    const editedLimits = () => Object.fromEntries(capInputs.filter(({ key, input }) => input.value === "" || Number(input.value) !== proposed[key]).map(({ key, input }) => [key, Number(input.value)]));
+    const planControls = [...capInputs.map((c) => c.input), pressure, governedBox, ...govInputs.map((c) => c.input), ...govProfiles.map((p) => p.box), govDefault, govCouncil];
+    const saveDraft = (pending) => approvalDrafts.set(t.id, { preview: t.plan.preview, pending,
+      controls: Object.fromEntries(planControls.map((c) => [c.ariaLabel, c.type === "checkbox" ? c.checked : c.value])) });
+    const approve = Object.assign(button("Approve", () => {
+      const caps = editedLimits();
+      if (Object.keys(caps).length) {
+        if (capInputs.every(({ input }) => input.reportValidity())) {
+          saveDraft([...(approvalDrafts.get(t.id)?.pending ?? []), caps]);
+          send("previewPlanLimits", { id: t.id, preview: t.plan.preview, caps });
+        }
+        return;
       }
-      return;
-    }
-    const governed = governedChoice();
-    if (governed !== null) send("approvePlan", { id: t.id, preview: t.plan.preview, pressureWatchers: pressure.checked, ...(governed ? { governed } : {}) });
-  }, "Allow this card to delegate within the approved limits"), { className: "primary", disabled: !t.plan?.preview });
-  const planRow = t.plan && !t.approved ? el("div", { className: "plan" },
-    el("div", { className: "waiting", textContent: `Plan ready: ${t.plan.steps} steps. The ${t.plan.points} pp estimate is a heuristic.` }),
-    t.plan.limitsFrom ? el("div", { className: "waiting", textContent: "Updated limits are ready for approval." }) : null,
-    t.plan.preview ? el("details", {},
-      el("summary", { textContent: "Submitted plan" }), el("pre", { textContent: t.plan.text })) :
-      el("div", { className: "waiting", textContent: "Submit ORCHESTRATION.md again with board.js plan to review this proposal." }),
-    t.plan.preview ? el("div", { className: "muted", textContent: `Follow-ups per card: ${proposed.followUps}. Budget points: ${proposed.points ?? "no cap"}. Points per five-hour window: ${proposed.pointsFiveHour ?? "no cap"}. Coordinator claims: ${proposed.mayClaim === 1 ? "allowed" : "off"}.` }) : null,
-    ...capInputs.map(({ title, input }) => el("label", {}, title, input)),
-    el("div", { className: "row" }, el("label", { className: "toggle", title: PRESSURE_TIP }, pressure, pressureState), el("span", { className: "muted", textContent: PRESSURE_TIP })),
-    policy ? el("div", { className: "muted", textContent: `Allow: ${policy.allow.join(", ") || "task scope"}. Deny: ${policy.deny.join(", ") || "none specified"}. External sync opt-out: ${policy.noSync ? "on" : "off"}.` }) : null,
-    t.planRun || t.battle ? null : el("label", { className: "toggle", title: "Approve as a governed run: execution leases, delegable profiles, assignments and submissions" }, governedBox, "Governed run"),
-    govSection,
-    el("div", { className: "row" }, approve,
-      button("Edit plan", () => send("editPlan", { id: t.id }), "Open ORCHESTRATION.md to edit the proposed run"))) : null;
-  // render() rebuilds every card on each board update (every second while a card works): keep what was typed or ticked in this row.
-  if (planRow) {
+      const governed = governedChoice();
+      if (governed !== null) send("approvePlan", { id: t.id, preview: t.plan.preview, pressureWatchers: pressure.checked, ...(governed ? { governed } : {}) });
+    }, "Allow this card to delegate within the approved limits"), { className: "primary", disabled: !t.plan.preview });
+    planRow = el("div", { className: "plan" },
+      el("div", { className: "waiting", textContent: `Plan ready: ${t.plan.steps} steps. The ${t.plan.points} pp estimate is a heuristic.` }),
+      t.plan.limitsFrom ? el("div", { className: "waiting", textContent: "Updated limits are ready for approval." }) : null,
+      t.plan.preview ? el("details", {},
+        el("summary", { textContent: "Submitted plan" }), el("pre", { textContent: t.plan.text })) :
+        el("div", { className: "waiting", textContent: "Submit ORCHESTRATION.md again with board.js plan to review this proposal." }),
+      t.plan.preview ? el("div", { className: "muted", textContent: `Follow-ups per card: ${proposed.followUps}. Budget points: ${proposed.points ?? "no cap"}. Points per five-hour window: ${proposed.pointsFiveHour ?? "no cap"}. Coordinator claims: ${proposed.mayClaim === 1 ? "allowed" : "off"}.` }) : null,
+      ...capInputs.map(({ title, input }) => el("label", {}, title, input)),
+      el("div", { className: "row" }, el("label", { className: "toggle", title: PRESSURE_TIP }, pressure, pressureState), el("span", { className: "muted", textContent: PRESSURE_TIP })),
+      policy ? el("div", { className: "muted", textContent: `Allow: ${policy.allow.join(", ") || "task scope"}. Deny: ${policy.deny.join(", ") || "none specified"}. External sync opt-out: ${policy.noSync ? "on" : "off"}.` }) : null,
+      t.planRun || t.battle ? null : el("label", { className: "toggle", title: "Approve as a governed run: execution leases, delegable profiles, assignments and submissions" }, governedBox, "Governed run"),
+      govSection,
+      el("div", { className: "row" }, approve,
+        button("Edit plan", () => send("editPlan", { id: t.id }), "Open ORCHESTRATION.md to edit the proposed run")));
+    // render() rebuilds every card on each board update (every second while a card works): keep what was typed or ticked in this row.
     const draft = approvalDrafts.get(t.id);
     const updated = draft?.preview === t.plan.limitsFrom && draft?.pending?.some(caps => Object.entries(caps).every(([key, value]) => proposed[key] === value));
     const saved = draft && (updated || draft.preview === t.plan.preview) ? draft.controls : {};
@@ -1807,11 +1894,11 @@ function card(t) {
     const open = runOpen.has(t.id);
     runRow = button(`${t.title} · ${run.running} running · ${run.needsYou} needs you · ${run.done} done · ${run.points ?? "?"} pp`, () => { if (open) runOpen.delete(t.id); else runOpen.add(t.id); render(); }, "Show or hide this run's cards");
     runRow.className = "run-row";
-    const hidden = run.children.filter((c) => hiddenInRun(c, t)).map((c) => state.tasks.find((x) => x.id === c.id)).filter(Boolean);
+    const hidden = run.children.filter((c) => hiddenInRun(c, t)).map((c) => renderTasksById.get(c.id)).filter(Boolean);
     if (open && hidden.length) runChildren = el("div", { className: "run-children" }, ...hidden.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt)).map(card));
   }
   const agentOptions = isAcpTask(t) && !t.cardTerminalStarted ? (t.acpOptions || []).filter((o) => ["model", "thought_level"].includes(o.category) && Array.isArray(o.values) && o.values.length).map((o) => {
-    const select = el("select", { ariaLabel: o.name, disabled: live, title: "Applied on the next follow-up. Keep agent setting leaves the provider's current setting unchanged." },
+    const select = el("select", { ariaLabel: o.name, disabled: live, title: "Applied on the next board-run turn. Keep agent setting leaves the provider's current setting unchanged." },
       el("option", { value: "", textContent: "Keep agent setting" }), ...o.values.map((v) => el("option", { value: v.value, textContent: v.name })));
     select.value = t.acpSelections?.[o.id] || "";
     select.onchange = () => send("setAcpOption", { id: t.id, optionId: o.id, value: select.value });
@@ -1832,23 +1919,25 @@ function card(t) {
     ...agentOptions, ...detailParts) : null;
   // A Battle Royale card (F105, the user, 14 November 2026): its provider's name and a Battle Royale tag over the title, in neon (board.css).
   const battleHead = t.battle ? el("div", { className: "battle-head" },
-    el("span", { className: "battle-provider", textContent: t.provider === "codex" ? "Codex" : ACP_NAMES[t.provider] || "Claude" }),
+    el("span", { className: "battle-provider", textContent: providerName }),
     el("span", { className: "battle-tag", textContent: "Battle Royale" })) : null;
   // F131: where the conversation is, and what the board can and cannot do there.
   const panelLine = inPanel ? el("div", { className: "muted", textContent: t.provider === "antigravity" && t.providerPanel.drives ? `In ${t.providerPanel.name}.`
     : t.providerPanel.drives ? `In ${t.providerPanel.name}, on the model and mode picked there.`
     : `In ${t.providerPanel.name}. The board cannot see that session: press Stop when its turn has ended.` }) : null;
+  const showTerminal = (isAcpTask(t) || t.cardTerminal) && t.worktree && !inPanel && !t.cliEditorTab && !t.vscodeTerminal && (column !== "done" || doneOpen);
+  if (showTerminal && activeVisibleCards) activeVisibleCards.add(t.id);
   const node = el("div", { className: "card" + (parent ? " child" : "") + (run ? " master" : "") },
-    battleHead, title, chipRow, doing, orchLine, projectLine, councilLine, planRow, step, waiting, queued, held, interrupted, panelLine,
+    battleHead, sessionLabel, title, chipRow, doing, orchLine, projectLine, councilLine, planRow, step, waiting, queued, held, interrupted, panelLine,
     t.launchError ? el("div", { role: "alert", textContent: `Launch failed: ${t.launchError}` }) : null,
     t.memoryOom ? el("div", { role: "alert", textContent: `A command was ended at the memory limit (${t.memoryOom.size})` }) : null,
     ...(details ? [details] : detailParts),
-    promptList, reply, (isAcpTask(t) || t.cardTerminal) && t.worktree && !inPanel && !t.cliEditorTab ? cardTerminals?.view(t) : null, deliveryLine(t), terminalInputLine(t), cost, agentList, completionView(t), doneReviewView(t), el("div", { className: "row" }, ...actions), followUp, runRow, runChildren);
+    promptList, reply, showTerminal ? cardTerminals?.view(t) : null, deliveryLine(t), terminalInputLine(t), cost, agentList, completionView(t), doneReviewView(t), el("div", { className: "row" }, ...actions), runRow, runChildren);
   node.dataset.task = t.id;
   node.dataset.status = column; // the stripe colour (board.css), by the column it is drawn in; needs-input is the loud one
   node.dataset.provider = t.provider || "claude"; // the top edge in the provider's colour
   if (t.battle) node.dataset.battle = t.battle; // F105: the neon look (board.css)
-  node.setAttribute("data-vscode-context", JSON.stringify({ webviewSection: "entomaticalTask", taskId: t.id, entomaticalOwn: t.codexPanelControls ? canFollowUp(t) : own && !firstTurn && !(t.headless && !t.takenOver) && !(inPanel && !t.panelFollowUp), entomaticalDone: t.status === "done", entomaticalCanSwitch: t.status !== "done", entomaticalAsana: !!state.asana && t.status !== "done", entomaticalObsidian: (!!state.obsidian && state.contextSource === "obsidian" || !!t.obsidian) && t.status !== "done", entomaticalCanMerge: !!t.worktree && !t.adopted && !live, entomaticalCanFinish: !!t.worktree && !t.adopted,
+  node.setAttribute("data-vscode-context", JSON.stringify({ webviewSection: "entomaticalTask", taskId: t.id, entomaticalDone: t.status === "done", entomaticalCanSwitch: t.status !== "done", entomaticalAsana: !!state.asana && t.status !== "done", entomaticalObsidian: (!!state.obsidian && state.contextSource === "obsidian" || !!t.obsidian) && t.status !== "done", entomaticalCanMerge: !!t.worktree && !t.adopted && !live, entomaticalCanFinish: !!t.worktree && !t.adopted,
     entomaticalMaster: !!run, entomaticalPaused: !!t.paused,
     // F117: Make orchestrator, for a card of the user's own that is not one yet (Board.makeOrchestratorRefusal asks the same and decides).
     entomaticalCanOrchestrate: state.orchestratorEnabled !== false && !t.orchestrator && !t.openedBy && !t.planRun && !t.workflow && !t.battle && !t.role && !t.council && !t.governedBy && t.status !== "done",
@@ -1886,14 +1975,16 @@ function hiddenChildren() {
 // card (the user, 28 November 2026: nothing sits in Review while it or a card under it still works). The ones waiting for input and
 // the queued ones not blocked count too for an orchestrator or plan card, unless it asks the user something, is interrupted or has
 // declared ready. Cancelled and discarded cards do not count.
-function waitingOnCards(t, tasks) {
+function waitingOnCards(t, childrenByParent) {
   if (t.status !== "review") return 0;
   const run = (t.orchestrator || t.planRun) && !t.asks && !t.interrupted && !t.deliveryReady;
   let n = 0;
   const seen = new Set([t.id]);
   const visit = (id) => {
-    for (const c of tasks) {
-      if (c.parentId !== id || seen.has(c.id)) continue;
+    const kids = childrenByParent.get(id);
+    if (!kids) return;
+    for (const c of kids) {
+      if (seen.has(c.id)) continue;
       seen.add(c.id);
       if (!c.cancelled && !c.discarded && (c.status === "running" || (run && (c.status === "needs-input" || (c.status === "queued" && !c.blocked))))) n++;
       visit(c.id);
@@ -1956,7 +2047,7 @@ function stepView(t) {
   return el("div", { className: "step" },
     el("div", { className: "readiness " + r.state, textContent: r.text }),
     el("div", { className: "muted", textContent: `Outcome: ${w.outcome}${w.attempt ? ` · attempt ${w.attempt}` : ""}${w.receipt ? ` · receipt ${w.receipt}` : ""}${w.resources.length ? ` · holds ${w.resources.join(", ")}` : ""}` }),
-    t.dependsOn?.length ? el("div", { className: "muted", textContent: `Depends on: ${t.dependsOn.map((id) => state.tasks.find((d) => d.id === id)?.title ?? id).join(" · ")}` }) : null,
+    t.dependsOn?.length ? el("div", { className: "muted", textContent: `Depends on: ${t.dependsOn.map((id) => renderTasksById.get(id)?.title ?? id).join(" · ")}` }) : null,
     actions.length ? el("div", { className: "row" }, ...actions) : null);
 }
 
@@ -2110,12 +2201,24 @@ function rulesPanel(t) {
 
 const detailOpen = new Set();
 const profileOpen = new Set(); // cards whose blocked-profile chip is open
+const DONE_EAGER_LIMIT = 10; // Small boards keep collapsed Done cards in DOM; larger Done histories render lazily on open.
 let drawnColumns; // columnsKey of the state the columns were last drawn from
+let cachedDoneBox, cachedDoneKey, cachedDonePopulated = false, doneUiRev = 0;
+const doneCardCache = new Map(); // task id -> { key, node }
+let activeVisibleCards = null; // populated during render() so cardTerminals.prune() disposes hidden/collapsed card terminals
+let renderTasksById = new Map(), renderLiveSet = new Set(), renderOwnSet = new Set(), renderFirstTurnSet = new Set(), renderPanelFirstTurnSet = new Set();
 // fromHost: a state message. It leaves the columns alone when their part of the state is unchanged (the 15-second usage re-post).
 function render(fromHost = false) {
+  if (fromHost && copyOnSelect?.holding()) { renderHeld = true; return; } // F142: drawn when the selection is let go
+  if (!fromHost) doneUiRev++;
+  renderTasksById = new Map(state.tasks.map((t) => [t.id, t]));
+  renderLiveSet = new Set(state.live || []);
+  renderOwnSet = new Set(state.own || []);
+  renderFirstTurnSet = new Set(state.firstTurn || []);
+  renderPanelFirstTurnSet = new Set(state.panelFirstTurn || []);
   renderAccounts();
   errorBox.replaceChildren(state.error || "", ...(state.setup ? [" ", button("Set up", () => send("setUpWorkspace"), "Make the workspace file, a git repository and a private GitHub repository, then reopen the window")] : [])); // F126
-  const parent = state.tasks.find((t) => t.id === parentId);
+  const parent = parentId ? renderTasksById.get(parentId) : undefined;
   if (snapshotReady && parentId && !parent) parentId = null;
   const clearParent = () => { parentId = ""; render(); saveDrafts(); };
   subtaskOf.replaceChildren(...(parent ? [`Subtask of ${parent.title} `, button("×", clearParent, "Not a subtask"), el("span", { textContent: "This subtask is grouped under another card. You control its lifecycle." })]
@@ -2160,32 +2263,125 @@ function render(fromHost = false) {
   const active = document.activeElement;
   const terminalFocus = active?.closest?.(".xterm")?.closest(".card-terminal")?.dataset.terminalTask;
   const focused = active?.closest?.(".card")?.dataset.task;
-  const field = ["data-draft-target", "data-refine-focus", "data-review-answer"].find(attr => active?.matches?.(`textarea[${attr}]`));
+  const field = ["data-refine-focus", "data-review-answer"].find(attr => active?.matches?.(`textarea[${attr}]`));
   const planFocus = active?.closest?.(".plan") ? active.ariaLabel || active.textContent : undefined; // a control of a plan-approval row
   const selection = field && [active.selectionStart, active.selectionEnd, active.selectionDirection];
   const page = document.scrollingElement, scrolled = page?.scrollTop;
   // Newest first, one column at a time: a child sits right after its parent only when both are in the column, otherwise it is ranked on its own.
   const byNewest = (a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt);
+  const tasksById = renderTasksById;
+  const childrenByParent = new Map();
+  for (const t of state.tasks) {
+    if (!t.parentId) continue;
+    let list = childrenByParent.get(t.parentId);
+    if (!list) { list = []; childrenByParent.set(t.parentId, list); }
+    list.push(t);
+  }
   const hiddenIds = hiddenChildren();
-  waitingOn = new Map(state.tasks.map((t) => [t.id, waitingOnCards(t, state.tasks)]));
+  waitingOn = new Map(state.tasks.map((t) => [t.id, waitingOnCards(t, childrenByParent)]));
+  const tasksByColumn = new Map();
+  for (const t of state.tasks) {
+    if (hiddenIds.has(t.id)) continue;
+    const col = columnOf(t);
+    let list = tasksByColumn.get(col);
+    if (!list) { list = []; tasksByColumn.set(col, list); }
+    list.push(t);
+  }
+  activeVisibleCards = new Set();
+  const markDoneVisible = (list) => {
+    if (!doneOpen || !activeVisibleCards) return;
+    for (const c of list) {
+      activeVisibleCards.add(c.id);
+      if (c.run && runOpen.has(c.id)) for (const k of c.run.children) if (hiddenInRun(k, c)) activeVisibleCards.add(k.id);
+    }
+  };
   const drawColumn = ([key, label]) => {
-    const here = state.tasks.filter((t) => columnOf(t) === key && !hiddenIds.has(t.id));
+    const here = tasksByColumn.get(key) || [];
+    const hereIds = new Set(here.map((t) => t.id));
+    const hereByParent = new Map();
+    const roots = [];
+    for (const t of here) {
+      if (t.parentId && hereIds.has(t.parentId)) {
+        let list = hereByParent.get(t.parentId);
+        if (!list) { list = []; hereByParent.set(t.parentId, list); }
+        list.push(t);
+      } else roots.push(t);
+    }
     const cards = [];
-    const visit = (t) => { cards.push(t); here.filter((c) => c.parentId === t.id).sort(byNewest).forEach(visit); };
-    here.filter((t) => !here.some((p) => p.id === t.parentId)).sort(byNewest).forEach(visit);
+    const visited = new Set();
+    const visit = (t) => {
+      if (visited.has(t.id)) return;
+      visited.add(t.id);
+      cards.push(t);
+      const kids = hereByParent.get(t.id);
+      if (kids) kids.sort(byNewest).forEach(visit);
+    };
+    roots.sort(byNewest).forEach(visit);
     if (!cards.length && key !== "running" && key !== "done") return null;
     const head = el("h3", { textContent: `${label} (${cards.length})` });
     head.dataset.status = key; // Needs input's header turns its colour while it holds cards (board.css)
     head.dataset.count = cards.length;
     if (key !== "done") return el("section", { className: "column" + (cards.length ? "" : " empty") }, head, ...cards.map(card));
-    const box = el("details", { className: "column", open: doneOpen }, el("summary", {}, head), ...cards.map(card), archivedRuns());
+    const archivedCount = (state.archived || []).length;
+    const donePopulate = doneOpen || (cards.length <= DONE_EAGER_LIMIT && archivedCount <= DONE_EAGER_LIMIT);
+    const doneShared = {
+      open: doneOpen, populate: donePopulate, uiRev: doneUiRev,
+      cards: state.cards, tz: state.hostTimezone, off: state.hostTimeOffsets,
+      orch: state.orchestratorEnabled, ctx: state.contextSource, asana: !!state.asana, obs: !!state.obsidian,
+      deliver: state.deliverEveryTurns, picks: state.actionPicks,
+      archived: donePopulate ? state.archived : archivedCount,
+    };
+    const doneKey = typeof stateHash === "function"
+      ? stateHash([doneShared, cards.length, donePopulate ? cards : cards.map((c) => c.id),
+          donePopulate ? cards.map((c) => c.parentId ? tasksById.get(c.parentId)?.title : "") : null,
+          donePopulate ? state.live : null, donePopulate ? state.own : null])
+      : undefined;
+    if (cachedDoneBox && doneKey && doneKey === cachedDoneKey && cachedDonePopulated === donePopulate) {
+      markDoneVisible(cards);
+      return cachedDoneBox;
+    }
+    let doneNodes = [];
+    if (donePopulate) {
+      const sharedKey = typeof stateHash === "function" ? stateHash(doneShared) : "";
+      doneNodes = cards.map((c) => {
+        const cKey = sharedKey ? `${sharedKey}|${stateHash([
+          c,
+          c.parentId ? tasksById.get(c.parentId)?.title : "",
+          c.run && runOpen.has(c.id) ? c.run.children.map((k) => tasksById.get(k.id)) : null,
+          renderLiveSet.has(c.id), renderOwnSet.has(c.id),
+          runOpen.has(c.id), openPrompts.has(c.id), showAll.has(c.id), detailOpen.has(c.id),
+          reviewOpen.get(c.id), rulesOpen.has(c.id), profileOpen.has(c.id), doneEditing.get(c.id),
+        ])}` : "";
+        const hit = cKey && doneCardCache.get(c.id);
+        if (hit && hit.key === cKey) {
+          markDoneVisible([c]);
+          return hit.node;
+        }
+        const built = card(c);
+        if (cKey) doneCardCache.set(c.id, { key: cKey, node: built });
+        return built;
+      });
+    } else {
+      doneCardCache.clear();
+    }
+    const box = el("details", { className: "column", open: doneOpen }, el("summary", {}, head), ...doneNodes, donePopulate ? archivedRuns() : null);
     // The header opens and closes the column, so it carries the cue the hidden marker used to give: ▸ closed, ▾ open.
     const cue = () => {
       head.textContent = `${box.open ? "▾" : "▸"} ${label} (${cards.length})`;
       box.classList.toggle("empty", !box.open || (!cards.length && !(state.archived || []).length));
     };
     cue();
-    box.ontoggle = () => { doneOpen = box.open; cue(); };
+    box.ontoggle = () => {
+      doneOpen = box.open;
+      cue();
+      if ((doneOpen && !cachedDonePopulated) || (!doneOpen && (cards.length > DONE_EAGER_LIMIT || archivedCount > DONE_EAGER_LIMIT))
+          || cards.some((c) => c.worktree && (isAcpTask(c) || c.cardTerminal))) {
+        render();
+      }
+    };
+    cachedDoneBox = box;
+    cachedDoneKey = doneKey;
+    cachedDonePopulated = donePopulate;
     return box;
   };
   const stacks = [];
@@ -2195,7 +2391,9 @@ function render(fromHost = false) {
   }
   columns.replaceChildren(...stacks);
   drawnColumns = drawing;
-  for (const box of columns.querySelectorAll("textarea[data-draft-target]")) grow(box);
+  const visible = activeVisibleCards;
+  activeVisibleCards = null;
+  cardTerminals?.prune(state.tasks || [], visible);
   if (field) {
     const box = columns.querySelector(`textarea[${field}="${CSS.escape(active.getAttribute(field))}"]`);
     if (box) { box.focus({ preventScroll: true }); box.setSelectionRange(...selection); }
@@ -2234,23 +2432,14 @@ window.addEventListener("message", (e) => {
   if (e.data.cardAction) {
     const { type, id } = e.data.cardAction;
     if (type === "subtask") { parentId = id; render(); saveDrafts(); promptBox.focus(); }
-    if (type === "followUp" && !pendingSends.has(id)) {
-      if (drafts.has(id)) drafts.delete(id); else drafts.set(id, "");
-      saveDrafts(); render(); document.querySelector(`textarea[data-draft-target="${id}"]`)?.focus();
-    }
     return;
-  }
-  if (e.data.sent) {
-    const { sent: id, sendId } = e.data;
-    if (!pendingSends.has(id) || pendingSends.get(id) !== sendId) return;
-    pendingSends.delete(id); drafts.delete(id); clearRefinement(id); clearCompilation(id); saveDrafts(); render(); return;
   }
   if (e.data.created) { if (pendingCreates.delete(e.data.created)) saveDrafts(); return; }
   if (e.data.accountActionComplete) { switchingAccount = undefined; renderAccounts(); return; }
   if (e.data.selectedPlan) {
     if (!planSetup) return;
     selectedPlan ||= { draft: promptBox.value, account: accountBox.value, model: modelBox.dataset.want, effort: effortBox.dataset.want, permission: permissionBox.dataset.want, orchestrator: orchestrator.box.checked, planFirst: planFirst.box.checked, cardTerminal: cardTerminal.box.disabled ? cardTerminal.box.dataset.was === "true" : cardTerminal.box.checked, profile: profileBox.dataset.want };
-    try { planSetup.load(e.data.selectedPlan, state); taskForm.hidden = true; saveDrafts(); planSetup.element.focus(); }
+    try { planSetup.load(e.data.selectedPlan, state); delete planSetup.element.dataset.choices; taskForm.hidden = true; saveDrafts(); planSetup.element.focus(); }
     catch (error) { send("cancelPlan"); leavePlan(); errorBox.textContent = `Cannot load this plan: ${error.message}`; }
     return;
   }
@@ -2268,16 +2457,16 @@ window.addEventListener("message", (e) => {
       pendingCreates.delete(m.createId);
       const entry = { message: pending.message, issue: e.data.createContextIssue, compilation: pending.compilation, refinement: pending.refinement, pin: pending.pin };
       if (m.createId === latestCreate && !selectedPlan && pending.emptyForm === createFormKey()) restoreCreate(entry);
-      else { refusedCreates.set(m.createId, entry); saveDrafts(); }
+      else { refusedCreates.set(m.createId, entry); capMap(refusedCreates); saveDrafts(); }
     } else if (m.type === "create" || m.type === "battle") {
       pendingTitle = typeof m.title === "string" ? m.title : ""; promptBox.value = m.prompt || ""; parentId = m.parentId || ""; grow(promptBox);
-      if (battleSubmitted?.compilation && !compilations.has("new")) compilations.set("new", battleSubmitted.compilation);
-      if (battleSubmitted?.refinement && !refinements.has("new")) refinements.set("new", battleSubmitted.refinement);
-      if (battleSubmitted?.pin && !donePin) donePin = battleSubmitted.pin;
-      battleSubmitted = undefined; saveDrafts(); render(); refreshRefinement("new");
-    }
-    if (m.type === "send" && pendingSends.has(m.id) && pendingSends.get(m.id) === m.sendId) {
-      pendingSends.delete(m.id); bounced.add(m.id); returnBounced(); saveDrafts(); render();
+      if (m.type === "battle") {
+        if (battleSubmitted?.compilation && !compilations.has("new")) compilations.set("new", battleSubmitted.compilation);
+        if (battleSubmitted?.refinement && !refinements.has("new")) refinements.set("new", battleSubmitted.refinement);
+        if (battleSubmitted?.pin && !donePin) donePin = battleSubmitted.pin;
+        battleSubmitted = undefined;
+      }
+      saveDrafts(); render(); refreshRefinement("new");
     }
     return;
   }
@@ -2298,12 +2487,17 @@ window.addEventListener("message", (e) => {
     promptBox.value = e.data.insertPrompt; grow(promptBox); promptBox.focus(); saveDrafts();
     return;
   }
-  if (e.data.attached) { insertAttached(e.data.attached.target, String(e.data.attached.text || "")); return; } // F127
-  if ("dictating" in e.data) { recording = e.data.dictating || ""; if (!recording) liveText = ""; paintMics(); return; }
+  if (e.data.attached) { insertAttached(String(e.data.attached.text || "")); return; } // F127
+  if ("dictating" in e.data) {
+    recording = e.data.dictating || ""; if (!recording) liveText = "";
+    if (!recording || recording === "starting") dropDictation = false; // that dictation ended, or a new one began
+    paintMics(); return;
+  }
   const live = typeof e.data.dictatedLive === "string";
   if (live || typeof e.data.dictated === "string") {
-    // Dictation: append the text to the box the mic was pressed for. Live text (Parakeet) replaces the live text before it, and the final text replaces that.
-    const box = draftBox(dictateInto) || promptBox; // its follow-up box was closed meanwhile: keep the text where it can be seen
+    if (dropDictation) return;
+    // Live text (Parakeet) replaces the previous live text, and the final text replaces that.
+    const box = promptBox;
     const text = live ? e.data.dictatedLive : e.data.dictated;
     // Typed after the live text meanwhile: nothing is removed, the new text is appended.
     const head = (liveText && box.value.endsWith(liveText) ? box.value.slice(0, -liveText.length) : box.value).trimEnd();
@@ -2314,60 +2508,54 @@ window.addEventListener("message", (e) => {
     return;
   }
   state = e.data;
+  if (battleSubmitted && (Date.now() - battleSubmitted.at >= 120_000
+      || (state.tasks || []).some((t) => t.battle && !battleSubmitted.knownBattles.has(t.battle)))) {
+    battleSubmitted = undefined;
+  }
   snapshotReady = !state.error;
   if (snapshotReady) carryDraftPicks(); // F53: once, after the host has said which picks it holds
   if (snapshotReady) startOnLastUsed();
   if (selectedPlan && planSetup) {
-    const choices = JSON.stringify([state.accounts, state.codex, state.externalProviders, state.acpCatalogs, (state.tasks || []).map((t) => [t.id, t.title])]);
+    const choices = JSON.stringify([state.accounts, state.codex, state.externalProviders, state.acpCatalogs, state.grokModels, state.grokEfforts, (state.tasks || []).map((t) => [t.id, t.title])]);
     if (choices !== planSetup.element.dataset.choices) { planSetup.element.dataset.choices = choices; planSetup.updateState(state); }
   }
   cardTerminals?.prune(state.tasks || []);
-  returnBounced();
   forgetDeleted();
   document.body.classList.toggle("no-dictation", !state.dictation);
   render(true);
-  saveDrafts();
+  let prunedCreates = false;
+  const cutoff = Date.now() - PENDING_CREATE_TTL_MS;
+  for (const [id, entry] of pendingCreates) {
+    if (entry?.at && entry.at < cutoff) { pendingCreates.delete(id); prunedCreates = true; }
+  }
+  if (prunedCreates && latestCreate && !pendingCreates.has(latestCreate)) latestCreate = undefined;
+  saveDrafts(!prunedCreates);
   paintMics();
 });
-// Keep an unavailable card's text copyable even while the operator is using the new-task form or plan setup.
-function returnBounced() {
-  for (const id of bounced) {
-    const row = [...unsentFollowUps.children].find((r) => r.dataset.card === id);
-    if (!drafts.has(id) || canFollowUp(state.tasks.find((t) => t.id === id))) {
-      row?.remove();
-      if (!drafts.has(id)) bounced.delete(id);
-      continue;
-    }
-    const r = refinements.get(id), c = compilations.get(id);
-    if (!selectedPlan && !promptBox.value && !refinements.has("new") && !compilations.has("new") && !r?.pending && !c?.pending) {
-      promptBox.value = drafts.get(id);
-      if (r) refinements.set("new", r);
-      if (c) compilations.set("new", c);
-      drafts.delete(id); refinements.delete(id); compilations.delete(id); bounced.delete(id); row?.remove();
-      grow(promptBox); refreshRefinement("new");
-      if (document.activeElement === document.body) promptBox.focus();
-    } else if (!row) {
-      const label = `Unsent follow-up for ${id}`;
-      const recovered = el("div", {}, el("label", {}, label, el("textarea", { readOnly: true, ariaLabel: label, value: drafts.get(id) })),
-        button("Dismiss", () => {
-          bounced.delete(id); drafts.delete(id); clearRefinement(id); clearCompilation(id);
-          recovered.remove(); unsentFollowUps.hidden = !unsentFollowUps.childElementCount; saveDrafts();
-        }));
-      recovered.dataset.card = id; unsentFollowUps.append(recovered);
-    }
-  }
-  unsentFollowUps.hidden = !unsentFollowUps.childElementCount;
-}
-// Delete removes a card for good: drop what the webview kept for it, and cancel its refine or Improve still running.
+// Drop saved section state for cards and accounts that were deleted.
 function forgetDeleted() {
   if (state.error) return; // no board: nothing was deleted
   const kept = new Set(state.tasks.map((t) => t.id));
-  const gone = (id) => id !== "new" && !kept.has(id) && !pendingSends.has(id) && !bounced.has(id);
-  let changed = false;
-  for (const id of [...refinements.keys()].filter(gone)) { clearRefinement(id); changed = true; }
-  for (const id of [...compilations.keys()].filter(gone)) { clearCompilation(id); changed = true; }
-  for (const map of [drafts, agentToggle]) for (const id of [...map.keys()].filter(gone)) { map.delete(id); changed = true; }
-  for (const set of [openPrompts, showAll, detailOpen, runOpen]) for (const id of [...set].filter(gone)) set.delete(id);
-  if (changed) saveDrafts();
+  const gone = (id) => !kept.has(id);
+  for (const map of [agentToggle, startIn, resumeIn, approvalDrafts, doneEditing, reviewOpen, doneCardCache]) {
+    for (const id of [...map.keys()].filter(gone)) map.delete(id);
+  }
+  for (const set of [openPrompts, showAll, detailOpen, runOpen, rulesOpen, profileOpen]) {
+    for (const id of [...set].filter(gone)) set.delete(id);
+  }
+  for (const key of [...openWhy]) {
+    const space = key.indexOf(" ");
+    if (space > 0 && gone(key.slice(0, space))) openWhy.delete(key);
+  }
+  const activeReceipts = new Set(state.tasks.map((t) => t.doneReview?.receipt).filter(Boolean));
+  for (const receipt of [...reviewAnswers.keys()]) {
+    if (!activeReceipts.has(receipt)) reviewAnswers.delete(receipt);
+  }
+  if (Array.isArray(state.accountRows)) {
+    const activeAccounts = new Set(state.accountRows.map((r) => `${r.provider || "claude"}:${r.configDir}`));
+    for (const id of [...loginOpen]) {
+      if (!activeAccounts.has(id)) loginOpen.delete(id);
+    }
+  }
 }
 send("ready", { planSetupOpen: savedDrafts.planSetupOpen === true });

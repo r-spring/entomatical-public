@@ -47,11 +47,31 @@ export function lintText(text: string, inventory?: Inventory): LintFinding[] {
   for (const m of text.matchAll(/\b(?:on |at )?branch [\w./-]+,? (?:with )?(?:a )?clean (?:working )?tree\b|\bclean working tree\b|\bworking tree (?:is )?clean\b/gi))
     add({ kind: "git-status", text: m[0], message: "Reads like a git status line, possibly from a helper's own folder rather than from you." });
   if (!inventory) return out;
-  const tracked = new Set(inventory.files.map((f) => f.replace(/\\/g, "/")));
+  const tracked = new Set<string>();
+  for (const f of inventory.files) tracked.add(f.replace(/\\/g, "/"));
+  let byBase: Map<string, string[]> | undefined;
+  const suffixMatch = (ref: string) => {
+    if (!byBase) {
+      byBase = new Map();
+      for (const f of tracked) {
+        const slash = f.lastIndexOf("/");
+        if (slash < 0) continue;
+        const base = f.slice(slash + 1);
+        let list = byBase.get(base);
+        if (!list) { list = []; byBase.set(base, list); }
+        list.push(f);
+      }
+    }
+    const base = ref.slice(ref.lastIndexOf("/") + 1);
+    const candidates = byBase.get(base);
+    if (!candidates) return false;
+    const suffix = `/${ref}`;
+    return candidates.some((f) => f.endsWith(suffix));
+  };
   for (const m of text.replace(ABS_PATH, " ").matchAll(FILE_REF)) {
     const ref = m[0].replace(/^\.\//, "").replace(/\\/g, "/");
     if (!isPathLike(m[0]) || ref.startsWith("../")) continue;
-    const known = tracked.has(ref) || [...tracked].some((f) => f.endsWith(`/${ref}`));
+    const known = tracked.has(ref) || suffixMatch(ref);
     if (!known) add({ kind: "not-tracked", text: m[0], message: "Not found in tracked files. Fine if the task creates it." });
   }
   const scripts = new Set(inventory.scripts);

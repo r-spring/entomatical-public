@@ -76,7 +76,7 @@ export async function codexResolver(o: CodexResolverOptions): Promise<ResolverRe
     o.signal.addEventListener("abort", cancel, { once: true });
     if (o.signal.aborted) cancel();
     child.on("error", (e) => finish(e));
-    child.on("close", (code) => finish(undefined, { code: code ?? 1, output: tail(`${last}\nCodex exited before its turn completed (exit ${code}).`), by: "Codex" }));
+    child.on("close", (code) => finish(undefined, { code: code || 1, output: tail(`${last}\nCodex exited before its turn completed (exit ${code}).`), by: "Codex" }));
     (async () => {
       await rpc.request("initialize", { clientInfo: { name: "entomatical", version: "1" }, capabilities: {} });
       rpc.notify("initialized");
@@ -130,17 +130,24 @@ export async function acpResolver(o: AcpResolverOptions): Promise<ResolverResult
   const by = name(o.provider);
   if (o.signal.aborted) throw new Error(`The ${by} resolver was cancelled or timed out before it started.`);
   const start = o.start ?? startAcp;
-  let answer = "", afterTool = false;
+  const MAX_ANSWER = 4000, MAX_REFUSED = 50;
+  let answer = "", afterTool = false, refusedOverflow = 0;
   const refused: string[] = [];
   const approve = async (request: any): Promise<string | undefined> => {
     const options = Array.isArray(request?.options) ? request.options : [];
     const once = options.filter((x: any) => x?.kind === "allow_once" && typeof x.optionId === "string");
-    if (once.length !== 1) { refused.push(`${request?.toolCall?.title ?? "a request"} (no single allow-once choice)`); return undefined; }
+    if (once.length !== 1) {
+      if (refused.length < MAX_REFUSED) refused.push(`${request?.toolCall?.title ?? "a request"} (no single allow-once choice)`);
+      else refusedOverflow++;
+      return undefined;
+    }
     return once[0].optionId;
   };
   const onUpdate = (u: any) => {
     if (u?.sessionUpdate === "agent_message_chunk" && u.content?.type === "text" && typeof u.content.text === "string") {
-      answer += (afterTool && answer && !/\s$/.test(answer) ? "\n\n" : "") + u.content.text;
+      const sep = afterTool && answer && !/\s$/.test(answer) ? "\n\n" : "";
+      const next = answer + sep + u.content.text;
+      answer = next.length > MAX_ANSWER ? next.slice(-MAX_ANSWER) : next;
       afterTool = false;
     } else if (u?.sessionUpdate === "tool_call") afterTool = true;
   };
@@ -169,7 +176,8 @@ export async function acpResolver(o: AcpResolverOptions): Promise<ResolverResult
       const mode = permissiveMode(session.options());
       if (mode && mode.option.currentValue !== mode.value) await session.configure(mode.option.id, mode.value);
       const reason = await session.prompt(o.prompt);
-      const notes = [reason === "end_turn" ? "" : `${by}'s turn ended with ${reason}.`, refused.length ? `Refused: ${refused.join("; ")}.` : ""];
+      const refusedNote = refused.length ? `Refused: ${refused.join("; ")}${refusedOverflow ? `; and ${refusedOverflow} more` : ""}.` : "";
+      const notes = [reason === "end_turn" ? "" : `${by}'s turn ended with ${reason}.`, refusedNote];
       return { code: reason === "end_turn" ? 0 : 1, output: tail([answer, ...notes].filter(Boolean).join("\n")), by };
     };
     return await Promise.race([turn(), cancelled]);

@@ -2,6 +2,7 @@ import * as vscode from "vscode";
 import type { Board, Task } from "./board";
 
 const SCHEME = "entomatical-activity";
+const BOARD_REFRESH_COOLDOWN_MS = 250;
 
 /** A read-only view of a headless card; opening or closing it never touches its process. */
 export class HeadlessActivity implements vscode.Disposable, vscode.TextDocumentContentProvider {
@@ -9,27 +10,97 @@ export class HeadlessActivity implements vscode.Disposable, vscode.TextDocumentC
   readonly onDidChange = this.changed.event;
   private readonly registration: vscode.Disposable;
   private readonly boardChange: vscode.Disposable;
+  private readonly visibleChange?: vscode.Disposable;
+  private readonly closeDoc?: vscode.Disposable;
   private readonly timer: NodeJS.Timeout;
+  private boardCooldown?: ReturnType<typeof setTimeout>;
+  private boardPending = false;
   private readonly contents = new Map<string, string>();
+  private readonly fresh = new Set<string>();
 
   constructor(private readonly board: Board) {
     this.registration = vscode.workspace.registerTextDocumentContentProvider(SCHEME, this);
-    this.boardChange = board.onChange(() => this.refresh());
-    // The stream can grow without a hook event. Only open activity documents are refreshed.
+    this.boardChange = board.onChange(() => this.onBoardChange());
+    this.visibleChange = vscode.window?.onDidChangeVisibleTextEditors?.(() => this.refresh());
+    this.closeDoc = vscode.workspace?.onDidCloseTextDocument?.((doc) => {
+      if (doc.uri?.scheme !== SCHEME) return;
+      this.contents.delete(doc.uri.path);
+      this.fresh.delete(doc.uri.path);
+    });
+    // The stream can grow without a hook event. Only visible/open activity documents are refreshed.
     this.timer = setInterval(() => this.refresh(), 3000);
   }
 
-  private refresh() {
-    const open = new Set<string>();
-    for (const doc of vscode.workspace.textDocuments) {
-      if (doc.uri.scheme !== SCHEME) continue;
-      open.add(doc.uri.path);
-      if (this.contents.get(doc.uri.path) !== this.render(doc.uri)) this.changed.fire(doc.uri);
+  private onBoardChange() {
+    if (!this.boardCooldown) {
+      this.refresh();
+      this.boardCooldown = setTimeout(() => {
+        this.boardCooldown = undefined;
+        if (this.boardPending) {
+          this.boardPending = false;
+          this.refresh();
+        }
+      }, BOARD_REFRESH_COOLDOWN_MS);
+      this.boardCooldown.unref?.();
+    } else {
+      this.boardPending = true;
     }
-    for (const key of this.contents.keys()) if (!open.has(key)) this.contents.delete(key);
+  }
+
+  private activeDocs(): { refreshUris: vscode.Uri[]; keepPaths: Set<string> } {
+    const refreshByPath = new Map<string, vscode.Uri>();
+    const keepPaths = new Set<string>();
+    const visible = vscode.window?.visibleTextEditors;
+    if (Array.isArray(visible)) {
+      for (const editor of visible) {
+        const uri = editor.document?.uri;
+        if (uri?.scheme === SCHEME) {
+          refreshByPath.set(uri.path, uri);
+          keepPaths.add(uri.path);
+        }
+      }
+      for (const group of vscode.window?.tabGroups?.all ?? []) {
+        for (const tab of group.tabs ?? []) {
+          const input = tab.input as { uri?: vscode.Uri; original?: vscode.Uri; modified?: vscode.Uri } | undefined;
+          for (const uri of [input?.uri, input?.original, input?.modified]) {
+            if (uri?.scheme === SCHEME) keepPaths.add(uri.path);
+          }
+        }
+      }
+      return { refreshUris: [...refreshByPath.values()], keepPaths };
+    }
+    // Fallback for minimal test doubles without visibleTextEditors/tabGroups.
+    for (const doc of vscode.workspace?.textDocuments ?? []) {
+      if (doc.uri?.scheme !== SCHEME) continue;
+      refreshByPath.set(doc.uri.path, doc.uri);
+      keepPaths.add(doc.uri.path);
+    }
+    return { refreshUris: [...refreshByPath.values()], keepPaths };
+  }
+
+  private refresh() {
+    const { refreshUris, keepPaths } = this.activeDocs();
+    for (const uri of refreshUris) {
+      const next = this.render(uri);
+      if (this.contents.get(uri.path) !== next) {
+        this.contents.set(uri.path, next);
+        this.fresh.add(uri.path);
+        this.changed.fire(uri);
+      }
+    }
+    for (const key of this.contents.keys()) {
+      if (!keepPaths.has(key)) {
+        this.contents.delete(key);
+        this.fresh.delete(key);
+      }
+    }
   }
 
   provideTextDocumentContent(uri: vscode.Uri): string {
+    if (this.fresh.delete(uri.path)) {
+      const cached = this.contents.get(uri.path);
+      if (cached !== undefined) return cached;
+    }
     const content = this.render(uri);
     this.contents.set(uri.path, content);
     return content;
@@ -56,8 +127,14 @@ export class HeadlessActivity implements vscode.Disposable, vscode.TextDocumentC
 
   dispose() {
     clearInterval(this.timer);
+    if (this.boardCooldown) { clearTimeout(this.boardCooldown); this.boardCooldown = undefined; }
+    this.boardPending = false;
+    this.visibleChange?.dispose();
+    this.closeDoc?.dispose();
     this.boardChange.dispose();
     this.registration.dispose();
     this.changed.dispose();
+    this.contents.clear();
+    this.fresh.clear();
   }
 }

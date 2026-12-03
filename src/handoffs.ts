@@ -91,21 +91,38 @@ export function archiveHandoffFile(repo: string, file: string, card: { id: strin
   const abs = path.resolve(file), dir = handoffDir(repo);
   const same = (a: string, b: string) => process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
   if (!same(path.dirname(abs), path.resolve(dir)) || !/\.md$/i.test(abs) || path.basename(abs).toLowerCase() === "readme.md") return undefined;
-  try { if (!fs.statSync(abs).isFile()) return undefined; } catch { return undefined; }
+  try { if (!fs.lstatSync(abs).isFile()) return undefined; } catch { return undefined; }
   const archive = path.join(dir, "archive");
   fs.mkdirSync(archive, { recursive: true });
+  if (!fs.lstatSync(archive).isDirectory()) return undefined;
   const name = path.basename(abs);
-  let target = path.join(archive, name);
-  if (fs.existsSync(target)) target = path.join(archive, name.replace(/\.md$/i, (ext) => `-${stampOf(now)}${ext}`));
   const relOf = (f: string) => path.relative(repo, f).split(path.sep).join("/");
-  const from = relOf(path.join(dir, name)), to = relOf(target);
+  const from = relOf(path.join(dir, name));
   // A doc never committed is untracked: only a tracked old path goes into the commit's pathspec, or git refuses it.
   const tracked = git(repo, ["ls-files", "--error-unmatch", "--", from]).ok;
   const text = fs.readFileSync(abs, "utf8"), eol = text.includes("\r\n") ? "\r\n" : "\n", lines = text.split(/\r?\n/);
   const note = `**Archived ${longDay(now)} by Entomatical: card ${card.id} (${card.title.replace(/\s+/g, " ").trim()}), started from this handoff, is Done.**`;
   const out = /^#\s/.test(lines[0]) ? [lines[0], "", note, ...(lines[1]?.trim() ? [""] : []), ...lines.slice(1)] : [note, "", ...lines];
-  fs.renameSync(abs, target);
-  fs.writeFileSync(target, out.join(eol));
+  const content = out.join(eol);
+  const stamp = stampOf(now);
+  let target: string | undefined;
+  for (let n = 0; n <= 1000; n++) {
+    const candidate = n === 0
+      ? path.join(archive, name)
+      : path.join(archive, name.replace(/\.md$/i, (ext) => `-${stamp}${n === 1 ? "" : `-${n}`}${ext}`));
+    try {
+      fs.writeFileSync(candidate, content, { flag: "wx" });
+      target = candidate;
+      break;
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === "EEXIST") continue;
+      try { fs.rmSync(candidate, { force: true }); } catch { /* best effort */ }
+      throw e;
+    }
+  }
+  if (!target) throw new Error(`Could not find an unused archive path for ${name}.`);
+  fs.unlinkSync(abs);
+  const to = relOf(target);
   const why = noCommit(repo);
   if (why) return { from, to, skipped: why };
   const paths = tracked ? [from, to] : [to];

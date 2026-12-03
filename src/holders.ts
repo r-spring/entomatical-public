@@ -69,19 +69,43 @@ export async function scanHolders(folder: string, end: readonly Holder[] = [], t
   const env = { ...process.env, ENTOMATICAL_HOLDERS_SCRIPT: SCRIPT, ENTOMATICAL_HOLDERS_FOLDER: folder, ENTOMATICAL_HOLDERS_SELF: String(process.pid),
     ENTOMATICAL_HOLDERS_END: end.map((h) => `${h.pid}:${h.created}`).join(" "), ...(temp ? { TEMP: temp, TMP: temp } : {}) };
   return new Promise((resolve, reject) => {
-    const failed = (why: string) => reject(new Error(`what has ${folder} open could not be read: ${why}`));
-    // The process is ended at 60 s; should its output never close all the same, Finish still gets its answer.
-    const late = setTimeout(() => failed("PowerShell did not answer within 75 seconds"), 75_000);
-    execFile("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", BOOT],
-    { env, encoding: "utf8", maxBuffer: 1 << 24, timeout: 60_000, windowsHide: true }, (err, stdout, stderr) => {
+    let settled = false;
+    const finish = (err?: Error, value?: HolderScan) => {
+      if (settled) return;
+      settled = true;
       clearTimeout(late);
-      if (err) return failed(String(stderr).trim().split(/\r?\n/).pop() || err.message);
-      try {
-        const r = JSON.parse(stdout);
-        resolve({ holders: (r.holders as Holder[]).map((h) => ({ ...h, pid: Number(h.pid), parent: Number(h.parent), created: String(h.created) })),
-          ancestors: r.ancestors.map(Number), ended: r.ended.map(Number), failed: r.failed, unreadable: Number(r.unreadable) || 0 });
-      } catch { failed("PowerShell gave no list"); }
-    });
+      if (err) reject(err);
+      else resolve(value!);
+    };
+    const failed = (why: string) => finish(new Error(`what has ${folder} open could not be read: ${why}`));
+    const child = execFile("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", BOOT],
+      { env, encoding: "utf8", maxBuffer: 1 << 24, timeout: 60_000, windowsHide: true }, (err, stdout, stderr) => {
+        if (settled) return;
+        if (err) {
+          if ((err as NodeJS.ErrnoException & { killed?: boolean }).killed && child.pid) {
+            execFile("taskkill", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true }, () => {});
+          }
+          return failed(String(stderr).trim().split(/\r?\n/).pop() || err.message);
+        }
+        try {
+          const r = JSON.parse(stdout);
+          finish(undefined, { holders: (r.holders as Holder[]).map((h) => ({ ...h, pid: Number(h.pid), parent: Number(h.parent), created: String(h.created) })),
+            ancestors: r.ancestors.map(Number), ended: r.ended.map(Number), failed: r.failed, unreadable: Number(r.unreadable) || 0 });
+        } catch { failed("PowerShell gave no list"); }
+      });
+    // The process is ended at 60 s; should its output never close all the same, kill its full tree and still answer Finish.
+    const late = setTimeout(() => {
+      if (settled) return;
+      if (child.pid) {
+        execFile("taskkill", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true }, () => {});
+      } else {
+        try { child.kill(); } catch { /* already gone */ }
+      }
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      failed("PowerShell did not answer within 75 seconds");
+    }, 75_000);
+    late.unref?.();
   });
 }
 

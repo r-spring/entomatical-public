@@ -69,27 +69,27 @@ export async function runSelfTests(board: Board, tests: SelfTests): Promise<void
     origin = path.join(fixture, "origin.git");
   } catch { return; }
 
-  await Promise.all((Object.keys(tests) as (keyof SelfTests)[]).map(async (name) => {
+  for (const name of Object.keys(tests) as (keyof SelfTests)[]) {
     const trigger = path.join(board.dir, name);
     let account = "";
     try {
-      if (!isFile(trigger)) return;
+      if (!isFile(trigger)) continue;
       const text = fs.readFileSync(trigger, "utf8");
       const marker = JSON.parse(text);
-      if (marker?.test !== name || marker.repo !== repo || marker.head !== head) return;
+      if (marker?.test !== name || marker.repo !== repo || marker.head !== head) continue;
       const age = Date.now() - marker.armedAt;
-      if (!Number.isSafeInteger(marker.armedAt) || age < 0 || age > triggerLifetimeMs) return;
+      if (!Number.isSafeInteger(marker.armedAt) || age < 0 || age > triggerLifetimeMs) continue;
       if (name === "selftest-finish") {
-        if (marker.account !== undefined && typeof marker.account !== "string") return;
+        if (marker.account !== undefined && typeof marker.account !== "string") continue;
         account = marker.account?.trim() ?? "";
         await requireFinishFixture(repo, origin);
-        if (!isFile(trigger) || fs.readFileSync(trigger, "utf8") !== text) return;
+        if (!isFile(trigger) || fs.readFileSync(trigger, "utf8") !== text) continue;
       }
       fs.unlinkSync(trigger);
-    } catch { return; }
+    } catch { continue; }
     if (name === "selftest-finish") await tests[name](board, origin, account);
     else await tests[name](board);
-  }));
+  }
 }
 
 interface Proc {
@@ -105,7 +105,15 @@ async function processes(): Promise<Proc[]> {
 
 function tree(all: Proc[], root: number): Proc[] {
   const out = all.filter((p) => p.ProcessId === root);
-  for (let i = 0; i < out.length; i++) out.push(...all.filter((p) => p.ParentProcessId === out[i].ProcessId));
+  const seen = new Set(out.map((p) => p.ProcessId));
+  for (let i = 0; i < out.length; i++) {
+    for (const p of all) {
+      if (p.ParentProcessId === out[i].ProcessId && !seen.has(p.ProcessId)) {
+        seen.add(p.ProcessId);
+        out.push(p);
+      }
+    }
+  }
   return out;
 }
 
@@ -248,6 +256,8 @@ export async function finishTest(board: Board, origin: string, wanted: string) {
   const log = (step: string, data: object = {}) => fs.appendFileSync(out, JSON.stringify({ step, at: new Date().toISOString(), ...data }) + "\n");
   const read = (f: string) => (fs.existsSync(f) ? fs.readFileSync(f, "utf8") : "(missing)");
   log("begin", { account });
+  let trustTimer: ReturnType<typeof setTimeout> | undefined;
+  let term: vscode.Terminal | undefined;
   try {
     const task = board.add("finish selftest", "Append a new last line containing exactly TASK-LINE to a.txt. Do not commit. Then reply DONE.", account);
     // start() waits for SessionStart, which comes only after the new worktree's trust prompt is answered, so the answer is armed
@@ -255,9 +265,16 @@ export async function finishTest(board: Board, origin: string, wanted: string) {
     const opened = vscode.window.onDidOpenTerminal((t) => {
       if (!t.name.includes(task.id)) return;
       opened.dispose();
-      setTimeout(() => { if (!board.events(task.id).some((e) => e.hook_event_name === "SessionStart")) t.sendText("\u001b[A\r", false); }, 15_000);
+      trustTimer = setTimeout(() => {
+        trustTimer = undefined;
+        if (!board.events(task.id).some((e) => e.hook_event_name === "SessionStart")) t.sendText("\u001b[A\r", false);
+      }, 15_000);
+      trustTimer.unref?.();
     });
-    const term = await board.start(task).finally(() => opened.dispose());
+    term = await board.start(task).finally(() => {
+      opened.dispose();
+      if (trustTimer !== undefined) { clearTimeout(trustTimer); trustTimer = undefined; }
+    });
     if (!term) throw new Error("the task session did not start in a terminal");
     const stop = await board.waitForEvent(task.id, "Stop", 0, 300_000);
     log("task-edited", { stopped: !!stop, aTxt: read(path.join(task.worktree!, "a.txt")) });
@@ -295,9 +312,12 @@ export async function finishTest(board: Board, origin: string, wanted: string) {
       mainLog: await git(board.repo, ["log", "--oneline", "-6"]), mainStatus: await git(board.repo, ["status", "--porcelain"]) });
     try { fs.rmSync(other, { recursive: true, force: true }); } catch { /* git's read-only pack files: EPERM on Windows; the folder is gitignored */ }
   } catch (e) {
-    log("error", { message: e instanceof Error ? e.stack : String(e) });
+    try { log("error", { message: e instanceof Error ? e.stack : String(e) }); } catch { /* */ }
+  } finally {
+    if (trustTimer !== undefined) { clearTimeout(trustTimer); trustTimer = undefined; }
+    if (term && !term.exitStatus) try { term.dispose?.(); } catch { /* */ }
   }
-  log("end");
+  try { log("end"); } catch { /* */ }
   await vscode.commands.executeCommand("workbench.action.closeWindow");
 }
 
@@ -311,17 +331,28 @@ export async function selfTest(board: Board) {
   const notes: string[] = [];
   const sub = board.onStatus((e) => notes.push(`${e.from}>${e.to}`));
   log("begin", { task: task.id });
+  let trustTimer: ReturnType<typeof setTimeout> | undefined;
+  let slowTimer: ReturnType<typeof setTimeout> | undefined;
+  let term: vscode.Terminal | undefined, term2: vscode.Terminal | undefined, term3: vscode.Terminal | undefined;
   try {
     await vscode.commands.executeCommand("entomatical.board.focus");
     // Start, worktree, multi-line first prompt.
     // A new worktree gets Claude's folder trust prompt. Answer it (Up to "Yes", Enter): this is a throwaway test folder.
-    setTimeout(() => {
+    trustTimer = setTimeout(() => {
+      trustTimer = undefined;
       if (board.events(task.id).length) return;
       log("trust-prompt-answered", {});
       vscode.window.terminals.find((t) => isCardTerminal(t.name, task))?.sendText("\u001b[A\r", false);
     }, 15_000);
-    setTimeout(() => board.events(task.id).length || log("not-ready-after-60s", { worktree: task.worktree }), 60_000);
-    const term = (await board.start(task))!; // a Claude task always gets a terminal
+    trustTimer.unref?.();
+    slowTimer = setTimeout(() => {
+      slowTimer = undefined;
+      board.events(task.id).length || log("not-ready-after-60s", { worktree: task.worktree });
+    }, 60_000);
+    slowTimer.unref?.();
+    term = (await board.start(task))!; // a Claude task always gets a terminal
+    if (trustTimer !== undefined) { clearTimeout(trustTimer); trustTimer = undefined; }
+    if (slowTimer !== undefined) { clearTimeout(slowTimer); slowTimer = undefined; }
     const submit = await board.waitForEvent(task.id, "UserPromptSubmit", 0, 30_000);
     log("first-prompt", { worktree: task.worktree, arrived: submit?.prompt, exact: submit?.prompt === prompt });
     const stop1 = await board.waitForEvent(task.id, "Stop", 0, 120_000);
@@ -349,6 +380,7 @@ export async function selfTest(board: Board) {
     const pid = (await term.processId)!;
     const before = tree(await processes(), pid);
     term.dispose();
+    term = undefined;
     await sleep(5000);
     const after = await processes();
     const alive = before.filter((p) => after.some((a) => a.ProcessId === p.ProcessId && a.Name === p.Name));
@@ -356,7 +388,7 @@ export async function selfTest(board: Board) {
 
     // Check 6 in a terminal: resume keeps the conversation.
     n = board.events(task.id).length;
-    const term2 = (await board.resume(task))!;
+    term2 = (await board.resume(task))!;
     const started = await board.waitForEvent(task.id, "SessionStart", n, 60_000);
     log("resume-start", { ok: !!started, source: started?.source, sameSession: started?.session_id === task.sessionId, exit: term2.exitStatus });
     if (!started) throw new Error("resume did not start");
@@ -365,6 +397,7 @@ export async function selfTest(board: Board) {
     const stop3 = await board.waitForEvent(task.id, "Stop", n, 120_000);
     log("resume-answer", { answer: lastAssistant(stop3) });
     term2.dispose();
+    term2 = undefined;
 
     // Checks 3b and 4: statusLine from a --settings file, and whether rate_limits reaches it.
     const dir = path.join(board.dir, "selftest-statusline");
@@ -372,19 +405,24 @@ export async function selfTest(board: Board) {
     const statusFile = path.join(dir, "status.jsonl").replace(/\\/g, "/");
     const settings = path.join(dir, "settings.json");
     fs.writeFileSync(settings, JSON.stringify({ statusLine: { type: "command", command: `node "${board.hookScript.replace(/\\/g, "/")}" "${statusFile}"` } }));
-    const term3 = vscode.window.createTerminal({ name: "AB selftest statusline", shellPath: "claude", shellArgs: ["--settings", settings], cwd: task.worktree });
+    term3 = vscode.window.createTerminal({ name: "AB selftest statusline", shellPath: "claude", shellArgs: ["--settings", settings], cwd: task.worktree });
     await sleep(20_000);
     term3.sendText(paste("Reply with the word OK."), false);
     await sleep(30_000);
     term3.dispose();
+    term3 = undefined;
     const lines = fs.existsSync(statusFile) ? fs.readFileSync(statusFile, "utf8").trim().split("\n").map((l) => JSON.parse(l)) : [];
     const withLimits = lines.filter((l) => l.rate_limits);
     log("statusline", { calls: lines.length, withRateLimits: withLimits.length, rateLimits: withLimits.at(-1)?.rate_limits, keys: Object.keys(lines.at(-1) ?? {}) });
   } catch (e) {
-    log("error", { message: e instanceof Error ? e.stack : String(e) });
+    try { log("error", { message: e instanceof Error ? e.stack : String(e) }); } catch { /* */ }
+  } finally {
+    if (trustTimer !== undefined) { clearTimeout(trustTimer); trustTimer = undefined; }
+    if (slowTimer !== undefined) { clearTimeout(slowTimer); slowTimer = undefined; }
+    for (const t of [term, term2, term3]) { try { t?.dispose?.(); } catch { /* */ } }
+    sub.dispose();
   }
-  sub.dispose();
-  log("end", {});
+  try { log("end", {}); } catch { /* */ }
   await vscode.commands.executeCommand("workbench.action.closeWindow");
 }
 
@@ -433,6 +471,7 @@ export async function codexSelfTest(board: Board) {
   // These checks drive the terminal flow (follow-ups, Esc, resume in a terminal), even with the Codex extension installed.
   const editorMode = board.codexEditor;
   board.codexEditor = () => false;
+  let term: vscode.Terminal | undefined, gateTerm: vscode.Terminal | undefined, resumed: vscode.Terminal | undefined, found: vscode.Terminal | undefined;
   try {
     await until(() => codexAccounts().length, 60_000);
     const account = codexAccounts()[0]?.name;
@@ -450,7 +489,7 @@ export async function codexSelfTest(board: Board) {
     await approveCodex(pending);
     const after = await pendingApprovals(task.worktree!);
     log("hook-approval", { approved: pending.hooks.length, folder: pending.folder, folderUnknown: pending.folderUnknown, stillPending: after.hooks.length, folderStillUntrusted: !!after.folder });
-    const term = (await board.start(task))!;
+    term = (await board.start(task))!;
     const started = await board.waitForEvent(task.id, "SessionStart", 0, 60_000);
     const done1 = await statusAt("review");
     log("first-turn", { started: !!started, sessionIsThread: task.sessionId === started?.session_id, review: done1, reply: board.lastReply(task),
@@ -460,7 +499,7 @@ export async function codexSelfTest(board: Board) {
     // Codex in WSL runs bash, so it gets the Linux prompt (on 2 November 2026 it had no New-Item).
     const gate = board.add("codex approval selftest", approvalPrompt(codexWsl() ? "linux" : process.platform), account, undefined, model?.model, effort);
     await board.ensureWorktree(gate);
-    const gateTerm = codexTerminal(terminalName(gate), gate.worktree!, board.eventsFile(gate.id), ["-s", "read-only", ...codexArgs({ model: model?.model, effort, prompt: gate.prompt })]);
+    gateTerm = codexTerminal(terminalName(gate), gate.worktree!, board.eventsFile(gate.id), ["-s", "read-only", ...codexArgs({ model: model?.model, effort, prompt: gate.prompt })]);
     const waiting = await until(() => gate.status === "needs-input", 120_000);
     let refused = false;
     try { board.send(gate, "this must be refused"); } catch { refused = true; }
@@ -469,6 +508,7 @@ export async function codexSelfTest(board: Board) {
     const approved = await until(() => gate.status === "review", 120_000);
     log("approved", { review: approved, fileMade: fs.existsSync(path.join(gate.worktree!, "approval-selftest.txt")), reply: board.lastReply(gate) });
     gateTerm.dispose();
+    gateTerm = undefined;
     // Esc during a turn: Codex's Interrupt hook moves the card to Review.
     board.send(task, "Run the shell command `sleep 60` and then reply DONE.");
     await until(() => board.events(task.id).some((e) => e.hook_event_name === "PostToolUse" || e.hook_event_name === "PermissionRequest") || task.status === "running", 60_000);
@@ -488,9 +528,10 @@ export async function codexSelfTest(board: Board) {
     // Stop, then resume the same thread: it remembers the first answer.
     const thread = task.sessionId;
     term.dispose();
+    term = undefined;
     await sleep(3000);
     const n = board.events(task.id).length;
-    const resumed = await board.resume(task);
+    resumed = await board.resume(task);
     resumed?.show(true); // as the board's Resume button does (extension.ts)
     // Codex runs no SessionStart hook when it resumes; it comes (source "resume") with the first prompt of the resumed session
     // (the Codex event contract; seen again 2 November 2026 in WSL, codex-cli 0.166.0). So the follow-up goes
@@ -503,21 +544,26 @@ export async function codexSelfTest(board: Board) {
     const stop = await board.waitForEvent(task.id, "Stop", n, 120_000);
     log("resume", { sameThread: stop?.session_id === thread, answer: stop?.last_assistant_message });
     board.terminal(task)?.dispose();
+    resumed?.dispose();
+    resumed = undefined;
     // A Codex session started outside the board, in a board worktree, becomes a found card; closing it moves the card to Done.
-    const found = codexTerminal("selftest codex found", task.worktree!, path.join(board.dir, "selftest-found.jsonl"), codexArgs({ model: model?.model, effort, prompt: "Reply with the single word PLUM." }));
+    found = codexTerminal("selftest codex found", task.worktree!, path.join(board.dir, "selftest-found.jsonl"), codexArgs({ model: model?.model, effort, prompt: "Reply with the single word PLUM." }));
     const earlier = new Set(board.tasks.map((t) => t.id)); // a found card from an earlier run does not count
     const card = () => board.tasks.find((t) => t.adopted && t.provider === "codex" && !earlier.has(t.id));
     const adopted = await until(card, 90_000);
     log("found", { adopted, card: card() && { status: card()!.status, prompt: card()!.prompt, worktree: card()!.worktree, account: card()!.account } });
     found.dispose();
+    found = undefined;
     const ended = await until(() => card()?.status === "done", 40_000);
     log("found-closed", { done: ended, ended: card()?.ended });
   } catch (e) {
-    log("error", { message: e instanceof Error ? e.stack : String(e) });
+    try { log("error", { message: e instanceof Error ? e.stack : String(e) }); } catch { /* */ }
+  } finally {
+    for (const t of [term, gateTerm, resumed, found]) { try { t?.dispose?.(); } catch { /* */ } }
+    board.codexEditor = editorMode;
+    sub.dispose();
   }
-  board.codexEditor = editorMode;
-  log("transitions", { notes });
-  sub.dispose();
-  log("end", {});
+  try { log("transitions", { notes }); } catch { /* */ }
+  try { log("end", {}); } catch { /* */ }
   await vscode.commands.executeCommand("workbench.action.closeWindow");
 }

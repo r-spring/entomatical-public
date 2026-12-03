@@ -17,9 +17,16 @@ module.exports = function installPanelBridge(vscode, connection, subscriptions) 
   class UnknownOutcome extends Error {}
 
   const { asks } = require("../hook/hook.js");
-  // Before acknowledgement any same-thread terminal may belong to another turn. Bound full answers per launch.
+  // Before acknowledgement any same-thread terminal may belong to another turn. Bound full answers and turn count per launch.
   const maxEarlyReplies = 4;
   const maxEarlyReplyBytes = 128 * 1024; // UTF-8 text and item ID together; at most 512 KiB across four replies
+  const maxEarlyTurns = 64;
+  const maxStoppingLater = 128;
+  const stoppingLaterTtlMs = 300_000;
+  const lateReplyExpiryMs = 300_000; // hard expiry for timed-out turn/start or interrupt routes
+  const disconnectedTurnExpiryMs = 60_000;
+  const stopWaitTimeoutMs = 60_000;
+  let disposed = false;
   function terminalEvidence({ params, error }, byteLimit = Infinity) {
     const { threadId, turn } = params;
     if (turn.status !== "completed" || turn.error !== null || error != null || params.error != null
@@ -40,16 +47,49 @@ module.exports = function installPanelBridge(vscode, connection, subscriptions) 
   }
 
   const report = (active, method, status, turnId, evidence) => {
+    if (disposed) return;
     void vscode.commands.executeCommand("entomatical.codexPanelEvent", {
       taskId: active.taskId, launchToken: active.launchToken, threadId: active.threadId, turnId, method, status,
       ...(evidence && { terminalEvidence: evidence }),
     }).then(undefined, () => {});
   };
+  const clearDisconnectedTimer = (active) => {
+    if (active?.disconnectedTimer) { clearTimeout(active.disconnectedTimer); active.disconnectedTimer = undefined; }
+  };
+  const clearStoppingLater = (threadId) => {
+    const entry = stoppingLater.get(threadId);
+    if (!entry) return;
+    clearTimeout(entry.timer);
+    stoppingLater.delete(threadId);
+  };
+  const clearAllStoppingLater = () => {
+    for (const entry of stoppingLater.values()) clearTimeout(entry.timer);
+    stoppingLater.clear();
+  };
+  const markStoppingLater = (threadId, turnId) => {
+    clearStoppingLater(threadId);
+    if (stoppingLater.size >= maxStoppingLater) {
+      const oldest = stoppingLater.keys().next().value;
+      if (oldest !== undefined) clearStoppingLater(oldest);
+    }
+    const entry = { turnId, timer: undefined };
+    entry.timer = setTimeout(() => {
+      if (stoppingLater.get(threadId) === entry) stoppingLater.delete(threadId);
+    }, stoppingLaterTtlMs);
+    entry.timer.unref?.();
+    stoppingLater.set(threadId, entry);
+  };
+  const dropPending = (id) => {
+    if (!id) return;
+    const item = pending.get(id);
+    if (item) { clearTimeout(item.timer); pending.delete(id); }
+  };
   const complete = (active, { status, evidence }, buffered = false) => {
     active.completed = true;
     active.status = status;
+    clearDisconnectedTimer(active);
     turns.delete(active.threadId);
-    pending.delete(active.expiredInterruptId);
+    dropPending(active.expiredInterruptId);
     // CancelStart already placed the card in interrupted Review. Settle B locally without replaying its earlier success.
     if (buffered && active.cancelled && status === "completed") return;
     report(active, "turn/completed", status, active.turnId, evidence);
@@ -59,12 +99,26 @@ module.exports = function installPanelBridge(vscode, connection, subscriptions) 
   };
 
   const fail = (error) => {
-    stoppingLater.clear();
+    clearAllStoppingLater();
     initializationError = error instanceof Error ? error : new Error(String(error));
     for (const item of waiting) item.reject(initializationError);
     waiting.clear();
     for (const item of pending.values()) { clearTimeout(item.timer); item.reject(new UnknownOutcome(initializationError.message)); }
     pending.clear();
+    for (const [threadId, active] of [...turns]) {
+      clearDisconnectedTimer(active);
+      if (disposed || !active.turnId) {
+        active.early = undefined;
+        turns.delete(threadId);
+      } else {
+        active.disconnected = true;
+        active.disconnectedTimer = setTimeout(() => {
+          active.disconnectedTimer = undefined;
+          if (turns.get(threadId) === active && active.disconnected) turns.delete(threadId);
+        }, disconnectedTurnExpiryMs);
+        active.disconnectedTimer.unref?.();
+      }
+    }
   };
   subscriptions.push(connection.registerProvider(provider, {
     onInitialized() {
@@ -85,34 +139,54 @@ module.exports = function installPanelBridge(vscode, connection, subscriptions) 
       else item.resolve(message.result);
     },
     onNotification(message) {
+      if (disposed) return;
       const threadId = message.params?.threadId;
-      const active = turns.get(threadId);
+      let active = turns.get(threadId);
       const { method } = message;
-      if (!active) {
+      const forwardNativeActivity = () => {
         // Later turns can start in the native composer. Send only lifecycle metadata; the Board resolves its own cards.
         const turn = message.params?.turn;
         const stopping = stoppingLater.get(threadId);
-        if (stopping && turn?.id && (method === "turn/completed" && turn.id === stopping || method === "turn/started" && turn.id !== stopping)) {
-          stoppingLater.delete(threadId);
+        if (stopping && turn?.id && (method === "turn/completed" && turn.id === stopping.turnId || method === "turn/started" && turn.id !== stopping.turnId)) {
+          clearStoppingLater(threadId);
           if (method === "turn/completed" && turn.status === "interrupted") void send("thread/backgroundTerminals/clean", { threadId }).catch(() => {});
+        } else if (stopping && method === "thread/status/changed" && message.params.status?.type === "notLoaded") {
+          clearStoppingLater(threadId);
         }
         if (threadId && ((method === "turn/started" || method === "turn/completed") && turn?.id || method === "thread/status/changed")) {
           void vscode.commands.executeCommand("entomatical.codexPanelActivity", { threadId, method, turnId: turn?.id,
             status: method === "thread/status/changed" ? message.params.status : turn.status }).then(undefined, () => {});
         }
-        return;
-      }
+      };
+      if (!active) return forwardNativeActivity();
       if (method === "thread/status/changed") {
         active.threadStatus = message.params.status;
         if (!active.cancelled || active.interruptRefused || active.threadStatus?.type !== "active") report(active, method, active.threadStatus);
+        if (active.disconnected && (active.threadStatus?.type === "idle" || active.threadStatus?.type === "notLoaded")) {
+          clearDisconnectedTimer(active);
+          turns.delete(threadId);
+        }
         return;
       }
       if (method !== "turn/started" && method !== "turn/completed") return;
       const { id, status } = message.params.turn ?? {};
       if (typeof id !== "string" || !id.trim()) return;
-      if (!active.early && id !== active.turnId) return;
+      if (!active.early && id !== active.turnId) {
+        if (active.disconnected) {
+          clearDisconnectedTimer(active);
+          turns.delete(threadId);
+          return forwardNativeActivity();
+        }
+        return;
+      }
       if (active.early) {
         const { eventsByTurn, replies } = active.early;
+        if (!eventsByTurn.has(id) && eventsByTurn.size >= maxEarlyTurns) {
+          const oldestKey = eventsByTurn.keys().next().value;
+          const oldest = eventsByTurn.get(oldestKey);
+          if (oldest) for (const ev of oldest.values()) if (ev?.evidence) replies.delete(ev.evidence);
+          eventsByTurn.delete(oldestKey);
+        }
         const events = eventsByTurn.get(id) ?? new Map();
         const first = events.get(method);
         const keepReply = first ? !!first.evidence?.finalAnswer : replies.size < maxEarlyReplies;
@@ -148,17 +222,34 @@ module.exports = function installPanelBridge(vscode, connection, subscriptions) 
   const send = (method, params, { onTimeout, interruptTarget, onReply } = {}) => {
     return new Promise((resolve, reject) => {
       const id = String(++sequence);
-      const timer = setTimeout(() => {
-        if (onTimeout) return onTimeout(); // keep the original request ID for a late answer
+      const entry = { resolve, reject, timer: undefined, onReply };
+      entry.timer = setTimeout(() => {
+        if (onTimeout) {
+          // Keep the original request ID for a late answer, bounded by a hard expiry so dropped RPCs cannot leak forever.
+          entry.timer = setTimeout(() => {
+            if (pending.get(id) !== entry) return;
+            pending.delete(id);
+            reject(new UnknownOutcome(`Codex did not answer ${method}; its outcome is unknown`));
+          }, lateReplyExpiryMs);
+          entry.timer.unref?.();
+          return onTimeout();
+        }
         // The caller gets its timeout now. Only the latest interrupt on a live turn retains a route for its late reply.
-        if (interruptTarget && !interruptTarget.completed) interruptTarget.expiredInterruptId = id;
-        else pending.delete(id);
+        if (interruptTarget && !interruptTarget.completed) {
+          interruptTarget.expiredInterruptId = id;
+          entry.timer = setTimeout(() => {
+            if (pending.get(id) !== entry) return;
+            pending.delete(id);
+            if (interruptTarget.expiredInterruptId === id) interruptTarget.expiredInterruptId = undefined;
+          }, lateReplyExpiryMs);
+          entry.timer.unref?.();
+        } else pending.delete(id);
         reject(new UnknownOutcome(`Codex did not answer ${method}; its outcome is unknown`));
       }, 30_000);
-      pending.set(id, { resolve, reject, timer, onReply });
+      pending.set(id, entry);
       try { connection.sendRequest(provider, id, method, params); }
       catch (e) {
-        clearTimeout(timer);
+        clearTimeout(entry.timer);
         pending.delete(id);
         reject(method === "turn/start" ? new UnknownOutcome(String(e?.message ?? e)) : e);
       }
@@ -176,7 +267,7 @@ module.exports = function installPanelBridge(vscode, connection, subscriptions) 
       // An exact completion or late acceptance can settle Stop while the transport is becoming ready.
       if (turns.get(active.threadId) !== active || active.stopping !== stopping) return;
       if (initializationError) throw initializationError; // disconnected after ready() resolved
-      pending.delete(active.expiredInterruptId);
+      dropPending(active.expiredInterruptId);
       active.expiredInterruptId = undefined;
       active.interruptRefused = false;
       active.interruptRequested = true;
@@ -201,11 +292,11 @@ module.exports = function installPanelBridge(vscode, connection, subscriptions) 
     return stopping;
   };
 
-  const openPanel = async (threadId) => {
+  const openPanel = async (threadId, reveal) => {
     const uri = vscode.Uri.from({ scheme: "openai-codex", authority: "route", path: `/local/${threadId}` });
     // The panel asks the server for its thread once it has loaded; a failed webview never starts an unseen task.
     const seen = connection.seen(threadId, 30_000);
-    await vscode.commands.executeCommand("vscode.openWith", uri, "chatgpt.conversationEditor", { preview: false, preserveFocus: true });
+    await vscode.commands.executeCommand("vscode.openWith", uri, "chatgpt.conversationEditor", { preview: false, preserveFocus: !reveal });
     if (!(await seen)) throw new Error("Codex's panel did not become ready; the task was not started");
   };
 
@@ -241,11 +332,12 @@ module.exports = function installPanelBridge(vscode, connection, subscriptions) 
       });
       if (!accepted) throw new Error("The task was cancelled before its panel opened");
     }
-    await openPanel(threadId);
+    await openPanel(threadId, options.reveal === true);
     if (options.launchToken && !(await vscode.commands.executeCommand("entomatical.codexPanelCanStart", {
       taskId: options.taskId, launchToken: options.launchToken, threadId,
     }))) throw new Error("The task was cancelled before its prompt was sent");
     if (active.cancelled) throw new Error("The task was cancelled before its prompt was sent");
+    if (turns.get(threadId)?.disconnected) { clearDisconnectedTimer(turns.get(threadId)); turns.delete(threadId); }
     if (turns.has(threadId)) throw new Error("Codex returned a thread with a pending panel dispatch");
     active.threadId = threadId;
     active.early = { eventsByTurn: new Map(), replies: new Set() };
@@ -254,7 +346,8 @@ module.exports = function installPanelBridge(vscode, connection, subscriptions) 
     const unknown = () => ({ ...identity, completed: false, threadStatus: active.threadStatus, uncertain: true });
     const unidentified = () => {
       active.early = undefined;
-      if (active.cancelled) void vscode.window.showWarningMessage("Entomatical: Codex did not identify the panel turn to stop.");
+      if (turns.get(threadId) === active) { clearDisconnectedTimer(active); turns.delete(threadId); }
+      if (active.cancelled && !disposed) void vscode.window.showWarningMessage("Entomatical: Codex did not identify the panel turn to stop.");
       return unknown();
     };
     let timedOut = false;
@@ -273,7 +366,7 @@ module.exports = function installPanelBridge(vscode, connection, subscriptions) 
       if (active.cancelled && !active.completed) {
         // CancelStart returned before the RPC identified the turn. Deliver any eventual refusal to the user.
         try { await interrupt(active); }
-        catch (error) { void vscode.window.showWarningMessage(`Entomatical: could not stop Codex's panel turn: ${error.message}`); }
+        catch (error) { if (!disposed) void vscode.window.showWarningMessage(`Entomatical: could not stop Codex's panel turn: ${error.message}`); }
       }
       return { ...identity, turnId: id, completed: active.completed, status: active.status, threadStatus: active.threadStatus };
     }, error => {
@@ -310,7 +403,19 @@ module.exports = function installPanelBridge(vscode, connection, subscriptions) 
     const active = turns.get(threadId);
     if (active?.early) {
       // Keep this exact launch across the wait, even if the thread route changes before the reply.
-      try { await active.dispatch; } catch { return; } // explicit turn/start rejection: nothing to stop
+      let stopTimer;
+      try {
+        await Promise.race([
+          active.dispatch,
+          new Promise((_, reject) => {
+            stopTimer = setTimeout(() => reject(new Error("Codex has not reported an active turn to stop")), stopWaitTimeoutMs);
+            stopTimer.unref?.();
+          }),
+        ]);
+      } catch (e) {
+        if (!active.early) return; // explicit turn/start rejection: nothing to stop
+        throw e;
+      } finally { clearTimeout(stopTimer); }
       if (active.completed) return;
     }
     if (!active?.turnId) throw new Error("Codex has not reported an active turn to stop");
@@ -339,6 +444,10 @@ module.exports = function installPanelBridge(vscode, connection, subscriptions) 
       await openPanel(threadId);
       status = await read();
     }
+    if ((status?.type === "idle" || status?.type === "notLoaded") && turns.get(threadId)?.disconnected) {
+      clearDisconnectedTimer(turns.get(threadId));
+      turns.delete(threadId);
+    }
     if (status?.type === "idle" && action === "followUp" && !expectedTurnId && !turns.has(threadId)) {
       await check();
       const result = await send("turn/start", { threadId, input: [{ type: "text", text }] });
@@ -357,10 +466,10 @@ module.exports = function installPanelBridge(vscode, connection, subscriptions) 
     await check(turnId);
     if (action === "stop") {
       if (first) return interrupt(first);
-      stoppingLater.set(threadId, turnId);
+      markStoppingLater(threadId, turnId);
       try { await send("turn/interrupt", { threadId, turnId }); }
       catch (error) {
-        if (!(error instanceof UnknownOutcome) && stoppingLater.get(threadId) === turnId) stoppingLater.delete(threadId);
+        if (!(error instanceof UnknownOutcome) && stoppingLater.get(threadId)?.turnId === turnId) clearStoppingLater(threadId);
         throw error;
       }
     } else if (action === "steer" || action === "followUp") {
@@ -368,4 +477,13 @@ module.exports = function installPanelBridge(vscode, connection, subscriptions) 
       if (result?.turnId !== turnId) throw new Error("Codex did not confirm the steer. Check the panel before sending again.");
     } else throw new Error("Unknown Codex panel action.");
   }));
+  subscriptions.push({
+    dispose() {
+      disposed = true;
+      initialized = false;
+      fail(new Error("Panel bridge disposed"));
+      turns.clear();
+      starts.clear();
+    },
+  });
 };

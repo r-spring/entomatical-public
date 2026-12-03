@@ -381,27 +381,59 @@ async function call(job: Job, dir: string, model: string, prompt: string, schema
     };
     const removeExec = () => { try { fs.rmSync(exec.dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch { /* left for the OS to clean */ } };
     // WSL_UTF8: wsl.exe's own messages come as UTF-16 otherwise (F20-4, 3482f4's review).
-    const child = spawn(run.file, run.args, { cwd: exec.dir, env: wslDistro ? { ...environment(configDir), WSL_UTF8: "1" } : environment(configDir), windowsHide: true });
+    // On POSIX, spawn detached into its own process group so cancel/timeout kills helper subprocesses too.
+    const child = spawn(run.file, run.args, { cwd: exec.dir, env: wslDistro ? { ...environment(configDir), WSL_UTF8: "1" } : environment(configDir), windowsHide: true, detached: process.platform !== "win32" });
     // Decode as streams: a multi-byte character split across two chunks used to become U+FFFD and could be applied into a draft (F19-1).
     child.stdout.setEncoding("utf8"); child.stderr.setEncoding("utf8");
+    let killTimer: NodeJS.Timeout | undefined;
+    const clearKillTimer = () => { if (killTimer) { clearTimeout(killTimer); killTimer = undefined; } };
     // On Windows the whole tree ends, as for background Codex (board.ts killTree): wsl.exe alone may leave the Linux process running (F20-5).
+    // On POSIX, kill the process group with SIGTERM and escalate to SIGKILL if it ignores SIGTERM.
     const kill = () => {
-      if (process.platform === "win32" && child.pid) execFile("taskkill", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true }, () => { child.kill(); });
-      else child.kill();
+      if (process.platform === "win32") {
+        if (child.pid) execFile("taskkill", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true }, () => { try { child.kill(); } catch { /* exited */ } });
+        else try { child.kill(); } catch { /* exited */ }
+        return;
+      }
+      const pid = child.pid;
+      if (pid) {
+        try { process.kill(-pid, "SIGTERM"); } catch { try { child.kill("SIGTERM"); } catch { /* exited */ } }
+        if (!killTimer) {
+          killTimer = setTimeout(() => {
+            killTimer = undefined;
+            try { process.kill(-pid, "SIGKILL"); } catch { try { child.kill("SIGKILL"); } catch { /* exited */ } }
+          }, 2_000);
+          killTimer.unref?.();
+        }
+      } else {
+        try { child.kill("SIGTERM"); } catch { /* exited */ }
+      }
     };
     const cancel = () => { end("cancelled", "Text generation cancelled or timed out."); kill(); reject(new Error("Text generation cancelled or timed out.")); };
     signal.addEventListener("abort", cancel, { once: true });
+    const MAX_HELPER_OUTPUT = 16 << 20; // 16 MiB cap on accumulated stdout/events/partial buffers
     let stdout = "", stderr = "";
     // Codex always prints one JSON event per line. Claude does too when streaming; its non-stream events are kept as the array that
     // --output-format json would have printed, so the saved output and its parsing are the same either way.
-    let partial = "";
+    let partial = "", eventsBytes = 0, outputOverflow = false;
     const events: unknown[] = [], blocks: Record<number, string> = {};
     const out = job.onOutput;
+    const tripOverflow = () => {
+      if (outputOverflow) return;
+      outputOverflow = true;
+      partial = "";
+      kill();
+    };
     const take = (line: string) => {
       let e: any;
       try { e = JSON.parse(line); } catch { return; } // not a JSON line
       if (claude) {
-        if (e?.type !== "stream_event") { events.push(e); return; }
+        if (e?.type !== "stream_event") {
+          eventsBytes += line.length;
+          if (eventsBytes > MAX_HELPER_OUTPUT) { tripOverflow(); return; }
+          events.push(e);
+          return;
+        }
         const d = e.event;
         if (!out || e.parent_tool_use_id != null || !d) return;
         if (d.type === "content_block_start") blocks[d.index] = d.content_block?.type;
@@ -418,25 +450,47 @@ async function call(job: Job, dir: string, model: string, prompt: string, schema
       else { const shown = codexEventLine(e); if (shown) out(shown); }
     };
     child.stdout.on("data", data => {
+      if (outputOverflow) return;
       const text = data.toString();
       // Streamed Claude receipts are built from the parsed events on close. Raw deltas only feed the live tab.
-      if (!claude || !stream) stdout += text;
+      if (!claude || !stream) {
+        if (stdout.length + text.length > MAX_HELPER_OUTPUT) { tripOverflow(); return; }
+        stdout += text;
+      }
       if (claude && !stream) return;
+      if (partial.length + text.length > MAX_HELPER_OUTPUT) {
+        const nl = text.indexOf("\n");
+        if (nl < 0 || partial.length + nl > MAX_HELPER_OUTPUT) { tripOverflow(); return; }
+      }
       const lines = (partial + text).split("\n"); partial = lines.pop() ?? "";
-      for (const l of lines) take(l);
+      if (partial.length > MAX_HELPER_OUTPUT) { tripOverflow(); return; }
+      for (const l of lines) {
+        if (l.length > MAX_HELPER_OUTPUT) { tripOverflow(); return; }
+        if (outputOverflow) return;
+        take(l);
+      }
     });
     child.stderr.on("data", data => {
       const text = String(data).replace(/\0/g, "");
       stderr = (stderr + text).slice(-4000);
       for (const l of text.split("\n")) if (l.trim()) job.onOutput?.(`stderr: ${l.trim().slice(0, 400)}`);
     });
-    child.on("error", (e) => { end("failed", e); removeExec(); reject(e); }); child.stdin.on("error", (e) => { end("failed", e); reject(e); });
+    child.on("error", (e) => { signal.removeEventListener("abort", cancel); clearKillTimer(); end("failed", e); removeExec(); reject(e); });
+    // Ignore EPIPE/ERR_STREAM_DESTROYED when a CLI exits early (e.g., rate limit or unknown flag) before reading a large stdin prompt;
+    // child "close" will report the actual provider failure so account fallback and no-stream retry still run.
+    child.stdin.on("error", (e: NodeJS.ErrnoException) => {
+      if (e.code === "EPIPE" || e.code === "ERR_STREAM_DESTROYED" || e.code === "EOF") return;
+      signal.removeEventListener("abort", cancel); clearKillTimer(); end("failed", e); kill(); removeExec(); reject(e);
+    });
     child.on("close", code => {
       signal.removeEventListener("abort", cancel);
+      clearKillTimer();
       removeExec();
       record.exitCode = code;
       try {
+        if (outputOverflow) throw new Error("Provider output exceeded the 16 MiB safety limit.");
         if (partial && (stream || !claude)) { take(partial); partial = ""; }
+        if (outputOverflow) throw new Error("Provider output exceeded the 16 MiB safety limit.");
         // A streamed Claude call is saved and parsed as the same JSON array a non-streamed one prints.
         if (claude && stream) stdout = JSON.stringify(events);
         // The raw output is kept even after a cancel: it is evidence. Each attempt also gets its own copy, so a later attempt cannot overwrite it.
@@ -512,6 +566,9 @@ async function call(job: Job, dir: string, model: string, prompt: string, schema
     // A helper is not a board session: no inherited controller identity reaches the agent (as runHeadlessAcp).
     const env = { ...process.env };
     for (const k of Object.keys(env)) if (["ENTOMATICAL_SESSION", "CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID"].includes(k.toUpperCase())) delete env[k];
+    // A helper folder in the workspace's .entomatical/tmp: git must not climb from there into the repository (workspace.ts).
+    const repo = workspaceRepo();
+    if (repo) env.GIT_CEILING_DIRECTORIES = tempRoot(repo);
     let answer = "", stopReason: string | undefined;
     const sent = `Reply with only one JSON object, and no other text, that matches this JSON Schema:\n${JSON.stringify(schema)}\n\n${prompt}`;
     let session: ReturnType<typeof startAcp> | undefined, onAbort = () => {};
@@ -676,8 +733,8 @@ export function failureReadout(log: string): { lines: string[]; tail: string } {
   };
 }
 
-// The running check command's pid when it has its own process group (Linux, with a limit): a SIGTERM to the worker's group misses it.
-let groupPid: number | undefined;
+// Running check command process-group pids (POSIX): a SIGTERM to the worker's group misses detached children.
+const activeGroupPids = new Set<number>();
 
 export async function runChecks(jobFile: string) {
   const dir = path.dirname(jobFile);
@@ -697,18 +754,31 @@ export async function runChecks(jobFile: string) {
       let timedOut = false;
       const code = await new Promise<number | null>((resolve, reject) => {
         const log = fs.openSync(path.join(dir, `check-${i}.log`), "a");
-        // With a limit it gets its own process group on Linux, so the kill reaches what the shell started too.
-        const child = process.platform === "win32"
-          ? spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", job.commands[i]], { cwd: job.cwd, env, windowsHide: true, stdio: ["ignore", log, log] })
-          : spawn("/bin/sh", ["-c", job.commands[i]], { cwd: job.cwd, env, stdio: ["ignore", log, log], detached: !!limit });
-        fs.closeSync(log);
-        if (limit && process.platform !== "win32") groupPid = child.pid;
+        let child: ReturnType<typeof spawn>;
+        try {
+          // On POSIX every check gets its own process group so timeout kills and worker SIGTERM reach what the shell started too.
+          child = process.platform === "win32"
+            ? spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", job.commands[i]], { cwd: job.cwd, env, windowsHide: true, stdio: ["ignore", log, log] })
+            : spawn("/bin/sh", ["-c", job.commands[i]], { cwd: job.cwd, env, stdio: ["ignore", log, log], detached: true });
+        } finally {
+          fs.closeSync(log);
+        }
+        const gpid = process.platform !== "win32" ? child.pid : undefined;
+        if (gpid !== undefined) activeGroupPids.add(gpid);
         const timer = limit ? setTimeout(() => {
           timedOut = true;
-          if (process.platform === "win32") execFile("taskkill", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true }, (err) => { if (err) child.kill(); });
-          else try { process.kill(-child.pid!, "SIGKILL"); } catch { child.kill("SIGKILL"); }
+          if (process.platform === "win32") {
+            if (child.pid !== undefined) execFile("taskkill", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true }, (err) => { if (err) child.kill(); });
+            else child.kill();
+          } else if (gpid !== undefined) {
+            try { process.kill(-gpid, "SIGKILL"); } catch { child.kill("SIGKILL"); }
+          } else {
+            child.kill("SIGKILL");
+          }
         }, limit) : undefined;
-        child.once("error", (e) => { clearTimeout(timer); reject(e); }); child.once("close", (c) => { clearTimeout(timer); groupPid = undefined; resolve(c); });
+        const cleanup = () => { clearTimeout(timer); if (gpid !== undefined) activeGroupPids.delete(gpid); };
+        child.once("error", (e) => { cleanup(); reject(e); });
+        child.once("close", (c) => { cleanup(); resolve(c); });
       });
       saveJson(path.join(dir, `check-${i}.json`), { command: job.commands[i], exitCode: code, at: new Date().toISOString(), ...(timedOut ? { timedOut: true } : {}) });
       if (code !== 0 || timedOut) {
@@ -720,11 +790,14 @@ export async function runChecks(jobFile: string) {
     }
     receipt.checksPassed = true; receipt.status = "complete";
   } catch (e) { receipt.status = "error"; receipt.checksPassed = false; receipt.error = String(e); }
-  finally { clearInterval(heartbeat); saveJson(file, receipt); }
+  finally { clearInterval(heartbeat); try { saveJson(file, receipt); } catch { /* disk full or gone; avoid unhandled rejection */ } }
 }
 
 if (require.main === module) {
   // Only as its own process: in-process (auto-finish) a handler that exits would end the extension host.
-  process.once("SIGTERM", () => { try { if (groupPid) process.kill(-groupPid, "SIGKILL"); } catch { /* already gone */ } process.exit(143); });
+  process.once("SIGTERM", () => {
+    for (const pid of activeGroupPids) { try { process.kill(-pid, "SIGKILL"); } catch { /* already gone */ } }
+    process.exit(143);
+  });
   void runChecks(process.argv[2]).catch(e => { console.error(e); process.exitCode = 1; });
 }

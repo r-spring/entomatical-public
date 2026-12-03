@@ -23,26 +23,50 @@ export interface CheckFailure { command: string; exitCode: number | null; lines:
 export const readJson = <T>(file: string): T => JSON.parse(fs.readFileSync(file, "utf8"));
 export const saveJson = (file: string, value: unknown) => {
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  writeFileAtomic(file, JSON.stringify(value, null, 2));
-  const fd = fs.openSync(file, "r+");
-  try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+  writeFileAtomic(file, JSON.stringify(value, null, 2), true);
 };
 
 /**
  * The repository's tracked files, cached for 30 seconds per repository and bounded by a 10-second timeout: every Refine, Improve and
  * Review used to run git ls-files synchronously on the extension host (F59-8 in session 3482f4's review). Throws when git cannot list.
  */
-const tracked = new Map<string, { at: number; files?: string[]; error?: Error }>();
+const TRACKED_TTL_MS = 30_000, TRACKED_MAX_ENTRIES = 8;
+const tracked = new Map<string, { at: number; files?: string[]; error?: Error; timer: ReturnType<typeof setTimeout> }>();
+function deleteTracked(repo: string) {
+  const prev = tracked.get(repo);
+  if (prev) { clearTimeout(prev.timer); tracked.delete(repo); }
+}
+function setTracked(repo: string, entry: { at: number; files?: string[]; error?: Error }) {
+  const now = Date.now();
+  for (const [k, v] of tracked) if (now - v.at >= TRACKED_TTL_MS) deleteTracked(k);
+  deleteTracked(repo);
+  while (tracked.size >= TRACKED_MAX_ENTRIES) {
+    const oldest = tracked.keys().next().value;
+    if (oldest === undefined) break;
+    deleteTracked(oldest);
+  }
+  const timer = setTimeout(() => {
+    const cur = tracked.get(repo);
+    if (cur?.timer === timer) tracked.delete(repo);
+  }, TRACKED_TTL_MS);
+  timer.unref?.();
+  tracked.set(repo, { ...entry, timer });
+}
 export function trackedFiles(repo: string): string[] {
   const hit = tracked.get(repo);
   // A failure is cached for the same 30 seconds, so a folder git cannot list does not run it on every call (item 5, second review).
-  if (hit && Date.now() - hit.at < 30_000) { if (hit.error) throw hit.error; return hit.files!; }
+  if (hit && Date.now() - hit.at < TRACKED_TTL_MS) {
+    tracked.delete(repo); tracked.set(repo, hit);
+    if (hit.error) throw hit.error;
+    return hit.files!;
+  }
+  if (hit) deleteTracked(repo);
   try {
-    const files = execFileSync("git", ["ls-files", "-z"], { cwd: repo, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 16 * 1024 * 1024, windowsHide: true, timeout: 10_000 })
+    const files = execFileSync("git", ["ls-files", "-z"], { cwd: repo, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 16 * 1024 * 1024, windowsHide: true, timeout: 10_000, env: { ...process.env, GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0" } })
       .split("\0").filter(Boolean);
-    tracked.set(repo, { at: Date.now(), files });
+    setTracked(repo, { at: Date.now(), files });
     return files;
-  } catch (e) { const error = e instanceof Error ? e : new Error(String(e)); tracked.set(repo, { at: Date.now(), error }); throw error; }
+  } catch (e) { const error = e instanceof Error ? e : new Error(String(e)); setTracked(repo, { at: Date.now(), error }); throw error; }
 }
 /** Tracked files and package.json script names, for the advisory prompt lint (src/prompt-lint.ts). Undefined when git cannot list. */
 export function projectInventory(repo: string): { files: string[]; scripts: string[] } | undefined {

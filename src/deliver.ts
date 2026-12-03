@@ -2,7 +2,7 @@
 // end). No VS Code imports, so test/deliver.test.js runs it against throwaway repos. Built from Finish's steps in finish.ts.
 import * as fs from "fs";
 import * as path from "path";
-import { git } from "./git";
+import { git, gitRaw } from "./git";
 import { MergeConflict, assertTaskCheckout, checkedOut, commitStaged, fallbackMessage, gitOperationUnderWay, integrate, landedIn, overlapWith, planFinish, secretLike, stagedFiles } from "./finish";
 
 export type Delivery =
@@ -22,7 +22,8 @@ export function checkoutId(dir: string): string {
 }
 
 const lines = (text: string) => (text ? text.split("\n") : []);
-const first = (e: unknown) => (e as Error).message.split("\n").filter((l) => l.trim()).slice(0, 4).join(" ");
+const nulList = (raw: string) => raw.split("\0").filter(Boolean);
+const first = (e: unknown) => (e instanceof Error ? e.message : String(e)).split("\n").filter((l) => l.trim()).slice(0, 4).join(" ");
 
 /**
  * Commits what is uncommitted in the card's worktree, merges the main checkout's current branch into the task branch there (local
@@ -46,10 +47,12 @@ export async function deliver(repo: string, worktree: string, branch: string, ti
 
   let committed = 0, skipped: string[] = [];
   if (plan.dirty.length) {
+    let added = false;
     try {
       // stageAll refuses secrets outright; Deliver commits the rest and leaves them out.
-      const unmerged = lines(await git(worktree, ["diff", "--name-only", "--diff-filter=U"]));
+      const unmerged = nulList(await gitRaw(worktree, ["diff", "--name-only", "--diff-filter=U", "-z"]));
       if (unmerged.length) throw new Error(`The worktree has unresolved merge conflicts in ${unmerged.join(", ")}.`);
+      added = true;
       await git(worktree, ["add", "-A"]);
       skipped = secretLike(await stagedFiles(worktree));
       if (skipped.length) await git(worktree, ["reset", "-q", "--", ...skipped.map((f) => `:(literal)${f}`)]);
@@ -61,7 +64,10 @@ export async function deliver(repo: string, worktree: string, branch: string, ti
         await assertTaskCheckout(worktree, branch, false);
         await commitStaged(worktree, fallbackMessage(title) + (turn === undefined ? "" : ` (turn ${turn})`));
       }
-    } catch (e) { return { refused: first(e), ...(skipped.length ? { skipped } : {}) }; }
+    } catch (e) {
+      if (added) await git(worktree, ["reset", "-q"]).catch(() => undefined);
+      return { refused: first(e), ...(skipped.length ? { skipped } : {}) };
+    }
   }
   const also = skipped.length ? { skipped } : {};
 
@@ -72,18 +78,22 @@ export async function deliver(repo: string, worktree: string, branch: string, ti
     return { refused: first(e), ...also };
   }
 
-  const { overlap } = await overlapWith(repo, "", branch, plan.target);
-  if (overlap.length) return { refused: `The main checkout has uncommitted changes to files this card changed, so nothing was delivered.`, files: overlap, ...also };
-  const before = await git(repo, ["rev-parse", "HEAD"]);
   try {
-    await assertTaskCheckout(worktree, branch, false);
-    if (await git(repo, ["symbolic-ref", "--quiet", "HEAD"]) !== `refs/heads/${plan.target}`)
-      return { refused: `The main checkout moved off ${plan.target}.`, ...also };
-    await git(repo, ["merge", "--ff-only", "-q", branch]);
+    const { overlap } = await overlapWith(repo, "", branch, plan.target);
+    if (overlap.length) return { refused: `The main checkout has uncommitted changes to files this card changed, so nothing was delivered.`, files: overlap, ...also };
+    const before = await git(repo, ["rev-parse", "HEAD"]);
+    try {
+      await assertTaskCheckout(worktree, branch, false);
+      if (await git(repo, ["symbolic-ref", "--quiet", "HEAD"]) !== `refs/heads/${plan.target}`)
+        return { refused: `The main checkout moved off ${plan.target}.`, ...also };
+      await git(repo, ["merge", "--ff-only", "-q", branch]);
+    }
+    catch (e) { return { refused: `Git would not fast-forward the main checkout: ${first(e)}`, ...also }; }
+    const files = lines(await git(repo, ["diff", "--name-only", before, "HEAD"])).length;
+    return { delivered: await git(repo, ["rev-parse", "--short", "HEAD"]), committed, files, ...also };
+  } catch (e) {
+    return { refused: first(e), ...also };
   }
-  catch (e) { return { refused: `Git would not fast-forward the main checkout: ${first(e)}`, ...also }; }
-  const files = lines(await git(repo, ["diff", "--name-only", before, "HEAD"])).length;
-  return { delivered: await git(repo, ["rev-parse", "--short", "HEAD"]), committed, files, ...also };
 }
 
 /**

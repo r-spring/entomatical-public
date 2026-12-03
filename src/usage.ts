@@ -52,18 +52,15 @@ export function parseUsage(value: unknown): Usage {
 }
 
 /** Same experimental control request used by Claude's usage panel. No user prompt or inference turn. */
-export function queryUsage(configDir: string, signal: AbortSignal): Promise<Usage> {
+export function queryUsage(configDir: string, signal: AbortSignal, binary = "claude"): Promise<Usage> {
   return new Promise((resolve, reject) => {
     if (signal.aborted) return reject(new Error("Usage refresh cancelled."));
     const env = { ...process.env };
-    delete env.CLAUDE_CONFIG_DIR;
-    delete env.CLAUDECODE;
     // This probe belongs to the selected subscription folder, not an inherited API credential.
-    delete env.ANTHROPIC_API_KEY;
-    delete env.ANTHROPIC_AUTH_TOKEN;
-    delete env.CLAUDE_CODE_OAUTH_TOKEN;
+    const strip = new Set(["CLAUDE_CONFIG_DIR", "CLAUDECODE", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"]);
+    for (const key of Object.keys(env)) if (strip.has(key.toUpperCase())) delete env[key];
     if (configDir) env.CLAUDE_CONFIG_DIR = configDir;
-    const child = spawn("claude", ["--print", "--input-format", "stream-json", "--output-format", "stream-json",
+    const child = spawn(binary, ["--print", "--input-format", "stream-json", "--output-format", "stream-json",
       "--verbose", "--safe-mode", "--no-session-persistence"], { cwd: os.homedir(), env, windowsHide: true });
     let done = false;
     const reader = createInterface({ input: child.stdout });
@@ -73,20 +70,32 @@ export function queryUsage(configDir: string, signal: AbortSignal): Promise<Usag
       clearTimeout(timer);
       signal.removeEventListener("abort", cancel);
       reader.close();
-      child.stdin.destroy();
-      child.kill();
+      try { child.stdin.destroy(); } catch { /* closed */ }
+      try { child.stdout.destroy(); } catch { /* closed */ }
+      try { child.stderr.destroy(); } catch { /* closed */ }
+      try { child.kill(); } catch { /* already gone */ }
       if (error) reject(error); else resolve(usage!);
     };
     const cancel = () => finish(new Error("Usage refresh cancelled."));
     const timer = setTimeout(() => finish(new Error("Usage refresh timed out. Try Refresh again.")), 60_000);
+    timer.unref?.();
     signal.addEventListener("abort", cancel, { once: true });
     child.on("error", () => finish(new Error("Could not start Claude to refresh usage. Check that Claude Code is installed.")));
     child.on("exit", () => finish(new Error("Claude closed before returning usage. Try signing in again.")));
     child.stdin.on("error", () => finish(new Error("Claude could not receive the usage request. Try Refresh again.")));
+    child.stdout.on("error", () => finish(new Error("Claude closed before returning usage. Try signing in again.")));
+    child.stderr.on("error", () => { /* drained */ });
     child.stderr.resume();
-    const send = (id: string, subtype: string) => child.stdin.write(JSON.stringify({
-      type: "control_request", request_id: id, request: { subtype },
-    }) + "\n");
+    const send = (id: string, subtype: string) => {
+      try {
+        if (child.stdin.destroyed || !child.stdin.writable) throw new Error("stdin closed");
+        child.stdin.write(JSON.stringify({
+          type: "control_request", request_id: id, request: { subtype },
+        }) + "\n");
+      } catch {
+        finish(new Error("Claude could not receive the usage request. Try Refresh again."));
+      }
+    };
     reader.on("line", (line) => {
       if (done) return;
       let message;

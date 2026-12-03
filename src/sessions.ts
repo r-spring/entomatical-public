@@ -69,8 +69,14 @@ export function claudeAccountEnv(configDir: string): Record<string, string | nul
   return { ...cleared, CLAUDE_CONFIG_DIR: configDir || null };
 }
 
+/** The claude binary to execute when the caller does not pass one: matches worker.ts:claudeBinary without circular imports. */
+function defaultClaudeBinary(): string {
+  const native = path.join(os.homedir(), ".local", "bin", "claude.exe");
+  return process.platform === "win32" && fs.existsSync(native) ? native : "claude";
+}
+
 /** Only the current CLI response can confirm an attempted login. */
-export async function freshAuthStatus(configDir: string): Promise<AccountStatus | undefined> {
+export async function freshAuthStatus(configDir: string, binary = defaultClaudeBinary()): Promise<AccountStatus | undefined> {
   const env = { ...process.env };
   for (const [key, value] of Object.entries(claudeAccountEnv(configDir))) {
     if (value === null) delete env[key];
@@ -79,7 +85,7 @@ export async function freshAuthStatus(configDir: string): Promise<AccountStatus 
   let stdout = "";
   let success = true;
   try {
-    stdout = (await promisify(execFile)("claude", ["auth", "status"], { cwd: os.homedir(), env, timeout: 30_000, windowsHide: true })).stdout;
+    stdout = (await promisify(execFile)(binary, ["auth", "status"], { cwd: os.homedir(), env, timeout: 30_000, windowsHide: true })).stdout;
   } catch (e) {
     const error = e as { code?: number; stdout?: string };
     if (error.code !== 1) return undefined;
@@ -102,8 +108,8 @@ export async function freshAuthStatus(configDir: string): Promise<AccountStatus 
 }
 
 /** A slow or unavailable CLI does not erase the last account seen by discovery. */
-export async function authStatus(configDir: string): Promise<AccountStatus> {
-  return await freshAuthStatus(configDir) ?? lastStatus().get(configDir) ?? { configDir, loggedIn: false };
+export async function authStatus(configDir: string, binary?: string): Promise<AccountStatus> {
+  return await freshAuthStatus(configDir, binary) ?? lastStatus().get(configDir) ?? { configDir, loggedIn: false };
 }
 // Kept on disk too: the first checks after a restart are the slowest (a cold CLI, antivirus), and one that failed then had no earlier
 // answer, so the account vanished and its cards could not start ("Account … is not available") until the 15-minute poll.
@@ -150,10 +156,10 @@ export function meantFor(configDir: string, saved: Record<string, string>): stri
  * Asks the CLI which email ~/.claude and each folder in ~/.claude-accounts is logged into. A folder signed in as another email than
  * the one it belongs to (`saved`, see meantFor) is left out: no card, new task or helper call runs in it until it is logged in again.
  */
-export async function discoverAccounts(oneAtATime = false, saved: Record<string, string> = {}): Promise<Account[]> {
+export async function discoverAccounts(oneAtATime = false, saved: Record<string, string> = {}, binary?: string): Promise<Account[]> {
   const asked: AccountStatus[] = [];
-  if (oneAtATime) for (const dir of accountFolders()) asked.push(await authStatus(dir));
-  statuses = oneAtATime ? asked : await Promise.all(accountFolders().map(authStatus));
+  if (oneAtATime) for (const dir of accountFolders()) asked.push(await authStatus(dir, binary));
+  statuses = oneAtATime ? asked : await Promise.all(accountFolders().map((dir) => authStatus(dir, binary)));
   return (found = usableAccounts(statuses, saved));
 }
 
@@ -193,6 +199,11 @@ export function alive(pid: number): boolean {
   }
 }
 
+const syncSleepBuf = new Int32Array(new SharedArrayBuffer(4));
+function syncSleep(ms: number): void {
+  Atomics.wait(syncSleepBuf, 0, 0, ms);
+}
+
 // Adapted from vishalguptax/claude-code-manager src/core/atomicWrite.ts (commit 0e2d85f3,
 // Apache-2.0). Modified: trimmed to the write-temp-then-rename core.
 // Also retries the rename a few times: antivirus on Windows briefly locks files (EPERM/EBUSY).
@@ -208,12 +219,11 @@ export function writeFileAtomic(filePath: string, data: string | Buffer, durable
       } catch (err) {
         const code = (err as NodeJS.ErrnoException).code;
         if (attempt >= 4 || (code !== "EPERM" && code !== "EBUSY")) throw err;
-        const until = Date.now() + 50 * attempt;
-        while (Date.now() < until); // ponytail: brief busy-wait keeps writes synchronous; at most 300 ms in total
+        syncSleep(50 * attempt); // yields without 100% CPU busy-wait; at most 300 ms in total
       }
     }
   } catch (err) {
-    fs.rmSync(tmp, { force: true });
+    try { fs.rmSync(tmp, { force: true }); } catch { /* preserve original error if temp is locked */ }
     throw err;
   }
 }
@@ -395,7 +405,7 @@ export function claimOwner(file: string, pid = process.pid, now = Date.now(), st
   };
   let o = read();
   if (!o) {
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10); // 10 ms, blocking, only after a failed read: the owner may be replacing the file right now
+    syncSleep(10); // 10 ms, only after a failed read: the owner may be replacing the file right now
     o = read() ?? {}; // still unreadable: claim it
   }
   if (o.pid === pid) {
@@ -405,7 +415,7 @@ export function claimOwner(file: string, pid = process.pid, now = Date.now(), st
   const fresh = typeof o.at === "number" && now - o.at < staleMs;
   if (!takeover || (fresh && typeof o.pid === "number" && isAlive(o.pid))) return false;
   writeFileAtomic(file, JSON.stringify({ pid, at: now }));
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+  syncSleep(10);
   return read()?.pid === pid;
 }
 
@@ -523,7 +533,11 @@ export interface SessionPlaces { transcripts: string[]; folders: string[] }
 /** Rebuilt at most this often (ms), or sooner when a caller's file has gone, but then at most every SESSION_INDEX_FORCED_MS. */
 export const SESSION_INDEX_MS = 60_000;
 const SESSION_INDEX_FORCED_MS = 5_000;
-let sessionIndex: { at: number; dirs: string; places: Map<string, SessionPlaces> } | undefined;
+const FORCED_CHECK_LIMIT = 512;
+type ProjectFolderListing = { mtimeMs: number; scannedAt: number; transcripts: [string, string][]; folders: [string, string][] };
+let sessionIndex: { at: number; dirs: string; projectDirs: string[]; places: Map<string, SessionPlaces> } | undefined;
+const projectFolderCache = new Map<string, ProjectFolderListing>();
+const forcedChecks = new Map<string, { at: number; misses: number }>();
 let sessionListings = 0;
 
 /**
@@ -536,32 +550,86 @@ export function sessionPlaces(configDirs: string[], sessionId: string, force = f
   const dirs = configDirs.map((d) => path.resolve(d || DEFAULT_DIR)).filter((d, i, all) => all.findIndex((e) => norm(e) === norm(d)) === i);
   const key = dirs.join("\n");
   const age = sessionIndex ? now - sessionIndex.at : Infinity;
-  if (!sessionIndex || sessionIndex.dirs !== key || age >= SESSION_INDEX_MS || (force && age >= SESSION_INDEX_FORCED_MS)) {
+  if (!sessionIndex || sessionIndex.dirs !== key || age >= SESSION_INDEX_MS) {
     const places = new Map<string, SessionPlaces>();
     const place = (id: string) => places.get(id) ?? (places.set(id, { transcripts: [], folders: [] }), places.get(id)!);
+    const projectDirs: string[] = [];
+    const activeFolders = new Set<string>();
     for (const dir of dirs) {
       const projects = path.join(dir, "projects");
       let folders: fs.Dirent[];
       try { folders = fs.readdirSync(projects, { withFileTypes: true }); } catch { continue; }
       for (const folder of folders) {
         if (!folder.isDirectory()) continue;
-        let entries: fs.Dirent[];
-        try { entries = fs.readdirSync(path.join(projects, folder.name), { withFileTypes: true }); } catch { continue; }
-        for (const e of entries) {
-          const file = path.join(projects, folder.name, e.name);
-          if (e.isFile() && e.name.endsWith(".jsonl")) place(e.name.slice(0, -6)).transcripts.push(file);
-          else if (e.isDirectory()) place(e.name).folders.push(file);
+        const folderPath = path.join(projects, folder.name);
+        projectDirs.push(folderPath);
+        activeFolders.add(folderPath);
+        let folderMtime = NaN;
+        try { folderMtime = fs.statSync(folderPath).mtimeMs; } catch { continue; }
+        let listing = projectFolderCache.get(folderPath);
+        // Reuse unchanged project folders whose mtime settled before the last scan, avoiding re-reading idle projects.
+        if (!listing || listing.mtimeMs !== folderMtime || listing.mtimeMs >= listing.scannedAt - 2_000) {
+          let entries: fs.Dirent[];
+          try { entries = fs.readdirSync(folderPath, { withFileTypes: true }); } catch { projectFolderCache.delete(folderPath); continue; }
+          const transcripts: [string, string][] = [], subFolders: [string, string][] = [];
+          for (const e of entries) {
+            const file = path.join(folderPath, e.name);
+            if (e.isFile() && e.name.endsWith(".jsonl")) transcripts.push([e.name.slice(0, -6), file]);
+            else if (e.isDirectory()) subFolders.push([e.name, file]);
+          }
+          listing = { mtimeMs: folderMtime, scannedAt: now, transcripts, folders: subFolders };
+          projectFolderCache.set(folderPath, listing);
         }
+        for (const [id, file] of listing.transcripts) place(id).transcripts.push(file);
+        for (const [id, file] of listing.folders) place(id).folders.push(file);
       }
     }
-    sessionIndex = { at: now, dirs: key, places };
+    for (const cachedDir of [...projectFolderCache.keys()]) {
+      if (!activeFolders.has(cachedDir)) projectFolderCache.delete(cachedDir);
+    }
+    forcedChecks.clear();
+    sessionIndex = { at: now, dirs: key, projectDirs, places };
     sessionListings++;
+  } else if (force && sessionId && !/[\\/]/.test(sessionId) && sessionId !== "." && sessionId !== "..") {
+    // Targeted per-session refresh with miss backoff so one missing session never forces a global rebuild every 5 s.
+    const prevForce = lruGet(forcedChecks, sessionId);
+    const cooldown = prevForce ? Math.min(SESSION_INDEX_MS, SESSION_INDEX_FORCED_MS * Math.pow(2, Math.min(prevForce.misses, 4))) : SESSION_INDEX_FORCED_MS;
+    const since = prevForce ? now - prevForce.at : age;
+    if (since >= cooldown) {
+      const projectDirs: string[] = [];
+      for (const dir of dirs) {
+        const projects = path.join(dir, "projects");
+        let folders: fs.Dirent[];
+        try { folders = fs.readdirSync(projects, { withFileTypes: true }); } catch { continue; }
+        for (const folder of folders) if (folder.isDirectory()) projectDirs.push(path.join(projects, folder.name));
+      }
+      sessionIndex.projectDirs = projectDirs;
+      const transcripts: string[] = [], folders: string[] = [];
+      for (const folderPath of projectDirs) {
+        const tFile = path.join(folderPath, `${sessionId}.jsonl`);
+        try { if (fs.statSync(tFile).isFile()) transcripts.push(tFile); } catch { /* not here */ }
+        const sDir = path.join(folderPath, sessionId);
+        try { if (fs.statSync(sDir).isDirectory()) folders.push(sDir); } catch { /* not here */ }
+      }
+      if (transcripts.length || folders.length) {
+        sessionIndex.places.set(sessionId, { transcripts, folders });
+        lruSet(forcedChecks, sessionId, { at: now, misses: 0 }, FORCED_CHECK_LIMIT);
+      } else {
+        sessionIndex.places.delete(sessionId);
+        lruSet(forcedChecks, sessionId, { at: now, misses: (prevForce?.misses ?? 0) + 1 }, FORCED_CHECK_LIMIT);
+      }
+      sessionListings++;
+    }
   }
   const found = sessionIndex.places.get(sessionId);
   return { transcripts: found?.transcripts ?? [], folders: found?.folders ?? [], generation: sessionListings };
 }
 /** Drops the listing, so the next sessionPlaces call lists again. Tests use it. */
-export const forgetSessionPlaces = () => void (sessionIndex = undefined);
+export const forgetSessionPlaces = () => {
+  sessionIndex = undefined;
+  projectFolderCache.clear();
+  forcedChecks.clear();
+};
 
 /**
  * The Claude Code panel lists past sessions from its workspace's own project folder only (includeWorktrees: false,
@@ -571,18 +639,20 @@ export const forgetSessionPlaces = () => void (sessionIndex = undefined);
  * session appends, so that folder is skipped: once, quietly, and never retried. Returns the links made.
  */
 export function linkIntoHistory(transcript: string, configDirs: string[], repo: string, sessionId: string): string[] {
-  if (!fs.existsSync(transcript)) return [];
+  let srcDev: number;
+  try { srcDev = fs.statSync(transcript).dev; } catch { return []; }
   const made: string[] = [];
   const dirs = configDirs.filter((d, i) => configDirs.findIndex((e) => norm(e) === norm(d)) === i);
   for (const dir of dirs) {
     const seen = transcriptPath(dir, repo, sessionId);
-    const pair = `${norm(transcript)}\n${norm(seen)}`;
+    const pair = `${srcDev}\n${norm(dir)}`;
     if (norm(seen) === norm(transcript) || crossDevice.has(pair) || fs.existsSync(seen)) continue;
     const created = fs.mkdirSync(path.dirname(seen), { recursive: true });
     try {
       fs.linkSync(transcript, seen);
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== "EXDEV") throw e;
+      if (crossDevice.size >= CROSS_DEVICE_LIMIT) crossDevice.delete(crossDevice.values().next().value!);
       crossDevice.add(pair);
       if (created) fs.rmSync(created, { recursive: true, force: true }); // only the empty folders made just now
       continue;
@@ -591,7 +661,8 @@ export function linkIntoHistory(transcript: string, configDirs: string[], repo: 
   }
   return made;
 }
-/** Transcript and history paths that sit on different filesystems: linkIntoHistory does not try them again. */
+/** Source device and target config folder pairs that sit on different filesystems: linkIntoHistory does not try them again. */
+const CROSS_DEVICE_LIMIT = 256;
 const crossDevice = new Set<string>();
 
 /**
@@ -640,8 +711,8 @@ export function lastModel(file: string): string | undefined {
     let tail = Buffer.alloc(0); // from the piece read last: the start of a line whose beginning is not read yet
     for (let end = size; end > 0 && size - end < 4 * 1024 * 1024; ) {
       const start = Math.max(0, end - step), piece = Buffer.alloc(end - start);
-      fs.readSync(fd, piece, 0, piece.length, start);
-      tail = Buffer.concat([piece, tail]);
+      const count = fs.readSync(fd, piece, 0, piece.length, start);
+      tail = Buffer.concat([piece.subarray(0, count), tail]);
       end = start;
       const cut = start ? tail.indexOf(10) + 1 : 0; // before the first line break the line is cut, unless the file starts here
       if (start && !cut) continue;
@@ -666,9 +737,26 @@ export function lastModel(file: string): string | undefined {
 export interface Exchange { text: string; reply?: string; replyStatus?: "partial" }
 export const REPLY_CAP = 600;
 
+const CACHE_LIMIT = 256;
+const TITLE_CACHE_LIMIT = 512;
+const AGENT_CACHE_LIMIT = 512;
+const REPLY_CACHE_LIMIT = 512;
+const TITLE_MAX_LINE = 256 * 1024;
+
+function lruGet<K, V>(map: Map<K, V>, key: K): V | undefined {
+  const v = map.get(key);
+  if (v !== undefined) { map.delete(key); map.set(key, v); }
+  return v;
+}
+function lruSet<K, V>(map: Map<K, V>, key: K, value: V, limit: number): void {
+  if (map.has(key)) map.delete(key);
+  map.set(key, value);
+  while (map.size > limit) map.delete(map.keys().next().value!);
+}
+
 const cache = new Map<string, { key: string; identity: string; offset: number; anchor: Buffer; exchanges: Exchange[]; times: number[]; view: { exchanges: Exchange[]; times: number[] } }>();
 
-const titleCache = new Map<string, { size: number; mtime: number; offset: number; custom?: string; generated?: string }>();
+const titleCache = new Map<string, { identity: string; size: number; mtime: number; offset: number; skipping?: boolean; custom?: string; generated?: string }>();
 
 /** Follow Claude's title records, including stopped sessions. Later scans read only appended bytes.
  * customOnly: only a rename (custom-title), never Claude's generated ai-title. */
@@ -678,36 +766,68 @@ export function sessionTitle(file: string, opts: { customOnly?: boolean } = {}):
   try {
     fd = fs.openSync(file, "r");
     const st = fs.fstatSync(fd);
-    let hit = titleCache.get(file);
-    if (hit?.size === st.size && hit.mtime === st.mtimeMs) return pick(hit);
-    if (!hit || st.size <= hit.size) hit = { size: 0, mtime: 0, offset: 0 };
+    const identity = `${st.dev}:${st.ino}`;
+    let hit = lruGet(titleCache, file);
+    if (hit?.identity === identity && hit.size === st.size && hit.mtime === st.mtimeMs) return pick(hit);
+    if (!hit || hit.identity !== identity || st.size <= hit.size) hit = { identity, size: 0, mtime: 0, offset: 0, skipping: false };
     let position = hit.offset;
-    let pending = Buffer.alloc(0);
+    let lineStartOffset = position;
+    let skipping = !!hit.skipping;
+    let fragments: Buffer[] = [];
+    let fragmentBytes = 0;
     const chunk = Buffer.alloc(64 * 1024);
     while (position < st.size) {
       const count = fs.readSync(fd, chunk, 0, Math.min(chunk.length, st.size - position), position);
       if (!count) break;
+      const chunkStart = position;
       position += count;
-      pending = Buffer.concat([pending, chunk.subarray(0, count)]);
+      const slice = chunk.subarray(0, count);
       let start = 0;
-      for (let end = pending.indexOf(10); end >= 0; end = pending.indexOf(10, start)) {
-        const line = pending.subarray(start, end).toString("utf8");
+      for (let end = slice.indexOf(10); end >= 0; end = slice.indexOf(10, start)) {
+        const piece = slice.subarray(start, end);
         start = end + 1;
-        if (!line.includes('"custom-title"') && !line.includes('"ai-title"')) continue;
-        try {
-          const entry = JSON.parse(line);
-          if (entry.type === "custom-title" && typeof entry.customTitle === "string" && entry.customTitle.trim()) hit.custom = entry.customTitle.trim();
-          if (entry.type === "ai-title" && typeof entry.aiTitle === "string" && entry.aiTitle.trim()) hit.generated = entry.aiTitle.trim();
-        } catch { /* Preserve the last valid title. */ }
+        lineStartOffset = chunkStart + start;
+        if (skipping) { skipping = false; continue; }
+        let record: Buffer;
+        if (fragments.length) {
+          fragments.push(piece);
+          record = Buffer.concat(fragments);
+          fragments = [];
+          fragmentBytes = 0;
+        } else {
+          record = piece;
+        }
+        if (record.length <= TITLE_MAX_LINE) {
+          const line = record.toString("utf8");
+          if (line.includes('"custom-title"') || line.includes('"ai-title"')) {
+            try {
+              const entry = JSON.parse(line);
+              if (entry.type === "custom-title" && typeof entry.customTitle === "string" && entry.customTitle.trim()) hit.custom = entry.customTitle.trim();
+              if (entry.type === "ai-title" && typeof entry.aiTitle === "string" && entry.aiTitle.trim()) hit.generated = entry.aiTitle.trim();
+            } catch { /* Preserve the last valid title. */ }
+          }
+        }
       }
-      pending = Buffer.from(pending.subarray(start));
+      if (start < count && !skipping) {
+        const rem = slice.subarray(start);
+        if (fragmentBytes + rem.length > TITLE_MAX_LINE) {
+          fragments = [];
+          fragmentBytes = 0;
+          skipping = true;
+        } else {
+          fragments.push(Buffer.from(rem));
+          fragmentBytes += rem.length;
+        }
+      }
     }
-    hit.offset = position - pending.length;
+    hit.offset = skipping ? position : lineStartOffset;
+    hit.skipping = skipping;
     hit.size = st.size;
     hit.mtime = st.mtimeMs;
-    titleCache.set(file, hit);
+    lruSet(titleCache, file, hit, TITLE_CACHE_LIMIT);
     return pick(hit);
-  } catch {
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException)?.code === "ENOENT") { titleCache.delete(file); return undefined; }
     return pick(titleCache.get(file));
   } finally {
     if (fd !== undefined) fs.closeSync(fd);
@@ -747,9 +867,9 @@ function toolLine(name: string, input: Record<string, unknown>): string {
 /** One subagent transcript (`agent-<id>.jsonl`). Missing file returns undefined. */
 export function readSubagent(file: string): Subagent | undefined {
   let st: fs.Stats;
-  try { st = fs.statSync(file); } catch { return undefined; }
+  try { st = fs.statSync(file); } catch (e) { if ((e as NodeJS.ErrnoException)?.code === "ENOENT") agentCache.delete(file); return undefined; }
   const key = `${st.size}:${st.mtimeMs}`;
-  const hit = agentCache.get(file);
+  const hit = lruGet(agentCache, file);
   if (hit?.key === key) return hit.agent;
   let meta: Record<string, string> = {};
   try {
@@ -769,12 +889,14 @@ export function readSubagent(file: string): Subagent | undefined {
   // MAX_SUBAGENT_READ bytes; steps then count only the tail that was read.
   const start = Math.max(offset, st.size - MAX_SUBAGENT_READ);
   let fd: number;
-  try { fd = fs.openSync(file, "r"); } catch { return undefined; } // deleted since the stat
+  try { fd = fs.openSync(file, "r"); } catch (e) { if ((e as NodeJS.ErrnoException)?.code === "ENOENT") agentCache.delete(file); return undefined; } // deleted since the stat
   const buffer = Buffer.alloc(st.size - start);
-  try { fs.readSync(fd, buffer, 0, buffer.length, start); } finally { fs.closeSync(fd); }
-  const first = start > offset ? buffer.indexOf(10) + 1 : 0;
-  const end = buffer.lastIndexOf(10);
-  const complete = end < first ? "" : buffer.subarray(first, end).toString("utf8");
+  let count: number;
+  try { count = fs.readSync(fd, buffer, 0, buffer.length, start); } finally { fs.closeSync(fd); }
+  const slice = buffer.subarray(0, count);
+  const first = start > offset ? slice.indexOf(10) + 1 : 0;
+  const end = slice.lastIndexOf(10);
+  const complete = end < first ? "" : slice.subarray(first, end).toString("utf8");
   if (end >= 0) offset = start + end + 1;
   for (const line of complete.split("\n")) {
     try {
@@ -794,7 +916,7 @@ export function readSubagent(file: string): Subagent | undefined {
     }
   }
   const agent: Subagent = { id: path.basename(file).slice(6, -6), type: meta.agentType ?? "agent", description: meta.description ?? "", done, steps, doing, updated: st.mtimeMs, model, parentId: meta.parentAgentId, lifecycle: "transcript" };
-  agentCache.set(file, { key, agent, offset, identity, toolIds });
+  lruSet(agentCache, file, { key, agent, offset, identity, toolIds }, AGENT_CACHE_LIMIT);
   return agent;
 }
 
@@ -841,8 +963,8 @@ export function transcriptInterrupted(file: string): boolean {
     fd = fs.openSync(file, "r");
     const size = fs.fstatSync(fd).size, start = Math.max(0, size - 64 * 1024);
     const buffer = Buffer.alloc(size - start);
-    fs.readSync(fd, buffer, 0, buffer.length, start);
-    const lines = buffer.toString("utf8").split("\n");
+    const count = buffer.length ? fs.readSync(fd, buffer, 0, buffer.length, start) : 0;
+    const lines = buffer.subarray(0, count).toString("utf8").split("\n");
     if (start) lines.shift();
     for (const line of lines.reverse()) {
       let e: any;
@@ -874,14 +996,15 @@ export function transcriptTurns(file: string): { exchanges: Exchange[]; times: n
   let st: fs.Stats;
   try {
     st = fs.statSync(file);
-  } catch {
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException)?.code === "ENOENT") cache.delete(file);
     return { exchanges: [], times: [] };
   }
   const key = `${st.size}:${st.mtimeMs}`, identity = `${st.dev}:${st.ino}`;
-  const hit = cache.get(file);
+  const hit = lruGet(cache, file);
   if (hit?.key === key) return hit.view;
   let fd: number;
-  try { fd = fs.openSync(file, "r"); } catch { return { exchanges: [], times: [] }; }
+  try { fd = fs.openSync(file, "r"); } catch (e) { if ((e as NodeJS.ErrnoException)?.code === "ENOENT") cache.delete(file); return { exchanges: [], times: [] }; }
   try {
     let from = hit && hit.identity === identity && st.size >= hit.offset ? hit : undefined;
     // Rewritten in place rather than appended to (same file, not shorter): the bytes before where the last read stopped differ.
@@ -893,15 +1016,15 @@ export function transcriptTurns(file: string): { exchanges: Exchange[]; times: n
     const exchanges = from ? from.exchanges.slice() : [], times = from ? from.times.slice() : [];
     // Read in slices, each cut at its last newline: a first read of a large transcript never makes one string of all of it.
     let position = from?.offset ?? 0, pending = Buffer.alloc(0);
-    while (position < st.size) {
-      const chunk = Buffer.alloc(Math.min(TRANSCRIPT_SLICE, st.size - position));
-      const count = fs.readSync(fd, chunk, 0, chunk.length, position);
+    const sliceBuf = position < st.size ? Buffer.alloc(Math.min(TRANSCRIPT_SLICE, st.size - position)) : undefined;
+    while (position < st.size && sliceBuf) {
+      const count = fs.readSync(fd, sliceBuf, 0, Math.min(sliceBuf.length, st.size - position), position);
       if (!count) break;
       position += count;
-      const data = pending.length ? Buffer.concat([pending, chunk.subarray(0, count)]) : chunk.subarray(0, count);
+      const data = pending.length ? Buffer.concat([pending, sliceBuf.subarray(0, count)]) : sliceBuf.subarray(0, count);
       const end = data.lastIndexOf(10) + 1;
       if (end) applyTurns(data.subarray(0, end).toString("utf8"), exchanges, times);
-      pending = data.subarray(end);
+      pending = end < data.length ? Buffer.from(data.subarray(end)) : Buffer.alloc(0);
     }
     const offset = position - pending.length;
     let view = { exchanges, times };
@@ -910,11 +1033,13 @@ export function transcriptTurns(file: string): { exchanges: Exchange[]; times: n
       applyTurns(pending.toString("utf8"), more, moreTimes);
       view = { exchanges: more, times: moreTimes };
     }
-    const anchor = Buffer.alloc(Math.min(TRANSCRIPT_ANCHOR, offset));
-    if (anchor.length) fs.readSync(fd, anchor, 0, anchor.length, offset - anchor.length);
-    cache.set(file, { key, identity, offset, anchor, exchanges, times, view });
+    const anchorBuf = Buffer.alloc(Math.min(TRANSCRIPT_ANCHOR, offset));
+    const anchorCount = anchorBuf.length ? fs.readSync(fd, anchorBuf, 0, anchorBuf.length, offset - anchorBuf.length) : 0;
+    const anchor = anchorCount === anchorBuf.length ? anchorBuf : anchorBuf.subarray(0, anchorCount);
+    lruSet(cache, file, { key, identity, offset, anchor, exchanges, times, view }, CACHE_LIMIT);
     return view;
-  } catch {
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException)?.code === "ENOENT") cache.delete(file);
     return { exchanges: [], times: [] };
   } finally {
     fs.closeSync(fd);
@@ -1017,18 +1142,19 @@ export function lastAssistantText(file: string): string | undefined {
   let fd: number;
   try {
     fd = fs.openSync(file, "r");
-  } catch {
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException)?.code === "ENOENT") replyCache.delete(file);
     return undefined;
   }
   try {
     const { size, mtimeMs } = fs.fstatSync(fd);
     const key = `${size}:${mtimeMs}`;
-    const hit = replyCache.get(file);
+    const hit = lruGet(replyCache, file);
     if (hit?.key === key) return hit.text;
     const length = Math.min(size, 256 * 1024);
     const buffer = Buffer.alloc(length);
-    fs.readSync(fd, buffer, 0, length, size - length);
-    const lines = buffer.toString("utf8").split("\n");
+    const count = fs.readSync(fd, buffer, 0, length, size - length);
+    const lines = buffer.subarray(0, count).toString("utf8").split("\n");
     let reply: string | undefined;
     for (let i = lines.length - 1; i >= 0; i--) {
       if (!lines[i].includes('"type":"assistant"')) continue;
@@ -1043,7 +1169,7 @@ export function lastAssistantText(file: string): string | undefined {
         // a cut-off first line of the tail, or still being written
       }
     }
-    replyCache.set(file, { key, text: reply });
+    lruSet(replyCache, file, { key, text: reply }, REPLY_CACHE_LIMIT);
     return reply;
   } finally {
     fs.closeSync(fd);

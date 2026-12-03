@@ -11,13 +11,36 @@ import { rerootBoardPath } from "./moved";
 
 /** How many run folders a card keeps under .entomatical/checks/<id>. */
 const KEEP_RUNS = 10;
+/** Grace window before escalating a retiring Linux check worker from SIGTERM to SIGKILL. */
+const RETIRE_KILL_GRACE_MS = 5_000;
+/** Single git invocation returning HEAD oid and whether the worktree is clean (and on `branch` when specified). */
+function worktreeState(worktree: string, branch?: string): { revision?: string; clean: boolean } {
+  try {
+    const out = execFileSync("git", ["status", "--porcelain=v2", "--branch", "--untracked-files=all", "--ignore-submodules=none"], {
+      cwd: worktree, encoding: "utf8", windowsHide: true, stdio: ["ignore", "pipe", "ignore"], timeout: 5000,
+      env: { ...process.env, GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0" },
+    });
+    let revision: string | undefined, head: string | undefined, dirty = false;
+    for (const line of out.split(/\r?\n/)) {
+      if (!line) continue;
+      if (line.startsWith("# branch.oid ")) {
+        const oid = line.slice("# branch.oid ".length).trim();
+        if (oid && oid !== "(initial)") revision = oid;
+      } else if (line.startsWith("# branch.head ")) {
+        head = line.slice("# branch.head ".length).trim();
+      } else if (!line.startsWith("# ")) {
+        dirty = true;
+      }
+    }
+    const onBranch = !branch || (head !== "(detached)" && head === branch);
+    return { revision, clean: !!revision && !dirty && onBranch };
+  } catch { return { clean: false }; }
+}
+
 /** Phase 4: the worktree's HEAD when nothing is uncommitted or untracked, else undefined (the checks then cover no single revision). */
 function treeAt(worktree: string, branch?: string): string | undefined {
-  const run = (args: string[]) => execFileSync("git", args, { cwd: worktree, encoding: "utf8", windowsHide: true, stdio: ["ignore", "pipe", "ignore"], timeout: 5000, env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" } }).trim();
-  try {
-    if (branch && run(["symbolic-ref", "HEAD"]) !== `refs/heads/${branch}`) return undefined;
-    return run(["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"]) ? undefined : run(["rev-parse", "HEAD"]);
-  } catch { return undefined; }
+  const state = worktreeState(worktree, branch);
+  return state.clean ? state.revision : undefined;
 }
 
 /** Linux: whether pid is this run's worker, whose command line names the run's job.json (jobs.ts startWorker). */
@@ -29,12 +52,12 @@ function runsJob(pid: number, run: string, strict: boolean): boolean {
   }
 }
 
-/** Windows: whether pid runs the executable the worker runs as (node, or VS Code's own with ELECTRON_RUN_AS_NODE), so taskkill spares most reused pids. */
-function runsWorkerImage(pid: number): boolean {
-  try {
-    const row = execFileSync("tasklist", ["/FI", `PID eq ${pid}`, "/FO", "CSV", "/NH"], { encoding: "utf8", windowsHide: true, timeout: 5000 });
-    return row.trim().toLowerCase().startsWith(`"${path.basename(process.execPath).toLowerCase()}"`);
-  } catch { return false; }
+/** Windows: asynchronously checks whether pid runs the worker executable (node, or VS Code's own with ELECTRON_RUN_AS_NODE), so taskkill spares most reused pids. */
+function runsWorkerImage(pid: number, cb: (matches: boolean) => void): void {
+  execFile("tasklist", ["/FI", `PID eq ${pid}`, "/FO", "CSV", "/NH"], { encoding: "utf8", windowsHide: true, timeout: 5000 }, (err, stdout) => {
+    if (err) { cb(false); return; }
+    cb(stdout.trim().toLowerCase().startsWith(`"${path.basename(process.execPath).toLowerCase()}"`));
+  });
 }
 
 /** The run's receipt (or its launch record before the worker wrote one), and whether its worker still runs. */
@@ -165,16 +188,36 @@ interface CheckJob { commands: string[]; revision?: string; at?: string; clean?:
 type CommandResult = { exitCode: number | null; timedOut?: boolean } | undefined;
 
 const short = (rev?: string) => rev ? rev.slice(0, 7) : "an unrecorded revision";
-/** Finished runs never change: their job and per-command results are read once. */
+const RUN_CACHE_MAX = 200;
+/** Finished runs never change: their job and per-command results are read once (LRU-bounded; transient read failures are never cached). */
 const runCache = new Map<string, { job?: CheckJob; results: CommandResult[] }>();
-function readRun(run: string, finished: boolean): { job?: CheckJob; results: CommandResult[] } {
+function readRun(run: string, finished: boolean, complete = false): { job?: CheckJob; results: CommandResult[] } {
   const hit = finished ? runCache.get(run) : undefined;
-  if (hit) return hit;
-  const read = <T>(name: string): T | undefined => { try { return readJson<T>(path.join(run, name)); } catch { return undefined; } };
+  if (hit) {
+    runCache.delete(run);
+    runCache.set(run, hit);
+    return hit;
+  }
+  let transientError = false;
+  const read = <T>(name: string): T | undefined => {
+    try { return readJson<T>(path.join(run, name)); }
+    catch (e) {
+      if ((e as NodeJS.ErrnoException)?.code !== "ENOENT") transientError = true;
+      return undefined;
+    }
+  };
   const job = read<CheckJob>("job.json");
   const results = Array.isArray(job?.commands) ? job!.commands.map((_, i) => read<{ exitCode: number | null; timedOut?: boolean }>(`check-${i}.json`)) : [];
   const out = { job, results };
-  if (finished && job) { if (runCache.size > 200) runCache.clear(); runCache.set(run, out); }
+  const missingOnComplete = complete && results.some((r) => r === undefined);
+  if (finished && job && !transientError && !missingOnComplete) {
+    while (runCache.size >= RUN_CACHE_MAX) {
+      const oldest = runCache.keys().next().value;
+      if (oldest === undefined) break;
+      runCache.delete(oldest);
+    }
+    runCache.set(run, out);
+  }
   return out;
 }
 
@@ -190,7 +233,7 @@ function checkEvidence(task: Task, text: string, check: string, work: WorkState)
   const k = task.checks, by = `check ${check}`;
   if (!k?.run) return { check, state: "needs-evidence", by, detail: task.completion?.commands.length ? `Check ${check} has not run yet: it runs when the work comes to Review.` : `Check ${check} is not set to run: it is not in workflows/checks.json.` };
   if (k.status === "running") return { check, state: "running", by, detail: `Check ${check} is running.` };
-  const { job, results } = readRun(k.run, true);
+  const { job, results } = readRun(k.run, true, k.status === "complete");
   if (!job) return { check, state: "needs-evidence", by, detail: `The last check run has no readable record. Retry checks.` };
   const entry = job.conditions?.find((x) => x.text === text && x.check === check);
   if (!entry) {
@@ -261,6 +304,8 @@ export class TaskChecks {
    * Until it is set (the board's first tick runs before the extension wires it), finished runs wait, so none goes unannounced.
    */
   onResult?: (task: Task, passed: boolean, error?: string) => void;
+  private stoppingPids = new Set<number>();
+  private retireSignalled = new Map<number, number>();
   constructor(private board: Board) {}
   /** Whether this task has checks to run. */
   owns(task: Task) {
@@ -314,10 +359,8 @@ export class TaskChecks {
     this.stop(task);
     const run = path.join(this.board.dir, "checks", task.id, String(Date.now()));
     // Recorded first: a start that throws must not leave an older "passed" that releases Start after cards.
-    let revision: string | undefined;
-    try { revision = execFileSync("git", ["rev-parse", "HEAD"], { cwd: task.worktree, encoding: "utf8", windowsHide: true, stdio: ["ignore", "pipe", "ignore"], timeout: 5000 }).trim(); }
-    catch { /* A check can run outside a Git repository; absence is explicit in its metadata. */ }
-    const context = { revision, phase: task.orchestrator ? "delivery" as const : "task" as const, at: new Date().toISOString(), clean: !!revision && treeAt(task.worktree) === revision };
+    const state = worktreeState(task.worktree);
+    const context = { revision: state.revision, phase: task.orchestrator ? "delivery" as const : "task" as const, at: new Date().toISOString(), clean: state.clean };
     this.board.recordChecks(task, { status: "running", run, ...context });
     try {
       const children = isTop(task) ? runCards(task.id, this.board.tasks).map(t => ({ id: t.id, prompt: t.prompt, doneWhen: t.completion?.doneWhen })) : [];
@@ -354,9 +397,17 @@ export class TaskChecks {
     const remaining = task.retiringChecks.filter(({ run, pid }) => {
       // The worker's command line retains the original job path when its workspace is renamed.
       const local = rerootBoardPath(run, this.board.dir);
-      if (path.dirname(local) !== path.join(this.board.dir, "checks", task.id)) return false;
+      if (path.dirname(local) !== path.join(this.board.dir, "checks", task.id)) {
+        this.retireSignalled.delete(pid);
+        this.stoppingPids.delete(pid);
+        return false;
+      }
       const current = worker(local, true, run);
-      if (!current.live || current.receipt?.pid !== pid) return false;
+      if (!current.live || current.receipt?.pid !== pid) {
+        this.retireSignalled.delete(pid);
+        this.stoppingPids.delete(pid);
+        return false;
+      }
       this.stopWorker(pid);
       return true; // signalling is asynchronous; the owner checks the same job on its next poll
     });
@@ -365,9 +416,26 @@ export class TaskChecks {
   }
 
   private stopWorker(pid: number) {
-    // Windows names only the executable, so keep the existing process-image check before taskkill.
-    if (process.platform === "win32") { if (runsWorkerImage(pid)) execFile("taskkill", ["/PID", String(pid), "/T", "/F"], { windowsHide: true }, () => {}); }
-    else try { process.kill(-pid, "SIGTERM"); } catch { /* already gone */ }
+    // Windows names only the executable, so check the process image asynchronously before taskkill.
+    if (process.platform === "win32") {
+      if (this.stoppingPids.has(pid)) return;
+      this.stoppingPids.add(pid);
+      runsWorkerImage(pid, (matches) => {
+        if (!matches) { this.stoppingPids.delete(pid); return; }
+        execFile("taskkill", ["/PID", String(pid), "/T", "/F"], { windowsHide: true, timeout: 5000 }, () => {
+          this.stoppingPids.delete(pid);
+        });
+      });
+      return;
+    }
+    const now = Date.now();
+    const first = this.retireSignalled.get(pid);
+    if (first === undefined) {
+      for (const [k, at] of this.retireSignalled) if (now - at > 300_000) this.retireSignalled.delete(k);
+      this.retireSignalled.set(pid, now);
+    }
+    const signal: NodeJS.Signals = first !== undefined && now - first >= RETIRE_KILL_GRACE_MS ? "SIGKILL" : "SIGTERM";
+    try { process.kill(-pid, signal); } catch { /* already gone */ }
   }
   /** Keeps the newest run folders of a card. Best effort: a folder still in use on Windows goes next time. */
   private prune(id: string) {
@@ -377,28 +445,43 @@ export class TaskChecks {
   }
   /** Copies finished runs onto their cards. A worker that died mid-run is not run again by itself: its commands may have changed things. */
   sync() {
+    const transient = new Set(["EBUSY", "EPERM", "EAGAIN", "EACCES", "EIO", "EMFILE", "ENFILE"]);
     for (const task of this.board.tasks) {
-      this.retire(task);
+      try { this.retire(task); } catch { /* retry next tick without aborting other cards */ }
       if (!this.onResult) continue;
       const c = task.checks;
       if (c?.status !== "running") continue;
-      const observed = worker(c.run);
-      if (observed.live) continue;
-      let receipt = observed.receipt;
-      if (!receipt || receipt.status === "running") {
-        // The worker may have written its final receipt and exited between the first read and the liveness check.
-        const file = path.join(c.run, "receipt.json");
-        if (fs.existsSync(file)) {
-          const latest = readJson<Receipt>(file);
-          if (latest.status === "complete" || latest.status === "error") receipt = latest;
+      try {
+        const observed = worker(c.run);
+        if (observed.live) continue;
+        let receipt = observed.receipt;
+        if (!receipt || receipt.status === "running") {
+          // The worker may have written its final receipt and exited between the first read and the liveness check.
+          const file = path.join(c.run, "receipt.json");
+          if (fs.existsSync(file)) {
+            try {
+              const latest = readJson<Receipt>(file);
+              if (latest.status === "complete" || latest.status === "error") receipt = latest;
+            } catch (err) {
+              if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+            }
+          }
         }
+        const passed = receipt?.status === "complete" && receipt.checksPassed === true;
+        const error = passed ? undefined : receipt?.status === "error" ? (receipt.error || "no reason given").replace(/^Error: /, "") : "Acceptance checks were interrupted. Retry checks when ready.";
+        // Phase 4: a pass covers its revision only if the tree stayed clean at that HEAD for the whole run.
+        const clean = passed && !!c.clean && !!task.worktree && treeAt(task.worktree) === c.revision;
+        this.board.recordChecks(task, { ...c, status: passed ? "complete" : "error", error, ...(c.clean !== undefined ? { clean } : {}), ...(!passed && receipt?.failure ? { failure: receipt.failure } : {}) });
+        this.onResult(task, passed, error);
+      } catch (e) {
+        const code = (e as NodeJS.ErrnoException)?.code;
+        if (code && transient.has(code)) continue; // transient file lock / I/O error: retry next tick
+        const error = `Acceptance check receipt could not be read (${e instanceof Error ? e.message : String(e)}). Retry checks when ready.`;
+        try {
+          this.board.recordChecks(task, { ...c, status: "error", error, ...(c.clean !== undefined ? { clean: false } : {}) });
+          this.onResult(task, false, error);
+        } catch { /* isolate failure to this card */ }
       }
-      const passed = receipt?.status === "complete" && receipt.checksPassed === true;
-      const error = passed ? undefined : receipt?.status === "error" ? (receipt.error || "no reason given").replace(/^Error: /, "") : "Acceptance checks were interrupted. Retry checks when ready.";
-      // Phase 4: a pass covers its revision only if the tree stayed clean at that HEAD for the whole run.
-      const clean = passed && !!c.clean && !!task.worktree && treeAt(task.worktree) === c.revision;
-      this.board.recordChecks(task, { ...c, status: passed ? "complete" : "error", error, ...(c.clean !== undefined ? { clean } : {}), ...(!passed && receipt?.failure ? { failure: receipt.failure } : {}) });
-      this.onResult(task, passed, error);
     }
   }
 }

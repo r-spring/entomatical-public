@@ -1,6 +1,6 @@
 # Entomatical user guide
 
-This guide covers Entomatical 0.8.37. Availability and native verification vary by provider, editor and operating system. Start with the [README](https://github.com/r-spring/entomatical-public#readme) for prerequisites and VSIX installation.
+This guide covers Entomatical 0.8.39. Availability and native verification vary by provider, editor and operating system. Start with the [README](https://github.com/r-spring/entomatical-public#readme) for prerequisites and VSIX installation.
 
 ## Set up the workspace
 
@@ -16,10 +16,12 @@ Install the provider's CLI and complete its sign-in before starting work. It mus
 |---|---|---|
 | Claude Code | Use `claude`. Where its editor extension is installed, tasks open in its panel: the first Start turns panel mode on and says which setting it changed. **Card terminal** on the form keeps a task in a terminal; **Entomatical: Open Tasks in Claude Code Panel** turns panel mode on by hand. | Panel mode configures Entomatical's process wrapper. CLI/editor upgrades can change this integration. |
 | Codex | Use a separately installed `codex`. Sign in through **Entomatical: Add Codex Account** or the CLI. Tasks open in Codex's editor while the Codex extension is installed, else in a terminal. | One local Codex account. Hook and repository-trust approvals may be needed. |
-| Grok | Use its CLI and signed-in profile; the board's Grok connection controls start browser login. | On Linux and macOS, where the Grok extension (`pawelhuryn.grok-vscode-phuryn`) is installed, Entomatical points its `grok.cliPath` at the Grok relay (`~/.entomatical/entomatical-grok`, which runs the real `grok` named in `~/.entomatical/grok-inner`) and says so once; after a window reload, ordinary tasks open a new session in the Grok panel, in the task's worktree, with the prompt shown there as a quoted line, on the model and mode picked in that panel. Follow-up and Stop on the card reach that session; after a window reload, **Focus** or a follow-up loads the card's conversation into the Grok panel again, with its earlier prompts shown as quoted blocks. Elsewhere, and with **Card terminal** ticked on the form, ordinary tasks use a card terminal and the agent's default model/effort. Unattended runs use the agent protocol and advertised choices. The relay relies on how the extension talks to its CLI, which an extension update can change. |
+| Grok | Use its CLI and signed-in profile; the board's Grok connection controls start browser login. | On Linux and macOS, where the Grok extension (`pawelhuryn.grok-vscode-phuryn`) is installed, Entomatical points its `grok.cliPath` at the Grok relay (`~/.entomatical/entomatical-grok`, which runs the real `grok` named in `~/.entomatical/grok-inner`) and says so once; after a window reload, ordinary tasks open a new session in the Grok panel, in the task's worktree, with the prompt shown there as a quoted line, on the model and mode picked in that panel. **Stop** on the card reaches that session. After a window reload, **Focus** loads the card's conversation into the Grok panel again, with its earlier prompts shown as quoted blocks. Elsewhere, and with **Card terminal** ticked on the form, ordinary tasks use a card terminal and the agent's default model/effort. Unattended runs use the agent protocol and advertised choices. The relay relies on how the extension talks to its CLI, which an extension update can change. |
 | Antigravity | Use `agy` and **+ Connect Antigravity** for its Google sign-in. | Shared local sign-in. Where the Antigravity extension is installed, ordinary tasks open a conversation in its panel, in the task's worktree, on the model and mode picked in that panel; **Card terminal** on the form keeps the card terminal. Unattended runs use the agent protocol. Choices depend on CLI discovery. The panel integration uses the extension's commands and its local server, which an extension update can change. |
 
 Grok and Antigravity terminals clear inherited API credentials to use their selected local sign-in. Initial prompts travel as process arguments, visible to local processes with permission to inspect them. Card-terminal output is held in memory and can be lost after reload or a new terminal start.
+
+Use **Where the task opens** beside **Add task** or **Start** to choose **Panel** or **Terminal** when the provider panel is available. Claude and Codex use VS Code's integrated terminal. Antigravity opens in VS Code's Terminal panel. Grok opens in an editor tab. **Card terminal** embeds the terminal in the task card.
 
 ### Claude panel and history
 
@@ -39,7 +41,7 @@ When the WSL distribution has a running systemd user manager and `systemd-run`, 
 
 Identity, models, effort and rate limits come from the CLI's app-server protocol. Entomatical can ask you to approve its status hook and trust the repository. Codex writes approved settings through its configuration API. Declining leaves the card queued; unrelated hooks retain their own approval requirements. A changed Entomatical hook definition asks again.
 
-In **editor** mode (the Codex extension is installed), Ask and Auto open the interactive Codex terminal so you can answer approval requests. Ask starts read-only and Auto starts with workspace-write. Bypass starts with full access and approval set to never. Judge and research cards always start with a read-only sandbox. For Bypass, the permission-aware panel bridge opens the editor before the turn. With an older or absent bridge, the turn runs in the background and the editor opens afterward. **Terminal** mode (no Codex extension, or **Card terminal**) runs interactively in the worktree, with follow-up, Stop and Resume.
+With the Codex extension installed, Entomatical configures a relay that preserves the previous CLI and shares Codex's app-server. Reload VS Code after the relay is enabled. **Panel** opens the conversation before the first turn and receives Ask and Auto approval requests there. Ask starts read-only, Auto starts with workspace-write, and Bypass starts with full access and approval set to never. Judge and research cards always start with a read-only sandbox. **Terminal** runs interactively in the worktree with Stop and Resume. If Entomatical cannot connect to the panel, an explicit Panel card stays queued so you can retry or choose Terminal.
 
 When a Codex editor card reaches Review, use **Focus** to bring its conversation forward. The card stays in Review. **Resume**, beside it, sends `Resume.` to start another turn.
 
@@ -54,7 +56,7 @@ New cards auto-start unless `entomatical.autoStart` is off. Positive `entomatica
 
 Start creates or reuses `.entomatical/wt/<id>` on `task/<id>`. Subtasks branch from their parent. Worktrees separate working copies; they do not restrict tools, accounts or access beyond the session's permission settings. Found external sessions need not have board-created worktrees.
 
-**Card terminal** embeds a resizable terminal. Ordinary Antigravity and Grok cards open in the Antigravity extension's panel and the Grok extension's panel (through the Grok relay, not on Windows), respectively, when that panel is available in the window. They use the card terminal when **Card terminal** is ticked on the form or the window has no such panel; an unstarted card has no **Start terminal** button. Claude can also use its panel or a normal terminal. **Focus** brings the session into view. Terminal follow-ups support multiline text and **Ctrl+Enter**, but are refused during Needs input; answer that request in the session. In an editor panel, type there.
+**Card terminal** embeds a resizable terminal. Ordinary Antigravity and Grok cards open in their provider's panel when available. Grok's panel requires the relay. With no provider panel, an ordinary Antigravity card opens in VS Code's Terminal panel and Grok opens in its card terminal. **Focus** brings the session into view. Continue the conversation or answer a request directly in the panel or terminal.
 
 **Plan first** is Claude-only for an ordinary card's first turn. It restores the selected permission mode after that turn or plan approval. It is unavailable for other providers and does not replace orchestrator approval. Ticked, the form shows the **Planning prompt** the card is sent (`docs/orchestrator/PLANNER.md` with your task last): after you approve the plan, the card writes it as a plan file in `workflows/`, so **Run a plan…** lists it.
 
@@ -76,7 +78,7 @@ A task's Done when is written with its prompt, by **Refine draft** or **Improve 
 - **Apply.** **Apply** (or **Apply Done when** when the draft was already clear) pins the text and its Done when together under the prompt box. The pair survives a reload. **Restore original** brings back the pair applied before; **Remove Done when** drops it and leaves the draft.
 - **Add task.** The card gets the applied Done when as its one completion record, and the session's first prompt ends with the same conditions. If you edit the draft after Apply, Add task and Battle Royale are held (“Not sent.”) until you refine or improve again, or remove the Done when.
 - **Raw Add task.** A prompt no helper shaped is added as written. The card has no Done when until you write one with **Edit** on the card.
-- **On the card.** Each condition shows **Pass**, **Fail**, **Stale** or **Needs evidence** and where that came from: its check's last run (with **Log**), the last Review, or your own **Confirm** or **Attach**. **Edit** changes the conditions; results of a changed condition turn Stale. A proposal in a follow-up box is shown only and never changes the card.
+- **On the card.** Each condition shows **Pass**, **Fail**, **Stale** or **Needs evidence** and where that came from: its check's last run (with **Log**), the last Review, or your own **Confirm** or **Attach**. **Edit** changes the conditions; results of a changed condition turn Stale.
 - **Delegated work.** An orchestrator's child whose conditions name checks is integrated only when each of those is Pass on its current clean commit. A card that depends on it starts after that checked commit is merged into the parent's worktree. Your own confirmation does not release this gate.
 
 Cards made before this change keep their Done when, the line naming who wrote it, and their checks; Review reads them as before. An orchestrator can still ask for a written rule for a child (`board.js add --autoRule`, Fable at high effort) or pass one in a rule file.
@@ -114,13 +116,13 @@ Notifications open board-created sessions that need input or ended a turn; found
 
 ### Stop, resume and switching
 
-On a Codex card connected to the panel relay, **Follow-up** steers the turn while it is running. In Review, the same button starts a new turn in that conversation. **Stop** interrupts the active turn, including one started in Codex's own composer. A permission request or question still needs an answer in the Codex panel.
+On a Codex card connected to the panel relay, **Focus** opens the conversation in Codex. Type your next message there. **Stop** interrupts the active turn, including one started in Codex's own composer. A permission request or question still needs an answer in the Codex panel.
 
 **Stop** ends ordinary terminal sessions and their children; closing a Claude panel ends that panel session. Background/editor interruption is provider-specific. Stopping does not integrate work.
 
 Claude/Codex can resume provider conversations when the session identity is available. Codex terminal Resume uses the tracked thread ID, otherwise the newest session for that worktree. A resume without SessionStart retains the original ID; a different thread selected through `--last` is not necessarily followed.
 
-**Grok/Antigravity card-terminal Resume starts a new conversation in the same worktree**, with a reminder that earlier work remains. It does not reopen the terminal's conversation. Existing agent-protocol conversations have separate resume/history behavior.
+**Resume on a Grok or Antigravity terminal card starts a new conversation in the same worktree**, with a reminder that earlier work remains. Existing agent-protocol conversations have separate resume and history behavior.
 
 **Switch account** is an operational recovery control on unfinished cards. Terminal sessions require confirmation before stopping; other panels/windows must be closed there. Cross-provider changes start a new conversation in the existing worktree after confirmation. Claude account changes can retain the conversation through a transcript hard link. An unavailable assigned login causes start to fail rather than silently selecting another.
 
@@ -219,6 +221,7 @@ Codex reports the usage windows for its plan. For SuperGrok, Accounts shows the 
 | `entomatical.notifications` | Session notifications. |
 | `entomatical.quietStartup` | Restore board/session focus, close secondary sidebar and turn off Codex open-on-startup; on by default. |
 | `entomatical.codexPath` | Codex CLI override. |
+| `entomatical.antigravity.terminal.*` | VS Code's default terminal profile opens Antigravity terminal cards. Set `shellPath` and optional `shellArgs` to use another local shell. The shell needs Node.js on `PATH`. Set `preserveFocus` to keep keyboard focus where it was when the terminal opens. |
 | `entomatical.contextSource`, `entomatical.asana.project`, `entomatical.obsidian.folder` | Context selection/locations; existing links remain. |
 | `entomatical.speech.*` | Provider, paths, models, language, silence and Parakeet controls. |
 | `entomatical.orchestrator.enabled`, `entomatical.orchestrator.caps` | Enable coordination and set enforced limits/optional measured budgets. |

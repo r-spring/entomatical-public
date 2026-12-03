@@ -90,6 +90,7 @@ function apply(args, run) {
   if (run.env.CLAUDE_CODE_CONFIG_PROBE) return void log("config probe: no launch file");
   const dir = findLaunchDir(run.cwd);
   if (!dir) return undefined;
+  sweepStaleStrictMcp(dir);
 
   let launch;
   let claimed = false;
@@ -157,6 +158,7 @@ function apply(args, run) {
     }
     const at = args.findIndex((a) => a.startsWith("--permission-mode="));
     if (typeof mode === "string" && at >= 0 && (mode !== "bypassPermissions" || args.includes("--allow-dangerously-skip-permissions"))) {
+      if (args[at] !== `--permission-mode=${mode}`) run.announceMode = true; // the panel's picker still shows its own: see relay in main
       args[at] = `--permission-mode=${mode}`;
     }
   }
@@ -194,6 +196,41 @@ function strictArgs(hooks, args, run) {
     refuse(`strict profile: its MCP file ${mcp ?? "(none)"} is gone (it is deleted when its session ends); resume the card from the Entomatical board`);
   args.push(...extra);
   run.strictMcp = mcp;
+  try {
+    const st = fs.statSync(mcp);
+    const owner = `${mcp}.owner`;
+    fs.writeFileSync(owner, JSON.stringify({ pid: process.pid, mtimeMs: st.mtimeMs, size: st.size }), { mode: 0o600 });
+    run.strictMcpOwner = owner;
+  } catch {
+    // best-effort marker for stale cleanup after hard termination (e.g. Windows job close)
+  }
+}
+
+/** Removes orphaned strict MCP files left behind by wrapper processes that were hard-killed (e.g. Windows job close). */
+function sweepStaleStrictMcp(launchDir) {
+  let entries;
+  try { entries = fs.readdirSync(launchDir); } catch { return; }
+  for (const name of entries) {
+    if (!name.endsWith(".owner")) continue;
+    const owner = path.join(launchDir, name);
+    try {
+      const info = JSON.parse(fs.readFileSync(owner, "utf8"));
+      if (!Number.isInteger(info?.pid) || info.pid <= 0) { fs.rmSync(owner, { force: true }); continue; }
+      let alive = false;
+      try { process.kill(info.pid, 0); alive = true; } catch (e) { alive = e.code === "EPERM"; }
+      if (alive) continue;
+      const mcp = owner.slice(0, -".owner".length);
+      try {
+        const st = fs.statSync(mcp);
+        if (st.mtimeMs === info.mtimeMs && st.size === info.size) fs.rmSync(mcp, { force: true });
+      } catch {
+        // already removed
+      }
+      fs.rmSync(owner, { force: true });
+    } catch {
+      // unreadable or racing with another wrapper
+    }
+  }
 }
 
 // Best effort: a file that cannot be deleted (Windows antivirus holding it) must not lose the session its prompt.
@@ -296,20 +333,51 @@ function noteRateLimit(line, key, m) {
     // unrounded percentages, which move even when the rounded ones do not.
     fs.appendFileSync(path.join(dir, `${key}.readings.jsonl`), JSON.stringify({ ...next, fiveHourExact, weekExact, sessionId: session }) + "\n");
     const tmp = `${file}.${process.pid}.tmp`;
-    // Per-model limits (Fable) come only from the board's usage query: keep its last ones.
-    fs.writeFileSync(tmp, JSON.stringify({ ...next, ...(Array.isArray(last.scoped) && { scoped: last.scoped }) }));
-    fs.renameSync(tmp, file);
+    try {
+      // Per-model limits (Fable) come only from the board's usage query: keep its last ones.
+      fs.writeFileSync(tmp, JSON.stringify({ ...next, ...(Array.isArray(last.scoped) && { scoped: last.scoped }) }));
+      retry(() => fs.renameSync(tmp, file));
+    } catch (e) {
+      try { fs.rmSync(tmp, { force: true }); } catch { /* gone */ }
+      throw e;
+    }
   } catch (e) {
     log(`usage not written: ${e.message}`);
   }
 }
 
+/**
+ * For claude's system/init line: claude's own status message for a mode change (its shape in Claude Code 2.1.335's CLI), naming
+ * the mode init reports, as one line. Undefined for any other line.
+ */
+function modeStatus(line) {
+  if (!line.includes('"init"')) return undefined;
+  try {
+    const o = JSON.parse(line);
+    if (o.type !== "system" || o.subtype !== "init" || typeof o.permissionMode !== "string" || typeof o.session_id !== "string") return undefined;
+    return JSON.stringify({ type: "system", subtype: "status", status: null, permissionMode: o.permissionMode, uuid: crypto.randomUUID(), session_id: o.session_id }) + "\n";
+  } catch {
+    return undefined;
+  }
+}
+
 // Token measurement: per session, only usage metadata (never prompt or reply text),
 // to <metrics dir>/<session>.<producer>.jsonl, read by src/metrics.ts.
-const METRIC_TYPE = /"type"\s*:\s*"(assistant|result|system)"/;
+const METRIC_TYPE = /^\s*\{\s*"type"\s*:\s*"(assistant|result|system)"/;
 function noteMetric(line, m) {
-  if (!m.dir || !METRIC_TYPE.test(line)) return;
+  if (!m.dir) return;
+  const hit = METRIC_TYPE.exec(line);
+  if (!hit) return;
+  const type = hit[1];
   try {
+    // Fast path for already-seen sessions: avoid JSON.parse on large assistant lines (up to 1 MiB) and non-reset system lines.
+    if (type !== "result" && m.last && m.sessions.has(m.last) && line.trimEnd().endsWith("}")) {
+      const needle = `"session_id":"${m.last}"`;
+      if (line.slice(0, 256).includes(needle) || line.slice(-256).includes(needle)) {
+        if (type === "assistant") { writeMetric(m.last, { kind: "activity" }, m); return; }
+        if (!line.includes('"conversation_reset"')) return;
+      }
+    }
     const obj = JSON.parse(line);
     const session = obj.session_id;
     if (typeof session !== "string" || !SESSION_ID.test(session)) return;
@@ -373,8 +441,15 @@ function main() {
   const metrics = { dir: run.metricDir ?? process.env.ENTOMATICAL_METRICS_DIR, resumed: resumeId(args) !== undefined,
     producer: crypto.randomUUID().replace(/-/g, ""), sessions: new Set(), sequence: 0, account: key };
 
+  const cleanStrictMcp = () => {
+    if (run.strictMcp) { const f = run.strictMcp; run.strictMcp = undefined; rmQuiet(f); }
+    if (run.strictMcpOwner) { const f = run.strictMcpOwner; run.strictMcpOwner = undefined; try { fs.rmSync(f, { force: true }); } catch { /* gone */ } }
+  };
+  process.on("exit", cleanStrictMcp);
+
   // detached is a process group elsewhere, but its own console window on Windows.
   const failed = (e) => {
+    cleanStrictMcp();
     log(`could not start ${command[0]}: ${e.message}`);
     process.stderr.write(`entomatical-claude: could not start ${command[0]}: ${e.message}\n`);
     process.exit(127);
@@ -391,21 +466,67 @@ function main() {
   // an ordinary message once the session is set up. One stream-json user message, as the extension itself sends them.
   let inject = firstPrompt === undefined ? undefined : Buffer.from(JSON.stringify({ type: "user", message: { role: "user", content: firstPrompt } }) + "\n");
   child.stdin.on("error", () => {}); // claude already gone
+  process.stdin.on("error", () => {});
+  let stdinPaused = false;
+  const writeChild = (chunk) => {
+    if (!chunk.length || child.stdin.destroyed || child.stdin.writableEnded) return;
+    if (!child.stdin.write(chunk) && !stdinPaused) {
+      stdinPaused = true;
+      process.stdin.pause();
+      child.stdin.once("drain", () => {
+        stdinPaused = false;
+        if (!process.stdin.destroyed) process.stdin.resume();
+      });
+    }
+  };
   process.stdin.on("data", (b) => {
     const nl = inject ? b.indexOf(10) : -1;
     if (nl >= 0) {
-      child.stdin.write(b.subarray(0, nl + 1));
-      child.stdin.write(inject);
+      writeChild(b.subarray(0, nl + 1));
+      writeChild(inject);
       b = b.subarray(nl + 1);
       inject = undefined;
     }
-    child.stdin.write(b);
+    writeChild(b);
   });
   process.stdin.on("end", () => child.stdin.end());
 
-  // Bytes pass through untouched, at the pace VSCodium reads them (pipe pauses claude's stdout while ours is full). Each
+  // Bytes pass through untouched, at the pace VSCodium reads them (claude's stdout pauses while ours is full). Each
   // complete line is also checked for a usage reading and token metrics; those lines are small, so a longer one is skipped.
-  child.stdout.pipe(process.stdout, { end: false });
+  // One line is added when apply() replaced the panel's --permission-mode with the card's: the panel's mode picker keeps the
+  // mode it launched with (claudeCode.initialPermissionMode) and ignores the one system/init reports, so a bypass card showed
+  // "Edit automatically" (Claude Code 2.1.335, 3 December 2026). Right after claude's first system/init line comes claude's own
+  // message for a mode change, naming the mode init reported; the picker then shows it, as after a change made in the panel.
+  let announce = run.announceMode === true, head = [], headSize = 0, outPaused = false;
+  const out = (b) => {
+    if (!b.length || process.stdout.write(b) || outPaused) return;
+    outPaused = true;
+    child.stdout.pause();
+    process.stdout.once("drain", () => {
+      outPaused = false;
+      child.stdout.resume();
+    });
+  };
+  child.stdout.on("data", (b) => {
+    for (let from = 0, nl; announce && (nl = b.indexOf(10, from)) >= 0; from = nl + 1) {
+      const line = headSize + nl - from > LINE_CAP ? "" : Buffer.concat([...head, b.subarray(from, nl)]).toString("utf8");
+      head = [];
+      headSize = 0;
+      const status = modeStatus(line);
+      if (!status) continue;
+      announce = false;
+      out(b.subarray(0, nl + 1));
+      out(Buffer.from(status));
+      b = b.subarray(nl + 1);
+      log(`panel told the session's mode: ${status.trim()}`);
+    }
+    if (announce) {
+      const rest = b.subarray(b.lastIndexOf(10) + 1);
+      if (headSize + rest.length <= LINE_CAP) head.push(rest); // a longer line is not init: its bytes are not kept
+      headSize += rest.length;
+    }
+    out(b);
+  });
   const decoder = new StringDecoder("utf8");
   let pending = "";
   let skipping = false;
@@ -438,7 +559,7 @@ function main() {
   const stop = (sig) => {
     if (stopping) return;
     stopping = true;
-    if (run.strictMcp) rmQuiet(run.strictMcp); // Windows exits at once below
+    cleanStrictMcp(); // Windows exits at once below
     if (WIN) process.exit(128 + os.constants.signals[sig]); // the launcher's kill-on-close job ends claude
     killGroup(sig);
     setTimeout(() => {
@@ -454,7 +575,7 @@ function main() {
   });
   child.on("close", (code, signal) => {
     if (stopping) killGroup("SIGKILL"); // a tool child left in claude's group that ignored the signal
-    if (run.strictMcp) rmQuiet(run.strictMcp); // the strict card's MCP file goes with its session (strictArgs)
+    cleanStrictMcp(); // the strict card's MCP file goes with its session (strictArgs)
     // Exit once VSCodium has everything claude printed: process.exit drops what is still queued.
     const exit = () => process.exit(code ?? 128 + (os.constants.signals[signal] ?? 0));
     process.stdout.write("", exit);

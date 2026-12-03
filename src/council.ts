@@ -8,6 +8,7 @@ import * as crypto from "crypto";
 import * as fs from "fs";
 import * as path from "path";
 import type { Selection as ProfileSelection } from "./profiles";
+import { writeFileAtomic } from "./sessions";
 
 export const COUNCIL_FILE = "councils.json";
 export const COUNCIL_FILE_VERSION = 1;
@@ -113,9 +114,7 @@ export function saveCouncilRevision(file: string, content: unknown, id?: string)
   const revision = (x.revisions.at(-1)?.revision ?? 0) + 1;
   x.revisions.push({ revision, ...c, hash: councilHash(c) });
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify({ version: COUNCIL_FILE_VERSION, councils }, null, 2) + "\n");
-  fs.renameSync(tmp, file);
+  writeFileAtomic(file, JSON.stringify({ version: COUNCIL_FILE_VERSION, councils }, null, 2) + "\n");
   return { ref: `workspace:${bare}`, revision };
 }
 export interface CouncilEntry { ref: string; name: string; revision: number; members: number; providers: string; archived: boolean; altered: boolean }
@@ -136,7 +135,7 @@ export function pinCouncil(file: string, ref: string, pinProfile: (id: string) =
   if (!r.hash) { // written by hand: sealed now, at its first pin, so any later edit in place is refused
     const doc = JSON.parse(fs.readFileSync(file, "utf8"));
     doc.councils.find((x: Council) => x.id === bare).revisions.at(-1).hash = hash;
-    const tmp = `${file}.${process.pid}.tmp`; fs.writeFileSync(tmp, JSON.stringify(doc, null, 2) + "\n"); fs.renameSync(tmp, file);
+    writeFileAtomic(file, JSON.stringify(doc, null, 2) + "\n");
   }
   const profiles: Record<string, ProfileSelection> = {};
   for (const m of r.members) {

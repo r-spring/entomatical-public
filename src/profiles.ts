@@ -9,6 +9,7 @@ import * as os from "os";
 import * as path from "path";
 import { CODEX_DIR } from "./codex";
 import { withLock } from "./jobs";
+import { writeFileAtomic } from "./sessions";
 
 export const PROFILE_FILE_VERSION = 1;
 export const PROFILE_FILE = "capability-profiles.json";
@@ -138,9 +139,7 @@ function appendRevision(file: string, scope: Scope, content: Pick<Revision, "nam
   const r = { revision, name: c.name, ...(c.description !== undefined ? { description: c.description } : {}), variants: only(c.variants, PROVIDERS, "variants") as Revision["variants"] };
   for (const [k, v] of Object.entries(r.variants)) { if (!PROVIDERS.includes(k as Provider)) throw new Error(`Unknown provider ${k}.`); validVariant(v, `variants.${k}`); }
   p.revisions.push({ ...r, hash: revisionHash(r) });
-  const tmp = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify({ version: PROFILE_FILE_VERSION, profiles }, null, 2) + "\n");
-  fs.renameSync(tmp, file);
+  writeFileAtomic(file, JSON.stringify({ version: PROFILE_FILE_VERSION, profiles }, null, 2) + "\n");
   return { ref: `${scope}:${bare}`, revision };
 }
 

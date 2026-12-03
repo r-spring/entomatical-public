@@ -388,6 +388,8 @@ export interface SpecRevision {
   /** Stable ids of the previous revision that this one no longer has. */
   superseded: string[];
   promptVersion: string; rendererVersion: string; format: "xml" | "prose"; text: string; outputSha256: string; improvedBy: string; receipt: string;
+  /** True on intermediate historical revisions (neither initial nor latest) whose large draft/answers/record/text payloads were trimmed from tasks.json; ids, hashes and receipt remain. */
+  compacted?: boolean;
 }
 export interface LaunchReceipt {
   at: string; kind: "launch" | "resume"; revision: number;
@@ -427,9 +429,12 @@ export function pruneCandidates(boardDir: string, now = Date.now()): number {
   const dir = path.join(boardDir, "helpers", "improve-candidates");
   let gone = 0;
   for (const f of fs.existsSync(dir) ? fs.readdirSync(dir) : []) {
+    const file = path.join(dir, f);
     try {
-      const c = JSON.parse(fs.readFileSync(path.join(dir, f), "utf8")) as ImproveCandidate;
-      if (now - Date.parse((c.usedAt ?? c.at) || "") > (c.usedAt ? 7 : 30) * DAY_MS) { fs.rmSync(path.join(dir, f)); gone++; }
+      // Skip files modified within the 7-day bound-candidate window (with 60 s slack for mtime rounding) without reading/parsing them.
+      if (now - fs.statSync(file).mtimeMs <= 7 * DAY_MS - 60_000) continue;
+      const c = JSON.parse(fs.readFileSync(file, "utf8")) as ImproveCandidate;
+      if (now - Date.parse((c.usedAt ?? c.at) || "") > (c.usedAt ? 7 : 30) * DAY_MS) { fs.rmSync(file); gone++; }
     } catch { /* unreadable or half-written: left alone */ }
   }
   return gone;
@@ -480,24 +485,29 @@ export function stableIds(record: TaskRecord, previous?: SpecRevision, used: str
     const ids = items.map((item) => free.get(key(item.text))?.shift() ?? `${prefix}${String(++next).padStart(2, "0")}`);
     return { ids, gone: prevIds.filter((id) => !ids.includes(id)) };
   };
-  const r = assign(record.requirements, previous?.record.requirements ?? [], previous?.ids.requirements ?? [], "R-");
-  const a = assign(record.success.criteria, previous?.record.success.criteria ?? [], previous?.ids.acceptance ?? [], "A-");
+  const r = assign(record.requirements, previous?.record?.requirements ?? [], previous?.ids.requirements ?? [], "R-");
+  const a = assign(record.success.criteria, previous?.record?.success?.criteria ?? [], previous?.ids.acceptance ?? [], "A-");
   return { ids: { requirements: r.ids, acceptance: a.ids }, superseded: [...r.gone, ...a.gone] };
 }
 function revisionOf(c: ImproveCandidate, kind: SpecRevision["kind"], revision: number, previous?: SpecRevision, used: string[] = []): SpecRevision {
   return { revision, kind, at: new Date().toISOString(), draft: c.draft, answers: c.answers, inputSha256: c.inputSha256, record: c.record, ...stableIds(c.record, previous, used),
     promptVersion: c.promptVersion, rendererVersion: c.rendererVersion, format: c.format, text: c.text, outputSha256: c.outputSha256, improvedBy: c.improvedBy, receipt: c.receipt };
 }
+/** Trims large payloads from intermediate historical revisions while keeping ids, hashes and receipt; initial [0] and latest stay full. */
+const compactRevision = (r: SpecRevision): SpecRevision =>
+  r.compacted ? r : { ...r, draft: "", answers: "", text: "", record: undefined as unknown as TaskRecord, compacted: true };
 /** A card's first specification. execution is filled by Board.add from the settings the card was saved with. */
 export function newSpec(c: ImproveCandidate, kind: SpecRevision["kind"] = "create"): TaskSpec {
   return { version: 1, specId: crypto.randomBytes(6).toString("hex"), execution: { ...c.controls, source: "user-selection", capabilities: "provider-defaults" },
     revisions: [revisionOf(c, kind, 1)], launches: [] };
 }
-/** A follow-up's specification, added only after the follow-up was sent; the earlier revisions stay as they were. */
+/** A follow-up's specification, added only after the follow-up was sent; initial [0] and the new latest keep full payloads while intermediate revisions are compacted. */
 export function addRevision(spec: TaskSpec, c: ImproveCandidate): TaskSpec {
   const prev = spec.revisions.at(-1)!;
   const used = spec.revisions.flatMap((r) => [...r.ids.requirements, ...r.ids.acceptance]);
-  return { ...spec, revisions: [...spec.revisions, revisionOf(c, "follow-up", prev.revision + 1, prev, used)] };
+  const next = revisionOf(c, "follow-up", prev.revision + 1, prev, used);
+  const kept = spec.revisions.map((r, i) => (i === 0 ? r : compactRevision(r)));
+  return { ...spec, revisions: [...kept, next] };
 }
 /**
  * The card's saved specification, or undefined for a card without one (raw or older cards keep their behaviour; nothing is retrofitted).
@@ -509,9 +519,14 @@ export function readSpec(value: unknown): TaskSpec | undefined {
   if (v.version !== SPEC_VERSION) throw new Error(`This card's improved specification has version ${JSON.stringify(v.version)}, which this Entomatical cannot read. It is kept unchanged; update Entomatical before starting, resuming or improving this card.`);
   try {
     if (!Array.isArray(v.revisions) || !v.revisions.length || !v.execution || !Array.isArray(v.launches)) throw new Error("missing fields");
-    for (const r of v.revisions) {
-      validTaskRecord(r.record);
-      if (r.ids.requirements.length !== r.record.requirements.length || r.ids.acceptance.length !== r.record.success.criteria.length) throw new Error("ids do not match the record");
+    for (let i = 0; i < v.revisions.length; i++) {
+      const r = v.revisions[i];
+      if (!r || typeof r.revision !== "number" || !r.ids || !Array.isArray(r.ids.requirements) || !Array.isArray(r.ids.acceptance)) throw new Error("missing fields");
+      const intermediateCompacted = i > 0 && i < v.revisions.length - 1 && r.compacted === true && r.record === undefined;
+      if (!intermediateCompacted) {
+        validTaskRecord(r.record);
+        if (r.ids.requirements.length !== r.record.requirements.length || r.ids.acceptance.length !== r.record.success.criteria.length) throw new Error("ids do not match the record");
+      }
     }
   } catch (e) { throw new Error(`This card's improved specification is damaged (${e instanceof Error ? e.message : String(e)}). It is kept unchanged; the card cannot be started, resumed or improved until it is repaired.`); }
   return v as TaskSpec;

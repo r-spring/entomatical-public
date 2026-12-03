@@ -47,18 +47,19 @@ export async function runParakeet(options: SpeechOptions, files: string[], signa
   running = true;
   const started = Date.now();
   lastDetails = "Parakeet is transcribing…";
+  let result: { stdout: string; stderr: string };
   try {
-    const result = await runSpeechFile(options.executable!, args, speechEnv(options.executable!), signal);
-    lastDetails = `Parakeet completed in ${Date.now() - started} ms.\n\n${result.stderr}\nTranscript:\n${result.stdout}`;
-    // This CLI can exit zero after a per-file read/decode/write failure.
-    if (/^error:/mi.test(result.stderr)) throw new Error("Parakeet could not process every selected file. Open Parakeet details for the result.");
-    return result;
+    result = await runSpeechFile(options.executable!, args, speechEnv(options.executable!), signal);
   } catch (e) {
     if (e && typeof e === "object" && "stderr" in e) {
-      const result = e as { stderr?: string; stdout?: string };
-      lastDetails = `Parakeet failed after ${Date.now() - started} ms.\n\n${result.stderr ?? ""}\n${result.stdout ?? ""}`;
+      const failed = e as { stderr?: string; stdout?: string };
+      lastDetails = `Parakeet failed after ${Date.now() - started} ms.\n\n${failed.stderr ?? ""}\n${failed.stdout ?? ""}`;
     }
     if (signal.aborted) throw e;
     throw new Error("Parakeet transcription failed. Check the model, audio and GPU settings, or open Parakeet details.");
   } finally { running = false; }
+  lastDetails = `Parakeet completed in ${Date.now() - started} ms.\n\n${result.stderr}\nTranscript:\n${result.stdout}`;
+  // This CLI can exit zero after a per-file read/decode/write failure.
+  if (/^error:/mi.test(result.stderr)) throw new Error("Parakeet failed to process every selected file. Open Parakeet details for the result.");
+  return result;
 }

@@ -115,7 +115,13 @@ const pause = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 /** A folder URI or path in one form, so the extension's two spellings (file:///c:/… and file:///c%3A/…) and a path compare equal. */
 export function normalFolder(folder: string, platform: NodeJS.Platform = process.platform): string {
   let s = folder.trim();
-  if (/^file:\/\//i.test(s)) { try { s = decodeURIComponent(s.replace(/^file:\/\//i, "")); } catch { s = s.replace(/^file:\/\//i, ""); } }
+  if (/^file:\/\//i.test(s)) {
+    let rest = s.replace(/^file:\/\//i, "");
+    try { rest = decodeURIComponent(rest); } catch { /* keep raw */ }
+    if (/^localhost\//i.test(rest)) rest = rest.slice("localhost".length);
+    else if (rest && !rest.startsWith("/")) rest = `//${rest}`;
+    s = rest;
+  }
   s = s.replace(/\\/g, "/").replace(/^\/([A-Za-z]:)/, "$1").replace(/\/+$/, "");
   return platform === "win32" ? s.toLowerCase() : s;
 }
@@ -287,21 +293,73 @@ function relayCommand(sock: string, command: object): Promise<void> {
 }
 
 /** One carried session's state file, as the Grok relay writes it (wrapper/entomatical-grok.js). */
-export type GrokRelayState = { pid?: unknown; cwd?: unknown; running?: unknown; cancelled?: unknown; failed?: unknown; launch?: unknown };
+export type GrokRelayState = { pid?: unknown; cwd?: unknown; running?: unknown; cancelled?: unknown; failed?: unknown; launch?: unknown; updated?: unknown };
 const alive = (pid: unknown) => {
   if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) return false;
   try { process.kill(pid, 0); return true; } catch (e) { return (e as NodeJS.ErrnoException).code === "EPERM"; }
 };
+const RELAY_STATE_CACHE_LIMIT = 256;
+const DEAD_STATE_GRACE_MS = 5_000;
+const relayStateCache = new Map<string, { stamp: string; state?: GrokRelayState }>();
+const launchQueues = new Map<string, Promise<void>>();
+
+function relayStateLive(pid: unknown, state: GrokRelayState, fileMtimeMs: number, id: string, nameSet: Set<string>, now: number): boolean {
+  if (!alive(pid)) return false;
+  if (process.platform === "linux") {
+    // Detect PID reuse: a process that started well after the state file was written cannot be the relay that wrote it.
+    try {
+      const procSt = fs.statSync(`/proc/${pid}`);
+      if (procSt.ctimeMs > fileMtimeMs + 2_000) return false;
+    } catch { /* unreadable proc entry; fall through */ }
+  }
+  // A real relay writes `updated` and listens on `<id>.sock` immediately in carry(); missing socket past grace means the relay is gone.
+  if (typeof state.updated === "string" && now - fileMtimeMs > DEAD_STATE_GRACE_MS && !nameSet.has(`${id}.sock`)) return false;
+  return true;
+}
+
 /** Every carried session's state file whose relay is alive, by session id. A missing folder: no relay has carried a session yet. */
 export function grokRelayStates(dir = GROK_RELAY_DIR): Map<string, GrokRelayState> {
   const out = new Map<string, GrokRelayState>();
   let names: string[];
   try { names = fs.readdirSync(dir); } catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") return out; throw e; }
+  const nameSet = new Set(names);
+  const now = Date.now();
+  for (const key of [...relayStateCache.keys()]) {
+    if (path.dirname(key) === dir && !nameSet.has(path.basename(key))) relayStateCache.delete(key);
+  }
   for (const name of names) {
     if (!name.endsWith(".json") || name === "pending.json" || name.startsWith("taken-") || name.startsWith("failed-")) continue;
-    let s: GrokRelayState;
-    try { s = JSON.parse(fs.readFileSync(path.join(dir, name), "utf8")); } catch { continue; } // gone, or mid-rename
-    if (s && typeof s === "object" && alive(s.pid)) out.set(name.slice(0, -5), s);
+    const file = path.join(dir, name);
+    let st: fs.Stats;
+    try { st = fs.statSync(file); } catch { relayStateCache.delete(file); continue; }
+    const stamp = `${st.ino}:${st.mtimeMs}:${st.size}`;
+    let cached = relayStateCache.get(file);
+    if (cached && cached.stamp === stamp) {
+      relayStateCache.delete(file);
+      relayStateCache.set(file, cached);
+    } else {
+      let s: GrokRelayState | undefined;
+      try {
+        const parsed = JSON.parse(fs.readFileSync(file, "utf8"));
+        if (parsed && typeof parsed === "object") s = parsed as GrokRelayState;
+      } catch { /* gone, or mid-rename */ }
+      cached = { stamp, state: s };
+      if (relayStateCache.has(file)) relayStateCache.delete(file);
+      relayStateCache.set(file, cached);
+      while (relayStateCache.size > RELAY_STATE_CACHE_LIMIT) relayStateCache.delete(relayStateCache.keys().next().value!);
+    }
+    const s = cached.state;
+    const id = name.slice(0, -5);
+    if (!s) continue;
+    if (relayStateLive(s.pid, s, st.mtimeMs, id, nameSet, now)) {
+      out.set(id, s);
+    } else if (now - st.mtimeMs > DEAD_STATE_GRACE_MS) {
+      try { fs.rmSync(file, { force: true }); } catch { /* best effort */ }
+      if (!alive(s.pid) && nameSet.has(`${id}.sock`)) {
+        try { fs.rmSync(path.join(dir, `${id}.sock`), { force: true }); } catch { /* best effort */ }
+      }
+      relayStateCache.delete(file);
+    }
   }
   return out;
 }
@@ -325,34 +383,60 @@ export function grokPanel(host: PanelHost, extension = GROK_EXTENSION, dir = GRO
    * `resume` to load a card's conversation), runs grok.newSession, and resolves to the session whose state names this start.
    */
   const launch = async (fields: { cwd: string; prompt?: string; resume?: string }, again: string): Promise<string> => {
-    const from = host.windowFolder?.();
-    if (!from) throw new Error("The Grok panel starts its sessions in this window's folder, and this window has none open.");
-    await host.activate(extension);
-    await host.command("grok.open");
-    const id = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`, pending = path.join(dir, "pending.json");
-    const failed = path.join(dir, `failed-${id}.json`);
-    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-    const tmp = `${pending}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify({ from, ...fields, id }), { mode: 0o600 });
-    fs.renameSync(tmp, pending);
-    // Only our own start: a relay may have taken it, and another start may have replaced it.
-    const unclaim = () => { try { if (JSON.parse(fs.readFileSync(pending, "utf8")).id === id) fs.rmSync(pending); } catch { /* taken, or gone */ } };
+    const queueKey = path.resolve(dir);
+    const prev = launchQueues.get(queueKey) ?? Promise.resolve();
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    const tail = prev.then(() => gate);
+    launchQueues.set(queueKey, tail);
+    await prev;
     try {
-      await host.command("grok.newSession");
-      for (let i = 0; i < 120; i++) { // 30 s
-        for (const [conversation, s] of states()) if (s.launch === id) return conversation;
-        let why: unknown;
-        try { why = JSON.parse(fs.readFileSync(failed, "utf8"))?.error; } catch { why = undefined; }
-        if (why !== undefined) {
-          fs.rmSync(failed, { force: true });
-          const message = (why as { message?: unknown })?.message;
-          throw new Error(`Grok could not load this card's conversation${typeof message === "string" && message ? ` (${message})` : ""}. Start terminal starts it over in the card's terminal.`);
+      const from = host.windowFolder?.();
+      if (!from) throw new Error("The Grok panel starts its sessions in this window's folder, and this window has none open.");
+      await host.activate(extension);
+      await host.command("grok.open");
+      const id = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`, pending = path.join(dir, "pending.json");
+      const failed = path.join(dir, `failed-${id}.json`);
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      const tmp = `${pending}.${process.pid}.${id}.tmp`;
+      try {
+        fs.writeFileSync(tmp, JSON.stringify({ from, ...fields, id }), { mode: 0o600 });
+        for (let attempt = 1; ; attempt++) {
+          try {
+            fs.renameSync(tmp, pending);
+            break;
+          } catch (err) {
+            const code = (err as NodeJS.ErrnoException).code;
+            if (attempt >= 4 || (code !== "EPERM" && code !== "EBUSY")) throw err;
+            await sleep(50 * attempt);
+          }
         }
-        await sleep(250);
+      } catch (err) {
+        try { fs.rmSync(tmp, { force: true }); } catch { /* preserve original error */ }
+        throw err;
       }
-    } catch (e) { unclaim(); throw e; }
-    unclaim();
-    throw new Error(`The Grok panel started no session for this card in 30 s. Open the Grok panel and connect Grok Build once (its first-run screen), then ${again}.`);
+      // Only our own start: a relay may have taken it, and another start may have replaced it.
+      const unclaim = () => { try { if (JSON.parse(fs.readFileSync(pending, "utf8")).id === id) fs.rmSync(pending); } catch { /* taken, or gone */ } };
+      try {
+        await host.command("grok.newSession");
+        for (let i = 0; i < 120; i++) { // 30 s
+          for (const [conversation, s] of states()) if (s.launch === id) return conversation;
+          let why: unknown;
+          try { why = JSON.parse(fs.readFileSync(failed, "utf8"))?.error; } catch { why = undefined; }
+          if (why !== undefined) {
+            fs.rmSync(failed, { force: true });
+            const message = (why as { message?: unknown })?.message;
+            throw new Error(`Grok could not load this card's conversation${typeof message === "string" && message ? ` (${message})` : ""}. Start terminal starts it over in the card's terminal.`);
+          }
+          await sleep(250);
+        }
+      } catch (e) { unclaim(); throw e; }
+      unclaim();
+      throw new Error(`The Grok panel started no session for this card in 30 s. Open the Grok panel and connect Grok Build once (its first-run screen), then ${again}.`);
+    } finally {
+      release();
+      if (launchQueues.get(queueKey) === tail) launchQueues.delete(queueKey);
+    }
   };
   /** A card's conversation that no live relay carries (the window was reloaded) is loaded into a new panel session first. */
   const ensureOpen = async (conversation: string, cwd: string) => {

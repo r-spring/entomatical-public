@@ -47,6 +47,10 @@ export interface Evidence { kind: EvidenceKind; card?: string; path: string; sha
 /** Copied into the archive: board-owned and small. Transcripts and check folders stay where they are and are referenced (size, or a gap). */
 const COPIED: EvidenceKind[] = ["events", "measurement", "council-package", "operation", "helper-receipt"];
 const sha256 = (b: Buffer | string) => crypto.createHash("sha256").update(b).digest("hex");
+const samePath = (a: string, b: string) => {
+  const ra = path.resolve(a), rb = path.resolve(b);
+  return process.platform === "win32" ? ra.toLowerCase() === rb.toLowerCase() : ra === rb;
+};
 export const within = (dir: string, p: string) => { const r = path.relative(dir, p); return !!r && !r.startsWith("..") && !path.isAbsolute(r); };
 
 /**
@@ -80,13 +84,27 @@ export function evidenceOf(dir: string, cards: Task[], ops: Operation[], eventsF
 /** Copies the copyable evidence into the folder `to` and records each copy's sha256 and path relative to `to`; the source is never moved. */
 // The source path's hash in the name: two helper receipts of one card are both called compile-receipt.json.
 const copyPath = (e: Evidence, to: string) => path.join(to, e.kind, `${e.card ?? "run"}-${sha256(e.path).slice(0, 8)}-${path.basename(e.path)}`);
+const HASH_CHUNK = 1 << 20; // 1 MiB chunks so large files are hashed without loading wholly into memory
+function hashFile(p: string): string {
+  const h = crypto.createHash("sha256");
+  const fd = fs.openSync(p, "r");
+  try {
+    const buf = Buffer.allocUnsafe(HASH_CHUNK);
+    for (;;) {
+      const n = fs.readSync(fd, buf, 0, buf.length, null);
+      if (!n) break;
+      h.update(n === buf.length ? buf : buf.subarray(0, n));
+    }
+  } finally { fs.closeSync(fd); }
+  return h.digest("hex");
+}
 /** A file's sha256, or a folder's: of each file's relative path and sha256, in sorted order. */
 function hashOf(p: string): string {
-  if (!fs.statSync(p).isDirectory()) return sha256(fs.readFileSync(p));
+  if (!fs.statSync(p).isDirectory()) return hashFile(p);
   const h = crypto.createHash("sha256");
   for (const f of (fs.readdirSync(p, { recursive: true }) as string[]).sort()) {
     const full = path.join(p, f);
-    if (fs.statSync(full).isFile()) h.update(`${f.split(path.sep).join("/")}\0${sha256(fs.readFileSync(full))}\0`);
+    if (fs.statSync(full).isFile()) h.update(`${f.split(path.sep).join("/")}\0${hashFile(full)}\0`);
   }
   return h.digest("hex");
 }
@@ -123,20 +141,35 @@ export function verifyEvidence(evidenceDir: string, evidence: Evidence[]): strin
   return gaps;
 }
 
+const ARCHIVE_CACHE_MAX = 512;
+const archiveUncopiedCache = new Map<string, { stamp: string; uncopied: string[] }>();
+
 /**
  * Before Delete removes `folders` (a card's checks/ and reviews/): every archive manifest (archive/ and archive/restored/) that names a file or
  * folder inside them, not yet copied, gets its own hashed copy in its evidence folder, as retain does. False when a copy failed: keep the folders.
  */
 export function keepReferenced(archiveDir: string, folders: string[]): boolean {
   let ok = true;
+  const resolvedFolders = folders.map((d) => path.resolve(d));
+  const matchesFolder = (p: string) => resolvedFolders.some((d) => samePath(d, p) || within(d, p));
   for (const dir of [archiveDir, path.join(archiveDir, "restored")]) {
     let files: string[];
     try { files = fs.readdirSync(dir).filter((f) => f.endsWith(".json")); } catch { continue; }
     for (const f of files) {
       const file = path.join(dir, f);
+      let stamp: string | undefined;
+      try {
+        const st = fs.statSync(file, { bigint: true });
+        stamp = `${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}`;
+      } catch { continue; }
+      const hit = archiveUncopiedCache.get(file);
+      if (hit && hit.stamp === stamp && !hit.uncopied.some(matchesFolder)) continue;
       let rec: { manifest?: Manifest };
       try { rec = JSON.parse(fs.readFileSync(file, "utf8")); } catch { continue; } // not an archive record
-      const named = (rec?.manifest?.evidence ?? []).filter((e) => !e.copy && !e.gap && folders.some((d) => d === path.resolve(e.path) || within(d, path.resolve(e.path))) && fs.existsSync(e.path));
+      const uncopied = (rec?.manifest?.evidence ?? []).filter((e) => !e.copy && !e.gap);
+      if (archiveUncopiedCache.size >= ARCHIVE_CACHE_MAX) archiveUncopiedCache.delete(archiveUncopiedCache.keys().next().value!);
+      archiveUncopiedCache.set(file, { stamp, uncopied: uncopied.map((e) => path.resolve(e.path)) });
+      const named = uncopied.filter((e) => matchesFolder(path.resolve(e.path)) && fs.existsSync(e.path));
       if (!named.length) continue;
       try {
         const to = file.slice(0, -5) + ".evidence";
@@ -146,6 +179,7 @@ export function keepReferenced(archiveDir: string, folders: string[]): boolean {
           Object.assign(e, { sha256: hashOf(dest), copy: path.relative(to, dest) });
         }
         writeFileAtomic(file, JSON.stringify(rec, null, 2));
+        archiveUncopiedCache.delete(file);
       } catch { ok = false; }
     }
   }
@@ -359,23 +393,61 @@ export function exportRun(dir: string, rec: { master: string; title?: string; ar
   const root = rec.tasks.find((t) => t.id === rec.master);
   if (!root) throw new Error(`The run's master card ${rec.master} is not in the record.`);
   const legacy = !rec.manifest;
-  const ops = o.ops ?? (rec.manifest ? readOps(rec.manifest, o.evidenceDir) : []);
-  const evidence = rec.manifest?.evidence ?? evidenceOf(dir, rec.tasks, ops);
-  const gaps = rec.manifest ? (o.evidenceDir ? recordGaps(o.evidenceDir, rec) : rec.manifest.gaps)
-    : rec.archivedAt ? ["archived before phase 6 (legacy): evidence was not inventoried or retained; live files are listed where they still exist", ...evidence.filter((e) => e.gap).map((e) => e.gap!)]
-      : evidence.filter((e) => e.gap).map((e) => e.gap!);
+  let ops: Operation[];
+  let gaps: string[];
+  let evidence: Evidence[];
+  const verifiedJson = new Map<Evidence, unknown>();
+  if (rec.manifest && o.evidenceDir) {
+    evidence = rec.manifest.evidence;
+    gaps = [];
+    for (const e of evidence) {
+      if (e.gap) { gaps.push(e.gap); continue; }
+      if (!e.copy) continue;
+      const file = path.resolve(o.evidenceDir, e.copy);
+      if (!within(o.evidenceDir, file)) { gaps.push(`${e.kind} copy ${e.copy} is outside the archive`); continue; }
+      try {
+        if ((e.kind === "operation" || e.kind === "measurement" || e.kind === "helper-receipt") && fs.statSync(file).isFile()) {
+          const buf = fs.readFileSync(file);
+          if (sha256(buf) !== e.sha256) { gaps.push(`${e.kind} copy altered: ${file}`); continue; }
+          try { verifiedJson.set(e, JSON.parse(buf.toString("utf8"))); } catch { /* unreadable JSON handled by consumer */ }
+        } else {
+          if (hashOf(file) !== e.sha256) gaps.push(`${e.kind} copy altered: ${file}`);
+        }
+      } catch { gaps.push(`${e.kind} copy missing: ${file}`); }
+    }
+    if (rec.manifest.tasksSha256 && sha256(JSON.stringify(rec.tasks)) !== rec.manifest.tasksSha256) {
+      gaps.push("the card records were edited after archiving (their hash differs from the manifest)");
+    }
+    ops = o.ops ?? evidence.filter((e) => e.kind === "operation" && !e.gap && verifiedJson.has(e)).map((e) => verifiedJson.get(e) as Operation);
+  } else {
+    ops = o.ops ?? (rec.manifest ? readOps(rec.manifest, o.evidenceDir) : []);
+    evidence = rec.manifest?.evidence ?? evidenceOf(dir, rec.tasks, ops);
+    gaps = rec.manifest ? rec.manifest.gaps
+      : rec.archivedAt ? ["archived before phase 6 (legacy): evidence was not inventoried or retained; live files are listed where they still exist", ...evidence.filter((e) => e.gap).map((e) => e.gap!)]
+        : evidence.filter((e) => e.gap).map((e) => e.gap!);
+  }
   const copyOf = (kind: EvidenceKind, id: string) => evidence.find((e) => e.kind === kind && e.card === id && !e.gap);
   const snapshot = (t: Task): Snapshot | undefined => {
-    const e = copyOf("measurement", t.id);
-    try { return JSON.parse(fs.readFileSync(rec.manifest && o.evidenceDir ? source(e, o.evidenceDir) : path.join(dir, "measurements", `${t.id}.json`), "utf8")); } catch { return undefined; }
+    if (rec.manifest && o.evidenceDir) {
+      const e = copyOf("measurement", t.id);
+      return e && verifiedJson.has(e) ? (verifiedJson.get(e) as Snapshot) : undefined;
+    }
+    try { return JSON.parse(fs.readFileSync(path.join(dir, "measurements", `${t.id}.json`), "utf8")); } catch { return undefined; }
   };
+  const helpers: HelperReceipt[] = rec.manifest && o.evidenceDir
+    ? evidence.filter((e) => e.kind === "helper-receipt" && !e.gap && verifiedJson.has(e)).flatMap((e) => {
+      const r = verifiedJson.get(e) as Record<string, unknown> | null;
+      if (!r || typeof r !== "object") return [];
+      return [{ file: e.path, card: e.card, kind: typeof r.kind === "string" ? r.kind : undefined, attempts: Array.isArray(r.attempts) ? r.attempts : [] }];
+    })
+    : helperReceipts(evidence, o.evidenceDir);
   const harness = o.harness ?? (() => undefined);
   return redact({
     v: EXPORT_VERSION, exportedAt: (o.now ?? new Date()).toISOString(), exportedBy: o.extension ?? null,
     run: { root: root.id, title: rec.title ?? root.title, archivedAt: rec.archivedAt ?? null, plan: rec.plan ?? null, legacy, governed: !!root.governed },
     identities: rec.tasks.map((t) => identityOf(t, roleOf(t, root, rec.tasks), harness)),
     manifest: rec.manifest ?? null,
-    measures: measureRun(root, rec.tasks, { snapshot, ops, helpers: helperReceipts(evidence, o.evidenceDir), gaps }),
+    measures: measureRun(root, rec.tasks, { snapshot, ops, helpers, gaps }),
     operations: ops.map((x) => ({ id: x.id, kind: x.kind, card: x.card, state: x.state, pre: x.pre, result: x.result ?? null, authorization: x.authorization ?? null, cleanup: x.cleanup ?? null })),
     cards: rec.tasks,
   });

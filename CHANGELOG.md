@@ -2,6 +2,45 @@
 
 Source changes are listed below. Check [GitHub Releases](https://github.com/r-spring/entomatical-public/releases) for published releases and any attached packages.
 
+## 0.8.39
+
+### Added
+
+- A Start that fails is written to the error log with the step it reached. When Codex's panel cannot take a start, the error says why.
+- Settings › Entomatical › Logging turns the error log on or off and sets its folder, its maximum size, and whether a full log is trimmed, rotated or left to grow.
+- Every Grok model menu lists all the models of the account, and every Grok effort menu lists the effort levels of the picked model. A Grok terminal card takes an effort.
+- Each Focus and Finish click writes its timing to the Entomatical Output channel.
+
+### Changed
+
+- The Panel or Terminal choice on Add task, Start, Allow delegation and Resume lists Panel first and starts on it.
+- Without the Antigravity extension, an ordinary Antigravity task opens in VS Code's Terminal panel. The `entomatical.antigravity.terminal.*` settings choose its shell.
+- With Title on and no title typed, a Claude task takes the title Claude Code gives its session. On a Claude account the toggle reads "Title: Claude Code".
+- Refine draft and Improve prompt name their model on the button.
+- The provider actions in the Accounts dropdown line up.
+- Focus and Finish respond faster.
+
+### Fixed
+
+- The Claude panel's mode picker shows the permission mode picked on the card.
+- Add task stops a dictation that is still running, so its late text stays out of the emptied box.
+- Memory leaks, unbounded growth and smaller bugs found in a sweep of the whole code base.
+
+## 0.8.38
+
+### Changed
+
+- Removed the board's Follow-up composer and menu command. Continue the conversation in the provider panel or terminal.
+- Cards show a short session label above their title, and Review cards show Focus first.
+- Selecting text on the board, in a helper tab, or in a card terminal copies it to the clipboard.
+- Grok and Antigravity accounts use their provider colors.
+- The Codex permission menu uses the same labels as the Codex panel.
+
+### Fixed
+
+- On Windows, Codex cards can open in the Codex panel. The task launch settings let you choose the launch surface.
+- When a Claude Code panel command is missing, Entomatical activates Claude Code and retries once. If the command is still unavailable, it prompts you to reload the window.
+
 ## 0.8.37
 
 ### Fixed

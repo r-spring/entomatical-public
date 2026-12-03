@@ -38,15 +38,22 @@ export function validateSpeech(options: SpeechOptions) {
     throw new Error(`Silence timeout must be between ${SILENCE_MIN} and ${SILENCE_MAX} seconds. Check Speech Settings.`);
 }
 
+const MAX_AUDIO_BYTES = 120 * 32000;
+const INITIAL_WAV_CAPACITY = 44 + 128 * 1024;
+function writeWavHeader(buf: Buffer, pcmLength: number) {
+  buf.write("RIFF", 0); buf.writeUInt32LE(36 + pcmLength, 4); buf.write("WAVEfmt ", 8);
+  buf.writeUInt32LE(16, 16); buf.writeUInt16LE(1, 20); buf.writeUInt16LE(1, 22);
+  buf.writeUInt32LE(16000, 24); buf.writeUInt32LE(32000, 28); buf.writeUInt16LE(2, 32); buf.writeUInt16LE(16, 34);
+  buf.write("data", 36); buf.writeUInt32LE(pcmLength, 40);
+}
+
 /** Recorder output is 16 kHz, mono, signed 16-bit little-endian PCM. */
 export function pcmToWav(pcm: Buffer): Buffer {
   if (!pcm.length || pcm.length % 2) throw new Error("The microphone returned incomplete audio. Please record again.");
-  const h = Buffer.alloc(44);
-  h.write("RIFF", 0); h.writeUInt32LE(36 + pcm.length, 4); h.write("WAVEfmt ", 8);
-  h.writeUInt32LE(16, 16); h.writeUInt16LE(1, 20); h.writeUInt16LE(1, 22);
-  h.writeUInt32LE(16000, 24); h.writeUInt32LE(32000, 28); h.writeUInt16LE(2, 32); h.writeUInt16LE(16, 34);
-  h.write("data", 36); h.writeUInt32LE(pcm.length, 40);
-  return Buffer.concat([h, pcm]);
+  const out = Buffer.allocUnsafe(44 + pcm.length);
+  writeWavHeader(out, pcm.length);
+  pcm.copy(out, 44);
+  return out;
 }
 
 export async function transcribe(wav: Buffer, options: SpeechOptions, signal: AbortSignal, request: typeof fetch = fetch): Promise<string> {
@@ -66,21 +73,22 @@ export async function transcribe(wav: Buffer, options: SpeechOptions, signal: Ab
     } catch (e) {
       if (signal.aborted) throw e;
       throw new Error(options.provider === "parakeet" ? "Local Parakeet could not transcribe. Check parakeet-cli and the Parakeet model in Speech Settings." : "Local Whisper could not transcribe. Check the executable, model and language in Speech Settings.");
-    } finally { await fs.promises.rm(dir, { recursive: true, force: true }); }
+    } finally { await fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }).catch(() => {}); }
   }
   const provider = PROVIDERS[options.provider];
   const url = new URL(provider.url);
   let body: FormData | Uint8Array;
   const headers: Record<string, string> = { Authorization: `${options.provider === "deepgram" ? "Token" : "Bearer"} ${options.apiKey!.trim()}` };
+  const wavView = new Uint8Array(wav.buffer as ArrayBuffer, wav.byteOffset, wav.byteLength);
   if (options.provider === "deepgram") {
     url.searchParams.set("model", options.model || provider.model);
     url.searchParams.set("smart_format", "true");
     if (options.language === "auto") url.searchParams.set("detect_language", "true");
     else url.searchParams.set("language", options.language || "en");
-    headers["Content-Type"] = "audio/wav"; body = new Uint8Array(wav);
+    headers["Content-Type"] = "audio/wav"; body = wavView;
   } else {
     body = new FormData();
-    body.append("file", new Blob([new Uint8Array(wav)], { type: "audio/wav" }), "dictation.wav");
+    body.append("file", new Blob([wavView], { type: "audio/wav" }), "dictation.wav");
     body.append("model", options.model || provider.model);
     if (options.provider === "openai") {
       if (options.language && options.language !== "auto") body.append("languages[]", options.language);
@@ -107,7 +115,7 @@ export type VoiceEvents = { text: (sentence: string) => void; recording: () => v
 /** Seconds of new audio between two live Parakeet passes. Measured 19 November 2026 on linux (RTX 3050): 11 s of audio takes 0.6 s. */
 export const LIVE_STEP_SECONDS = 1;
 function startRecorder(recorder: string) {
-  const args = recorder.endsWith(".exe") ? [] : ["-q", "-f", "S16_LE", "-r", "16000", "-c", "1", "-t", "raw", "-"];
+  const args = /\.exe$/i.test(recorder) ? [] : ["-q", "-f", "S16_LE", "-r", "16000", "-c", "1", "-t", "raw", "-"];
   return spawn(recorder, args, { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
 }
 
@@ -120,11 +128,11 @@ export function dictate(options: SpeechOptions, on: VoiceEvents, recorder = "are
   let stopping = false, bytes = 0;
   let timer: NodeJS.Timeout | undefined, deadline: NodeJS.Timeout | undefined;
   let lastSpeech = Date.now(), carry = Buffer.alloc(0);
-  const chunks: Buffer[] = [];
-  let live: Promise<void> | undefined, liveAbort: AbortController | undefined, liveBytes = 0;
+  let wavBuf: Buffer | undefined = Buffer.allocUnsafe(INITIAL_WAV_CAPACITY);
+  let live: Promise<void> | undefined, liveAbort: AbortController | undefined, liveBytes = 0, nextLiveAt = 0;
   const cancel = () => {
     controller.abort(); liveAbort?.abort();
-    chunks.length = 0; clearTimeout(timer); clearTimeout(deadline);
+    wavBuf = undefined; clearTimeout(timer); clearTimeout(deadline);
     capture.terminate();
   };
   const fail = (message: string) => { if (!controller.signal.aborted) { cancel(); on.error(message); } };
@@ -136,6 +144,7 @@ export function dictate(options: SpeechOptions, on: VoiceEvents, recorder = "are
   };
   rec.once("spawn", () => {
     if (stopping || controller.signal.aborted) return;
+    lastSpeech = Date.now();
     timer = setTimeout(() => void stop(), 120_000);
     on.recording();
   });
@@ -143,8 +152,21 @@ export function dictate(options: SpeechOptions, on: VoiceEvents, recorder = "are
   rec.stderr?.resume(); // don't retain arbitrary recorder output
   rec.stdout?.on("data", (chunk: Buffer) => {
     if (controller.signal.aborted) return;
-    const remaining = 120 * 32000 - bytes;
-    if (remaining > 0) { const kept = chunk.subarray(0, remaining); chunks.push(kept); bytes += kept.length; }
+    const remaining = MAX_AUDIO_BYTES - bytes;
+    if (remaining > 0) {
+      const kept = chunk.subarray(0, remaining);
+      const need = 44 + bytes + kept.length;
+      if (!wavBuf) wavBuf = Buffer.allocUnsafe(Math.min(44 + MAX_AUDIO_BYTES, Math.max(INITIAL_WAV_CAPACITY, need)));
+      else if (need > wavBuf.length) {
+        let nextCap = wavBuf.length;
+        while (nextCap < need) nextCap = Math.min(44 + MAX_AUDIO_BYTES, nextCap * 2);
+        const next = Buffer.allocUnsafe(nextCap);
+        wavBuf.copy(next, 0, 0, 44 + bytes);
+        wavBuf = next;
+      }
+      kept.copy(wavBuf, 44 + bytes);
+      bytes += kept.length;
+    }
     if (options.provider === "parakeet") {
       const buf = Buffer.concat([carry, chunk]), usable = buf.length - buf.length % 2;
       carry = Buffer.from(buf.subarray(usable));
@@ -153,34 +175,50 @@ export function dictate(options: SpeechOptions, on: VoiceEvents, recorder = "are
       if (usable && Math.sqrt(sum / (usable / 2)) >= SPEECH_LEVEL) lastSpeech = Date.now();
       if (Date.now() - lastSpeech >= (options.silenceSeconds ?? 4) * 1000) void stop();
       // Live text: one pass at a time over everything recorded so far, so each result replaces the last. A failed pass is skipped; the final pass reports errors.
-      if (on.partial && !live && !stopping && bytes - liveBytes >= LIVE_STEP_SECONDS * 32000) {
-        liveBytes = bytes; liveAbort = new AbortController();
-        const pcm = Buffer.concat(chunks);
-        live = transcribe(pcmToWav(pcm.subarray(0, pcm.length - pcm.length % 2)), options, liveAbort.signal)
-          .then(text => { if (text && !stopping && !controller.signal.aborted) on.partial!(text); }, () => { /* skipped */ })
-          .finally(() => { live = undefined; });
+      // Step adapts with recording length and pass duration to avoid quadratic copying and cold-load thrashing.
+      if (on.partial && !live && !stopping) {
+        const stepSec = liveBytes === 0 ? LIVE_STEP_SECONDS : Math.max(LIVE_STEP_SECONDS, Math.min(8, Math.ceil((bytes / 32000) / 10)));
+        if (bytes - liveBytes >= stepSec * 32000 && Date.now() >= nextLiveAt) {
+          liveBytes = bytes; liveAbort = new AbortController();
+          const pcmLen = bytes - (bytes % 2);
+          if (pcmLen > 0 && wavBuf) {
+            writeWavHeader(wavBuf, pcmLen);
+            const wavView = wavBuf.subarray(0, 44 + pcmLen);
+            const startedAt = Date.now();
+            live = transcribe(wavView, options, liveAbort.signal)
+              .then(text => { if (text && !stopping && !controller.signal.aborted) on.partial!(text); }, () => { /* skipped */ })
+              .finally(() => {
+                nextLiveAt = Date.now() + Math.min(10_000, Math.max(0, Date.now() - startedAt));
+                live = undefined;
+              });
+          }
+        }
       }
     }
-    if (bytes >= 120 * 32000) void stop();
+    if (bytes >= MAX_AUDIO_BYTES) void stop();
   });
   rec.once("close", () => {
     if (!stopping) fail("The microphone recorder stopped unexpectedly. Check the selected input device and permissions.");
   });
   const closed = capture.closed.then(async () => {
     await live; // The live process and its temp files must be gone before the final pass or another recording.
-    if (controller.signal.aborted) return;
-    if (bytes < 3200) return fail("No usable audio was recorded. Please speak for a moment and try again.");
+    if (controller.signal.aborted) { wavBuf = undefined; return; }
+    const pcmLen = bytes - (bytes % 2);
+    if (pcmLen < 3200 || !wavBuf) { wavBuf = undefined; return fail("No usable audio was recorded. Please speak for a moment and try again."); }
+    writeWavHeader(wavBuf, pcmLen);
+    const wav = wavBuf.subarray(0, 44 + pcmLen);
+    wavBuf = undefined;
     deadline = setTimeout(() => fail("Transcription timed out. Try a shorter recording or a smaller local model."), 120_000);
-    try { const text = await transcribe(pcmToWav(Buffer.concat(chunks)), options, controller.signal); if (!controller.signal.aborted && text) on.text(text); }
+    try { const text = await transcribe(wav, options, controller.signal); if (!controller.signal.aborted && text) on.text(text); }
     catch (e) { if (!controller.signal.aborted) on.error(e instanceof Error ? e.message : "Transcription failed."); }
-    finally { clearTimeout(deadline); chunks.length = 0; }
+    finally { clearTimeout(deadline); }
   });
   return { stop, cancel, closed };
 }
 
 /** whisper.cpp's stream example sits beside whisper-cli in the same folder. */
 export function streamSibling(whisperCli: string): string {
-  return path.join(path.dirname(whisperCli), path.basename(whisperCli).replace(/whisper-cli(?=\.exe$|$)/, "whisper-stream"));
+  return path.join(path.dirname(whisperCli), path.basename(whisperCli).replace(/whisper-cli(?=\.exe$|$)/i, "whisper-stream"));
 }
 
 /** One line of whisper-stream output without redraw codes, bracket tags such as [Start speaking] or [BLANK_AUDIO], or padding. */
@@ -190,10 +228,29 @@ function visibleText(line: string): string {
   return /[\p{L}\p{N}]/u.test(text) ? text : "";
 }
 
+const STREAM_PENDING_MAX = 16_384;
+function compactPending(pending: string): string {
+  if (pending.includes("\r")) {
+    const segs = pending.split("\r");
+    const tail = segs.pop()!;
+    const tailClean = tail.replace(/\x1b(?:\[[0-9;]*[A-Za-z]?)?$/g, "").replace(/\x1b\[[0-9;]*[A-Za-z]/g, "").trim();
+    if (tailClean) {
+      pending = tail;
+    } else {
+      let prev = "";
+      for (let i = segs.length - 1; i >= 0; i--) {
+        if (segs[i].replace(/\x1b\[[0-9;]*[A-Za-z]/g, "").trim()) { prev = segs[i]; break; }
+      }
+      pending = prev ? `${prev}\r${tail}` : tail;
+    }
+  }
+  return pending.length > STREAM_PENDING_MAX ? pending.slice(-STREAM_PENDING_MAX) : pending;
+}
+
 /** whisper-stream redraws its current guess in place (CR, ESC[2K) and ends a finished utterance with CRLF. Returns finished utterances only. */
 export function streamLines(state: { pending: string }, chunk: string): string[] {
   const parts = (state.pending + chunk).split(/\r?\n/);
-  state.pending = parts.pop() ?? "";
+  state.pending = compactPending(parts.pop() ?? "");
   return parts.map(visibleText).filter(Boolean);
 }
 
@@ -210,7 +267,7 @@ export function dictateStream(options: SpeechOptions, on: VoiceEvents, recorder 
   if (options.provider !== "local") throw new Error("Live Whisper requires the Whisper provider. Parakeet uses its own recording and transcription engine.");
   validateSpeech(options); // refuse missing configuration before microphone access
   const exe = streamSibling(options.executable!);
-  if (!path.isAbsolute(exe) || !fs.existsSync(exe)) throw new Error("whisper-stream was not found beside whisper-cli. Check Speech Settings.");
+  if (!path.isAbsolute(exe) || exe.toLowerCase() === options.executable!.toLowerCase() || !fs.existsSync(exe)) throw new Error("whisper-stream was not found beside whisper-cli. Check Speech Settings.");
   const args = ["-m", options.modelPath!, "-l", options.language || "en"];
   const proc = spawn(exe, args, { env: speechEnv(exe), stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
   // Second capture only for silence detection: whisper-stream does not report silence. Its text is still from whisper-stream.
@@ -224,7 +281,7 @@ export function dictateStream(options: SpeechOptions, on: VoiceEvents, recorder 
     return { stop: () => recognizer.closed, cancel: recognizer.terminate, closed: recognizer.closed };
   }
   const silenceMs = (options.silenceSeconds ?? 4) * 1000;
-  let lastSpeech = Date.now();
+  let lastSpeech = Date.now(), ready = false;
   let stopping = false, cancelled = false;
   let timer: NodeJS.Timeout | undefined;
   const state = { pending: "" };
@@ -249,7 +306,7 @@ export function dictateStream(options: SpeechOptions, on: VoiceEvents, recorder 
     let sum = 0;
     for (let i = 0; i < usable; i += 2) { const s = buf.readInt16LE(i); sum += s * s; }
     if (usable && Math.sqrt(sum / (usable / 2)) >= SPEECH_LEVEL) lastSpeech = Date.now();
-    if (Date.now() - lastSpeech >= silenceMs) void stop(); // silence long enough: stop, keep the text already shown, put the rest in the box
+    if (ready && Date.now() - lastSpeech >= silenceMs) void stop(); // silence long enough after recognizer is ready: stop, keep the text already shown, put the rest in the box
   });
   meter.once("error", () => fail(meterError));
   meter.once("close", () => { if (!stopping) fail("The microphone stopped unexpectedly. Check the selected input device and permissions."); });
@@ -262,10 +319,15 @@ export function dictateStream(options: SpeechOptions, on: VoiceEvents, recorder 
   });
   proc.once("error", () => fail("Live Whisper could not start. Check the whisper-stream file and microphone permissions."));
   let diagnostic = "";
-  proc.stderr?.on("data", (chunk: Buffer) => { diagnostic = (diagnostic + chunk.toString()).slice(-8192); }); // bounded, never persisted or displayed verbatim
+  proc.stderr?.on("data", (chunk: Buffer) => {
+    const text = chunk.toString();
+    diagnostic = (diagnostic + text).slice(-8192); // bounded, never persisted or displayed verbatim
+    if (!ready && /\[Start speaking\]/i.test(text)) { ready = true; lastSpeech = Date.now(); }
+  });
   proc.stdout?.setEncoding("utf8");
   proc.stdout?.on("data", (chunk: string) => {
     if (cancelled) return;
+    if (!ready) { ready = true; lastSpeech = Date.now(); }
     for (const sentence of streamLines(state, chunk)) {
       if (cancelled) break;
       on.text(sentence);

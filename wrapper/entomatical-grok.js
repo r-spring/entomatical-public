@@ -28,14 +28,77 @@ function realGrok(inner) {
   return undefined;
 }
 
-function lines(stream, on) {
-  let buf = "";
+const win = process.platform === "win32";
+const MAX_STDIO_LINE = 64 * 1024 * 1024;
+const MAX_CLIENT_LINE = 1024 * 1024;
+const CLIENT_IDLE_MS = 30_000;
+const MAX_SESSIONS = 16;
+const MAX_PROMPTS = 256;
+
+function lines(stream, on, { maxLen = Infinity, onOverflow } = {}) {
+  const parts = [];
+  let len = 0, skipping = false;
   stream.setEncoding("utf8");
   stream.on("data", (d) => {
-    buf += d;
-    for (let i; (i = buf.indexOf("\n")) >= 0; buf = buf.slice(i + 1)) on(buf.slice(0, i));
+    let from = 0;
+    for (let nl; (nl = d.indexOf("\n", from)) >= 0; from = nl + 1) {
+      const tail = d.slice(from, nl);
+      if (skipping) {
+        onOverflow(tail + "\n");
+        skipping = false;
+        continue;
+      }
+      if (len + tail.length > maxLen) {
+        if (onOverflow) {
+          for (const p of parts) onOverflow(p);
+          parts.length = 0;
+          len = 0;
+          onOverflow(tail + "\n");
+          continue;
+        }
+        stream.destroy();
+        return;
+      }
+      const line = parts.length ? (parts.push(tail), parts.join("")) : tail;
+      parts.length = 0;
+      len = 0;
+      on(line);
+      if (stream.destroyed) return;
+    }
+    if (from < d.length) {
+      const rest = from === 0 ? d : d.slice(from);
+      if (skipping) { onOverflow(rest); return; }
+      len += rest.length;
+      if (len > maxLen) {
+        if (onOverflow) {
+          for (const p of parts) onOverflow(p);
+          parts.length = 0;
+          len = 0;
+          skipping = true;
+          onOverflow(rest);
+          return;
+        }
+        stream.destroy();
+        return;
+      }
+      parts.push(rest);
+    }
   });
 }
+const makeWriter = (src, dst) => {
+  let paused = false;
+  return (data) => {
+    if (dst.destroyed || dst.writableEnded) return;
+    if (!dst.write(data) && !paused) {
+      paused = true;
+      src.pause();
+      dst.once("drain", () => {
+        paused = false;
+        if (!src.destroyed) src.resume();
+      });
+    }
+  };
+};
 const parse = (line) => { try { const m = JSON.parse(line); return m && typeof m === "object" ? m : {}; } catch { return {}; } };
 const exitCode = (code, signal) => code ?? (signal ? 128 + (os.constants.signals[signal] ?? 0) : 1);
 
@@ -53,7 +116,7 @@ if (!(args[0] === "agent" && args.includes("stdio"))) { // --version, login and 
   const child = spawn(grok, args, { env, stdio: "inherit" });
   child.on("error", (e) => { process.stderr.write(`entomatical-grok: ${e.message}\n`); process.exit(127); });
   child.on("exit", (code, signal) => process.exit(exitCode(code, signal)));
-  for (const s of ["SIGTERM", "SIGINT"]) process.on(s, () => child.kill(s));
+  for (const s of win ? ["SIGTERM", "SIGINT"] : ["SIGTERM", "SIGINT", "SIGHUP"]) process.on(s, () => child.kill(s));
 } else {
   const dir = path.join(os.homedir(), ".entomatical", "grok-relay");
   const quietMs = Number(process.env.ENTOMATICAL_GROK_QUIET_MS) || 2500; // the extension's own setup requests come first; tests shorten it
@@ -79,24 +142,38 @@ if (!(args[0] === "agent" && args.includes("stdio"))) { // --version, login and 
       if (!fits(seen)) return undefined; // another window's, or the extension's credential probe: it stays for the process it is meant for
       const taken = path.join(dir, `taken-${process.pid}.json`);
       fs.renameSync(file, taken); // atomic: of two processes, one gets it
-      const p = JSON.parse(fs.readFileSync(taken, "utf8"));
-      if (p.id !== seen.id) { fs.renameSync(taken, file); return undefined; } // a newer start's, written in between: not ours
+      let p;
+      try {
+        p = JSON.parse(fs.readFileSync(taken, "utf8"));
+      } catch (e) {
+        try { fs.rmSync(taken, { force: true }); } catch { /* gone */ }
+        throw e;
+      }
+      if (p.id !== seen.id) {
+        // Restore without clobbering any newer pending.json written in between.
+        try { fs.linkSync(taken, file); } catch (e) { if (e?.code !== "EEXIST") warn(`restore pending start in ${dir}`, e); }
+        try { fs.rmSync(taken, { force: true }); } catch { /* gone */ }
+        return undefined;
+      }
       return { ...p, taken };
     } catch (e) {
       if (e?.code !== "ENOENT") warn(`pending start in ${dir}`, e);
       return undefined;
     }
   }
-  const pending = take();
+  let pending = take();
   const cwd = pending ? pending.cwd : process.cwd();
 
-  const child = spawn(grok, args, { env, cwd, stdio: ["pipe", "pipe", "inherit"] });
+  const child = spawn(grok, args, { env, cwd, stdio: ["pipe", "pipe", "inherit"], detached: !win });
   child.on("error", (e) => { process.stderr.write(`entomatical-grok: ${e.message}\n`); process.exit(127); });
   child.stdin.on("error", () => { /* grok ended; its exit ends us */ });
-  const toGrok = (msg) => child.stdin.write(JSON.stringify(msg) + "\n");
-  const toExt = (msg) => process.stdout.write(JSON.stringify(msg) + "\n");
+  process.stdin.on("error", () => { /* extension closed stdin */ });
+  const toChild = makeWriter(process.stdin, child.stdin);
+  const toStdout = makeWriter(child.stdout, process.stdout);
+  const toGrok = (msg) => { if (!child.stdin.destroyed && !child.stdin.writableEnded) return child.stdin.write(JSON.stringify(msg) + "\n"); return true; };
+  const toExt = (msg) => { if (!process.stdout.destroyed && !process.stdout.writableEnded) process.stdout.write(JSON.stringify(msg) + "\n"); };
 
-  /** Each session this process carries: { running, cancelled, failed, launch, ino }. */
+  /** Each session this process carries: { running, cancelled, failed, launch, ino, server }. */
   const sessions = new Map();
   /** Open session/prompt requests, by JSON id: their session. */
   const prompts = new Map();
@@ -108,13 +185,35 @@ if (!(args[0] === "agent" && args.includes("stdio"))) { // --version, login and 
 
   const save = (id) => {
     const s = sessions.get(id);
+    if (!s) return;
     try {
       writeAtomic(path.join(dir, `${id}.json`), JSON.stringify({ pid: process.pid, cwd, running: s.running,
         ...(s.cancelled ? { cancelled: true } : {}), ...(s.failed ? { failed: true } : {}), ...(s.launch ? { launch: s.launch } : {}), updated: new Date().toISOString() }));
     } catch (e) { warn(`state ${id}`, e); } // the extension's traffic still passes
   };
+  const closeSession = (id, s) => {
+    try { s.server?.close(); } catch { /* closing */ }
+    const file = path.join(dir, `${id}.json`), sock = path.join(dir, `${id}.sock`);
+    try { if (JSON.parse(fs.readFileSync(file, "utf8")).pid === process.pid) fs.rmSync(file); } catch { /* gone */ }
+    try { if (s.ino !== undefined && fs.statSync(sock).ino === s.ino) fs.rmSync(sock); } catch { /* gone */ }
+  };
+  const evictSessions = () => {
+    if (sessions.size < MAX_SESSIONS) return;
+    for (const [id, s] of sessions) {
+      if (s.running || id === launchSession) continue;
+      closeSession(id, s);
+      sessions.delete(id);
+      for (const [k, sid] of prompts) if (sid === id) prompts.delete(k);
+      if (sessions.size < MAX_SESSIONS) break;
+    }
+  };
   const started = (id, requestId) => {
     const s = sessions.get(id);
+    if (!s) return;
+    if (prompts.size >= MAX_PROMPTS) {
+      const oldest = prompts.keys().next().value;
+      if (oldest !== undefined) prompts.delete(oldest);
+    }
     prompts.set(JSON.stringify(requestId), id);
     Object.assign(s, { running: true, cancelled: false, failed: false });
     save(id);
@@ -125,14 +224,16 @@ if (!(args[0] === "agent" && args.includes("stdio"))) { // --version, login and 
       content: { type: "text", text: `\n\n> From the Entomatical board:\n${quote(text)}\n\n` } } } });
     const rid = `ento-${++seq}`;
     started(id, rid);
-    toGrok({ jsonrpc: "2.0", id: rid, method: "session/prompt", params: { sessionId: id, prompt: [{ type: "text", text }] } });
+    return toGrok({ jsonrpc: "2.0", id: rid, method: "session/prompt", params: { sessionId: id, prompt: [{ type: "text", text }] } });
   };
+  let stop;
   const command = (id, line, c) => {
     const answer = (o) => { if (!c.destroyed) c.write(JSON.stringify(o) + "\n"); };
     const m = parse(line), s = sessions.get(id);
+    if (!s) return answer({ error: "This Grok session is no longer carried by this relay." });
     if (m.op === "prompt" && typeof m.text === "string") {
       if (s.running) return answer({ error: "A turn is already running in this Grok session. Wait for it to end, or press Stop." });
-      prompt(id, m.text);
+      if (!prompt(id, m.text) && !c.destroyed) { c.pause(); child.stdin.once("drain", () => { if (!c.destroyed) c.resume(); }); }
       answer({ ok: true });
     } else if (m.op === "cancel") {
       toGrok({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: id } });
@@ -141,11 +242,12 @@ if (!(args[0] === "agent" && args.includes("stdio"))) { // --version, login and 
       if (!s.launch || s.launch !== m.launch || m.cwd !== cwd || sessions.size !== 1)
         return answer({ error: "This relay is not dedicated to this card. Close its session in the Grok panel before finishing." });
       answer({ ok: true });
-      child.kill("SIGTERM"); // its close handler ends the relay and removes this session's state
+      stop("SIGTERM"); // ends grok's group (with SIGKILL fallback) and removes this session's state
     } else answer({ error: `unknown command ${JSON.stringify(m.op ?? null)}` });
   };
   const carry = (id) => {
     if (!safeId(id) || sessions.has(id)) return;
+    evictSessions();
     const s = { running: false };
     sessions.set(id, s);
     save(id);
@@ -154,17 +256,21 @@ if (!(args[0] === "agent" && args.includes("stdio"))) { // --version, login and 
       fs.rmSync(sock, { force: true }); // stale, from a process that carried this session before
       const server = net.createServer((c) => {
         c.on("error", () => { /* a client that went away */ });
-        lines(c, (line) => { try { command(id, line, c); } catch (e) { warn(`socket ${sock}`, e); } });
+        c.setTimeout(CLIENT_IDLE_MS, () => c.destroy());
+        lines(c, (line) => { try { command(id, line, c); } catch (e) { warn(`socket ${sock}`, e); } }, { maxLen: MAX_CLIENT_LINE });
       });
+      s.server = server;
       server.on("error", (e) => warn(`socket ${sock}`, e));
       server.listen(sock, () => { try { s.ino = fs.statSync(sock).ino; } catch { /* gone */ } });
     } catch (e) { warn(`socket ${sock}`, e); }
   };
   const launch = () => {
     if (launched || !launchSession) return;
-    if (sessions.get(launchSession).running) return arm(); // a turn typed in the panel first: after it
+    const s = sessions.get(launchSession);
+    if (!s) return;
+    if (s.running) return arm(); // a turn typed in the panel first: after it
     launched = true;
-    sessions.get(launchSession).launch = pending.id;
+    s.launch = pending.id;
     if (pending.resume) save(launchSession); // loaded: the board waits for this, then sends its follow-up
     else prompt(launchSession, pending.prompt);
     try { fs.rmSync(pending.taken, { force: true }); } catch (e) { warn(`pending start ${pending.taken}`, e); }
@@ -172,36 +278,53 @@ if (!(args[0] === "agent" && args.includes("stdio"))) { // --version, login and 
   const arm = () => { clearTimeout(quiet); quiet = setTimeout(launch, quietMs); };
 
   lines(process.stdin, (line) => {
-    const m = parse(line), p = m.params && typeof m.params === "object" ? m.params : undefined;
-    if (m.method === "session/new" && m.id !== undefined && pending?.resume && held === undefined) {
-      held = m.id;
-      loading = true;
-      toGrok({ jsonrpc: "2.0", id: "ento-load", method: "session/load", params: { sessionId: pending.resume, cwd, mcpServers: p?.mcpServers ?? [] } });
-      return;
+    if (line.includes('"session/')) {
+      const m = parse(line), p = m.params && typeof m.params === "object" ? m.params : undefined;
+      if (m.method === "session/new" && m.id !== undefined && pending?.resume && held === undefined) {
+        held = m.id;
+        loading = true;
+        toGrok({ jsonrpc: "2.0", id: "ento-load", method: "session/load", params: { sessionId: pending.resume, cwd, mcpServers: p?.mcpServers ?? [] } });
+        return;
+      }
+      if (m.method === "session/new" && m.id !== undefined) {
+        newIds.add(JSON.stringify(m.id));
+        if (pending && !pending.resume && !launched && launchNew === undefined && p) { launchNew = JSON.stringify(m.id); p.cwd = pending.cwd; line = JSON.stringify(m); }
+      } else if (m.method === "session/load" && p) carry(p.sessionId);
+      else if (m.method === "session/prompt" && m.id !== undefined && p && safeId(p.sessionId)) { carry(p.sessionId); started(p.sessionId, m.id); }
     }
-    if (m.method === "session/new" && m.id !== undefined) {
-      newIds.add(JSON.stringify(m.id));
-      if (pending && launchNew === undefined && p) { launchNew = JSON.stringify(m.id); p.cwd = pending.cwd; line = JSON.stringify(m); }
-    } else if (m.method === "session/load" && p) carry(p.sessionId);
-    else if (m.method === "session/prompt" && m.id !== undefined && p && safeId(p.sessionId)) { carry(p.sessionId); started(p.sessionId, m.id); }
-    child.stdin.write(line + "\n");
+    toChild(line + "\n");
     if (launchSession && !launched) arm(); // the extension is still talking: wait for its quiet
-  });
+  }, { maxLen: MAX_STDIO_LINE, onOverflow: toChild });
   process.stdin.on("end", () => child.stdin.end());
   lines(child.stdout, (line) => {
+    const maybeAnswer = (prompts.size > 0 || newIds.size > 0) && line.includes('"id"');
+    const maybeEnto = line.includes('"ento-');
+    const maybeReplay = loading && line.includes('"user_message_chunk"');
+    if (!maybeAnswer && !maybeEnto && !maybeReplay) {
+      toStdout(line + "\n");
+      return;
+    }
     const m = parse(line);
     const answer = !("method" in m) && m.id !== undefined, key = answer ? JSON.stringify(m.id) : undefined;
     if (answer && prompts.has(key)) {
       const id = prompts.get(key), s = sessions.get(id);
       prompts.delete(key);
-      Object.assign(s, { running: false, cancelled: !m.error && m.result?.stopReason === "cancelled", failed: !!m.error });
-      save(id);
+      if (s) {
+        Object.assign(s, { running: false, cancelled: !m.error && m.result?.stopReason === "cancelled", failed: !!m.error });
+        save(id);
+      }
     }
     if (answer && m.id === "ento-load") {
       loading = false;
       if (m.error) {
         toExt({ jsonrpc: "2.0", id: held, error: m.error });
-        try { writeAtomic(path.join(dir, `failed-${pending.id}.json`), JSON.stringify({ error: m.error })); } catch (e) { warn("failed resume", e); }
+        const failed = pending;
+        launched = true;
+        pending = undefined;
+        if (failed) {
+          try { writeAtomic(path.join(dir, `failed-${failed.id}.json`), JSON.stringify({ error: m.error })); } catch (e) { warn("failed resume", e); }
+          try { fs.rmSync(failed.taken, { force: true }); } catch { /* gone */ }
+        }
         return;
       }
       toExt({ jsonrpc: "2.0", id: held, result: { ...(m.result && typeof m.result === "object" ? m.result : {}), sessionId: pending.resume } });
@@ -216,22 +339,46 @@ if (!(args[0] === "agent" && args.includes("stdio"))) { // --version, login and 
       line = JSON.stringify(m);
     }
     if (answer && typeof m.id === "string" && m.id.startsWith("ento-")) return; // the relay's own answer
-    process.stdout.write(line + "\n");
+    toStdout(line + "\n");
     if (answer && newIds.delete(key) && m.result && typeof m.result === "object") {
       carry(m.result.sessionId);
       if (key === launchNew && sessions.has(m.result.sessionId)) { launchSession = m.result.sessionId; arm(); }
     }
-  });
+  }, { maxLen: MAX_STDIO_LINE, onOverflow: toStdout });
 
   // Only our own files: a process the extension started after us may already carry the same session.
-  process.on("exit", () => {
-    for (const [id, s] of sessions) {
-      const file = path.join(dir, `${id}.json`), sock = path.join(dir, `${id}.sock`);
-      try { if (JSON.parse(fs.readFileSync(file, "utf8")).pid === process.pid) fs.rmSync(file); } catch { /* gone */ }
-      try { if (s.ino !== undefined && fs.statSync(sock).ino === s.ino) fs.rmSync(sock); } catch { /* gone */ }
-    }
+  let cleaned = false;
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    clearTimeout(quiet);
+    for (const [id, s] of sessions) closeSession(id, s);
     if (pending) try { fs.rmSync(pending.taken, { force: true }); } catch { /* gone */ }
+  };
+  process.on("exit", cleanup);
+  let stopping = false;
+  const killGroup = (sig) => {
+    try { process.kill(win ? child.pid : -child.pid, sig); } catch { /* already gone */ }
+  };
+  stop = (sig) => {
+    if (stopping) return;
+    stopping = true;
+    cleanup();
+    if (win) {
+      killGroup(sig);
+      process.exit(128 + (os.constants.signals[sig] ?? 0));
+    }
+    killGroup(sig);
+    setTimeout(() => {
+      killGroup("SIGKILL");
+      process.exit(128 + (os.constants.signals[sig] ?? 0));
+    }, 3000).unref();
+  };
+  for (const s of win ? ["SIGTERM", "SIGINT"] : ["SIGTERM", "SIGINT", "SIGHUP"]) process.on(s, () => stop(s));
+  process.stdout.on("error", () => stop("SIGTERM"));
+  child.on("close", (code, signal) => {
+    if (stopping && !win) killGroup("SIGKILL");
+    cleanup();
+    process.exit(exitCode(code, signal));
   });
-  for (const s of ["SIGTERM", "SIGINT"]) process.on(s, () => child.kill(s));
-  child.on("close", (code, signal) => process.exit(exitCode(code, signal)));
 }

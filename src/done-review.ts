@@ -6,6 +6,7 @@
 import * as fs from "fs";
 import * as path from "path";
 import * as crypto from "crypto";
+import { spawn } from "child_process";
 import type { Board, Task } from "./board";
 import type { CodexModel } from "./codex";
 import { applyPick, type ActionPick } from "./action-picks";
@@ -451,47 +452,104 @@ export async function gatherWork(worktree: string, base: string, hint = "", cap:
   const mine = own ? new Set([...commits.flatMap((c) => c.files), ...(await sh("diff", "-z", "--name-only", "--no-renames", "HEAD")).split("\0")]) : undefined;
   // A file's diff runs from base to the worktree, so one that a commit merged in since also changed shows that change too: named, not hidden.
   const shared = own && mine ? [...new Set(all.filter((c) => !own.includes(c.hash)).flatMap((c) => c.files))].filter((f) => mine.has(f)) : [];
-  const cut: string[] = [], skipped: string[] = [], stat: string[] = [], tracked: string[] = [];
+  const cut: string[] = [], skipped: string[] = [], stat: string[] = [];
   const rank = (f: string) => (named(hint, f) ? 0 : DATA.test(f) ? 4 : /\.mdx?$/i.test(f) ? 3 : isTest(f) ? 2 : 1);
-  /** text undefined: it cannot go in (too big, or git gave no diff). */
-  const parts: { file: string; text?: string; untracked?: true; rank: number }[] = [];
+  const trackedItems: { file: string; rank: number; minLen: number; order: number }[] = [];
+  let orderSeq = 0;
   // -z: raw paths, not C-quoted; --no-renames: each path is one `git diff -- <path>` can take.
   for (const entry of (await sh("diff", "-z", "--numstat", "--no-renames", base)).split("\0").filter(Boolean)) {
     const [added, deleted, ...rest] = entry.split("\t"), file = rest.join("\t");
     if (mine && !mine.has(file)) continue;
     stat.push(added === "-" ? `${file} | binary` : `${file} | +${added} -${deleted}`); // whole paths: `git diff --stat` shortens a long one
-    if (added === "-" || noise(file, true)) skipped.push(file); else tracked.push(file);
-  }
-  // Eight git processes at a time: one after another took 36 s for card 20071c's 284 files on Windows.
-  for (let i = 0; i < tracked.length; i += 8) {
-    // A diff git cannot give (one over git()'s output buffer) is cut like one too big. Git's own diff, not a user's tool.
-    const got = await Promise.all(tracked.slice(i, i + 8).map((f) => sh("diff", "--no-renames", "--no-ext-diff", "--no-textconv", base, "--", `:(literal)${f}`).catch(() => undefined)));
-    got.forEach((d, j) => parts.push({ file: tracked[i + j], text: d !== undefined && d.length <= cap.diff ? d : undefined, rank: rank(tracked[i + j]) }));
+    if (added === "-" || noise(file, true)) skipped.push(file);
+    else {
+      // Every added/deleted line emits at least `+\n` or `-\n` (2 chars), giving a hard lower bound on unified diff length.
+      const linesChanged = (Number(added) || 0) + (Number(deleted) || 0);
+      trackedItems.push({ file, rank: rank(file), minLen: linesChanged * 2, order: orderSeq++ });
+    }
   }
   const untrackedFiles = (await sh("ls-files", "-z", "--others", "--exclude-standard")).split("\0").filter(Boolean);
+  const untrackedItems: { file: string; rank: number; size: number; order: number }[] = [];
   for (const f of untrackedFiles) {
     const file = path.join(worktree, f);
     if (noise(f, false)) { skipped.push(f); continue; }
-    let text: string | undefined;
     try {
       // Only regular files are read: a symlink, FIFO or device is left out, and so is a nested repository's folder.
       const st = fs.lstatSync(file);
       if (!st.isFile()) { skipped.push(f); continue; }
-      // A file of more than 4 bytes per allowed character cannot fit, so it is not read.
-      if (st.size <= cap.untracked * 4) text = fs.readFileSync(file, "utf8");
+      untrackedItems.push({ file: f, rank: rank(f), size: st.size, order: orderSeq++ });
     } catch { skipped.push(f); continue; } // gone since the listing
-    if (text?.includes("\0")) skipped.push(f);
-    else parts.push({ file: f, text: text !== undefined && text.length <= cap.untracked ? `=== ${f} ===\n${text}` : undefined, untracked: true, rank: rank(f) });
   }
-  parts.sort((a, b) => a.rank - b.rank || (a.text?.length ?? Infinity) - (b.text?.length ?? Infinity)); // stable: git's order between equals
   const diffs: string[] = [], texts: string[] = [], removed: string[] = [], fileLines = new Map<string, string[]>();
   let used = 0;
-  for (const p of parts) {
-    if (p.text === undefined || used + p.text.length > cap.diff) { cut.push(p.file); continue; }
-    const lines = p.text.split(/\r?\n/);
-    if (!p.untracked && lines[1]?.startsWith("deleted file mode ")) removed.push(p.file);
-    fileLines.set(p.file, (p.untracked ? lines.slice(1) : lines.filter(l => /^(?:\+(?!\+\+ )| )/.test(l)).map(l => l.slice(1))).map(l => l.trim()).filter(Boolean));
-    (p.untracked ? texts : diffs).push(p.text); used += p.text.length + (p.untracked ? 2 : 1);
+  // Process one rank group at a time and prune non-fitting diff strings after each batch so peak RAM stays O(cap.diff),
+  // never buffering all tracked diffs simultaneously across hundreds of files.
+  for (let r = 0; r <= 4; r++) {
+    const remaining = cap.diff - used;
+    const rTracked = trackedItems.filter((x) => x.rank === r).sort((a, b) => a.minLen - b.minLen || a.order - b.order);
+    const rUntracked = untrackedItems.filter((x) => x.rank === r);
+    if (!rTracked.length && !rUntracked.length) continue;
+    type Entry = { file: string; len: number; text?: string; untracked?: true; order: number };
+    const entries: Entry[] = [];
+    // Within one rank, included files are always a prefix sorted by length ascending; anything past the prefix can never fit
+    // even if smaller files arrive later, so its text string is dropped immediately while preserving exact length/order for CUT.
+    const prune = (): number => {
+      entries.sort((a, b) => a.len - b.len || a.order - b.order);
+      let sim = 0, lastKeptLen = 0, full = false;
+      for (const e of entries) {
+        if (!full && e.text !== undefined && sim + e.len <= remaining) {
+          sim += e.len + (e.untracked ? 2 : 1);
+          lastKeptLen = e.len;
+        } else {
+          e.text = undefined;
+          full = true;
+        }
+      }
+      return Math.max(remaining - sim, lastKeptLen);
+    };
+    let cutoff = Math.max(0, remaining);
+    // Eight git processes at a time: one after another took 36 s for card 20071c's 284 files on Windows.
+    const toDiff: typeof rTracked = [];
+    for (const item of rTracked) {
+      if (remaining <= 0 || item.minLen > cap.diff) entries.push({ file: item.file, len: Infinity, order: item.order });
+      else toDiff.push(item);
+    }
+    for (let i = 0; i < toDiff.length; ) {
+      const batch: typeof rTracked = [];
+      while (i < toDiff.length && batch.length < 8) {
+        const item = toDiff[i++];
+        if (item.minLen > cutoff) entries.push({ file: item.file, len: Infinity, order: item.order });
+        else batch.push(item);
+      }
+      if (!batch.length) continue;
+      // A diff git cannot give (one over git()'s output buffer) is cut like one too big. Git's own diff, not a user's tool.
+      const got = await Promise.all(batch.map((item) => sh("diff", "--no-renames", "--no-ext-diff", "--no-textconv", base, "--", `:(literal)${item.file}`).catch(() => undefined)));
+      got.forEach((d, j) => {
+        const len = d !== undefined && d.length <= cap.diff ? d.length : Infinity;
+        entries.push({ file: batch[j].file, len, text: len <= remaining ? d : undefined, order: batch[j].order });
+      });
+      cutoff = prune();
+    }
+    for (const item of rUntracked) {
+      let text: string | undefined;
+      try {
+        // A file of more than 4 bytes per allowed character cannot fit, so it is not read.
+        if (item.size <= cap.untracked * 4) text = fs.readFileSync(path.join(worktree, item.file), "utf8");
+      } catch { skipped.push(item.file); continue; } // gone since the listing
+      if (text?.includes("\0")) { skipped.push(item.file); continue; }
+      const full = text !== undefined && text.length <= cap.untracked ? `=== ${item.file} ===\n${text}` : undefined;
+      const len = full !== undefined ? full.length : Infinity;
+      entries.push({ file: item.file, len, text: len <= remaining ? full : undefined, untracked: true, order: item.order });
+      cutoff = prune();
+    }
+    prune();
+    for (const p of entries) {
+      if (p.text === undefined || used + p.text.length > cap.diff) { cut.push(p.file); continue; }
+      const lines = p.text.split(/\r?\n/);
+      if (!p.untracked && lines[1]?.startsWith("deleted file mode ")) removed.push(p.file);
+      fileLines.set(p.file, (p.untracked ? lines.slice(1) : lines.filter(l => /^(?:\+(?!\+\+ )| )/.test(l)).map(l => l.slice(1))).map(l => l.trim()).filter(Boolean));
+      (p.untracked ? texts : diffs).push(p.text); used += p.text.length + (p.untracked ? 2 : 1);
+    }
   }
   const names = cap.names ?? 200;
   const list = (xs: string[], sep: string, max = Infinity) => !xs.length ? "none" : [...xs.slice(0, max), ...(xs.length > max ? [`and ${xs.length - max} more`] : [])].join(sep);
@@ -526,7 +584,11 @@ async function checkResults(task: Task, worktree: string, rule: Task["completion
   const reasons: string[] = [];
   if (JSON.stringify(job.commands) !== JSON.stringify(rule?.commands)) reasons.push("The commands or their order changed.");
   if (job.ruleId && job.ruleId !== checkRuleId(task.prompt, rule, children)) reasons.push("The completion rule changed.");
-  if (job.cwd && job.cwd !== worktree) reasons.push("The job ran in a different worktree.");
+  const sameDir = (a: string, b: string) => {
+    const ra = path.resolve(a), rb = path.resolve(b);
+    return process.platform === "win32" ? ra.toLowerCase() === rb.toLowerCase() : ra === rb;
+  };
+  if (job.cwd && !sameDir(job.cwd, worktree)) reasons.push("The job ran in a different worktree.");
   if (job.phase && job.phase !== (task.orchestrator ? "delivery" : "task")) reasons.push("The check phase changed.");
   const head = await git(worktree, ["rev-parse", "HEAD"]);
   if (job.revision && job.revision !== head) reasons.push(`The job ran on an older revision than the worktree's HEAD (${head}).`);
@@ -898,11 +960,34 @@ export function reviewMarkdown(task: Pick<Task, "id" | "title" | "completion">, 
  */
 export async function worktreeSnapshot(worktree: string): Promise<string> {
   const h = crypto.createHash("sha256"), status = await git(worktree, ["status", "--porcelain", "-z", "--untracked-files=all"]);
-  for (const part of [await git(worktree, ["rev-parse", "HEAD"]), status, await git(worktree, ["diff", "HEAD", "--binary", "--no-ext-diff", "--no-textconv"])]) h.update(part).update("\0");
-  for (const entry of status.split("\0")) if (entry.startsWith("?? ")) {
-    const f = entry.slice(3);
-    try { const st = fs.lstatSync(path.join(worktree, f)); h.update(`${f}\0${st.size}\0${st.mtimeMs}`); } catch { h.update(`${f}\0(gone)`); }
-    h.update("\0");
+  h.update(await git(worktree, ["rev-parse", "HEAD"])).update("\0");
+  h.update(status).update("\0");
+  // Stream the binary diff directly into the hash so large modified binaries never spike memory or exceed git()'s maxBuffer.
+  await new Promise<void>((resolve, reject) => {
+    const child = spawn("git", ["diff", "HEAD", "--binary", "--no-ext-diff", "--no-textconv"], {
+      cwd: worktree, windowsHide: true, env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" }, stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stderr = "";
+    child.stdout.on("data", (chunk: Buffer) => h.update(chunk));
+    child.stderr.on("data", (chunk: Buffer) => { stderr = (stderr + chunk.toString("utf8")).slice(-4096); });
+    child.on("error", reject);
+    child.on("close", (code) => {
+      if (code === 0) resolve();
+      else reject(new Error(stderr.trim() || `git diff exited with code ${code}`));
+    });
+  });
+  h.update("\0");
+  const entries = status.split("\0");
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    if (!entry) continue;
+    // git status --porcelain -z emits two NUL-separated paths for rename/copy records (`R  new\0old\0`).
+    if (entry.length >= 2 && (entry[0] === "R" || entry[0] === "C" || entry[1] === "R" || entry[1] === "C")) { i++; continue; }
+    if (entry.startsWith("?? ")) {
+      const f = entry.slice(3);
+      try { const st = fs.lstatSync(path.join(worktree, f)); h.update(`${f}\0${st.size}\0${st.mtimeMs}`); } catch { h.update(`${f}\0(gone)`); }
+      h.update("\0");
+    }
   }
   return h.digest("hex");
 }

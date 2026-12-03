@@ -22,13 +22,13 @@ const ROOT = path.resolve(__dirname, "..");
 const EXES = ["wrapper/entomatical-claude.exe", "wrapper/entomatical-rec.exe"];
 const DOCUMENT_NAMES = { LICENSE: "LICENSE.txt", "CHANGELOG.md": "changelog.md" };
 const CS_SOURCES = ["wrapper/launcher.cs", "wrapper/recorder.cs"];
-// Reviewed Mono build from the 0.8.24 win32-x64 VSIX (SHA-256 8c65dc72ddbf65f8a83b71e8095758d81af8249700a2d594aa802da40353b80d).
+// Windows .NET Framework build in test/fixtures/windows-wrappers.zip.
 // Source hashes use LF so the same record covers the public export and either OS checkout.
 const RELEASE_WRAPPERS = {
-  "wrapper/launcher.cs": "5deea120e56ddb24e089817f12f1587e3949977c419bbaa1872fa4e3253d8c6a",
+  "wrapper/launcher.cs": "91415387156dce17c182f38be5fa752402e7f32fe414155821c30de4a67a4825",
   "wrapper/recorder.cs": "915583cb319c18f093f8880c98e65f2345720f63f80ded01f710af39e7821a3f",
-  "wrapper/entomatical-claude.exe": "ee90c2f204dfd9082861d2e3376f2194d099b2be2954780dea9703ab7466eda0",
-  "wrapper/entomatical-rec.exe": "c38fdee8ff292b26f7ab13a07988dfd78af63764edf849f5db94a9a69a2add98",
+  "wrapper/entomatical-claude.exe": "74975503554af0fa683786fd37a2d2e6c38e4d59807afa748264a9c4038c6875",
+  "wrapper/entomatical-rec.exe": "eb37dc8674518c2f0d538107ba8b41cfef9997b44b7e5c5428fdb1267bdbea8a",
 };
 const PANEL_WRAPPER = "wrapper/entomatical-claude.js";
 /** Source files (or folders, recursive) that must be in every package, byte for byte. */

@@ -20,6 +20,15 @@ const fs = require("fs");
 const crypto = require("crypto");
 const path = require("path");
 const KEEP = ["hook_event_name", "session_id", "cwd", "transcript_path", "prompt", "source", "notification_type", "tool_name", "last_assistant_message", "agent_id", "agent_type", "agent_transcript_path", "model", "effort", "effort_level", "error", "stop_hook_active"];
+const MAX_PROMPT = 32 * 1024;
+const MAX_NOTIFICATION_PROMPT = 512;
+const MAX_REPLY = 32 * 1024;
+const clipText = (text, max, keepTail = false) => {
+  if (typeof text !== "string" || text.length <= max) return text;
+  if (!keepTail) return `${text.slice(0, max)}…`;
+  const half = Math.floor(max / 2);
+  return `${text.slice(0, half)}\n…[truncated]\n${text.slice(-half)}`;
+};
 const CODEX_TURN_HOOKS = new Set(["UserPromptSubmit", "PermissionRequest", "PostToolUse", "Stop", "Interrupt", "SubagentStart", "SubagentStop"]);
 const out = process.argv[2] || process.env.ENTOMATICAL_EVENTS;
 const describe = (event) => {
@@ -86,8 +95,11 @@ function asks(text) {
   if (typeof text !== "string") return false;
   // Fenced blocks go first, an unclosed last one too: a regex or a ternary ending in "?" is not a question to the user.
   const prose = text.replace(/(^|\n)[ \t]*(```|~~~)[\s\S]*?(\n[ \t]*\2[^\n]*|$)/g, "$1");
-  const end = prose.replace(/[\s*_~`)\]"'”’»>]+$/u, "");
-  if (/[?？]$/.test(end)) return true;
+  // O(N) backward scan avoids backtracking on long trailing punctuation/whitespace runs.
+  const TRAIL = /[\s*_~`)\]"'”’»>]/;
+  let i = prose.length;
+  while (i > 0 && TRAIL.test(prose[i - 1])) i--;
+  if (i > 0 && (prose[i - 1] === "?" || prose[i - 1] === "？")) return true;
   // Keep the classifier self-contained: the panel installer embeds this function in its standalone sidecar.
   // A line of a numbered or lettered option list: "1. ", "2) ", "(3) ", "a. ", "B) ", "(c) ", also bold ("**1.**") or after a bullet.
   const OPTION = /^\s*(?:[-*+]\s+)?(?:\*\*|__)?(?:\(?\d{1,2}\)|\d{1,2}[.)]|\(?[A-Za-z]\)|[A-Za-z][.)])(?:\*\*|__)?\s+\S/;
@@ -132,15 +144,24 @@ function refusalStop(lines, line) {
 /** The PermissionRequest answer that refuses the call and ends the run at it (checked live: error_during_execution, then --resume continues). */
 const stopDecision = (stop) => ({ hookSpecificOutput: { hookEventName: "PermissionRequest", decision: { behavior: "deny", interrupt: true,
   message: `Entomatical stopped this run: ${stop.n} calls in this prompt were refused, the last: ${stop.desc}. Nothing that needs approval can run in this headless session. Wait for a follow-up.` } } });
-/** This session's lines from the last 256 KB of the events file. */
+/** This session's lines from the tail of the events file, expanding past 256 KB if needed to reach the current prompt's UserPromptSubmit. */
 function sessionLines(file, session) {
   let fd;
   try {
     fd = fs.openSync(file, "r");
-    const size = fs.fstatSync(fd).size, length = Math.min(size, 256 * 1024), buffer = Buffer.alloc(length);
-    fs.readSync(fd, buffer, 0, length, size - length);
-    const text = buffer.toString("utf8"), lines = (length < size ? text.slice(text.indexOf("\n") + 1) : text).split("\n");
-    return lines.map((l) => { try { return JSON.parse(l); } catch { return undefined; } }).filter((l) => l && l.session_id === session);
+    const size = fs.fstatSync(fd).size;
+    const MAX_WINDOW = 4 * 1024 * 1024;
+    for (let cap = 256 * 1024; ; cap *= 2) {
+      const length = Math.min(size, cap, MAX_WINDOW);
+      const buffer = Buffer.alloc(length);
+      const bytesRead = fs.readSync(fd, buffer, 0, length, size - length);
+      const text = buffer.toString("utf8", 0, bytesRead);
+      const lines = (length < size ? text.slice(text.indexOf("\n") + 1) : text).split("\n");
+      const parsed = lines.map((l) => { try { return JSON.parse(l); } catch { return undefined; } }).filter((l) => l && l.session_id === session);
+      if (length >= size || length >= MAX_WINDOW || parsed.some((l) => l.agent_id === undefined && l.hook_event_name === "UserPromptSubmit")) {
+        return parsed;
+      }
+    }
   } catch { return []; } finally { if (fd !== undefined) fs.closeSync(fd); }
 }
 
@@ -159,6 +180,18 @@ function scopeMemory(env) {
   } catch { return undefined; }
 }
 
+const appendLine = (file, text) => {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  for (let attempt = 1; ; attempt++) {
+    try {
+      fs.appendFileSync(file, text);
+      return;
+    } catch (e) {
+      if (attempt >= 5 || (e.code !== "EPERM" && e.code !== "EBUSY")) throw e;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+    }
+  }
+};
 const append = (event, env = process.env, print = (text) => process.stdout.write(text)) => {
   // The editor's shared app-server cannot give each hook process a different environment. Entomatical registers only its own
   // panel threads beside this script; all other sessions still have no destination and are ignored.
@@ -176,6 +209,13 @@ const append = (event, env = process.env, print = (text) => process.stdout.write
   const line = { t: Date.now(), ...scopeMemory(env) };
   if (env.ENTOMATICAL_TERMINAL_LAUNCH) line.terminal_launch_id = env.ENTOMATICAL_TERMINAL_LAUNCH;
   for (const k of KEEP) if (event[k] !== undefined) line[k] = event[k];
+  if (typeof line.prompt === "string") {
+    const cap = line.prompt.startsWith("<task-notification>") ? MAX_NOTIFICATION_PROMPT : MAX_PROMPT;
+    line.prompt = clipText(line.prompt, cap);
+  }
+  if (typeof line.last_assistant_message === "string") {
+    line.last_assistant_message = clipText(line.last_assistant_message, MAX_REPLY, true);
+  }
   if (codex && CODEX_TURN_HOOKS.has(event.hook_event_name)
     && typeof event.turn_id === "string" && /^[A-Za-z0-9._:-]{1,128}$/.test(event.turn_id)) line.turn_id = event.turn_id;
   const desc = describe(event);
@@ -187,7 +227,7 @@ const append = (event, env = process.env, print = (text) => process.stdout.write
   if (event.hook_event_name === "PostToolUse" && event.tool_name === "Agent") { const a = agentSummary(event); if (a) line.agent = a; }
   if (event.hook_event_name === "UserPromptSubmit") { const a = notifiedAgent(event.prompt); if (a) line.agent = a; }
   if (event.hook_event_name === "PermissionRequest" && typeof event.tool_name === "string") line.call = callId(event);
-  fs.appendFileSync(destination, JSON.stringify(line) + "\n");
+  appendLine(destination, JSON.stringify(line) + "\n");
   if (line.hook_event_name === "PostToolUse" && !line.agent_id && line.session_id) {
     // A separate hook process can wake the working agent at a tool boundary. Only receive consumes the message.
     const id = path.basename(destination, ".jsonl");
@@ -204,7 +244,7 @@ const append = (event, env = process.env, print = (text) => process.stdout.write
   const stop = refusalStop(sessionLines(destination, line.session_id), line);
   if (!stop) return; // Claude Code's own refusal applies
   // A line of its own after the refusal, which the board reads (Needs input with the reason); it is not counted as a refusal.
-  fs.appendFileSync(destination, JSON.stringify({ t: Date.now(), hook_event_name: "RefusalStop", session_id: line.session_id,
+  appendLine(destination, JSON.stringify({ t: Date.now(), hook_event_name: "RefusalStop", session_id: line.session_id,
     terminal_launch_id: line.terminal_launch_id, refusal_stop: stop }) + "\n");
   print(JSON.stringify(stopDecision(stop)));
 };
@@ -212,6 +252,8 @@ const parse = (text) => { try { return JSON.parse(text) ?? {}; } catch { return 
 if (require.main === module) {
   let data = "";
   process.stdin.setEncoding("utf8");
-  process.stdin.on("data", (c) => (data += c)).on("end", () => append(parse(data)));
+  process.stdin.on("error", () => {}).on("data", (c) => (data += c)).on("end", () => {
+    try { append(parse(data)); } catch { /* fail open: never interrupt the working session */ }
+  });
 }
 module.exports = { asks, hash, describe, agentSummary, notifiedAgent, background, callId, refusalStop, stopDecision, append, REFUSAL_REPEAT, REFUSAL_STREAK };

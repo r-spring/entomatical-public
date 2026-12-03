@@ -97,6 +97,15 @@ function git(dir, args) {
   return { ok: r.status === 0, out: ((r.status === 0 ? r.stdout : r.stderr || r.stdout) || String(r.error || "")).trim() };
 }
 
+const isIndexLock = (out) => /index\.lock|Unable to create .*\.lock/i.test(out);
+function gitRetryLock(dir, args) {
+  for (let attempt = 1; ; attempt++) {
+    const r = git(dir, args);
+    if (r.ok || attempt >= 5 || !isIndexLock(r.out)) return r;
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
+  }
+}
+
 /** Commits one plan file in the main checkout. Returns { committed: sha } or { skipped: why }; nothing to commit returns undefined. */
 function commitPlan(repo, file, task) {
   const rel = path.relative(repo, file).split(path.sep).join("/");
@@ -110,12 +119,16 @@ function commitPlan(repo, file, task) {
     const p = git(repo, ["rev-parse", "--git-path", d]);
     if (p.ok && fs.existsSync(path.resolve(repo, p.out))) return { skipped: "a rebase is under way in the main checkout" };
   }
-  const add = git(repo, ["add", "--", rel]);
-  if (!add.ok) return { skipped: `git add failed: ${add.out}` };
+  const add = gitRetryLock(repo, ["add", "--", rel]);
+  if (!add.ok) return { skipped: `git add failed: ${add.out}`, ...(isIndexLock(add.out) ? { locked: true } : {}) };
   if (git(repo, ["diff", "--cached", "--quiet", "--", rel]).ok) return undefined; // unchanged
   const msg = `Plan file ${rel}${task ? ` (card ${task})` : ""}\n\nCommitted by Entomatical's plan-folder hook (F98) so Run a plan… lists it on every machine after a pull.`;
-  const done = git(repo, ["commit", "-q", "-m", msg, "--", rel]);
-  if (!done.ok) return { skipped: `git commit failed: ${done.out}` };
+  const done = gitRetryLock(repo, ["commit", "-q", "-m", msg, "--", rel]);
+  if (!done.ok) {
+    // Do not leave the plan file staged in the main checkout's index if commit failed.
+    gitRetryLock(repo, ["reset", "-q", "HEAD", "--", rel]);
+    return { skipped: `git commit failed: ${done.out}`, ...(isIndexLock(done.out) ? { locked: true } : {}) };
+  }
   const sha = git(repo, ["rev-parse", "--short", "HEAD"]);
   return { committed: sha.ok ? sha.out : "?" };
 }
@@ -151,17 +164,31 @@ function settle(event, env = process.env, commit = commitPlan, pending = undefin
 
 /** The Stop output: commits each pending plan file once and clears the list, or undefined when nothing was pending. Never blocks. */
 function finish(event, env = process.env, pending, commit = commitPlan) {
-  let list;
-  try { list = fs.readFileSync(pending, "utf8"); } catch { return undefined; }
   const repo = repoOf(env, event?.cwd || process.cwd());
   if (!repo) return undefined;
-  fs.rmSync(pending, { force: true });
+  // Atomically claim the pending list so concurrent PostToolUse appends create a fresh list instead of being lost.
+  const claiming = `${pending}.${process.pid}.claiming`;
+  try { fs.renameSync(pending, claiming); } catch { return undefined; }
+  let list;
+  try { list = fs.readFileSync(claiming, "utf8"); }
+  catch { try { fs.rmSync(claiming, { force: true }); } catch { /* gone */ } return undefined; }
   const lines = [];
-  for (const file of new Set(list.split(/\r?\n/).filter(Boolean))) {
-    if (!fs.existsSync(file)) continue; // archived or deleted since
-    const r = commit(repo, file, env.ENTOMATICAL_TASK);
-    if (r?.committed) lines.push(`[plan folder] ${file} committed on ${BRANCH} (${r.committed}); not pushed`);
-    else if (r?.skipped) lines.push(`[plan folder] ${file} not committed: ${r.skipped}. Run a plan… lists it; the user commits it.`);
+  const retryLater = [];
+  try {
+    for (const file of new Set(list.split(/\r?\n/).filter(Boolean))) {
+      if (!fs.existsSync(file)) continue; // archived or deleted since
+      const r = commit(repo, file, env.ENTOMATICAL_TASK);
+      if (r?.committed) lines.push(`[plan folder] ${file} committed on ${BRANCH} (${r.committed}); not pushed`);
+      else if (r?.skipped) {
+        if (r.locked) retryLater.push(file);
+        lines.push(`[plan folder] ${file} not committed: ${r.skipped}. Run a plan… lists it; the user commits it.`);
+      }
+    }
+  } finally {
+    if (retryLater.length) {
+      try { fs.appendFileSync(pending, retryLater.map((f) => `${f}\n`).join("")); } catch { /* best effort */ }
+    }
+    try { fs.rmSync(claiming, { force: true }); } catch { /* gone */ }
   }
   return lines.length ? { systemMessage: lines.join("\n") } : undefined;
 }

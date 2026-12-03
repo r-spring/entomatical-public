@@ -2,6 +2,7 @@ import * as vscode from "vscode";
 import * as crypto from "crypto";
 import type { HelperOutput } from "./worker";
 import { hostClock } from "./local-time";
+import { copyText as toClipboard } from "./copy-text";
 
 /**
  * Refine draft, Improve prompt and a card's Review each run in their own editor tab beside the board (the user, 4 November 2026).
@@ -19,9 +20,15 @@ export interface ResultView { text: string; notes: string[]; done?: { goal: stri
 interface Run {
   requestId: string; kind: HelperKind; title: string; target: string; detail: string; draft: string; answers: string; prompt?: string;
   startedAt: number; finishedAt?: number; status: "running" | "done" | "failed" | "cancelled"; stage?: string;
-  log: { at: number; text: string }[]; segments: Segment[]; result?: ResultView; model?: string; error?: string; cancel: () => void;
+  log: { at: number; text: string }[]; logVersion: number; segments: Segment[]; result?: ResultView; model?: string; error?: string; cancel: () => void;
 }
-const LOG_LIMIT = 300, LOG_LINE_LIMIT = 400, STREAM_LIMIT = 120_000, STREAM_POST_MS = 150;
+interface DisplayState {
+  segments: Segment[];
+  latest: Map<string, Segment>;
+  chunkCount: number;
+  lastChunkLen: number;
+}
+const LOG_LIMIT = 300, LOG_LINE_LIMIT = 400, STREAM_LIMIT = 120_000, STREAM_POST_MS = 150, MAX_CLOSED_RUNS_PER_BOARD = 8;
 // A short substring from a provider can still reference its entire input packet. Own only the retained code units.
 const copyText = (text: string) => Buffer.from(text, "utf16le").toString("utf16le");
 const diagnostic = (text: string, limit = LOG_LINE_LIMIT) =>
@@ -29,18 +36,19 @@ const diagnostic = (text: string, limit = LOG_LINE_LIMIT) =>
 const finishedCancel = () => {};
 
 // Keep arrival order for eviction. The panel groups consecutive thinking or answer chunks for each model.
-function displaySegments(chunks: Segment[]) {
-  const segments: Segment[] = [], latest = new Map<string, Segment>();
-  for (const chunk of chunks) {
-    const previous = latest.get(chunk.source);
-    if (previous?.stream === chunk.stream) previous.text += chunk.text;
-    else {
-      const segment = { ...chunk };
-      segments.push(segment);
-      latest.set(chunk.source, segment);
-    }
+function foldDisplay(state: DisplayState, source: string, stream: Segment["stream"], text: string) {
+  const previous = state.latest.get(source);
+  if (previous?.stream === stream) previous.text += text;
+  else {
+    const segment = { source, stream, text };
+    state.segments.push(segment);
+    state.latest.set(source, segment);
   }
-  return segments;
+}
+function buildDisplay(chunks: Segment[]): DisplayState {
+  const state: DisplayState = { segments: [], latest: new Map(), chunkCount: chunks.length, lastChunkLen: chunks.at(-1)?.text.length ?? 0 };
+  for (const chunk of chunks) foldDisplay(state, chunk.source, chunk.stream, chunk.text);
+  return state;
 }
 const LABEL: Record<HelperKind, [string, string]> = { refine: ["Refine draft", "Refine"], improve: ["Improve prompt", "Improve"], work: ["Review work", "Review"] };
 /** The tab title: the button's name for the new-task box, or the short form and the task title for a card's box. */
@@ -49,7 +57,7 @@ export function helperTitle(kind: HelperKind, taskTitle?: string) {
   return `${LABEL[kind][1]}: ${taskTitle.length > 40 ? `${taskTitle.slice(0, 40)}…` : taskTitle}`;
 }
 
-export class HelperTabs {
+export class HelperTabs implements vscode.Disposable {
   static readonly viewType = "entomatical.helperTab";
   private panels = new Map<string, vscode.WebviewPanel>(); // one tab per draft box and button
   // A draft belongs to its board attachment until disposal (null). Work reviews belong to the card (undefined).
@@ -57,17 +65,19 @@ export class HelperTabs {
   private byRequest = new Map<string, string>(); // requestId -> key
   private timers = new Map<string, ReturnType<typeof setTimeout>>();
   private shown = new Map<string, number[]>(); // lengths at the last post; invalidated whenever the window slides
+  private shownLog = new Map<string, number>(); // logVersion at the last post, so unchanged logs are not re-cloned every 150 ms
+  private display = new Map<string, DisplayState>(); // incrementally grouped segments; invalidated on eviction/retire/close
   constructor(private readonly extensionUri: vscode.Uri) {}
 
   /** Opens (or reuses) the tab beside the board without taking focus, so typing on the board carries on. */
-  start(key: string, run: Omit<Run, "startedAt" | "status" | "log" | "segments">, boardKey?: number) {
+  start(key: string, run: Omit<Run, "startedAt" | "status" | "log" | "logVersion" | "segments">, boardKey?: number) {
     const previous = this.runs.get(key);
     // A new run on the same box and button replaces the old one, so the old call is stopped too (F19-3 in session 3482f4's review).
     if (previous) {
       this.retire(key, previous);
       if (previous.status === "running") previous.cancel();
     }
-    const entry = { ...run, boardKey, startedAt: Date.now(), status: "running" as const, log: [], segments: [] };
+    const entry = { ...run, boardKey, startedAt: Date.now(), status: "running" as const, log: [], logVersion: 0, segments: [] };
     this.runs.set(key, entry); this.byRequest.set(run.requestId, key);
     this.open(key, false);
     return this.progress(key, new WeakRef<Run>(entry));
@@ -84,6 +94,7 @@ export class HelperTabs {
       const line = diagnostic(text);
       entry.log.push({ at: Date.now(), text: line });
       if (entry.log.length > LOG_LIMIT) entry.log.shift();
+      entry.logVersion++;
       return line;
     };
     const append = (source: string, text: string, stream?: Segment["stream"]) => {
@@ -108,9 +119,10 @@ export class HelperTabs {
           count++;
         }
         if (count) chunks.splice(0, count);
-        if (excess) chunks[0].text = chunks[0].text.slice(excess);
+        if (excess) chunks[0].text = copyText(chunks[0].text.slice(excess));
         streamChars = STREAM_LIMIT;
         this.shown.delete(key);
+        this.display.delete(key);
       }
       this.post(key, true);
     };
@@ -163,8 +175,42 @@ export class HelperTabs {
   }
 
   private retireIfUnowned(key: string, run: Run & { boardKey?: number | null }) {
-    // A card offers Show progress for a work review only while it is running.
-    if (!this.panels.has(key) && (run.boardKey === null || (run.kind === "work" && run.status !== "running"))) this.retire(key, run);
+    if (this.panels.has(key)) return;
+    // A released board (null) retires immediately; unowned runs (undefined) and work reviews retire once non-running.
+    if (run.boardKey === null || ((run.boardKey === undefined || run.kind === "work") && run.status !== "running")) {
+      this.retire(key, run);
+      return;
+    }
+    if (run.status !== "running" && typeof run.boardKey === "number") {
+      // Refresh LRU position and cap retained closed non-running runs per board so refine/improve history cannot grow unbounded.
+      this.runs.delete(key);
+      this.runs.set(key, run);
+      this.pruneClosedForBoard(run.boardKey);
+    }
+  }
+
+  private pruneClosedForBoard(boardKey: number) {
+    const closed: [string, Run & { boardKey?: number | null }][] = [];
+    for (const [k, r] of this.runs) {
+      if (r.boardKey === boardKey && r.status !== "running" && !this.panels.has(k)) closed.push([k, r]);
+    }
+    const excess = closed.length - MAX_CLOSED_RUNS_PER_BOARD;
+    for (let i = 0; i < excess; i++) this.retire(closed[i][0], closed[i][1]);
+  }
+
+  dispose() {
+    for (const timer of this.timers.values()) clearTimeout(timer);
+    this.timers.clear();
+    const panels = [...this.panels.values()];
+    this.panels.clear();
+    this.runs.clear();
+    this.byRequest.clear();
+    this.shown.clear();
+    this.shownLog.clear();
+    this.display.clear();
+    for (const panel of panels) {
+      try { panel.dispose(); } catch { /* already disposed */ }
+    }
   }
 
   private retire(key: string, run: Run) {
@@ -172,6 +218,8 @@ export class HelperTabs {
     if (this.byRequest.get(run.requestId) === key) this.byRequest.delete(run.requestId);
     this.clearPost(key);
     this.shown.delete(key);
+    this.shownLog.delete(key);
+    this.display.delete(key);
   }
 
   private open(key: string, reveal: boolean) {
@@ -189,8 +237,9 @@ export class HelperTabs {
 <html lang="en"><head><meta charset="UTF-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${panel.webview.cspSource}; script-src 'nonce-${nonce}';">
 <link rel="stylesheet" href="${uri("board.css")}"></head>
-<body class="helper-tab"><script nonce="${nonce}" src="${uri("usage.js")}"></script><script nonce="${nonce}" src="${uri("helper-tab.js")}"></script></body></html>`;
+<body class="helper-tab"><script nonce="${nonce}" src="${uri("usage.js")}"></script><script nonce="${nonce}" src="${uri("copy-select.js")}"></script><script nonce="${nonce}" src="${uri("helper-tab.js")}"></script></body></html>`;
     panel.webview.onDidReceiveMessage((m) => {
+      if (m?.type === "copyText") return toClipboard(m.text); // F142, before the run checks: a finished or replaced run's text copies too
       if (this.panels.get(key) !== panel) return;
       const current = this.runs.get(key);
       if (m?.type === "ready") { this.post(key); return; }
@@ -209,6 +258,8 @@ export class HelperTabs {
       this.panels.delete(key);
       this.clearPost(key);
       this.shown.delete(key);
+      this.shownLog.delete(key);
+      this.display.delete(key);
       const current = this.runs.get(key);
       if (current) this.retireIfUnowned(key, current);
     });
@@ -229,21 +280,49 @@ export class HelperTabs {
     this.clearPost(key);
     this.send(key, false);
   }
+  private syncDisplay(key: string, run: Run): Segment[] {
+    const chunks = run.segments;
+    let state = this.display.get(key);
+    if (!state) {
+      state = buildDisplay(chunks);
+      this.display.set(key, state);
+      return state.segments;
+    }
+    if (state.chunkCount > 0 && state.chunkCount <= chunks.length) {
+      const prev = chunks[state.chunkCount - 1];
+      if (prev.text.length > state.lastChunkLen) {
+        foldDisplay(state, prev.source, prev.stream, prev.text.slice(state.lastChunkLen));
+      }
+    }
+    for (let i = state.chunkCount; i < chunks.length; i++) {
+      const chunk = chunks[i];
+      foldDisplay(state, chunk.source, chunk.stream, chunk.text);
+    }
+    state.chunkCount = chunks.length;
+    state.lastChunkLen = chunks.at(-1)?.text.length ?? 0;
+    return state.segments;
+  }
+
   private send(key: string, partial: boolean) {
     const run = this.runs.get(key), panel = this.panels.get(key);
     if (!run || !panel) return;
     // Append deltas until eviction changes segment offsets, then replace the panel's stream window.
-    const had = this.shown.get(key), segments = displaySegments(run.segments);
+    const had = this.shown.get(key), segments = this.syncDisplay(key, run);
     this.shown.set(key, segments.map((s) => s.text.length));
+    const logChanged = this.shownLog.get(key) !== run.logVersion;
+    this.shownLog.set(key, run.logVersion);
     if (partial) {
-      const head = { requestId: run.requestId, status: run.status, stage: run.stage, log: run.log };
+      const head: { requestId: string; status: Run["status"]; stage?: string; log?: Run["log"] } = {
+        requestId: run.requestId, status: run.status, stage: run.stage,
+        ...(logChanged ? { log: run.log } : {}),
+      };
       if (had) {
         const append = segments.flatMap((s, i) => (s.text.length === had[i] ? [] : [{ i, source: s.source, stream: s.stream, text: s.text.slice(had[i] ?? 0) }]));
         void panel.webview.postMessage({ partial: true, run: head, append });
       } else void panel.webview.postMessage({ partial: true, run: { ...head, segments } });
       return;
     }
-    const { cancel, boardKey, ...shown } = run;
+    const { cancel, boardKey, logVersion, ...shown } = run;
     // The webview's own zone can differ from the machine's (an hour behind on Windows, 5 November 2026), as the board's does.
     void panel.webview.postMessage({ run: { ...shown, segments, sent: sentText(run) }, ...hostClock() });
   }
@@ -263,17 +342,15 @@ export function usageNote(usage: any): string | undefined {
 }
 /** At most n items in one line, then how many more (the receipt keeps the whole list). */
 const firstOf = (list: string[], n = 20) => list.slice(0, n).join(", ") + (list.length > n ? `, and ${list.length - n} more` : "");
-const where = (target: string) => target === "new" ? "under the new-task box" : "under this task's follow-up box";
-
 /** Refine draft's result, as the board shows it. */
-export function refineView(value: any, target: string): ResultView {
-  const apply = `The result is also on the board ${where(target)}: apply it, or answer the questions, there.`;
+export function refineView(value: any): ResultView {
+  const apply = "The result is also on the board under the new-task box: apply it, or answer the questions, there.";
   if (value.kind === "unchanged") return { text: "Your draft is already clear.", notes: [apply] };
   if (value.kind === "questions") return { text: value.questions.map((q: any) => [q.question, `Why: ${q.reason}`, q.suggested ? `Suggested answer: ${q.suggested}` : ""].filter(Boolean).join("\n")).join("\n\n"), notes: [apply] };
   return { text: value.revision, notes: [...(value.assumptions || []).map((a: string) => `Assumption: ${a}`), apply] };
 }
 /** Improve prompt's result: the execution prompt, or the contradictions that left it unfinished. */
-export function improveView(result: any, target: string): ResultView {
+export function improveView(result: any): ResultView {
   if (!result.rendered) return { text: (result.record?.conflicts || []).map((k: any) => `Earlier: ${k.earlier}\nLater: ${k.later}\nWhy: ${k.why}`).join("\n\n"),
     notes: ["Clarification is unfinished: a consequential contradiction remains. Edit the draft to resolve it, then improve it again."] };
   const t = result.tally;
@@ -285,5 +362,5 @@ export function improveView(result: any, target: string): ResultView {
     ...(result.sourceOnly?.length ? [`Only in pasted material, not as an instruction: ${firstOf(result.sourceOnly)}`] : []),
     ...(result.oversize ? [`This prompt is ${result.oversize.chars} characters, over the ${result.oversize.limit}-character limit: the board will not apply it.`] : []),
     ...(result.lint || []).map((f: any) => `Check: ${f.message} (${f.text})`),
-    `The improved prompt is also on the board ${where(target)}: ${result.oversize ? "copy what you need from it there" : "apply it there"}.`] };
+    `The improved prompt is also on the board under the new-task box: ${result.oversize ? "copy what you need from it there" : "apply it there"}.`] };
 }

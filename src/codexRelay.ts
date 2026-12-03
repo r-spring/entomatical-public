@@ -1,16 +1,17 @@
 // The board's end of the Codex relay (wrapper/entomatical-codex.js, F37): a connection to the socket the relay opens for this window,
 // shaped like the one tools/codex-panel-bridge.cjs was given inside the Codex extension. No vscode import, so a node test can run it.
 import * as fs from "fs";
+import { createHash } from "crypto";
 import * as net from "net";
 import * as os from "os";
 import * as path from "path";
 
 /** Where installed windows place the relay; chatgpt.cliExecutable names this path while the relay is on. */
-export const RELAY = path.join(os.homedir(), ".entomatical", "entomatical-codex");
+export const RELAY = path.join(os.homedir(), ".entomatical", process.platform === "win32" ? "entomatical-codex.exe" : "entomatical-codex");
 /** The real codex the relay starts: this file's first line. */
 export const CODEX_INNER = path.join(os.homedir(), ".entomatical", "codex-inner");
-/** The relay's socket for the extension host with this pid (the relay's parent). */
-export const relaySocket = (pid: number) => path.join(os.homedir(), ".entomatical", "codex-relay", `${pid}.sock`);
+/** The per-host Unix socket, or on Windows the private file announcing the named pipe. */
+export const relaySocket = (pid: number) => path.join(os.homedir(), ".entomatical", "codex-relay", `${pid}.${process.platform === "win32" ? "endpoint" : "sock"}`);
 
 type Message = { id?: unknown; method?: string; params?: Record<string, unknown>; result?: unknown; error?: unknown };
 export interface RelayHandlers {
@@ -25,13 +26,17 @@ export interface RelayConnection {
   sendRequest(provider: string, id: string, method: string, params: unknown): void;
   connect(waitMs: number): Promise<boolean>;
   seen(threadId: string, ms: number): Promise<boolean>;
+  dispose(): void;
 }
+
+const MAX_RELAY_BUFFER = 16 * 1024 * 1024;
 
 export function relayConnection(socket = relaySocket(process.pid)): RelayConnection {
   const providers = new Set<RelayHandlers>();
   const watchers = new Set<{ threadId: string; done: (v: boolean) => void }>();
-  let sock: net.Socket | undefined, ready = false, connecting: Promise<boolean> | undefined;
+  let sock: net.Socket | undefined, ready = false, disposed = false, connecting: Promise<boolean> | undefined;
   const each = (fn: (h: RelayHandlers) => void) => { for (const h of [...providers]) try { fn(h); } catch { /* one provider's fault */ } };
+  const clearWatchers = () => { for (const w of [...watchers]) w.done(false); };
 
   const receive = (raw: string, first: () => void) => {
     let e: { dir?: string; line?: string; ready?: boolean };
@@ -39,8 +44,9 @@ export function relayConnection(socket = relaySocket(process.pid)): RelayConnect
     if (e.dir === "relay") {
       const was = ready;
       ready = !!e.ready;
+      first();
       if (ready && !was) each((h) => h.onInitialized?.());
-      return first();
+      return;
     }
     let m: Message;
     try { m = JSON.parse(e.line ?? ""); } catch { return; }
@@ -56,21 +62,55 @@ export function relayConnection(socket = relaySocket(process.pid)): RelayConnect
     }
   };
 
-  const once = () => new Promise<boolean>((resolve) => {
-    const c = net.connect(socket);
+  const once = (timeoutMs: number) => new Promise<boolean>((resolve) => {
+    if (disposed) return resolve(false);
+    let address = socket, proof: string | undefined;
+    if (process.platform === "win32") {
+      try { proof = fs.readFileSync(socket, "utf8"); } catch { return resolve(false); }
+      if (!/^[a-f0-9]{64}$/.test(proof)) return resolve(false);
+      address = `\\\\.\\pipe\\entomatical-codex-${createHash("sha256").update(proof).digest("hex")}`;
+    }
+    const c = net.connect(address);
     let opened = false, buf = "";
-    const first = () => { if (!opened) { opened = true; sock = c; resolve(true); } };
+    const timeout = setTimeout(() => { if (!opened) c.destroy(); }, Math.max(50, Math.min(1000, timeoutMs)));
+    timeout.unref?.();
+    const first = () => {
+      if (opened) return;
+      opened = true;
+      clearTimeout(timeout);
+      if (disposed) { c.destroy(); resolve(false); return; }
+      sock = c;
+      resolve(true);
+    };
+    if (proof) c.once("connect", () => { if (!c.destroyed && c.writable) c.write(proof + "\n"); });
     c.setEncoding("utf8");
     c.on("data", (d: string) => {
+      if (buf.length + d.length > MAX_RELAY_BUFFER) {
+        buf = "";
+        c.destroy();
+        return;
+      }
       buf += d;
-      for (let i; (i = buf.indexOf("\n")) >= 0; buf = buf.slice(i + 1)) receive(buf.slice(0, i), first);
+      let pos = 0;
+      for (;;) {
+        const nl = buf.indexOf("\n", pos);
+        if (nl < 0) break;
+        const line = buf.slice(pos, nl);
+        pos = nl + 1;
+        receive(line, first);
+        if (c.destroyed) { buf = ""; return; }
+      }
+      if (pos > 0) buf = buf.slice(pos);
     });
     c.on("error", () => { /* close follows */ });
     c.on("close", () => {
+      clearTimeout(timeout);
+      buf = "";
       if (!opened) return resolve(false);
       if (sock === c) sock = undefined;
       ready = false;
-      each((h) => h.onFatalError?.(new Error("Codex's panel process ended")));
+      clearWatchers();
+      if (!disposed) each((h) => h.onFatalError?.(new Error("Codex's panel process ended")));
     });
   });
 
@@ -81,29 +121,47 @@ export function relayConnection(socket = relaySocket(process.pid)): RelayConnect
       return { dispose: () => void providers.delete(handlers) };
     },
     sendRequest(_provider, id, method, params) {
-      if (!sock) throw new Error("Codex's panel process is not connected");
+      if (!sock || sock.destroyed || !sock.writable) throw new Error("Codex's panel process is not connected");
       sock.write(JSON.stringify({ jsonrpc: "2.0", id: `ento-${id}`, method, params }) + "\n");
     },
     /** Resolves true once connected and the relay has said whether its server is ready; polls for the socket until waitMs. */
     connect(waitMs) {
-      if (sock) return Promise.resolve(true);
+      if (disposed) return Promise.resolve(false);
+      if (sock && !sock.destroyed && sock.writable) return Promise.resolve(true);
       return connecting ??= (async () => {
         const end = Date.now() + waitMs;
         try {
           for (;;) {
-            if (fs.existsSync(socket) && await once()) return true;
-            if (Date.now() >= end) return false;
-            await new Promise((r) => setTimeout(r, 200));
+            if (disposed) return false;
+            const remaining = Math.max(1, end - Date.now());
+            if (fs.existsSync(socket) && await once(remaining)) return true;
+            if (disposed || Date.now() >= end) return false;
+            await new Promise((r) => {
+              const t = setTimeout(r, Math.min(200, Math.max(1, end - Date.now())));
+              t.unref?.();
+            });
           }
         } finally { connecting = undefined; }
       })();
     },
     seen(threadId, ms) {
+      if (disposed) return Promise.resolve(false);
       return new Promise((resolve) => {
         const w = { threadId, done: (v: boolean) => { clearTimeout(timer); watchers.delete(w); resolve(v); } };
         const timer = setTimeout(() => w.done(false), ms);
+        timer.unref?.();
         watchers.add(w);
       });
+    },
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      ready = false;
+      const current = sock;
+      sock = undefined;
+      clearWatchers();
+      providers.clear();
+      try { current?.destroy(); } catch { /* already closed */ }
     },
   };
 }

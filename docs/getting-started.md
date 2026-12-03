@@ -1,6 +1,6 @@
 # Entomatical quick start
 
-This walkthrough installs Entomatical 0.8.37, runs one small coding task in its own Git worktree, and brings the result back into your project.
+This walkthrough installs Entomatical 0.8.39, runs one small coding task in its own Git worktree, and brings the result back into your project.
 
 ## Before you start
 
@@ -17,28 +17,28 @@ Entomatical uses the account you set up with the provider and that account's bil
 
 ## Download and install
 
-Download **entomatical-0.8.37-win32-x64.vsix** or **entomatical-0.8.37-linux-x64.vsix** for your machine. The **SHA256SUMS** file lists the checksums for both downloads. [Release page](https://github.com/r-spring/entomatical-public/releases/tag/v0.8.37)
+Download **entomatical-0.8.39-win32-x64.vsix** or **entomatical-0.8.39-linux-x64.vsix** for your machine. The **SHA256SUMS** file lists the checksums for both downloads. [Release page](https://github.com/r-spring/entomatical-public/releases/tag/v0.8.39)
 
 Compare the hash with the corresponding line in **SHA256SUMS**. On Windows:
 
 ```powershell
-Get-FileHash -Algorithm SHA256 -LiteralPath .\entomatical-0.8.37-win32-x64.vsix
+Get-FileHash -Algorithm SHA256 -LiteralPath .\entomatical-0.8.39-win32-x64.vsix
 ```
 
 On Linux:
 
 ```sh
-grep 'entomatical-0.8.37-linux-x64.vsix$' SHA256SUMS | sha256sum -c -
+grep 'entomatical-0.8.39-linux-x64.vsix$' SHA256SUMS | sha256sum -c -
 ```
 
 Open the Command Palette, run **Extensions: Install from VSIX…**, select the download, and reload if prompted. For terminal installation, use the command for your editor:
 
 ```powershell
-code --install-extension .\entomatical-0.8.37-win32-x64.vsix
+code --install-extension .\entomatical-0.8.39-win32-x64.vsix
 ```
 
 ```sh
-codium --install-extension ./entomatical-0.8.37-linux-x64.vsix
+codium --install-extension ./entomatical-0.8.39-linux-x64.vsix
 ```
 
 For VS Code on Linux, use `code` in place of `codium`. Check **Extensions** in your active profile for **Entomatical**. [VSIX installation guide](https://code.visualstudio.com/docs/configure/extensions/extension-marketplace#_install-from-a-vsix)
@@ -57,7 +57,7 @@ Choose a signed-in provider account. Give the card a short title such as **Docum
 
 > Add one sentence near the top of README.md explaining how to run this project's tests. Use a command already documented or configured in the repository. Leave the rest of the file alone.
 
-Add the task. Cards start automatically by default. Set `entomatical.autoStart` to `false` if you want to queue them first. **Running** means the card has an active turn. Open the session when it **Needs input**. When the card reaches **Review**, inspect the agent's reply and the diff in the card's worktree. Send a follow-up if the work needs another pass.
+Add the task. Cards start automatically by default. Set `entomatical.autoStart` to `false` if you want to queue them first. **Running** means the card has an active turn. Open the session when it **Needs input**. When the card reaches **Review**, inspect the agent's reply and the diff in the card's worktree. If the work needs another pass, use **Focus** and type in the session.
 
 ## Review and integrate
 
@@ -73,7 +73,7 @@ Add the task. Cards start automatically by default. Set `entomatical.autoStart` 
 | No account appears | Sign in with the provider CLI from the editor's environment. Verify the executable is on PATH and reload after changing PATH. |
 | A card remains in **Needs input** | Open the session and check for a provider approval, login prompt, or interactive question. |
 | A Codex editor session won't open | Verify the standalone Codex path and editor extension. Consult the Codex setup section or try terminal mode. |
-| **Review** shows an incomplete change | Open the diff and the provider's reply. Send a follow-up for the missing part. |
+| **Review** shows an incomplete change | Open the diff and the provider's reply. Use **Focus** and ask for the missing part in the session. |
 | **Finish** warns about Git changes or conflicts | Read the proposed steps and reported files. Resolve the conflict before confirming integration. |
 
 For a bug report, include the Entomatical version, editor version, OS, provider version, and session mode. Use a disposable repository and remove credentials, prompts, replies, and private paths from logs. [Troubleshooting](https://github.com/r-spring/entomatical-public/blob/main/docs/user-guide.md#troubleshooting) · [Open an issue](https://github.com/r-spring/entomatical-public/issues)

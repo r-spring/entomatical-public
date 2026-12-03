@@ -5,9 +5,28 @@ import { promisify } from "util";
 export function trackSpeechChild(child: ChildProcess) {
   let settled = false, terminating = false;
   let escalation: NodeJS.Timeout | undefined;
+  let exitGrace: NodeJS.Timeout | undefined;
   const closed = new Promise<void>(resolve => {
-    const finish = () => { settled = true; clearTimeout(escalation); resolve(); };
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(escalation);
+      clearTimeout(exitGrace);
+      resolve();
+    };
+    const onExit = () => {
+      if (settled || exitGrace) return;
+      clearTimeout(escalation);
+      // If a grandchild/driver thread keeps inherited stdio open after exit, "close" may never fire.
+      exitGrace = setTimeout(() => {
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+        finish();
+      }, 1500);
+    };
     child.once("close", finish);
+    child.once("exit", onExit);
+    if (child.exitCode !== null || child.signalCode !== null) onExit();
     // An error with a PID can mean kill failed. Keep waiting for close in that case.
     child.on("error", () => { if (!child.pid) finish(); });
   });
@@ -40,8 +59,8 @@ export async function runSpeechFile(exe: string, args: string[], env: NodeJS.Pro
     if (timedOut) throw new Error("Local transcription timed out.");
     return output;
   } finally {
-    await child.closed;
     clearTimeout(timeout);
     signal.removeEventListener("abort", child.terminate);
+    await child.closed;
   }
 }
