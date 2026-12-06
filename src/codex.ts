@@ -1,5 +1,5 @@
 // Codex (OpenAI) account, models and usage, read through the Codex CLI's own app-server protocol (JSON-RPC lines on stdio),
-// plus its per-thread rollout files (token counts, spawned agents, found sessions). See the Codex event contract.
+// plus its per-thread rollout files (rate limits, spawned agents, found sessions). See the Codex event contract.
 // Entomatical never opens Codex's login file (auth.json): sign-in, the account's email and its quota all come from the CLI.
 import * as fs from "fs";
 import * as os from "os";
@@ -7,11 +7,11 @@ import * as path from "path";
 import { ChildProcess, execFile, execFileSync, spawn, spawnSync } from "child_process";
 import { createInterface } from "readline";
 import type { Account, Status } from "./board";
-import type { Measurement, Tokens } from "./metrics";
 import { CodexWsl, fromWsl, rememberCodexHome, toWsl, WSL_PREFIX, wslCommand, wslEnv } from "./wsl";
 import { isTempRoot } from "./workspace";
 import { Exchange, inRepo, inside, LiveSession, perPass, readUsage, REPLY_CAP, Subagent, Usage, USAGE_DIR, usageKey, UsageWindow, writeFileAtomic } from "./sessions";
 import { exactModel } from "./models";
+import { codexShellEnv, programPath } from "./program";
 
 /** The CLI's own folder. There is one Codex account: whichever this folder is signed into. */
 export let CODEX_DIR = process.env.CODEX_HOME || path.join(os.homedir(), ".codex");
@@ -40,9 +40,9 @@ export function useCodexWsl(distro: string | undefined, home: string) {
 export function findCodexWsl(): { distro: string; home: string } | undefined {
   try {
     // Keep the synchronous startup probe tightly bounded; if WSL is slow or hung, callers fall back to async findCodexWslLater().
-    const distro = ubuntuIn(execFileSync("wsl.exe", WSL_LIST, { encoding: "utf16le", timeout: 2_000, windowsHide: true }));
+    const distro = ubuntuIn(execFileSync(programPath("wsl.exe"), WSL_LIST, { encoding: "utf16le", timeout: 2_000, windowsHide: true }));
     if (!distro) return undefined;
-    const home = execFileSync("wsl.exe", wslHomeArgs(distro), { encoding: "utf8", timeout: 3_000, windowsHide: true }).trim();
+    const home = execFileSync(programPath("wsl.exe"), wslHomeArgs(distro), { encoding: "utf8", timeout: 3_000, windowsHide: true }).trim();
     return home ? { distro, home } : undefined;
   } catch { return undefined; }
 }
@@ -52,7 +52,7 @@ const wslHomeArgs = (distro: string) => ["-d", distro, "--exec", "/bin/bash", "-
 /** findCodexWsl without blocking the extension host: for the retries while WSL does not answer. */
 export async function findCodexWslLater(): Promise<{ distro: string; home: string } | undefined> {
   const run = (args: string[], encoding: BufferEncoding) => new Promise<string | undefined>((ok) => {
-    try { execFile("wsl.exe", args, { encoding, timeout: 15_000, windowsHide: true }, (e, out) => ok(e ? undefined : String(out))); }
+    try { execFile(programPath("wsl.exe"), args, { encoding, timeout: 15_000, windowsHide: true }, (e, out) => ok(e ? undefined : String(out))); }
     catch { ok(undefined); }
   });
   const distro = ubuntuIn((await run(WSL_LIST, "utf16le")) ?? "");
@@ -91,7 +91,8 @@ export const fromCodexPath = (p: string) => (wsl ? fromWsl(p, wsl.distro) : p);
 
 /** How to start `codex <args>` in `cwd`: in WSL mode through wsl.exe, otherwise the binary itself. `env` gets what must cross into WSL. */
 export function codexCommand(args: string[], cwd?: string, env: NodeJS.ProcessEnv = process.env): { file: string; args: string[]; env: NodeJS.ProcessEnv } {
-  if (!wsl) { nativeAllowed(); return { file: codexBinary(), args, env }; }
+  // Windows: never the Store alias pwsh, which Codex's sandbox cannot start (codexShellEnv).
+  if (!wsl) { nativeAllowed(); return { file: codexBinary(), args, env: codexShellEnv(env) }; }
   // TMPDIR: the card's temporary folder in the workspace (workspace.ts), as its /mnt path, so WSL Codex does not use the distro's /tmp.
   return { ...wslCommand(wsl, args, cwd), env: wslEnv(env, ["ENTOMATICAL_EVENTS", "ENTOMATICAL_REPO", "TMPDIR"], ["ENTOMATICAL_TASK", "ENTOMATICAL_RUNTIME", "ENTOMATICAL_SESSION", "ENTOMATICAL_NO_SYNC", "ENTOMATICAL_PARENT", "ENTOMATICAL_ROOT", "ENTOMATICAL_TERMINAL_LAUNCH"]) };
 }
@@ -99,8 +100,9 @@ export function codexCommand(args: string[], cwd?: string, env: NodeJS.ProcessEn
 let binary: string | undefined;
 /** The installed `codex` on PATH, which the user keeps current; never the Codex extension's bundled copy, which updates rarely.
  *  The extension sets `entomatical.codexPath` here when it is not empty. */
-export const codexBinary = () => (binary ??= installedBinary());
-export const setCodexBinary = (file: string) => { binary = nativeCodexBinary(file); };
+// Windows: a full path, never a name the working folder could answer (audit of 3 December 2026, finding 1).
+export const codexBinary = () => (binary ??= programPath(installedBinary()));
+export const setCodexBinary = (file: string) => { binary = programPath(nativeCodexBinary(file)); };
 /** The native codex.exe an npm install keeps beside its launchers in `dir`, x64 first. */
 const npmVendor = (dir: string) => [["x64", "x86_64-pc-windows-msvc"], ["arm64", "aarch64-pc-windows-msvc"]].map(([cpu, triple]) =>
   path.win32.join(dir, "node_modules", "@openai", "codex", "node_modules", "@openai", `codex-win32-${cpu}`, "vendor", triple, "bin", "codex.exe"));
@@ -140,6 +142,7 @@ export function installedBinary(pathVar = process.env.PATH ?? process.env.Path ?
   for (const dir of pathVar.split(win ? ";" : ":").filter(Boolean)) {
     const join = win ? path.win32.join : path.posix.join;
     if (!win) { if (path.posix.isAbsolute(dir) && exists(join(dir, "codex"))) return join(dir, "codex"); continue; }
+    if (!/^[A-Za-z]:[\\/]|^\\\\/.test(dir)) continue; // a relative entry (".", "bin") would name a file in the working folder
     if (exists(join(dir, "codex.exe"))) return join(dir, "codex.exe");
     if (exists(join(dir, "codex.cmd"))) { const exe = vendor(dir).find((f) => exists(f)); if (exe) return exe; }
   }
@@ -150,7 +153,7 @@ export function installedBinary(pathVar = process.env.PATH ?? process.env.Path ?
 export function codexVersion(file: string, args = ["--version"]): Promise<string | undefined> {
   return new Promise((ok) => {
     try {
-      execFile(nativeCodexBinary(file), args, { timeout: 15_000, windowsHide: true }, (e, out) => ok(e ? undefined : String(out).trim().split(/\r?\n/)[0] || undefined));
+      execFile(programPath(nativeCodexBinary(file)), args, { timeout: 15_000, windowsHide: true }, (e, out) => ok(e ? undefined : String(out).trim().split(/\r?\n/)[0] || undefined));
     } catch { ok(undefined); } // spawn throws at once for some files (a .cmd on Windows)
   });
 }
@@ -242,7 +245,7 @@ function killAppServerChild(child: ChildProcess, detached: boolean): void {
     return;
   }
   if (process.platform === "win32") {
-    execFile("taskkill", ["/PID", String(pid), "/T", "/F"], { windowsHide: true }, (error) => {
+    execFile(programPath("taskkill"), ["/PID", String(pid), "/T", "/F"], { windowsHide: true }, (error) => {
       if (error && aliveChild()) try { child.kill(); } catch { /* already gone */ }
     });
     return;
@@ -436,6 +439,7 @@ export function hookArgs(hook = CODEX_HOOK): string[] {
   const command = JSON.stringify(hookCommand(hook));
   return CODEX_HOOKS.flatMap((event) => ["-c", `hooks.${event}=[{matcher="*",hooks=[{type="command",command=${command}}]}]`]);
 }
+// shortcut: "node" is looked up by the shell Codex runs hooks in, which Entomatical does not control (audit of 3 December 2026, finding 1).
 const hookCommand = (hook: string) => `node "${toCodexPath(hook).replace(/\\/g, "/")}"`; // in WSL: the WSL node and /mnt/c path
 
 /** The same hook definitions as hookArgs, for a thread started in the editor's existing app-server. */
@@ -611,11 +615,9 @@ export async function approveCodex({ hooks, folder, worktree }: Pick<CodexApprov
 }
 
 // ---- Rollout files: ~/.codex/sessions/YYYY/MM/DD/rollout-<time>-<thread id>.jsonl, one JSON record per line, flushed per line.
-// The board reads them for token counts (`token_count`), spawned agents (`SubAgentActivity` items), prompts and, for found sessions, status.
+// The board reads them for rate limits (`token_count`), spawned agents (`SubAgentActivity` items), prompts and, for found sessions, status.
 
 let SESSIONS = path.join(CODEX_DIR, "sessions");
-const zero = (): Tokens => ({ input: 0, cacheRead: 0, cacheWrite: 0, output: 0 });
-const add = (a: Tokens, b: Tokens) => { for (const k of Object.keys(a) as Array<keyof Tokens>) a[k] += b[k]; };
 const firstLine = (s: string) => s.trim().split("\n")[0].slice(0, 120);
 
 export type RolloutTerminalFact = Readonly<{
@@ -673,13 +675,7 @@ export interface Rollout {
   turns: number;
   /** Unanswered tool calls by call id; true when the call needs the user's approval (an escalated command or a patch). */
   pending: Map<string, boolean>;
-  /** Codex counts cached input inside input; here input excludes it, so the four add up as for Claude. */
-  tokens: Tokens;
-  models: Record<string, Tokens>;
-  /** The thread's running total at the last token_count, as Codex wrote it (input excluding cached, as above). */
-  lastTotal?: Tokens;
-  contextWindow?: number;
-  /** Time of the last token count, in ms. */
+  /** Time of the last token_count event (it carries the rate limits), in ms. */
   at?: number;
   rateLimits?: unknown;
   /** Spawned agents by thread id: path or task, started | interacted | completed, nickname. */
@@ -762,12 +758,6 @@ function applyRolloutBytes(c: RolloutEntry, bytes: Buffer) {
   }
 }
 
-const usageOf = (u: any): Tokens | undefined => {
-  const n = (v: unknown) => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : undefined);
-  const input = n(u?.input_tokens), cached = n(u?.cached_input_tokens) ?? 0, write = n(u?.cache_write_input_tokens) ?? 0, output = n(u?.output_tokens);
-  return input === undefined || output === undefined ? undefined : { input: Math.max(0, input - cached), cacheRead: cached, cacheWrite: write, output };
-};
-
 function apply(s: Rollout, r: any) {
   const p = r?.payload, at = Date.parse(r?.timestamp) || Date.now();
   if (!p || typeof p !== "object") return;
@@ -794,18 +784,6 @@ function apply(s: Rollout, r: any) {
       s.turn = "review"; s.done = false; s.pending.clear();
     }
     else if (p.type === "token_count") {
-      // Codex often writes the same token_count 2-4 times with no response between (measured: one rollout's last_token_usage summed to
-      // 2,901,427 against its own final total of 1,915,232). So the thread's running total decides: each event adds what the total grew by,
-      // and a repeat adds nothing. A total that went down means Codex restarted its counters, so that total is all new. Without a total, last.
-      const total = usageOf(p.info?.total_token_usage), last = usageOf(p.info?.last_token_usage), prev = s.lastTotal;
-      let grew = last;
-      if (total) {
-        const keys = Object.keys(total) as Array<keyof Tokens>;
-        grew = prev && keys.every((k) => total[k] >= prev[k]) ? Object.fromEntries(keys.map((k) => [k, total[k] - prev[k]])) as unknown as Tokens : total;
-        s.lastTotal = total;
-      }
-      if (grew) { add(s.tokens, grew); const m = s.model ?? "unknown"; add((s.models[m] ??= zero()), grew); }
-      if (typeof p.info?.model_context_window === "number") s.contextWindow = p.info.model_context_window;
       if (p.rate_limits && typeof p.rate_limits === "object") s.rateLimits = p.rate_limits;
       s.at = at;
     } else if (p.type === "item_completed") {
@@ -874,7 +852,7 @@ function readRolloutNow(file: string): Rollout | undefined {
     }
     if (!c) {
       c = { identity, offset: 0, modified: st.mtimeNs, changed: st.ctimeNs, head: Buffer.alloc(0), end: Buffer.alloc(0), fragments: [], fragmentBytes: 0, skipping: false,
-        state: { file, thread: path.basename(file, ".jsonl").slice(-36), exchanges: [], turns: 0, pending: new Map(), tokens: zero(), models: {}, agents: new Map(), steps: 0, doing: "starting", done: false } };
+        state: { file, thread: path.basename(file, ".jsonl").slice(-36), exchanges: [], turns: 0, pending: new Map(), agents: new Map(), steps: 0, doing: "starting", done: false } };
       lruSet(rollouts, file, c, ROLLOUT_CACHE_LIMIT);
     }
     const updateEnd = (bytes: Buffer) => {
@@ -946,7 +924,7 @@ export async function pruneCodexHelpers(repo: string, folder: string, thread: st
   const executable = wsl ? "wsl.exe" : process.platform === "win32" ? "python.exe" : "python3";
   if (wsl) args.unshift("-d", wsl.distro, "--exec", "python3");
   await new Promise<void>((resolve, reject) => {
-    execFile(executable, args,
+    execFile(programPath(executable), args,
       { cwd: os.homedir(), windowsHide: true, timeout: 45_000 }, (e, _out, stderr) => {
         if (!e) return resolve();
         const why = stderr.includes("No module named 'psutil'") ? "Python needs psutil to inspect the helpers."
@@ -1025,12 +1003,11 @@ export function codexHarness(thread: string): { version?: string; entrypoint?: s
   return { version: p.cli_version, entrypoint: typeof p.originator === "string" ? p.originator : typeof p.source === "string" ? p.source : undefined };
 }
 
-const NO_CACHE_WRITES ="Codex reports no cache writes (its cache_write_input_tokens has been 0 in every turn seen); reasoning tokens are counted inside output.";
-
 let savedUsageAt = 0;
 /** The rollout's latest rate limits refresh the Codex account's usage file, as Claude's status line does for its accounts. */
-function saveRolloutUsage(r: Rollout) {
-  if (!r.rateLimits || !r.at || r.at <= savedUsageAt) return;
+export function saveRolloutUsage(file: string | undefined) {
+  const r = file ? readRollout(file) : undefined;
+  if (!r?.rateLimits || !r.at || r.at <= savedUsageAt) return;
   if ((readUsage(CODEX_DIR)?.at ?? 0) >= r.at) {
     savedUsageAt = r.at;
     return;
@@ -1041,28 +1018,6 @@ function saveRolloutUsage(r: Rollout) {
     writeFileAtomic(path.join(USAGE_DIR, `${usageKey(CODEX_DIR)}.json`), JSON.stringify(parsed));
     savedUsageAt = r.at;
   } catch { /* limits without a known window, or an unwritable folder: Refresh still works */ }
-}
-
-/** Token measurement of a Codex thread and the agents it spawned, from their rollout files. */
-export function codexMeasurement(file: string | undefined): Measurement {
-  const m: Measurement = { tokens: zero(), complete: false, source: "unknown", models: {}, gaps: [], diagnostics: [] };
-  const r = file ? readRollout(file) : undefined;
-  if (!r) { m.gaps.push(file ? `Codex's session file could not be read: ${file}` : "Codex names its session file at the first turn; nothing to measure yet."); return m; }
-  saveRolloutUsage(r);
-  const threads = [r, ...[...r.agents.keys()].map((id) => { const f = rolloutFor(id); return f ? readRollout(f) : undefined; })];
-  for (const t of threads) {
-    if (!t) { m.gaps.push("A spawned agent's session file was not found; its tokens are missing."); continue; }
-    for (const [model, tokens] of Object.entries(t.models)) add((m.models[model] ??= zero()), tokens);
-    add(m.tokens, t.tokens);
-    if (t.at) m.at = Math.max(m.at ?? 0, t.at);
-  }
-  if (!m.at) { m.gaps.push("No finished model response yet."); return m; }
-  m.source = "stream";
-  m.total = m.tokens.input + m.tokens.cacheRead + m.tokens.cacheWrite + m.tokens.output;
-  m.gaps.push(NO_CACHE_WRITES);
-  if (threads.some((t) => t?.turn === "running")) m.gaps.push("A turn is still running; its tokens are added as each response ends.");
-  m.complete = m.gaps.length === 1;
-  return m;
 }
 
 /** The agents a Codex thread spawned (SubAgentActivity items), each described from its own rollout when that exists. */

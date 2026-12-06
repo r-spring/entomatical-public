@@ -9,6 +9,16 @@ import * as path from "path";
 /** A file in <folder>/.entomatical/tmp marking it as the top of Entomatical's temporary folders. Upward searches stop there. */
 export const TEMP_MARKER = "ENTOMATICAL-TEMP-ROOT";
 
+/**
+ * A card id safe to put in a path (audit of 3 December 2026, finding 2): letters, digits, "_" and "-", so "../.." never names a folder
+ * outside the board. Ids are six hex digits on the board, "t1" in tests, "speech-..." for imported speech cards. Not CARD_ID of
+ * plan.ts, which is the six hex digits a plan file may name.
+ */
+export const SAFE_CARD_ID = /^[A-Za-z0-9_-]{1,128}$/;
+/** A row of tasks.json or of an archived run that may be taken as a card: an object whose id matches SAFE_CARD_ID. */
+export const isCardRow = (row: unknown): boolean =>
+  !!row && typeof row === "object" && !Array.isArray(row) && typeof (row as { id?: unknown }).id === "string" && SAFE_CARD_ID.test((row as { id: string }).id);
+
 export interface WorkspaceCheck {
   /** The board's folder: the workspace's first folder, when every requirement is met. */
   repo?: string;

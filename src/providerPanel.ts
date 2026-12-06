@@ -38,7 +38,7 @@
  */
 import { ANTIGRAVITY_FAMILIES, antigravityChoices, antigravityTakesEffort } from "./acp";
 import { newestOf } from "./models";
-import { randomUUID } from "crypto";
+import { createHash, randomUUID } from "crypto";
 import * as fs from "fs";
 import * as net from "net";
 import * as os from "os";
@@ -159,7 +159,7 @@ export function antigravityPanel(host: PanelHost): ProviderPanel {
       throw new Error("The Antigravity extension named no local server to ask (it may still be starting).");
     const r = await host.post(`http://127.0.0.1:${api.port}/${HUB_SERVICE}/${method}`,
       { "Content-Type": "application/json", "Connect-Protocol-Version": "1", "x-codeium-csrf-token": api.csrfToken }, JSON.stringify(body));
-    if (r.status !== 200) throw new Error(`Antigravity's server answered ${r.status} to ${method}.`);
+    if (r.status !== 200) throw Object.assign(new Error(`Antigravity's server answered ${r.status} to ${method}.`), { status: r.status });
     try { return JSON.parse(r.text || "{}"); } catch { throw new Error(`Antigravity's server answered ${method} with text that is not JSON.`); }
   };
   const conversations = async () => antigravityConversations(await hub("GetAllCascadeTrajectories", {}), platform);
@@ -182,9 +182,10 @@ export function antigravityPanel(host: PanelHost): ProviderPanel {
   const projectFor = async (repo: string) => {
     type Project = { id: string; archived?: boolean; isWorkspaceOnly?: boolean;
       projectResources?: { resources?: { folderUri?: string; gitFolder?: { folderUri?: string } }[] } };
-    const { projectIds } = await hub("ListProjects", {}, true) as { projectIds?: string[] };
     const uri = host.fileUri(repo), folder = normalFolder(uri, platform);
-    if (projectIds?.length) {
+    const find = async (): Promise<string | undefined> => {
+      const { projectIds } = await hub("ListProjects", {}, true) as { projectIds?: string[] };
+      if (!projectIds?.length) return undefined;
       const { projects, failedIds } = await hub("ReadProjects", { ids: projectIds }) as { projects?: Project[]; failedIds?: string[] };
       if (!projects || failedIds?.length) throw new Error("Antigravity could not read its projects.");
       const matches = projects.filter(p => !p.archived && p.projectResources?.resources?.some(r =>
@@ -192,11 +193,24 @@ export function antigravityPanel(host: PanelHost): ProviderPanel {
       const explicitProjects = matches.filter(p => !p.isWorkspaceOnly);
       const candidates = explicitProjects.length ? explicitProjects : matches;
       if (candidates.length > 1) throw new Error(`Several Antigravity projects include ${repo}. The board cannot choose between them.`);
-      if (candidates.length) return candidates[0].id;
+      return candidates[0]?.id;
+    };
+    const found = await find();
+    if (found) return found;
+    const create = async (name: string) => {
+      const id = randomUUID();
+      await hub("CreateProject", { project: { id, name, isWorkspaceOnly: true, projectResources: { resources: [{ folderUri: uri }] } } });
+      return id;
+    };
+    const base = (platform === "win32" ? path.win32 : path.posix).basename(repo);
+    try { return await create(base); } catch (e) {
+      // F131 (4 December 2026): the server answers 409 when a project of that name exists, as one from another repository whose
+      // folder has the same name. Take this folder's own project if one appeared meanwhile; otherwise a name unique to the path.
+      if ((e as { status?: number }).status !== 409) throw e;
+      const again = await find();
+      if (again) return again;
+      return create(`${base} ${createHash("sha256").update(folder).digest("hex").slice(0, 8)}`);
     }
-    const id = randomUUID();
-    await hub("CreateProject", { project: { id, name: (platform === "win32" ? path.win32 : path.posix).basename(repo), isWorkspaceOnly: true, projectResources: { resources: [{ folderUri: uri }] } } });
-    return id;
   };
   /** Sends what is in the box, and again while `sent` does not see it: triggerSend right after addContext can find the box still empty. */
   const sendBox = async (sent: (all: Map<string, PanelConversation>) => boolean): Promise<boolean> => {

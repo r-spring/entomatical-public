@@ -54,6 +54,9 @@ function brief(event, run, side) {
 }
 
 if (require.main === module) {
+  // Windows: Node looks for a program named without a folder ("git", "node") in the working folder first, here the sub-agent's
+  // folder, so a git.exe left there would run. With this variable in the starting process it looks in PATH only (src/program.ts).
+  process.env.NoDefaultCurrentDirectoryInExePath = "1";
   let data = "";
   process.stdin.setEncoding("utf8");
   process.stdin.on("error", () => {}).on("data", (c) => (data += c)).on("end", () => {

@@ -7,6 +7,7 @@ import { execFileSync, spawnSync } from "child_process";
 import type { PlanFile, PlanCard } from "./plan";
 import type { Catalogue } from "./checks";
 import type { Governance } from "./orchestrator";
+import { programPath } from "./program";
 
 export type InputValues = Record<string, string | string[]>;
 export interface Input { type: "text" | "list"; required: boolean; default?: string | string[] }
@@ -138,7 +139,7 @@ function copyFileChecked(src: string, target: string, expectedHash: string, name
   }
 }
 function gitCatFileChecked(repo: string, object: string, target: string, expectedHash: string, name: string): boolean {
-  const sizeText = execFileSync("git", ["cat-file", "-s", object], { cwd: repo, windowsHide: true, timeout: GIT_TIMEOUT_MS, stdio: ["ignore", "pipe", "ignore"] }).toString("utf8").trim();
+  const sizeText = execFileSync(programPath("git"), ["cat-file", "-s", object], { cwd: repo, windowsHide: true, timeout: GIT_TIMEOUT_MS, stdio: ["ignore", "pipe", "ignore"] }).toString("utf8").trim();
   const size = Number(sizeText);
   if (!Number.isFinite(size) || size < 0) return false;
   if (size > MAX_PLAN_INPUT_BYTES) throw new InputSizeError(`Plan input ${name} exceeds the 50 MiB retention limit.`);
@@ -146,7 +147,7 @@ function gitCatFileChecked(repo: string, object: string, target: string, expecte
   let dstFd: number | undefined;
   try {
     dstFd = fs.openSync(tmp, "w");
-    const res = spawnSync("git", ["cat-file", "blob", object], { cwd: repo, windowsHide: true, timeout: GIT_TIMEOUT_MS, stdio: ["ignore", dstFd, "ignore"] });
+    const res = spawnSync(programPath("git"), ["cat-file", "blob", object], { cwd: repo, windowsHide: true, timeout: GIT_TIMEOUT_MS, stdio: ["ignore", dstFd, "ignore"] });
     if (res.error || res.status !== 0) {
       fs.closeSync(dstFd); dstFd = undefined;
       fs.rmSync(tmp, { force: true });

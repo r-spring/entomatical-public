@@ -1,0 +1,61 @@
+/* Entomatical board, shell: the frame every look draws into, its scroll regions, the notice, the search box, the layers (popover,
+   sheet, modal and its shade, drawer, page bar) and where the accounts popover sits in each look. The tokens are ui.css's.
+   Stacking inside the frame: the Focus dock 2, the drawer 3, the shade 4, the sheet, popovers, the modal and the accounts 5. */
+
+/* The frame fills the webview and the page never scrolls: each look scrolls its own regions. */
+body:has(> .vs) { overflow: hidden; }
+.vs { position: fixed; inset: 0; overflow: hidden; background: var(--bg); color: var(--fg); font-family: var(--font-ui); line-height: 1.45; }
+/* Hidden means gone, whatever display a class gives a layer or a slot. */
+.vs [hidden] { display: none !important; }
+
+.vs .scroll { position: absolute; inset: 0; overflow: auto; padding: var(--pad); display: flex; flex-direction: column; gap: 12px;
+  scrollbar-width: thin; scrollbar-color: var(--hair2) transparent; }
+.vs .scroll > * { flex-shrink: 0; }
+
+/* The notice: the host's error line, with its Set up button when the workspace needs it. */
+.vs .note { --c: var(--needs); display: flex; align-items: flex-start; gap: 8px; padding: 6px 6px 6px 10px; border-radius: 6px;
+  border: 1px solid color-mix(in srgb, var(--c) 45%, transparent); background: color-mix(in srgb, var(--c) 10%, transparent); }
+.vs .note.err { --c: var(--err); }
+.vs .note > .ic { color: var(--c); margin-top: 6px; }
+.vs .note-body { flex: 1; padding: 4px 0; color: var(--fg); }
+.vs .note-body p { margin: 0; }
+.vs .note b { color: var(--strong); }
+/* Set up (a link button in the sentence, board.js) is a 28 px button like Dismiss: at the right of a one-line sentence, under a longer
+   one. Its negative margins keep the line's height and put its top level with Dismiss's. */
+.vs .note-body > p:has(> .lnk) { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 10px 8px; }
+.vs .note-body .lnk { display: inline-flex; align-items: center; height: 28px; margin: -4px 0 -4px auto; padding: 0 12px;
+  box-sizing: border-box; border: 1px solid var(--sec-b); border-radius: 4px; background: var(--sec); color: var(--strong);
+  font-size: 13px; font-weight: 500; line-height: 18px; text-decoration: none; }
+.vs .note-body .lnk:hover { background: color-mix(in srgb, var(--fg) 8%, var(--sec)); }
+
+/* The search box, 28 px high like the top bar's buttons. The input inside draws no box of its own (board.css gives every input one). */
+.vs .find { display: flex; align-items: center; gap: 6px; flex: none; width: 220px; max-width: 100%; height: 28px; padding: 0 8px;
+  box-sizing: border-box; border: 1px solid var(--inb); border-radius: 4px; background: var(--input); color: var(--muted); }
+.vs .find:focus-within { border-color: var(--focus); }
+.vs .find input { flex: 1; width: auto; height: 100%; margin: 0; padding: 0; border: 0; background: none; outline: none; color: var(--fg); }
+.vs[data-mode="narrow"] .find { width: auto; }
+
+/* Layers. Each scrolls with the same thin, theme-coloured bar as the frame's regions (not the browser's light default). */
+.vs .pop { position: absolute; z-index: 5; overflow: auto; box-sizing: border-box; background: var(--raise); border: 1px solid var(--hair2);
+  border-radius: 8px; box-shadow: 0 12px 32px -6px var(--shadow); scrollbar-width: thin; scrollbar-color: var(--hair2) transparent; }
+.vs .sheet { position: absolute; inset: 0; z-index: 5; overflow: auto; padding: 12px; background: var(--bg);
+  scrollbar-width: thin; scrollbar-color: var(--hair2) transparent; }
+.vs .shade { position: absolute; inset: 0; z-index: 4; background: var(--shadow); }
+.vs .modal { top: 40px; left: 50%; transform: translateX(-50%); width: min(680px, calc(100% - 32px)); max-height: calc(100% - 64px); padding: 16px; }
+.vs .drawer { position: absolute; top: 0; right: 0; bottom: 0; z-index: 3; width: min(440px, 100%); display: flex; flex-direction: column;
+  background: var(--raise); border-left: 1px solid var(--hair2); box-shadow: -12px 0 32px -8px var(--shadow); }
+.vs .dr-bar { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-bottom: 1px solid var(--hair); }
+.vs .dr-body { flex: 1; overflow: auto; padding: 16px; scrollbar-width: thin; scrollbar-color: var(--hair2) transparent; }
+.vs[data-mode="narrow"] .drawer { left: 0; width: auto; border-left: 0; }
+.vs[data-mode="narrow"] .dr-body { padding: 12px; }
+.vs .page-bar { display: flex; margin: -4px 0 -4px -8px; }
+
+/* The accounts popover: under the top row at the right; across the side bar; in wide Inbox, beside the rail's usage block.
+   --accts-top is set by placeAccounts (shell.js) only when the top row wraps and the usage button sits lower. */
+.vs .accts { top: var(--accts-top, 52px); right: var(--pad); width: min(340px, calc(100% - 32px));
+  max-height: calc(100% - var(--accts-top, 52px) - 16px); display: flex; flex-direction: column; }
+.vs[data-mode="narrow"] .accts { left: 8px; right: 8px; width: auto; }
+.vs[data-look="inbox"][data-mode="wide"] .accts { top: auto; bottom: 12px; left: 216px; right: auto; }
+@media (max-width: 1039px) { .vs[data-look="inbox"][data-mode="wide"] .accts { left: 176px; } } /* the rail is 168 px there */
+
+body.vscode-high-contrast .vs .note, body.vscode-high-contrast-light .vs .note { background: transparent; border-color: var(--c); }

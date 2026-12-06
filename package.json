@@ -3,7 +3,7 @@
   "displayName": "Entomatical",
   "description": "Manage Claude Code, Codex, Grok and Antigravity tasks in Git worktrees, with checks, orchestration and optional dictation.",
   "publisher": "r-spring",
-  "version": "0.8.39",
+  "version": "0.9.0",
   "license": "SEE LICENSE IN LICENSE",
   "repository": {
     "type": "git",
@@ -77,6 +77,10 @@
       {
         "command": "entomatical.usePanel",
         "title": "Entomatical: Open Tasks in Claude Code Panel"
+      },
+      {
+        "command": "entomatical.restorePanelSettings",
+        "title": "Entomatical: Put Claude Code, Codex and Grok Settings Back"
       },
       {
         "command": "entomatical.task.rename",
@@ -303,7 +307,7 @@
           "entomatical.memory": {
             "type": "object",
             "default": {},
-            "description": "Linux CLI memory limits by provider. Use a fixed size such as 6G or auto (available memory minus 2 GiB, with a 4 GiB minimum). Omit a provider to use its wrapper's default.",
+            "description": "Linux only. A memory limit per provider: a fixed size such as 6G, or auto (available memory minus 2 GiB, with a 4 GiB minimum). Entomatical does not apply it: it hands the value, as CLAUDE_SCOPE_MEM_MAX, to a process wrapper of your own (the claudeCode.claudeProcessWrapper you had before Entomatical's, recorded in ~/.entomatical/inner-wrapper), which must set the limit. Without such a wrapper no limit is set. Omit a provider to use its wrapper's default.",
             "additionalProperties": false,
             "properties": {
               "claude": {
@@ -508,71 +512,88 @@
         }
       },
       {
+        "title": "Themes",
+        "properties": {
+          "entomatical.theme": {
+            "type": "string",
+            "enum": [
+              "lanes",
+              "inbox",
+              "focus",
+              "table"
+            ],
+            "enumDescriptions": [
+              "Lanes: a column per status with short cards; a card opens in a drawer.",
+              "Inbox: one list grouped by status, with the open card beside it.",
+              "Focus: the card that waits on you fills the board; the rest is a short list.",
+              "Table: one row per card, sorted by status; a row opens in place."
+            ],
+            "default": "lanes",
+            "description": "How the board lays out its cards. The side bar and the editor tab use the same look.",
+            "order": 1
+          }
+        }
+      },
+      {
         "title": "Cards",
         "properties": {
-          "entomatical.cards.tokenCounts": {
-            "type": "boolean",
-            "default": false,
-            "description": "Show the token counts on each card: the call ledger's line (prompts, calls, context size) and the session's measured tokens (input, cache read, cache write, output). They sit in Session details when that is on, and straight on the card when it is off.",
-            "order": 1
-          },
           "entomatical.cards.prompts": {
             "type": "boolean",
-            "default": false,
-            "description": "Show the prompts on each card: a collapsible list of every prompt the session got, each with the answer it got. Off: the card keeps its title and the first line of the latest answer.",
+            "default": true,
+            "description": "Show the Prompts section of the open card: every prompt the session got, each with the answer it got. Off: the card keeps its title and the first line of the latest answer.",
             "order": 2
           },
           "entomatical.cards.sessionDetails": {
             "type": "boolean",
-            "default": false,
-            "description": "Show the collapsible Session details on each card: its id, account, model, effort, permission mode and age, a run's permissions, and a Grok or Antigravity card's model and effort choices for its next board-run turn.",
+            "default": true,
+            "description": "Show Session details in the open card's Details section: its id, account, model, effort, permission mode and age, a run's permissions, and a Grok or Antigravity card's model and effort choices for its next board-run turn.",
             "order": 3
           },
           "entomatical.cards.timeline": {
             "type": "boolean",
-            "default": false,
-            "description": "Show the collapsible Timeline on each card: its last twenty events, one line each.",
+            "default": true,
+            "description": "Show the Timeline in the open card's Details section: its last twenty events, one line each.",
             "order": 4
           },
           "entomatical.cards.runReport": {
             "type": "boolean",
-            "default": false,
-            "description": "Show the collapsible Run report on the card of an orchestrator or a plan: its final reply and each card's outcome and cost. Off: the card keeps the Open report button.",
+            "default": true,
+            "description": "Show the Run report in the open card's Details section for an orchestrator or a plan: its final reply and each card's outcome and cost. Off: the card keeps the Open report button.",
             "order": 5
           },
           "entomatical.cards.subagents": {
             "type": "boolean",
-            "default": false,
-            "description": "Show the collapsible list of subagents on each card: each one's type, what it is doing, its steps and its model.",
+            "default": true,
+            "description": "Show the Agents section of the open card: each subagent's type, what it is doing, its steps and its model.",
             "order": 6
           },
           "entomatical.cards.review": {
             "type": "boolean",
-            "default": false,
-            "description": "Show the collapsible Review panel on a reviewed card: the findings, the prompt for the session and the reviewer's questions. Off: the card keeps the verdict chip, Accept prompt and Open findings. Answering an Unsure review's questions on the card needs this on.",
+            "default": true,
+            "description": "Show the Review panel in the open card's Review section: the findings, the prompt for the session and the reviewer's questions. Off: the card keeps the verdict chip, Accept prompt and Open findings. Answering an Unsure review's questions in the card needs this on.",
             "order": 7
           },
           "entomatical.cards.ruleComparison": {
             "type": "boolean",
-            "default": false,
-            "description": "Show the collapsible Previous completion-rule comparison on a card made before single-model Done when rules.",
+            "default": true,
+            "description": "Show Previous completion-rule comparison in the open card's Done when section, for a card made before single-model Done when rules.",
             "order": 8
           },
           "entomatical.cards.checkFailure": {
             "type": "boolean",
-            "default": false,
-            "description": "Show the collapsible What failed on a card whose acceptance check failed: the lines that name the failure and the end of the check's output. Off: the card keeps the failure's one-line message, Fix it and Retry checks.",
+            "default": true,
+            "description": "Show What failed in the open card's Done when section when its acceptance check failed: the lines that name the failure and the end of the check's output. Off: the card keeps the failure's one-line message, Fix it and Retry checks.",
             "order": 9
           },
           "entomatical.cards.blockedProfile": {
             "type": "boolean",
-            "default": false,
-            "description": "Make a blocked capability profile's chip on a card collapsible, with the reason under it. Off: the chip stays and shows the reason on mouse-over.",
+            "default": true,
+            "description": "Make a blocked capability profile's chip in the open card collapsible, with the reason under it. Off: the chip stays and shows the reason on mouse-over.",
             "order": 10
           },
           "entomatical.cards.planProfileReasons": {
             "type": "boolean",
-            "default": false,
+            "default": true,
             "description": "Show the collapsible reason under each blocked profile where a card asks you to approve a governed run. Off: the reason is the mouse-over of that profile's box.",
             "order": 11
           }
@@ -719,7 +740,7 @@
             "type": "string",
             "default": "",
             "scope": "machine-overridable",
-            "markdownDescription": "Folder for the error logs. Empty: each board keeps `errors.jsonl` in its own `.entomatical` folder. Set: each board gets a subfolder named after its repository, for example `<folder>/BookingTracker/errors.jsonl`. `~` is your home folder; a relative path is taken from the repository.",
+            "markdownDescription": "Folder for the error logs. Empty: each board keeps `errors.jsonl` in its own `.entomatical` folder. Set: each board gets a subfolder named after its repository, for example `<folder>/my-project/errors.jsonl`. `~` is your home folder; a relative path is taken from the repository.",
             "order": 2
           },
           "entomatical.errorLog.maxSizeMB": {

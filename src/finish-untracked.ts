@@ -5,6 +5,7 @@ import type { Readable } from "node:stream";
 import * as path from "node:path";
 import { spawn, type ChildProcess } from "node:child_process";
 import { git, gitRaw } from "./git";
+import { programPath } from "./program";
 
 const exitCode = (child: ChildProcess) => new Promise<number | null>((resolve, reject) => {
   child.once("error", reject);
@@ -36,7 +37,7 @@ async function textDigest(stream: Readable, isAborted?: () => boolean): Promise<
 async function matchesBlob(repo: string, file: string, oid: string): Promise<boolean> {
   if (!(await fs.lstat(file)).isFile()) return false;
   if (await git(repo, ["hash-object", "--no-filters", "--", file]) === oid) return true;
-  const blob = spawn("git", ["cat-file", "blob", oid], {
+  const blob = spawn(programPath("git"), ["cat-file", "blob", oid], {
     cwd: repo, windowsHide: true, stdio: ["ignore", "pipe", "ignore"],
     env: { ...process.env, GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0" },
   });

@@ -1,0 +1,67 @@
+/* Entomatical board, Table look (contract 4.4). Every selector starts with the look, so no other look is touched. */
+
+/* Wide: one toolbar over the table. The bar wraps rather than push the board sideways. */
+.vs[data-look="table"] .tb-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.vs[data-look="table"] .tb-bar .find { width: 180px; }
+.vs[data-look="table"] .tb-chips { flex: 0 1 auto; }
+/* The usage, settings and New task group keeps to the right (on one line the spacer takes the room). */
+.vs[data-look="table"] .tb-bar .usage-btn { margin-left: auto; }
+/* Below about 990 px the bar does not hold one row: it takes two on purpose, the search box and the group on the first,
+   the filter chips on a row of their own under them, so New task never wraps alone. */
+@media (max-width: 989px) {
+  .vs[data-look="table"] .tb-bar .tb-chips { order: 1; flex-basis: 100%; }
+}
+.vs[data-look="table"] .tb-body { display: flex; flex-direction: column; gap: 12px; }
+.vs[data-look="table"] .modal { width: min(680px, calc(100% - 32px)); }
+
+/* Fixed layout: the columns share the board's width, so the table never scrolls sideways; a cell clips or wraps what does not fit. */
+.vs[data-look="table"] .tb { width: 100%; border-collapse: collapse; table-layout: fixed; }
+.vs[data-look="table"] .tb th { text-align: left; font-size: 12px; font-weight: 600; color: var(--muted); padding: 6px 10px; border-bottom: 1px solid var(--hair2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.vs[data-look="table"] .tb th[aria-sort] { color: var(--strong); }
+.vs[data-look="table"] .tb th > * { vertical-align: middle; }
+.vs[data-look="table"] .tb th > .ic { margin-left: 4px; }
+/* The mock's column widths (124, 176, 25%, 78, 216 px) less the cells' 20 px of padding, which a fixed table adds on top. Task takes the rest. */
+.vs[data-look="table"] .tb th.c-st { width: 104px; }
+.vs[data-look="table"] .tb th.c-agent { width: 156px; }
+.vs[data-look="table"] .tb th.c-now { width: 25%; }
+.vs[data-look="table"] .tb th.c-age { width: 58px; }
+.vs[data-look="table"] .tb th.c-act { width: 196px; }
+.vs[data-look="table"] .tb td { padding: 7px 10px; border-bottom: 1px solid var(--hair); vertical-align: middle; overflow: hidden; }
+.vs[data-look="table"] .tb tr.r { cursor: pointer; }
+.vs[data-look="table"] .tb tr.r:hover > td { background: var(--sec); }
+.vs[data-look="table"] .tb tr.r.on > td { background: var(--selbg); }
+/* The open row and its card share an edge in the focus colour, so they read as one even where high contrast drops the fills. */
+.vs[data-look="table"] .tb tr.r.on > td:first-child,
+.vs[data-look="table"] .tb-x > td { box-shadow: inset 2px 0 0 var(--focus); }
+.vs[data-look="table"] .tb .tt { font-size: 13px; -webkit-line-clamp: 1; }
+/* The title gets the room: it takes its whole width (up to the cell's), and chips sit beside it only where they fit, else under it.
+   Each chip stays on one line and ends in an ellipsis when the cell is narrower than it. */
+.vs[data-look="table"] .c-task > div { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
+.vs[data-look="table"] .c-task .tt { flex: 0 0 auto; max-width: 100%; }
+/* A battle title is italic: room for its last letter's slant, which the title's clip would cut. */
+.vs[data-look="table"] tr.r[data-battle] .c-task .tt { padding-right: 4px; }
+.vs[data-look="table"] .c-task .chip { display: inline-block; max-width: 100%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; line-height: 18px; }
+.vs[data-look="table"] .c-task .chip > .ic { vertical-align: top; margin: 1px 4px 0 0; }
+.vs[data-look="table"] .tb tr.kid .c-task { padding-left: 34px; }
+.vs[data-look="table"] .tb tr.kid .tt { font-weight: 500; }
+.vs[data-look="table"] .c-agent .agent-tag { display: block; overflow: hidden; text-overflow: ellipsis; }
+.vs[data-look="table"] .c-agent .pb { margin-right: 6px; vertical-align: middle; }
+.vs[data-look="table"] .c-act .acts { flex-wrap: wrap; justify-content: flex-end; }
+.vs[data-look="table"] .tb-x > td { padding: 16px 20px 20px; background: var(--card); }
+.vs[data-look="table"] .tb-fold .grp { padding: 0; }
+
+/* Agent and Updated fold to no width rather than leave the table: a cell with display none drops a column from the fixed layout,
+   while the open card's row still spans six, and the two spare columns then took the Task column's room. */
+@media (max-width: 1039px) {
+  .vs[data-look="table"] .tb :is(th, td):is(.c-agent, .c-age) { width: 0; padding: 0; visibility: hidden; }
+}
+
+/* Narrow: two-line rows from edge to edge; the open one is followed by its card. The top row wraps below about 260 px. */
+.vs[data-look="table"] .l-top { flex-wrap: wrap; }
+.vs[data-look="table"][data-mode="narrow"] .find { width: auto; }
+.vs[data-look="table"] .sortline { display: flex; align-items: center; gap: 6px; margin: 0; font-size: 12px; color: var(--muted); }
+.vs[data-look="table"] .dense { border-top: 1px solid var(--hair); margin: 0 calc(var(--pad) * -1); }
+.vs[data-look="table"] .dense > li { border-bottom: 1px solid var(--hair); }
+.vs[data-look="table"] .dense > .tb-fold,
+.vs[data-look="table"] .dense > .tb-runs { padding: 8px 12px; }
+.vs[data-look="table"] .row-x { padding: 12px; background: var(--card); border-bottom-color: var(--hair2); }

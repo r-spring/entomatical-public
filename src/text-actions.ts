@@ -20,6 +20,7 @@ import { openReceipt } from "./helper-receipt";
 import { HELPER_EFFORT_ORDER, applyPick, type ActionPick } from "./action-picks";
 import { claudeModelOk } from "./models";
 import { ANSWERS_LIMIT, DRAFT_LIMIT, HANDOFF_LIMIT, TITLE_DRAFT_LIMIT } from "./limits";
+import { programPath } from "./program";
 
 /**
  * Refine draft and Improve prompt always run on the most capable model at its highest effort (the user, 4 November 2026, Q2): the selected
@@ -572,7 +573,7 @@ export async function renameSavedSession(cwd: string, configDir: string, session
       if (!isAlive()) return;
       const pid = child.pid;
       if (process.platform === "win32") {
-        if (pid) execFile("taskkill", ["/PID", String(pid), "/T", "/F"], { windowsHide: true }, () => {});
+        if (pid) execFile(programPath("taskkill"), ["/PID", String(pid), "/T", "/F"], { windowsHide: true }, () => {});
         else try { child.kill(); } catch { /* already gone */ }
         return;
       }

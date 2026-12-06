@@ -12,6 +12,7 @@
 #                               through a handle whose creation time is the one given, so an id Windows has handed to another
 #                               process since is never ended.
 # Output: one line of JSON in ASCII (other characters as \uXXXX). created is a string: a FILETIME does not fit a JSON number.
+# Per holder, count is how many handles it has in the folder and blocking how many of those are in a delete's way (see Watched).
 # The C# is C# 5: Windows PowerShell 5.1 compiles it with the .NET Framework compiler.
 $ErrorActionPreference = 'Stop'
 $source = @'
@@ -34,6 +35,7 @@ namespace Entomatical {
     [DllImport("kernel32.dll")] static extern uint GetFileType(IntPtr handle);
     [DllImport("kernel32.dll", SetLastError = true)] static extern uint GetFinalPathNameByHandleW(IntPtr handle, IntPtr path, uint size, uint flags);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern IntPtr CreateFileW(string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern uint GetFileAttributesW(string name);
     [DllImport("kernel32.dll", SetLastError = true)] static extern bool QueryFullProcessImageNameW(IntPtr process, uint flags, IntPtr name, ref uint size);
     [DllImport("kernel32.dll", SetLastError = true)] static extern bool GetProcessTimes(IntPtr process, out long created, out long exited, out long kernel, out long user);
     [DllImport("kernel32.dll", SetLastError = true)] static extern bool TerminateProcess(IntPtr process, uint code);
@@ -51,7 +53,7 @@ namespace Entomatical {
     const int HangMs = 150, Workers = 8, PathChars = 4096;
 
     class Item { public int Pid; public IntPtr Process; public long Handle; }
-    class Holder { public int Pid; public int Count; public bool Runs; public List<string> Paths = new List<string>(); }
+    class Holder { public int Pid; public int Count; public int Blocking; public bool Runs; public List<string> Paths = new List<string>(); }
     class Worker { public volatile int Item = -1; public volatile int Since; public volatile bool Done; public volatile bool Abandoned; }
 
     static string Root = "", RootDos = "";
@@ -71,6 +73,19 @@ namespace Entomatical {
       return h;
     }
 
+    // A program that only watches a folder for changes opens it with delete shared, and Windows deletes a folder under such a handle
+    // (4 December 2026: Codex's server watches .agents\skills of each conversation it has loaded). So a handle is in a delete's way
+    // unless it is on a folder that can be opened for deleting right now, which Windows grants only while every handle open on that
+    // folder shares delete. A working folder does not. Nothing is deleted: the handle asked for is closed at once.
+    static bool Watched(string path) {
+      uint attributes = GetFileAttributesW(path);
+      if (attributes == 0xFFFFFFFF || (attributes & 0x10) == 0) return false; // gone, or a file
+      IntPtr h = CreateFileW(path, 0x00010000, 7, IntPtr.Zero, 3, 0x02000000 | 0x00200000, IntPtr.Zero); // DELETE, shared with everything
+      if (h == Invalid) return false;
+      CloseHandle(h);
+      return true;
+    }
+
     static void Probe(Item item, IntPtr buffer) {
       IntPtr copy;
       if (!DuplicateHandle(item.Process, new IntPtr(item.Handle), GetCurrentProcess(), out copy, 0, false, 2)) return;
@@ -81,9 +96,11 @@ namespace Entomatical {
         string path = Marshal.PtrToStringUni(buffer, (int)n);
         if (!Inside(path, Root)) return;
         string shown = path.Length == Root.Length ? "." : path.Substring(Root.Length + 1);
+        bool watched = Watched(path);
         lock (Gate) {
           Holder h = Get(item.Pid);
           h.Count++;
+          if (!watched) h.Blocking++;
           if (h.Paths.Count < 5 && !h.Paths.Contains(shown)) h.Paths.Add(shown);
         }
       } finally { CloseHandle(copy); }
@@ -342,6 +359,7 @@ namespace Entomatical {
             Holder copy = new Holder();
             copy.Pid = src.Pid;
             copy.Count = src.Count;
+            copy.Blocking = src.Blocking;
             copy.Runs = src.Runs;
             copy.Paths = new List<string>(src.Paths);
             holders.Add(copy);
@@ -371,7 +389,7 @@ namespace Entomatical {
           o.Append(",\"created\":\"").Append(created).Append('"');
           o.Append(",\"window\":").Append(windowed.Contains(h.Pid) ? "true" : "false");
           o.Append(",\"runs\":").Append(h.Runs ? "true" : "false");
-          o.Append(",\"count\":").Append(h.Count).Append(",\"paths\":[");
+          o.Append(",\"count\":").Append(h.Count).Append(",\"blocking\":").Append(h.Blocking).Append(",\"paths\":[");
           for (int i = 0; i < h.Paths.Count; i++) { o.Append(i > 0 ? "," : ""); Text(o, h.Paths[i]); }
           o.Append("]}");
           first = false;

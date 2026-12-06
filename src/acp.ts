@@ -6,6 +6,7 @@ import * as os from "os";
 import * as path from "path";
 import { exactModel, familyLabel, isExactModel, newestOf, parseModel, tryResolve } from "./models";
 import { ownPids } from "./acpSessions";
+import { programCommand, programPath } from "./program";
 
 export type AcpProvider = "grok" | "antigravity";
 export interface AcpOption { id: string; name: string; category?: string; currentValue?: string; values: { value: string; name: string }[] }
@@ -56,10 +57,10 @@ export const antigravityDefault = () => {
 };
 /** Asks agy which models its sign-in has (the account scan, and Connect Antigravity); a failed or slow answer keeps the last list. */
 export function discoverAntigravityModels(): Promise<void> {
-  const { file, args, env } = acpCommand("antigravity");
+  const { file, args, env, verbatim } = acpProgram("antigravity", ["models"]);
   return new Promise((resolve) => {
     try {
-      execFile(file, [...args.slice(0, -1), "models"], { env, timeout: 20_000, windowsHide: true, encoding: "utf8" }, (error, stdout) => {
+      execFile(file, args, { env, windowsVerbatimArguments: verbatim, timeout: 20_000, windowsHide: true, encoding: "utf8" }, (error, stdout) => {
         const listed = error ? [] : parseAgyModels(stdout);
         if (listed.length) agyListed = listed;
         resolve();
@@ -149,10 +150,10 @@ export function rememberGrokModels(grokHome: string, listed: { ids: string[]; de
 }
 /** Asks `grok models` (with this profile's GROK_HOME) which models it has and which is its default; a failure lists none. */
 export function discoverGrokModels(grokHome: string): Promise<{ ids: string[]; default?: string }> {
-  const { file, args, env } = acpCommand("grok", grokHome);
+  const { file, args, env, verbatim } = acpProgram("grok", ["models"], grokHome); // no profile: throws, as acpCommand does
   return new Promise((resolve) => {
     try {
-      execFile(file, [...args.slice(0, -2), "models"], { env, timeout: 20_000, windowsHide: true, encoding: "utf8" },
+      execFile(file, args, { env, windowsVerbatimArguments: verbatim, timeout: 20_000, windowsHide: true, encoding: "utf8" },
         (error, stdout) => { const listed = error ? { ids: [] } : parseGrokModels(stdout); rememberGrokModels(grokHome, listed); resolve(listed); });
     } catch {
       const listed = { ids: [] };
@@ -165,26 +166,41 @@ export function discoverGrokModels(grokHome: string): Promise<{ ids: string[]; d
 /** The agent owns authentication. Remove ambient keys so a selected CLI login is not silently replaced. */
 export const ANTIGRAVITY_AUTH_ENV = ["GEMINI_HOME", "GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "AGY_ADC_AUTH"];
 
-export function acpCommand(provider: AcpProvider, grokHome?: string, env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform) {
+/** The installed grok or agy itself, in the folder its installer uses. */
+function installedAcp(provider: AcpProvider, env: NodeJS.ProcessEnv, platform: NodeJS.Platform): string | undefined {
+  const exe = platform === "win32" ? ".exe" : "";
+  const installed = provider === "grok" ? [path.join(os.homedir(), ".grok", "bin", `grok${exe}`)]
+    : [path.join(os.homedir(), ".gemini", "bin", `agy${exe}`), ...(env.LOCALAPPDATA ? [path.join(env.LOCALAPPDATA, "agy", "bin", `agy${exe}`)] : [])];
+  return installed.find((file) => fs.existsSync(file));
+}
+
+/** The grok or agy program itself, for a terminal that starts it directly (node-pty, the agy terminal): installed, else from PATH. */
+export function acpBinary(provider: AcpProvider, env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): string {
+  return installedAcp(provider, env, platform) ?? programPath(provider === "grok" ? "grok" : "agy", env, platform);
+}
+
+/**
+ * How to start grok or agy with `args`, and the environment it gets (its own sign-in only). Not installed: from PATH, never from the
+ * working folder (audit of 3 December 2026, finding 1). Pass `verbatim` on as windowsVerbatimArguments.
+ */
+export function acpProgram(provider: AcpProvider, args: string[], grokHome?: string, env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform):
+  { file: string; args: string[]; env: NodeJS.ProcessEnv; verbatim?: true } {
   const clean = { ...env };
   const clear = (...names: string[]) => { for (const key of Object.keys(clean)) if (names.includes(key.toUpperCase())) delete clean[key]; };
-  const exe = platform === "win32" ? ".exe" : "";
   if (provider === "grok") {
     if (!grokHome) throw new Error("Choose a Grok profile before starting a task.");
     clear("GROK_HOME", "XAI_API_KEY", "GROK_DEPLOYMENT_KEY");
     clean.GROK_HOME = grokHome;
-    const installed = path.join(os.homedir(), ".grok", "bin", `grok${exe}`);
-    if (fs.existsSync(installed)) return { file: installed, args: ["agent", "stdio"], env: clean };
-    // Fixed commands only: cmd resolves a possible .cmd shim without interpolating a prompt or path into shell text.
-    return platform === "win32" ? { file: "cmd.exe", args: ["/d", "/c", "grok", "agent", "stdio"], env: clean }
-      : { file: "grok", args: ["agent", "stdio"], env: clean };
-  }
-  clear(...ANTIGRAVITY_AUTH_ENV);
-  const installed = [path.join(os.homedir(), ".gemini", "bin", `agy${exe}`), ...(env.LOCALAPPDATA ? [path.join(env.LOCALAPPDATA, "agy", "bin", `agy${exe}`)] : [])];
-  const found = installed.find((file) => fs.existsSync(file));
-  if (found) return { file: found, args: ["acp"], env: clean };
-  return platform === "win32" ? { file: "cmd.exe", args: ["/d", "/c", "agy", "acp"], env: clean }
-    : { file: "agy", args: ["acp"], env: clean };
+  } else clear(...ANTIGRAVITY_AUTH_ENV);
+  const installed = installedAcp(provider, env, platform);
+  if (installed) return { file: installed, args, env: clean };
+  // Fixed arguments only: a .cmd shim goes through cmd.exe, by full paths, with no prompt or card path on its command line.
+  return { ...programCommand(provider === "grok" ? "grok" : "agy", args, clean, platform), env: clean };
+}
+
+/** How to start grok or agy as an ACP agent (see acpProgram). */
+export function acpCommand(provider: AcpProvider, grokHome?: string, env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform) {
+  return acpProgram(provider, provider === "grok" ? ["agent", "stdio"] : ["acp"], grokHome, env, platform);
 }
 
 function killAcpChild(child: ChildProcessWithoutNullStreams, detached: boolean): void {
@@ -196,7 +212,7 @@ function killAcpChild(child: ChildProcessWithoutNullStreams, detached: boolean):
     return;
   }
   if (process.platform === "win32") {
-    execFile("taskkill", ["/PID", String(pid), "/T", "/F"], { windowsHide: true }, (error) => {
+    execFile(programPath("taskkill"), ["/PID", String(pid), "/T", "/F"], { windowsHide: true }, (error) => {
       if (error && aliveChild()) try { child.kill(); } catch { /* already gone */ }
     });
     return;
@@ -411,7 +427,7 @@ export function startAcp(provider: AcpProvider, cwd: string, grokHome?: string, 
   onPermission?: (request: JsonObject) => Promise<string | undefined>, env: NodeJS.ProcessEnv = process.env): AcpSession {
   const run = acpCommand(provider, grokHome, env);
   const detached = process.platform !== "win32";
-  const child = spawn(run.file, run.args, { cwd, env: run.env, windowsHide: true, detached });
+  const child = spawn(run.file, run.args, { cwd, env: run.env, windowsHide: true, detached, windowsVerbatimArguments: run.verbatim });
   const pid = child.pid;
   if (pid) { ownPids.add(pid); child.on("exit", () => ownPids.delete(pid)); } // the board's own session, never a found one
   return new AcpSession(child, onUpdate, onPermission, detached);

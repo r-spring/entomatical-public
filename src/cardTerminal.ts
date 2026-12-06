@@ -1,10 +1,11 @@
 import { randomUUID } from "crypto";
 import * as path from "path";
-import { acpCommand, AcpProvider, antigravityArgs, grokArgs } from "./acp";
+import { acpBinary, acpCommand, AcpProvider, antigravityArgs, grokArgs } from "./acp";
 import { ownPids } from "./acpSessions";
 import { exactModel } from "./models";
 import type { IPty, IPtyForkOptions } from "node-pty";
 import type { Terminal as HeadlessTerminal } from "@xterm/headless";
+import { programPath } from "./program";
 
 /** Full terminal output can include secrets. Keep only a bounded, in-memory replay, never board events. */
 const REPLAY_LIMIT = 512 * 1024;
@@ -84,7 +85,7 @@ type Spawn = (file: string, args: string[], options: IPtyForkOptions) => IPty;
 /** Ends a process and everything it started; calls back with an error when it could not (Windows: taskkill /T /F, as board.ts killTree). */
 type TreeKill = (pid: number, done: (error: Error | null) => void) => void;
 const taskkillTree: TreeKill = (pid, done) => {
-  require("child_process").execFile("taskkill", ["/PID", String(pid), "/T", "/F"], { windowsHide: true }, (error: Error | null) => done(error));
+  require("child_process").execFile(programPath("taskkill"), ["/PID", String(pid), "/T", "/F"], { windowsHide: true }, (error: Error | null) => done(error));
 };
 const ptySpawn: Spawn = (...args) => require("node-pty").spawn(...args);
 // node-pty 1.2.0-beta.18's WindowsPtyAgent records native exit before WindowsTerminal reports socket close.
@@ -307,7 +308,7 @@ export class CardTerminals {
     for (const key of Object.keys(command.env)) if (["ENTOMATICAL_SESSION", "CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID"].includes(key.toUpperCase())) delete command.env[key];
     Object.assign(command.env, env);
     // No shell command: execute the provider directly, passing the prompt as a single argv value.
-    const file = command.file === "cmd.exe" ? (provider === "grok" ? "grok.exe" : "agy.exe") : command.file;
+    const file = acpBinary(provider);
     // The card's choices go in as fixed flags before the prompt (grokArgs and antigravityArgs refuse any other value): the model, effort
     // and permission mode of either provider. A model is only ever an exact id (the user, 17 November 2026): the
     // board resolves it first (Board.startCardTerminal), and a short name or alias reaching here is refused.

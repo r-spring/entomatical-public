@@ -1,0 +1,134 @@
+/* The card: the full card of a task (the mock's detail), its header, status line and headed sections, and the blocks inside them. */
+/* The full card (card.js card()): header, status line, action row, then one column of headed sections. Its host gives it the background,
+   the padding and the width, and may set its .d-body in two columns when wide; nothing in the card is wider than the host from 180 px up. */
+.vs .d { display: flex; flex-direction: column; gap: 16px; }
+.vs .d-head { display: flex; flex-direction: column; gap: 8px; }
+.vs .d-top { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.vs .d-title { font-size: 16px; font-weight: 600; color: var(--strong); line-height: 1.3; text-wrap: balance; }
+/* Focus's hero is the one card to look at: its title is 20 px in an editor tab (the mock's hero), 16 px in the side bar. */
+.vs[data-look="focus"][data-mode="wide"] .hero .d-title { font-size: 20px; }
+.vs .d-meta { display: flex; flex-wrap: wrap; gap: 6px 8px; align-items: center; }
+/* The full agent line ("Claude · model · effort · account") wraps rather than widening a narrow host. */
+.vs .d-meta .agent-tag { white-space: normal; }
+.vs .d > .ln { margin: 0; }
+.vs .d-body { display: flex; flex-direction: column; gap: 16px; }
+.vs .d-sec { display: flex; flex-direction: column; gap: 6px; }
+.vs .d-sec > h3 { display: flex; align-items: center; gap: 8px; font-size: 12px; font-weight: 600; color: var(--muted); }
+/* A brief card (Focus, narrow Table) folds its prompts and details under one summary. */
+.vs .more > summary { list-style: none; display: flex; align-items: center; gap: 6px; cursor: pointer; font-size: 12px; font-weight: 600; color: var(--muted); }
+.vs .more > summary::-webkit-details-marker { display: none; }
+.vs .more[open] > summary .ic { transform: rotate(90deg); }
+.vs .more > .d-body { margin-top: 12px; }
+/* The latest reply, in the mock's quote look. */
+.vs .quote { padding: 8px 10px; border-radius: 4px; background: var(--sec); color: var(--strong); overflow-wrap: anywhere; }
+body.vscode-high-contrast .vs .quote, body.vscode-high-contrast-light .vs .quote { border: 1px solid var(--hair); }
+
+/* The action row: a long label wraps inside its button instead of pushing the row past a narrow host. When the row wraps, More stays
+   at the right edge of the last line, where it sits on a wide card. */
+.vs .card .acts .b, .vs .card .acts .split { max-width: 100%; }
+.vs .card .acts .b { height: auto; min-height: 28px; white-space: normal; }
+.vs .card .acts > :last-child { margin-left: auto; }
+
+/* Today's blocks inside the card, in the card's own pieces: fields and selects 28 px high on the input colours, buttons in the shape of
+   the secondary button (the primary colour for .primary), rows 8 px apart, code in the editor font on the code colour. */
+.vs .card .d-body :is(input:not([type="checkbox"]), select, textarea), .vs .card .acts select { box-sizing: border-box; margin: 0;
+  border: 1px solid var(--inb); border-radius: 4px; background: var(--input); color: var(--fg); font: inherit; font-size: 13px; }
+.vs .card .d-body :is(input:not([type="checkbox"]), select), .vs .card .acts select { height: 28px; min-height: 28px; padding: 0 8px; }
+.vs .card .d-body select { flex: 0 1 auto; padding: 0 4px; }
+.vs .card .acts select { flex: none; padding: 0 4px; }
+.vs .card .d-body textarea { display: block; padding: 6px 8px; line-height: 18px; }
+.vs .card .d-body button:not(.b, .tt, .k-open, .grp-btn, .link, .lnk, .card-terminal *) { display: inline-flex; align-items: center;
+  justify-content: center; gap: 6px; min-height: 28px; max-width: 100%; box-sizing: border-box; padding: 4px 12px; border: 1px solid var(--sec-b);
+  border-radius: 4px; background: var(--sec); color: var(--strong); font: inherit; font-size: 13px; font-weight: 500; line-height: 18px; }
+.vs .card .d-body button:not(.b, .tt, .k-open, .grp-btn, .link, .lnk, .card-terminal *):enabled:hover { background: color-mix(in srgb, var(--fg) 8%, var(--sec)); }
+.vs .card .d-body button.primary:not(.b, .card-terminal *) { border-color: transparent; background: var(--btn); color: var(--btn-fg); }
+.vs .card .d-body button.primary:not(.b, .card-terminal *):enabled:hover { background: var(--btn-hover); }
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .card .d-body button:not(.b, .tt, .k-open, .grp-btn, .link, .lnk, .card-terminal *) {
+  border-color: var(--vscode-contrastBorder); }
+.vs .card .d-body .toggle { min-height: 28px; border-radius: 4px; }
+.vs .card .d-body .row { gap: 8px; }
+.vs .card pre { margin: 4px 0 0; padding: 8px 10px; border-radius: 4px; background: var(--code); color: var(--fg); font-family: var(--font-mono);
+  font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+/* A label and its field: the words beside a select or a number (the number at the row's end), above a text box. */
+.vs .card .d-body label:has(> select, > input[type="number"]) { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); }
+.vs .card .d-body label > input[type="number"] { width: 88px; flex: none; margin-left: auto; }
+.vs .card .d-body label:has(> textarea) { display: flex; flex-direction: column; gap: 4px; }
+.vs .card .d-body details > label, .vs .card .rules > :not(summary) { margin-top: 8px; }
+/* The run section's cards: one bordered list, as the summaries' lists are. */
+.vs .card .d-sec .srows { border: 1px solid var(--hair); border-radius: 6px; overflow: hidden; }
+.vs .card .d-sec .srows > .srow { padding: 8px 10px; }
+.vs .card .d-sec .srows > .srow + .srow { border-top: 1px solid var(--hair); }
+
+/* Chips in the header: they wrap, and a chip wider than the card wraps its text. */
+.vs .card .chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.vs .card .chip { max-width: 100%; height: auto; min-height: 20px; white-space: normal; }
+.vs .card .chip.verdict-done { color: var(--done); border-color: color-mix(in srgb, var(--done) 50%, transparent); }
+/* High contrast: the theme's orange chart colour is about 4.2:1 on black (F110 finding F4); the text takes the theme's own colour and the
+   border its active-border colour, so the chip still stands out. */
+body.vscode-high-contrast .chip:is(.asks, .repeating, .quiet.late, .verdict-done, .verdict-not-done, .verdict-unsure),
+body.vscode-high-contrast-light .chip:is(.asks, .repeating, .quiet.late, .verdict-done, .verdict-not-done, .verdict-unsure) { color: var(--fg); border-color: var(--vscode-contrastActiveBorder, currentColor); }
+/* A blocked profile's chip opens its reason (F110 finding F5); open, it takes the card's width. */
+.vs .card details.chip { display: inline-block; }
+.profile-chip > summary { cursor: pointer; }
+.vs .card .profile-chip[open] { display: block; flex-basis: 100%; border-radius: 4px; padding: 2px 7px; }
+.profile-chip[open] > span { display: block; color: var(--fg); margin-top: 2px; }
+
+.session-label { font-size: var(--fs-small); color: var(--muted); }
+.vs .d-sec[data-sec="details"] > details > summary { cursor: pointer; color: var(--muted); }
+.vs .d-sec[data-sec="details"] > details[open] > summary { color: var(--fg); }
+.meta, .refinement .muted { color: var(--muted); }
+.cost { font-size: 0.9em; }
+/* Whether a card's work is in the main folder: one line in the 284 px sidebar; the whole reason is in the mouse-over. */
+.delivery { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.delivery.refused { color: var(--needs); }
+/* Done when and Review: a column of blocks 6 px apart; a button on its own takes its width, not the column's. */
+.completion { display: flex; flex-direction: column; gap: 6px; margin: 0; padding-left: 8px; border-left: 2px solid var(--link); overflow-wrap: anywhere; }
+.completion .muted, .completion .error { margin: 0; }
+.completion > button { align-self: flex-start; }
+.vs .card .completion > div:not([class]) { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
+.done-when { display: flex; flex-direction: column; gap: 6px; }
+.done-when ol { display: flex; flex-direction: column; gap: 8px; margin: 0; padding-left: 20px; }
+.done-when li > .row { margin-top: 4px; }
+.check-failure pre { max-height: 14em; overflow: auto; }
+.completion .rules textarea { width: 100%; }
+
+.prompts summary { cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--muted); }
+.prompt-list { max-height: 320px; overflow-y: auto; }
+.prompt-n { color: var(--muted); }
+.prompt { white-space: pre-wrap; overflow-wrap: anywhere; margin: var(--s1) 0; padding-left: 6px; border-left: 2px solid var(--link); }
+.readout { margin-top: 3px; color: var(--muted); white-space: pre-wrap; overflow-wrap: anywhere; }
+.waiting { margin: 0; font-size: 12px; color: var(--needs); overflow-wrap: anywhere; }
+
+.agents summary { cursor: pointer; color: var(--muted); }
+.agent { margin: var(--s1) 0; padding-left: 6px; border-left: 2px solid var(--muted); }
+.agent.working { border-left-color: var(--running); }
+.agent.done { color: var(--muted); }
+.agent-head { overflow-wrap: anywhere; }
+
+.step { margin: 0; padding-left: 8px; border-left: 2px solid var(--link); overflow-wrap: anywhere; }
+.readiness { font-size: 0.9em; }
+.readiness.dependency, .readiness.resource { color: var(--needs); }
+.readiness.blocked, .readiness.attempt { color: var(--err); }
+.readiness.closed { color: var(--muted); }
+
+/* The drawer timeline. */
+.timeline { margin-top: var(--s1); }
+.timeline div { font-family: var(--font-mono); font-size: var(--fs-small); white-space: pre-wrap; margin: 1px 0; }
+
+/* The in-card terminal takes the card's width; the sections' gap spaces it. */
+.vs .card .card-terminal { margin: 0; }
+
+/* A run on the board (F69, F71, F75, F76): the plan row and the run report. The plan row's limits sit in a grid, two or three to a
+   line on a wide card and one on a narrow one; every other block of the row takes the whole width. */
+.plan { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 200px), 1fr)); gap: 8px 16px; margin: 0; }
+.plan > * { grid-column: 1 / -1; margin: 0; }
+.plan > label:not(.toggle) { grid-column: auto; }
+.plan > .toggle { justify-self: start; }
+.plan pre { max-height: 300px; overflow-y: auto; }
+/* A fieldset is min-content wide by default, so the Governed run section was cut off in a narrow side bar (F111, W1). */
+.plan fieldset { min-inline-size: 0; }
+.vs .card .governed { display: flex; flex-direction: column; gap: 8px; margin: 0; padding: 8px 12px 12px; border: 1px solid var(--hair2); border-radius: 6px; }
+.vs .card .governed > * { margin: 0; }
+.vs .card .governed > legend { padding: 0 4px; font-size: 12px; font-weight: 600; color: var(--muted); }
+.vs .card .governed > .toggle { align-self: flex-start; }
+.report .readout { margin-bottom: var(--s1); }

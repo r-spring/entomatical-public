@@ -1,5 +1,6 @@
 import { ChildProcess, execFile } from "child_process";
 import { promisify } from "util";
+import { programPath } from "./program";
 
 /** A signal requests termination. Only close (or a failed spawn) releases the child. */
 export function trackSpeechChild(child: ChildProcess) {
@@ -48,7 +49,7 @@ export function trackSpeechChild(child: ChildProcess) {
 /** Keep execFile's bounded stdout/stderr and wait for its process before releasing local audio files. */
 export async function runSpeechFile(exe: string, args: string[], env: NodeJS.ProcessEnv, signal: AbortSignal, cwd?: string) {
   signal.throwIfAborted();
-  const result = promisify(execFile)(exe, args, { env, cwd, windowsHide: true, encoding: "utf8", maxBuffer: 1024 * 1024 });
+  const result = promisify(execFile)(programPath(exe, env), args, { env, cwd, windowsHide: true, encoding: "utf8", maxBuffer: 1024 * 1024 });
   const child = trackSpeechChild(result.child);
   let timedOut = false;
   const timeout = setTimeout(() => { timedOut = true; child.terminate(); }, 120_000);

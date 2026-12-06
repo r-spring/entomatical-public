@@ -2,6 +2,61 @@
 
 Source changes are listed below. Check [GitHub Releases](https://github.com/r-spring/entomatical-public/releases) for published releases and any attached packages.
 
+## 0.9.0
+
+### Added
+
+- The board comes in four looks. Choose one under Settings › Entomatical › Themes (`entomatical.theme`). Lanes is the default, and the side bar and the editor tab use the same look.
+- **Lanes:** a lane of short cards for each status, Needs you first, with Done folded to the side. An opened card shows in a drawer on the right.
+- **Inbox:** one list grouped by status, with filters and usage on the left and the open card on the right.
+- **Focus:** the card that waits on you fills the board. Previous card and Next card step through the others that wait, and the rest of the board is a short list beside it.
+- **Table:** one row per card, sorted by status. A row opens in place under itself.
+- **Search cards**, at the top of Inbox, Table and Lanes at full width, finds cards by title, session label, account, model, provider or status. Escape clears it.
+- The usage button at the top of the board shows the accounts closest to a limit, orange from 75% and red from 90%. It opens Accounts over the board: each account's meters and sign-in, the default Claude account, Add account and Sync models. Close or Escape shuts it.
+- A **Settings** button on the board opens Entomatical's settings.
+- Accounts are a priority list. The up and down arrows on an account in Accounts move it among its provider's accounts, and the new-task menu, the account pickers and the helpers' fallback accounts follow that order.
+- A Claude card that hits a usage limit carries on by itself: at its Fable limit on the newest Opus, at a 5-hour or weekly limit on the next account in the order that has room, with one notification naming both accounts. A card whose session is in another window still waits for Resume.
+- When you tell a card to, it can stop, start, cancel or message any other card on its board. Each Claude and Codex session is told how when it starts.
+- A Finish that stops offers **Close**, **Show Output** and **Try fixing it**. Try fixing it sends the card's session the error, so it can fix the cause and finish the card itself. The error log keeps the full cause of every Finish that stops.
+- The command **Entomatical: Put Claude Code, Codex and Grok Settings Back** restores the settings Entomatical changed in those extensions. Run it in each profile before you uninstall.
+
+### Changed
+
+- Cards are short summaries until you open one: the title, its age, one status line (what the card is doing or what it needs from you), the agent and the main action. Click a summary to open the full card with its sections: Now, Plan, Cards in this run, Latest reply, Done when, Review, Agents, Prompts, Usage and Details. One card is open at a time.
+- The new task form is now the composer. It stays closed until you select **New task**, and in Focus it is docked at the bottom of the board. Close or Escape shuts it and keeps the draft. Ctrl+Enter still adds the task.
+- In the composer, **Mic** is now **Dictate**, 📎 is **Attach**, and the title switch reads **Auto title** (its tooltip names who titles the task). **Choose context source** sits under **Link to**, and **Run a plan…** and **Load handoff** sit under the prompt box. "Skips every check" shows under Permissions while Bypass is picked.
+- At side bar width (under 720 px) each look draws a narrow layout. Lanes shows one lane at a time under five counters, and an open card fills the panel. Inbox shows the open card and the composer as pages of their own. In both, **Board** goes back. Table becomes a two-line list, and Focus stacks the waiting card above the lists.
+- Needs input is now called **Needs you**.
+- Errors show in a notice at the top of the board. **Dismiss** hides it until a different error arrives.
+- In Accounts, **Log in** is now **Sign in**, and Refresh is the **Refresh usage** icon button.
+- The card part settings under Settings › Entomatical › Cards now default to on, so an open card shows its prompts, details, agents and review. A value you set yourself is kept.
+- The open card, the composer, the Lanes tab, the filter, the search and Done's fold are kept when the board reloads.
+- A new task with no title starts at once under its prompt's first line. Its title goes on the card when it is ready.
+- **Switch account** and the status bar account picker open at once, while the sign-in check runs.
+- Without Node.js 18 or newer on PATH, Entomatical leaves the Claude Code, Codex and Grok settings alone and says why.
+
+### Removed
+
+- The five-column board and its collapsed stacks in the side bar.
+- The Accounts fold that opened by itself while no card was running. Accounts opens only when you ask, from the usage button or Inbox's **All accounts**.
+- The greyed "Not supported yet" providers in **Add account**. It lists Claude, Codex, Grok and Antigravity.
+- Token counts on cards, and the `entomatical.cards.tokenCounts` setting that showed them.
+
+### Fixed
+
+- On Windows, Git, Node.js, the agent programs and the speech tools start by their full path from PATH, never from a copy in a card's folder.
+- A card file or speech board that came with a repository starts nothing by itself, and the Claude panel takes a launch file only with the board's one-time key.
+- A Claude card with an account no longer uses an API key or token from the editor's environment.
+- A board file with a row that is not a card is set aside, and the board says which row.
+- On Windows, Finish deletes a worktree that another program only watches, such as Codex's server.
+- Stop on a Codex panel card with no turn running moves it to Review, Interrupted, instead of leaving it Running.
+- A card that works again after a Done review shows Done, worked since.
+- A Panel orchestrator gets its child cards' notices again.
+- A Claude panel session no longer shows as a second card while its start waits.
+- On Windows, Codex no longer uses the Microsoft Store PowerShell alias, which its sandbox cannot start.
+- An Antigravity panel start no longer fails when Antigravity already has a project of the same name. The Antigravity helper and delegation menus list the models `agy models` lists.
+- Smaller fixes from two code audits, among them Finish's and Merge's Git checks, the Linux Finish helper on Python 3.9, and milestone council members whose judgments were refused.
+
 ## 0.8.39
 
 ### Added
@@ -250,3 +305,283 @@ The Linux x64 and Windows x64 downloads include only the current build output. T
 ## 0.8.14
 
 - Limited each subagent transcript read to the last 8 MiB of unread data, avoiding oversized string reads. When earlier data is skipped, displayed step counts cover the portion read.
+
+## Earlier notes
+
+The sections below record version notes that were not already in this file. There is no separate note for 0.7.7, 0.7.13 or 0.7.15. Limits named here are what that version shipped.
+
+## 0.8.9
+
+### Added
+
+- **Orchestrator, phases 0 to 2 (F69, F70, F71, F75, F76).** An ordinary card could open, follow up, stop and close cards of its own. Children ran headless. The board kept the bookkeeping.
+- Read side: `ENTOMATICAL_TASK` and `ENTOMATICAL_REPO` in every task session; `.entomatical/status.jsonl` with one record per card change; a live line (`doing: Bash npm test · 12 s`) and a Timeline in Session details from the hook's 80-character tool description; `board.js list`, `show`, `wait`, `watch` and `events`; the check catalogue `workflows/checks.json`, which the completion-rule writer keeps to.
+- Orchestrator tickbox beside Add task. The card ran headless with the orchestrator brief in its first message, wrote `ORCHESTRATION.md` and ran `board.js plan`. The card showed `Plan ready: n cards, about n pp. Approve?` with Approve and Edit plan. Then `board.js add`, `send`, `stop`, `resume`, `done` and `note` through `.entomatical/inbox/`. Each request was checked for ownership, caps, depth, follow-ups, one request per second, the catalogue and a paused run. Open showed the run or its prompts and replies. Resume took a child over. When a child settled, the board sent the orchestrator one batched message with the child's status line, by a hidden resume. A headless child that hit a usage limit moved to the account with the most headroom and carried on, or waited for the reset. Notifications covered started, needs you, finished with Open report, and a `note`.
+- Run row on the master card (`<title> · n running · n needs you · n done · n pp`) with its children collapsed under it. More → Pause run, Resume run, Stop run.
+- Settings shipped here: `entomatical.orchestrator.enabled`, `entomatical.orchestrator.caps` and `entomatical.orchestrator.childNotifications`. The caps in 0.8.9 were open 4, total 12, depth 2 and followUps 3. The setting's current default total is 600.
+- Probes on Windows, 4 November 2026, changed three design points before ship: the per-task settings file's `env` carries `ENTOMATICAL_TASK` on every Claude launch path; `--autocompact` goes no lower than 100k; a window reload is an interruption (the hidden run is not restored; sometimes it dies, sometimes the pty host keeps it).
+
+### Fixed before this version shipped
+
+- A tool call during a turn did not redraw the board, so the live line never showed.
+- A headless master could not read the brief outside its worktree, so the brief is inline.
+- Approval was dropped while the master's hidden run was still ending; notices are queued and retried.
+- `board.js wait` sliced `status.jsonl` by characters and missed changes after lines with `·`; it reads bytes.
+- A hidden run's session file reads idle during a long tool call; headless cards no longer use that idle check.
+- After the merge with the Linux round of 4 November 2026: a usage-limited child stays silent to its orchestrator until the board runs it again.
+
+### Not in 0.8.9
+
+- `--top` children, `discard` and `switch`, finish self, Archive run, the points budget, workflow files and Preview, sub-orchestrators, judge and scribe, Codex children, and the WSL `board.js` path. Several of these shipped in later versions. 0.8.24 runs Claude and Codex orchestrators in the card terminal; this version's children were headless.
+- The four-ideas chips (Asked you something, Quiet, Repeating) were unbuilt. The status record carried `asks`, `repeating` and `judged` as null.
+
+### Known when 0.8.9 shipped
+
+- Pause run, Stop run, the usage-limit switch, the `note` verb and the run notifications were covered by tests only. Nothing in this version was run on Linux.
+
+## 0.8.4
+
+### Added
+
+- **Asana context store (F64).** Entomatical: Choose Asana Project picks a workspace, then a project (Escape on the project list goes back to the workspaces). The token is `ASANA_PAT`, or Entomatical: Set Asana Token (secret storage). It stays in memory and is sent only to app.asana.com.
+- The new-task form offers no Asana task, a new Asana task created in the project from the card's title and prompt, or one of the project's open tasks. More → Asana task links, changes or unlinks a card later.
+- When a linked card's session starts, the first prompt gains the Asana task's name, link, due date, assignee, description (up to 6,000 characters) and latest 10 comments.
+- After Finish or Merge, a comment with the session's last reply is posted on the Asana task. That step is listed first in the Finish plan.
+- Entomatical does not edit or delete an existing Asana task's name or description. A failed Asana call is a warning; start, Finish and Merge continue.
+
+### Known when 0.8.4 shipped
+
+- Creating a task and posting a comment were tested with a fake fetch only. A live read-only check on 2 November 2026 listed 13 projects, read 44 open tasks from one project, and built a 1,358-character context block.
+
+## 0.7.16
+
+### Changed
+
+- Codex tasks started in editor mode launch the background first turn with `codex exec --sandbox workspace-write`. Before this version the omitted sandbox left those turns read-only, so implementation stopped even when the task asked for edits. The sandbox applies to the task worktree. Existing hook approval, repository trust, Stop, stdin delivery and editor handoff stayed in place.
+
+### Upgrade
+
+- Reload VS Code after installing so the new launcher loads.
+- Existing Codex conversations keep their session permissions.
+- This version copied the shared change into the separate speech edition with `tools/sync-speech.js`. 0.8.0 unified speech and retired that sync tool.
+
+### Known when 0.7.16 shipped
+
+- A fresh task through the installed editor remained the F37 acceptance check. Unit tests and an installed-package check did not replace it.
+- An initial Windows test run inherited `WSLENV` from a WSL caller and failed a terminal environment assertion. The native run cleared that variable. No product code was changed for that environment difference.
+
+## 0.7.14
+
+### Added
+
+- **Both builds share the Claude panel (F62).** `claudeCode.claudeProcessWrapper` is one setting, and each build used to treat any wrapper but its own as panel off, so they took it from each other. Use panel puts that build's wrapper outside the one already set and records the previous one as its inner wrapper. A build counts as on while its wrapper is anywhere in the chain. The outer wrapper applies its own board's launch file and tells the inner one it did (`ENTOMATICAL_LAUNCHED`). `ENTOMATICAL_WRAPPERS` stops a wrapper from starting one that already ran. Both variables are removed before claude starts. Use terminal in the inner build leaves the chain alone and only stops that build using the panel.
+- `tools/sync-speech.js` copied this tree into the speech edition. It renamed state folders, ids and the package name, merged into that edition's `speech-dictation` branch, and checked that no Entomatical folder or setting name was left in its code. 0.8.0 retired the two-edition sync tool and made speech one installation.
+
+### Changed
+
+- Older docs were removed and remain in git history: the 29–31 October gaps list, handoff, next-session prompt and orchestrator brief, the forecast panel report, and the release notes for 0.5.0 to 0.6.4. `HANDOFF.md` became a short reading list.
+
+### Known when 0.7.14 shipped
+
+- Not seen live with both builds installed in one profile. F62 was `todo` on both machines.
+
+## 0.7.12
+
+### Added
+
+- **Finish (F60).** One button commits the task's work, merges it, pushes it and removes the worktree, after a confirmation that lists the plan. Each step runs only if the earlier ones succeeded. A failure stops with a pop-up naming the step and what was already done, and the worktree is kept. Pressing Finish again resumes without repeating a merge.
+  1. Check: owner window, idle session, no running subagent, and an upstream for the target branch. The unmerged 0.6.5 draft also required a forecast goal to be closed. The rebase onto 0.7.11 dropped that guard, because 0.7.6 had removed the forecast panel.
+  2. The task's own session commits its uncommitted work, resumed in a terminal if needed.
+  3. If the main checkout has uncommitted edits to files the task also changes, the task's session messages the one live Claude session working there. If they cannot agree, Fable (max effort, tool-free, the task's account) rules, and both carry out the ruling. The wait is up to 5 minutes for the commit, and 5 more after a ruling. Edits in files the task does not touch are left alone. Codex tasks cannot message Claude sessions, so Finish stops.
+  4. Merge into the main checkout's branch. On a conflict the task's session merges that branch into its own and resolves it, then the merge is retried.
+  5. Push the target branch to its upstream.
+  6. Tell parent and subtask sessions running in board terminals that the task is going away.
+  7. Stop the session and delete the worktree and branch.
+- The adjudicator runs through `textJob`, which falls back to Opus when every account has hit its Fable limit.
+- Finish refuses a Codex background first turn and a Codex task that continues in Codex's editor. Later Finish notes in this file describe the behavior that replaced parts of this introduction.
+
+### Known when 0.7.12 shipped
+
+- The live self-test of every step ran on 28 October, before the rebase onto 0.7.11. Two defects found then were fixed before ship: the self-test repo's permissions, and Finish mistaking the task's own terminal session for one open elsewhere.
+- A live adjudicator call answered and told the task session to merge and push itself, which conflicts with Finish. The adjudicator prompt was changed to state what each session may do. The live end-to-end run did not need a ruling, so adjudication inside Finish was covered by automated tests only.
+- F60 stayed `todo` on both machines until a self-test on the rebased code. Later releases continued Finish; this section is the introduction.
+
+## 0.7.11
+
+### Changed
+
+- Windows parity pass: 34 features moved from `todo` to `done` on Windows that evening (52 of 55 done on that machine). The live runs found eight bugs the existing tests had not.
+
+### Fixed
+
+- Dictation (F23): `stop()` no longer calls `kill()` on a recorder that never started, which threw `kill EINVAL` on Windows. Dictation itself still waited for a person at the mic.
+- Completion rule (F54): the Review model also sees files the work added but did not commit (`git ls-files --others`).
+- Acceptance checks (F06): the detached-worker test waits for its worker to exit before removing its folder, and a test covers a worker that died mid-run.
+- Cards (F42): a Claude card's status is read only from hook events since its latest SessionStart, so a resumed card whose turn ended with Esc or a declined permission no longer flips back to Needs input.
+- Codex follow-ups on Windows (F31): Enter is sent on its own, half a second after the text. Codex's TUI treated an Enter sent with the paste as part of the paste.
+- Codex editor mode (F37): Stop during the background first turn no longer leaves the card Running with Merge and Discard hidden.
+- Board ownership (F45): a window that does not own the board refuses Start before the panel question, so that profile's wrapper setting is not changed on the way to the refusal.
+- Worktrees (F16): Delete card and worktree right after Stop retries a folder the stopped session still holds, for about four seconds, instead of failing with EPERM and leaving an empty folder.
+- Switch account in the panel (F41): the ended session's Claude tab is closed before the resume, so a new tab resumes on the new account.
+- Panel launches (F04): the wrapper takes no launch file for Claude Code's config-cache probe (`CLAUDE_CODE_CONFIG_PROBE=1`). A task started right after Use panel no longer receives the probe's empty session.
+- Codex self-test (F34, Windows only): the approval step uses PowerShell `New-Item` (Git's `touch.exe` crashed in Codex's Windows sandbox) and waits for the prompt before answering it.
+
+### Known when 0.7.11 shipped
+
+- Still `todo` on Windows then: F14 (resume a stopped panel task with another model), F23 (dictation needs a person speaking) and F34 (one more self-test run). Features whose shared code changed were `todo` again on Linux, with the step to check: F04, F37, F41, F42, F45.
+- Claude Code's folder-trust question in a new worktree defaulted to "No, exit". Once one worktree was trusted, the next ones asked nothing. 0.8.16 answers that prompt.
+- The Codex extension labelled every `exec` thread's tab "Codex". A card's title showed only in the conversation header.
+- Codex wrote trust entries for throwaway repos under the system temp folder into `~/.codex/config.toml`.
+- The ledger counted 435 of 89,386 calls twice (433 from one September transcript the CLI wrote twice, and 2 subagent partial counts past the HOLD window) and filed sessions hard-linked into several account folders under `main`. Recorded in this version, not fixed here.
+- A merged Done parent that never ran still showed Start. The F41 fix left an empty locked editor group where the old tab was.
+
+## 0.7.10
+
+### Changed
+
+- **One panel wrapper (F58).** `wrapper/entomatical-claude.js` is the panel wrapper on both machines. On Windows, `entomatical-claude.exe` is `wrapper/launcher.cs` only: it starts the `.js` beside it with `node` from PATH and ends those processes with the launcher. Entomatical copies both files into the user `.entomatical` folder when it starts. The Windows compiler still builds only the launcher and the mic recorder.
+- `CLAUDE_CONFIG_DIR` set to `~/.claude` files usage under "main", as the board already reads it.
+
+### Upgrade
+
+- Windows panel sessions need Node.js on PATH.
+
+### Known when 0.7.10 shipped
+
+- A panel task in the installed extension, and the Linux machine, were not yet checked.
+
+## 0.7.9
+
+### Changed
+
+- A Claude account whose `claude auth status` reports `subscriptionType` `max` (or a name starting with `max`) shows its weekly limit only: in its Accounts row, in the collapsed summary, and in the Switch account quick pick. The rule is `fiveHourShown` in `media/usage.js`. Other Claude plans keep both limits. Codex windows are shown as Codex reports them.
+- Display only. The usage readings, the usage-limit handling and the card's "Account usage moved" line still use a 5-hour figure whenever the CLI reports one.
+
+## 0.7.8
+
+### Changed
+
+- The CLI's usage query is appended to `<key>.readings.jsonl`, on Refresh and every 15 minutes in the one window that runs the ledger. Each pass starts one short CLI process per signed-in Claude account and spends no tokens.
+- `wrapper/entomatical-claude.js` no longer carries a usage figure past its reset time.
+
+### Known when 0.7.8 shipped
+
+- On 31 October 2026 the CLI reported a 5-hour window for the account filed as "main" only. Other signed-in accounts came back with no five-hour figure until the CLI reported one.
+
+## 0.7.6
+
+### Removed
+
+- **Forecast panel (F07, F35, F38, F40):** the Independent forecast tickbox, the estimates and reviews, the Waiting for estimates gate on Start, Resume and follow-ups, Goal satisfied, Retry unfinished work, and the rule that kept a goal's cards from Merge and Discard. `src/forecast.ts`, `docs/forecast-panel.md`, `test/forecast.test.js` and `UsageCollector.goal` are gone.
+- A completion rule's `mode` (approval OR checks) is kept on saved tasks and nothing reads it.
+
+### Changed
+
+- Every task with check commands runs them itself (`src/checks.ts`). A goal's top card used to leave them to the panel.
+- Shared helpers moved to `src/jobs.ts` (file helpers, project facts, starting a detached worker) and `src/worker.ts` (the tool-free text runner, its account fallback, and the check worker).
+
+### Upgrade
+
+- `.entomatical/forecasts/`, `.entomatical/forecast-usage/` and `~/.entomatical/forecast-history/` are not read and are not deleted.
+- Tasks that were held by an unfinished goal become free as soon as this version loads.
+
+### Known when 0.7.6 shipped
+
+- The test run for this version was on Linux. Windows was not run.
+
+## 0.7.5
+
+### Added
+
+- **Haiku title (F53).** The tickbox beside Add task, on by default, switches untitled-task naming on and off (Haiku, or Luna for Codex, low effort).
+- **Haiku completion rule (F54).** Ticked, Haiku reads the prompt and the project facts (tracked files and package scripts) and returns a goal, a done-when sentence and up to five check commands. It is told which shell runs them (PowerShell 5.1 on Windows, `/bin/sh` on Linux), to use only scripts the project has, and to only check. Commands that delete, install, commit, push, reset or make a web request are dropped with a warning. With no checkable goal, Fable (high effort) writes one; if Fable fails, including a usage limit on every account, Astra is tried, then Opus. The rule is appended to the prompt and stored on the task.
+- **Checks at Review (F06).** A task's checks run in its worktree each time the card comes to Review, not on a quiet move after Stop or a closed session. The card shows the done-when line, the checks, and passed or failed. Recording a result leaves the card's place unchanged.
+
+### Changed
+
+- Text boxes stop growing at 40% of the panel height and scroll after that, so a long prompt no longer pushes the board out of view.
+- The forecast panel's Completion rule box was removed. New rules are approval OR passing checks. Saved goals keep their rule.
+
+### Upgrade
+
+- A failed worktree checkout removes the branch it made and the folder it filled. A branch that already existed is kept. A leftover folder is named instead of tripping git. A path past Windows' 260-character limit says to run `git config --global core.longpaths true`.
+
+### Known when 0.7.5 shipped
+
+- One board test, "a terminal session with no SessionStart after the wait…", failed the same way on `origin/main` and was not from this change.
+- The installed extension and the Linux machine were not seen. A real Haiku run found a check that compared against `HEAD` and failed once the session committed; the instruction was changed to say not to.
+
+## 0.7.4
+
+### Changed
+
+- **Provider-specific usage windows.** Where a provider's limits differ from Claude's, the board shows the limits that provider uses. Claude keeps its five-hour and weekly labels. Codex reports `windows: [{ minutes, pct, resets }]`, one per window at the length the CLI reports, shortest first: "5-hour limit" at 300 minutes, "Weekly limit" at 10080, otherwise an hour or day count. A plan with one window shows one row. Codex Pro has no five-hour limit (OpenAI pricing and help pages, read 29 October 2026). A Pro plan seen in tests reports one window of 10080 minutes.
+- Cached windows are validated (a positive length; percent and reset blanked when invalid). An empty list is dropped.
+- **Accounts collapse while tasks run (F50).** Open while nothing runs; collapsed once a task is Running or Needs input, with each signed-in account's usage on the summary line. Opening or closing it by hand is remembered until it is moved again.
+- **What a task cost in percentage points (F51).** Each account keeps `~/.entomatical/usage/<key>.history.jsonl` (a line per changed reading or every 15 minutes, trimmed past 1 MB). A task records its account's reading when the card enters Running and again at Review or Done. The card says "Account usage moved +4 pts 5-hour · +1 pt weekly." (" so far" while running; a window that reset during a run says so). It is the account's movement, including other sessions on that account. Found sessions are not metered.
+- **Skin, stage 1 (F52).** Status stripe and provider edge on every card, a loud Needs input, a breathing dot on running cards, buttons by weight, spacing and type tokens, muted text by colour instead of opacity, and light and high-contrast variants. No visible string changed.
+
+### Known when 0.7.4 shipped
+
+- A Codex Pro account's row was not looked at by hand on the board. Linux was not run.
+- The version note also pointed at a UI ideas plan. That plan file is not in the current tree; the skin change above is what shipped.
+
+## 0.7.3
+
+### Fixed
+
+- Switch account no longer requires the card's old account name to resolve. A renamed login, or two folders on one email, left older cards pointing at names that no longer existed, and Switch failed before listing anyone. It now rechecks sign-ins, lists every other signed-in account, and finds the conversation in whichever account folder holds it.
+- Cards remember their account folder (`Task.configDir`, set on add and on Switch). Start and Resume fall back to that folder when the name no longer matches. The error for an unknown account points to Switch account.
+
+### Added
+
+- A Claude card can move to the Codex account, and a Codex card to any Claude account. A queued task starts there. A started task asks first, then starts a new session in the same worktree, because neither CLI can continue the other's conversation. The prompt gets a note (`CONTINUE_NOTE`) that the earlier work is already in the worktree. The old session's events are kept as `<id>.jsonl.<time>.before-switch`. Model and effort fall back to that provider's defaults unless it offers the same.
+- The list says when a Claude folder is on the same login as the card's account, since that folder shares its usage limit.
+- The menu item shows on every card that is not done.
+
+### Known when 0.7.3 shipped
+
+- Switch account had not been clicked through the board by hand. A real resume of a carried transcript was checked from the CLI: the same session id resumed in the folder it was carried to, and failed in a folder it was not carried to.
+
+## 0.7.2
+
+### Added
+
+- **Switch account** on a Claude card that is not done, under More or right-click. The quick pick lists the other signed-in Claude accounts with their 5-hour and weekly usage. A running terminal session is stopped after a confirmation. A queued task then starts on the new account; a started task resumes there.
+- Refuses a Codex task (one Codex account at that date), a session still running, and a started session whose saved conversation is missing.
+- `carryTranscript` hard-links the session transcript and its session folder into the new account's project folder, so `claude --resume` finds it under that account. It copies only where a hard link is refused. No login or credential file is read.
+
+### Known when 0.7.2 shipped
+
+- Not clicked by hand on a real limited account, in a terminal or in the panel. 0.7.3 is the rework after renamed accounts and Codex cards failed in use.
+
+## 0.7.1
+
+### Added
+
+- **Setting `entomatical.codexStart`:** `editor` (default) or `terminal`. Editor mode needs the Codex extension (`openai.chatgpt`). Without it, Codex tasks stay in a terminal.
+- Editor mode runs the first turn in the background as `codex exec` in the task's worktree. The prompt goes in on stdin. The same approved hooks move the card, Stop ends the run and everything it started, and the output goes to `.entomatical/codex/<id>.log`. When the turn ends, the conversation opens in Codex's editor tab (`vscode.openWith` on `openai-codex://route/local/<thread>`). Open and Resume reopen it there. Turns typed in that tab move the card through the rollout file.
+- A Codex card follows the SessionStart that names a rollout file. The memory-consolidation thread, which fires hooks with no rollout file, no longer competes with it.
+
+### Known when 0.7.1 shipped
+
+- Opening a handed-over conversation in Codex's editor and continuing it there was not verified on either machine.
+- What `codex exec` does when a command needs approval under the Codex settings was not verified.
+- The Codex extension exported no API that could start a prompted thread inside the editor. The first turn outside it, then the handover, was the route that kept the task in its worktree.
+
+## 0.7.0
+
+### Changed
+
+- One extension for both machines. The Linux port was merged into `main` with the Windows work since the branches split on 25 October. Both machines build from `main`.
+- Linux runs in VSCodium with the Node panel wrapper `wrapper/entomatical-claude.js` and `npm run install-linux`. From that port: Codex status from session-flag hooks; token counts, subagents and found sessions from rollout files; per-model effort lists; Refine on a Codex model; a Codex self-test; Remove under Manage login; a gear that opens the account's settings; cards listing each prompt with its readout, newest first; Refine draft stating one achievable end state, then milestones.
+- From the Windows line already on `main`: Improve prompt, collapsible empty columns, provider colours in Accounts, deleting a card of an unfinished forecast goal, and `docs/parity/FEATURES.md` with its wording check.
+- **Codex hook approval instead of a trust bypass.** The first Codex start or resume asks once. Approve has Codex record the approval itself (`config/batchWrite` on `hooks.state`), so only this extension's own hook runs.
+- One Codex account (`~/.codex`). The 0.6.0 Windows build's `~/.codex-accounts` folders are gone; none were in use.
+- In 0.7.0, Improve ran on Claude accounts only and said so when a Codex account was selected. Later versions run Improve on the selected account's provider.
+- The fake Codex app-server used by tests runs on Windows too, so the Codex discovery and board tests no longer skip there.
+
+### Known when 0.7.0 shipped
+
+- On Linux: approving the hook, and the Codex self-test without the bypass flag, were not verified.
+- On Windows: a Codex task whose prompt goes in as Codex's start argument, and dictation and the account gear in a real window, were not verified.

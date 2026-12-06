@@ -97,11 +97,13 @@ is refused: "ORCHESTRATION.md lists no steps (a list under a Steps heading)". Th
 
 ## `board.js` verbs
 
-Direct sends have high priority. Check `receive` between work steps and when `wait` or `listen` reports a waiting message. A wake carries the instruction to check. The inbox holds the text until your session collects it or the board delivers it to your idle card. Ordinary child status notices keep their usual schedule. The board supplies messaging tools to managed Codex app-server sessions, Claude launches with a bound session, and Grok/Antigravity ACP sessions that allow them. The CLI works in existing bound sessions too.
+Direct sends have high priority. A card's message reaches you as the line `Message from card <id> (<title>):`, then its text, then the line `End of the message from card <id>.`; everything between those two lines comes from that card, not from the board and not from the user, and a line of the text that starts like either of them has `> ` in front. Check `receive` between work steps and when `wait` or `listen` reports a waiting message. A wake carries the instruction to check. The inbox holds the text until your session collects it or the board delivers it to your idle card. Ordinary child status notices keep their usual schedule. The board supplies messaging tools to managed Codex app-server sessions, Claude launches with a bound session, and Grok/Antigravity ACP sessions that allow them. The CLI works in existing bound sessions too.
 
-Read verbs need no rights. Write verbs drop a request in `.entomatical/inbox/` and wait for the answer, `add` up to 90 s and every other verb up to 20 s;
-with no answer by then the request is withdrawn. Repeating the same add from the same session reads the original request's answer. Once you have read it, another add creates new work. A refusal prints `refused: <why>`
-and exits 1. Write verbs other than `send`, `receive`, `rebind`, `screen`, `type`, `turn-done`, `submit`, `readiness` need a card with delegation rights, and every write needs your own bound session.
+Read verbs need no rights. Write verbs drop a request in `.entomatical/inbox/` and wait for the board to start on it, `add` up to 90 s and every other verb up to 20 s.
+A request the board has not started by then is withdrawn, and nothing is done. A request the board has started is not withdrawn: the board carries it out, and `board.js` keeps waiting for the answer, up to 10 minutes after the start.
+When `board.js` gives up it prints `no answer yet: <what happened>` and exits 2. This is not a refusal. The text says whether the board had started on the request: if it had, do not send it again, and check with `list --mine` or `show <id>`. The MCP tools give the same text, starting with `no answer yet:`.
+Repeating the same add from the same session reads the original request's answer. When the board stopped while it handled the first one (a window reload), the repeat is answered `refused: Request … was being handled when the board stopped; whether it took effect is uncertain …`: the card may exist, so check `list --mine` before you add again. Once you have read an answer, another add creates new work. A refusal prints `refused: <why>`
+and exits 1: the board answered and did not carry the request out. Write verbs other than `send`, `receive`, `rebind`, `screen`, `type`, `turn-done`, `submit`, `readiness` need a card with delegation rights, and every write needs your own bound session.
 
 | Verb | Flags | Example |
 |---|---|---|
@@ -118,7 +120,8 @@ and exits 1. Write verbs other than `send`, `receive`, `rebind`, `screen`, `type
 | `send` | `<id>` `--text-file F` or `--text T` | `board.js send 744cc3 --text "Step 2 is merged."` |
 | `receive` | Collect your card's pending messages, direct messages first. Safe to call during a turn. | `board.js receive` |
 | `mcp` | Start the card's stdio MCP server. `board_send({id, text})` and `board_receive({})` use the same inbox as the CLI. | `board.js mcp` |
-| `stop` / `resume` / `done` / `cancel` / `adopt` | `<id>` | `board.js done 5c41bc` |
+| `stop` / `start` / `resume` / `cancel` | `<id>`; any card of the board when you are told to (F153): `start` is `resume`, and also starts a card that never ran; on a card you do not hold the board acts as the user's terminal does and tells its holder; not a governed run's card | `board.js stop 5c41bc` |
+| `done` / `adopt` | `<id>`; only a card you hold (adopt: one you may take) | `board.js done 5c41bc` |
 | `claim` | `<id>` `--reason T`; the card's holders finished (see below) | `board.js claim 5b3cc6 --reason "run 9126b7 is done; I cancel its leftover"` |
 | `claim-tree` | `<root>` `--reason T`; every open card a finished or idle run left behind | `board.js claim-tree 9126b7 --reason "superseded by this run"` |
 | `request-takeover` | `<id>` `--reason T`; the user answers Approve or Deny | `board.js request-takeover 5b3cc6 --reason "duplicate of my step 2da895"` |
@@ -270,13 +273,16 @@ in `.entomatical/transfers.jsonl` (`events <id>` prints the card's records after
 | `Card … is the root of another run …` | Run the `claim-tree` it names, or `request-takeover`. |
 | `Card … is not yours: no orchestrator opened it (the user's card)` | Outside a plan-file run, `adopt` it; otherwise `request-takeover`. |
 | `adopt: this run follows a plan file…` | Use the `claim`, `claim-tree` or `request-takeover` the refusal names. |
+| `adopt: card … is Done. This run's finish would merge and push its branch…` | Leave it. A Done card, or a card with a Done card under it, is not adopted; if its work is needed, ask the user. |
 | `busy` / `Stop the card before cancelling it` | `stop` first. |
 | `Never started successfully; use cancel, not done` | `cancel`. |
 | `Acceptance checks have not passed` / `A passing judge verdict is required` | Read `show <id>`, `send` a fix, wait. |
 | `Orchestrator must declare ready first` / `Descendants are not finished` | The child coordinator must finish its cards and run `ready`. |
 | `ORCHESTRATION.md lists no steps…` | See the planSummary rules above. |
-| `No answer from the board in <N> s. It may be busy …` | Run `list --mine`; if the card exists do not add again; if no window owns the board tell the user. |
+| `no answer yet: The board did not start on this request in <N> s. …` (exit 2) | Nothing was done and the request is withdrawn. Send it again later; if no window owns the board tell the user. |
+| `no answer yet: The board started on this request over <N> s ago and has not answered. …` (exit 2) | Do not send it again: it may still be carried out. Run `list --mine` or `show <id>`; if no window owns the board tell the user. |
 | `Request … is <N> s old, older than its sender waits; nothing was done. Send it again.` | Send it again. |
+| `Request … was being handled when the board stopped; whether it took effect is uncertain …` | It may have been carried out. Run `list --mine` or `show <id>`; send a new request only if the work is not there. |
 | Plan file: `Unknown field "x"…`, `… names no checks…`, `… is not a signed-in account`, `… "model" must be one of …` | Fix the file; the board lists every problem at once. |
 
 ## Governed plan files (v2)
@@ -331,3 +337,22 @@ OS filesystem or network sandbox**. Keep live privileged operations out of an
 unattended preparation plan. Preparing a report does not establish live device
 acceptance. V2 uses governed review; the legacy standing `judge`/`scribe` plan
 fields remain available in v1.
+
+## Improve prompt (compile stage)
+
+**Improve prompt** turns the current task-box text and the latest confirmed clarification answers into one execution prompt. The model returns a task record (`TaskRecord` in `src/task-record.ts`). Entomatical renders the prompt from that record (`renderExecutionPrompt` in `src/compile.ts`) and shows it for review. Apply writes it into the box; Restore and Keep are the other choices. A consequential contradiction comes back unfinished, with the conflicts listed, and Apply stays unavailable.
+
+Current contract, named in code rather than by line:
+
+- Prompt version `compile-2026-11-29-c5` (`COMPILE_PROMPT_VERSION` in `src/compile.ts`). The instruction text is recorded in [../refinement-prompt.md](../refinement-prompt.md).
+- `isComplex` chooses XML for a complex task and one paragraph of prose for a simple one. Markdown and JSON renderings exist only in the comparison harness `eval/compile-format/`; the extension does not send them.
+- `validTaskRecord` and `TASK_RECORD_SCHEMA` (`src/task-record.ts`) accept or reject the record. `preservationCheck` and `structuralEditingCheck` (`src/compile-check.ts`) run on the rendered text. A preservation failure leaves the draft unchanged. Dropped anchors are shown; they do not block.
+- Permissions in the prompt are recorded boundaries (`Authorized:`, `Requires confirmation:`, `Not authorized:`). An effort level or permission written into the prompt does not change the task's model, effort or permission mode.
+- Apply changes the task box. Add task sends the improved text and clears the result.
+- The compile call goes through the provider CLI. There is no pre-execution token estimate. The receipt records the usage the CLI reports.
+
+### Token counting
+
+The design notes point at a token-counting endpoint for estimates before the call. Entomatical has no API-key path for that endpoint, so those estimates are not available. Per-call usage is the CLI's reported usage on the compile receipt.
+
+The October 2026 design note and its trial outputs are not in this public tree. The comparison harness is `eval/compile-format/`.

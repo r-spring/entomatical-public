@@ -8,6 +8,7 @@ import * as fs from "fs";
 import * as path from "path";
 import { execFile } from "child_process";
 import type { Board, Task } from "./board";
+import { programPath } from "./program";
 
 export const ARENA_WARNING = "Battle Royale is starting. This card is shut down in 30 seconds. Stop now, save or commit your work in this worktree, and write one line saying where you stopped.";
 export const ARENA_CALLED_OFF = "Battle Royale was called off. Carry on.";
@@ -185,7 +186,7 @@ export async function listProcesses(): Promise<Proc[]> {
   if (process.platform === "win32") {
     // CreationDate as ms since 1601 fits a JSON number; a process without one (System) has none.
     const ps = "$ErrorActionPreference = 'SilentlyContinue'; @(Get-CimInstance Win32_Process | ForEach-Object { [pscustomobject]@{ pid = [int]$_.ProcessId; ppid = [int]$_.ParentProcessId; name = [string]$_.Name; command = [string]$_.CommandLine; started = $(if ($_.CreationDate) { [int64]($_.CreationDate.ToFileTimeUtc() / 10000) } else { $null }) } }) | ConvertTo-Json -Compress -Depth 2";
-    const out = await new Promise<string>((resolve, reject) => execFile("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(ps, "utf16le").toString("base64")],
+    const out = await new Promise<string>((resolve, reject) => execFile(programPath("powershell.exe"), ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(ps, "utf16le").toString("base64")],
       { encoding: "utf8", maxBuffer: 1 << 26, timeout: 60_000, windowsHide: true }, (err, stdout) => (err ? reject(err) : resolve(stdout))));
     const list = JSON.parse(out);
     if (!Array.isArray(list) || !list.length) throw new Error("PowerShell listed no processes.");
@@ -248,7 +249,7 @@ export async function endProcesses(pids: readonly number[]): Promise<{ ended: nu
     }
     return r;
   }
-  const one = (pid: number) => new Promise<void>((resolve) => execFile("taskkill", ["/PID", String(pid), "/F"], { windowsHide: true, timeout: 15_000 }, (err) => {
+  const one = (pid: number) => new Promise<void>((resolve) => execFile(programPath("taskkill"), ["/PID", String(pid), "/F"], { windowsHide: true, timeout: 15_000 }, (err) => {
     // taskkill exits 128 when the process is not found.
     if (!err) r.ended++; else if ((err as { code?: unknown }).code !== 128) r.failures.push(`process ${pid}: ${said(err).split(/\r?\n/).filter(Boolean).at(-1)}`);
     resolve();

@@ -15,6 +15,7 @@ import { readJson, type Receipt } from "./jobs";
 import { openReceipt } from "./helper-receipt";
 import { runCards } from "./orchestrator";
 import { failureReadout, newestModel, textCall, type HelperOutput, type TextVia } from "./worker";
+import { programPath } from "./program";
 
 /** Change it in the same commit as any change to reviewPrompt's text. */
 export const REVIEW_PROMPT_VERSION = "review-2026-11-29.2";
@@ -964,7 +965,7 @@ export async function worktreeSnapshot(worktree: string): Promise<string> {
   h.update(status).update("\0");
   // Stream the binary diff directly into the hash so large modified binaries never spike memory or exceed git()'s maxBuffer.
   await new Promise<void>((resolve, reject) => {
-    const child = spawn("git", ["diff", "HEAD", "--binary", "--no-ext-diff", "--no-textconv"], {
+    const child = spawn(programPath("git"), ["diff", "HEAD", "--binary", "--no-ext-diff", "--no-textconv"], {
       cwd: worktree, windowsHide: true, env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" }, stdio: ["ignore", "pipe", "pipe"],
     });
     let stderr = "";

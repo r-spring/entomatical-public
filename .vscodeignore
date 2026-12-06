@@ -29,8 +29,6 @@
 !docs/agents/HANDOFF-FORMAT.md
 !docs/agents/schemas/*.json
 !docs/agents/examples/*.json
-!docs/ledger.md
-!tools/ledger.js
 !tools/board.js
 !tools/prune-codex-helpers.py
 !tools/finish-linux-helpers.py

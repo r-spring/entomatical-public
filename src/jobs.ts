@@ -3,6 +3,7 @@ import * as path from "path";
 import * as os from "os";
 import { spawn, execFileSync } from "child_process";
 import { writeFileAtomic } from "./sessions";
+import { programPath } from "./program";
 
 export interface Receipt {
   status: "running" | "complete" | "error";
@@ -62,7 +63,7 @@ export function trackedFiles(repo: string): string[] {
   }
   if (hit) deleteTracked(repo);
   try {
-    const files = execFileSync("git", ["ls-files", "-z"], { cwd: repo, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 16 * 1024 * 1024, windowsHide: true, timeout: 10_000, env: { ...process.env, GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0" } })
+    const files = execFileSync(programPath("git"), ["ls-files", "-z"], { cwd: repo, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 16 * 1024 * 1024, windowsHide: true, timeout: 10_000, env: { ...process.env, GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0" } })
       .split("\0").filter(Boolean);
     setTracked(repo, { at: Date.now(), files });
     return files;

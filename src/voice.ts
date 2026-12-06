@@ -3,6 +3,7 @@ import * as fs from "fs";
 import * as path from "path";
 import { spawn } from "child_process";
 import { makeTemp } from "./workspace";
+import { programPath } from "./program";
 import { runSpeechFile, trackSpeechChild } from "./speech-process";
 import { hasWhisperHeader, hasParakeetHeader } from "./whisper-model";
 import { ParakeetControls, validateParakeetControls, runParakeet, speechEnv } from "./parakeet";
@@ -116,7 +117,7 @@ export type VoiceEvents = { text: (sentence: string) => void; recording: () => v
 export const LIVE_STEP_SECONDS = 1;
 function startRecorder(recorder: string) {
   const args = /\.exe$/i.test(recorder) ? [] : ["-q", "-f", "S16_LE", "-r", "16000", "-c", "1", "-t", "raw", "-"];
-  return spawn(recorder, args, { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+  return spawn(programPath(recorder), args, { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
 }
 
 /** Bounded record-then-transcribe. Audio is uploaded only after Stop. Parakeet with `on.partial` also transcribes the recording so far, locally, while it runs. */
@@ -269,7 +270,7 @@ export function dictateStream(options: SpeechOptions, on: VoiceEvents, recorder 
   const exe = streamSibling(options.executable!);
   if (!path.isAbsolute(exe) || exe.toLowerCase() === options.executable!.toLowerCase() || !fs.existsSync(exe)) throw new Error("whisper-stream was not found beside whisper-cli. Check Speech Settings.");
   const args = ["-m", options.modelPath!, "-l", options.language || "en"];
-  const proc = spawn(exe, args, { env: speechEnv(exe), stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+  const proc = spawn(programPath(exe), args, { env: speechEnv(exe), stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
   // Second capture only for silence detection: whisper-stream does not report silence. Its text is still from whisper-stream.
   const recognizer = trackSpeechChild(proc);
   let meter: ReturnType<typeof startRecorder>;

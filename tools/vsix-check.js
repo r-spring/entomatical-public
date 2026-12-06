@@ -25,17 +25,17 @@ const CS_SOURCES = ["wrapper/launcher.cs", "wrapper/recorder.cs"];
 // Windows .NET Framework build in test/fixtures/windows-wrappers.zip.
 // Source hashes use LF so the same record covers the public export and either OS checkout.
 const RELEASE_WRAPPERS = {
-  "wrapper/launcher.cs": "91415387156dce17c182f38be5fa752402e7f32fe414155821c30de4a67a4825",
-  "wrapper/recorder.cs": "915583cb319c18f093f8880c98e65f2345720f63f80ded01f710af39e7821a3f",
-  "wrapper/entomatical-claude.exe": "74975503554af0fa683786fd37a2d2e6c38e4d59807afa748264a9c4038c6875",
-  "wrapper/entomatical-rec.exe": "eb37dc8674518c2f0d538107ba8b41cfef9997b44b7e5c5428fdb1267bdbea8a",
+  "wrapper/launcher.cs": "eb2d791e8508548b291254c5aa28e2d088101683f734bb32fe3bbc05374afcf6",
+  "wrapper/recorder.cs": "d062fb5e29fc0320747ea26f5d580478a09507c6b5829227158acf9210f52f45",
+  "wrapper/entomatical-claude.exe": "e7d1f7e4992f9269e0ee1bb77bd5a37b7e6f15100af40adac89129c2b59662e5",
+  "wrapper/entomatical-rec.exe": "320047b27f5912e4cc649a51ae8f1da2f6aa983cf4da6b3728aa12d6bcf2d7cb",
 };
 const PANEL_WRAPPER = "wrapper/entomatical-claude.js";
 /** Source files (or folders, recursive) that must be in every package, byte for byte. */
 const MIRRORED_DIRS = ["media", "hook", "licenses", "docs/agents"];
 const MIRRORED = [...MIRRORED_DIRS, "workflows/checks.json", "workflows/README.md", "docs/orchestrator/BRIEF.md", "docs/orchestrator/REVIEWER.md", "docs/orchestrator/WATCHER.md",
-  "docs/orchestrator/PLANNER.md", "docs/orchestrator/PLANNER-CODEX.md", PANEL_WRAPPER, "wrapper/entomatical-codex.js", "wrapper/entomatical-grok.js", "tools/board.js", "tools/prune-codex-helpers.py", "tools/finish-linux-helpers.py", "tools/folder-holders.ps1", "tools/ledger.js", "tools/codex-panel-bridge.cjs",
-  "THIRD_PARTY_NOTICES.md", "LICENSE", "CHANGELOG.md", "CONTRIBUTING.md", "SECURITY.md", "docs/ledger.md", "docs/refinement-prompt.md", "docs/parakeet-cli.md", "docs/user-guide.md", "docs/getting-started.md", "docs/development.md"];
+  "docs/orchestrator/PLANNER.md", "docs/orchestrator/PLANNER-CODEX.md", PANEL_WRAPPER, "wrapper/entomatical-codex.js", "wrapper/entomatical-grok.js", "tools/board.js", "tools/prune-codex-helpers.py", "tools/finish-linux-helpers.py", "tools/folder-holders.ps1", "tools/codex-panel-bridge.cjs",
+  "THIRD_PARTY_NOTICES.md", "LICENSE", "CHANGELOG.md", "CONTRIBUTING.md", "SECURITY.md", "docs/refinement-prompt.md", "docs/parakeet-cli.md", "docs/user-guide.md", "docs/getting-started.md", "docs/development.md"];
 // workflows stays a runtime prefix, so a packaged archive plan shows as unexpected.
 const RUNTIME_PREFIXES = [...MIRRORED_DIRS, "workflows", "docs/orchestrator", "tools", "out", "wrapper", "node_modules"].map((dir) => `extension/${dir}/`);
 /** Always required, even when a checkout is missing a source entry point. */
@@ -61,6 +61,13 @@ const TERMINAL_NATIVE = {
 const FORBIDDEN_PREFIXES = ["extension/node_modules/", "extension/src/", "extension/test/", "extension/eval/", "extension/dist/", "extension/docs/evidence/",
   "extension/docs/plans/", "extension/docs/releases/private-review/", "extension/docs/orchestrator/REPAIR-", "extension/.entomatical/", "extension/.claude/", "extension/.vscode/", "extension/.git"];
 const FORBIDDEN_NAMES = /(\.(map|vsix|log|jsonl|pem|key)$)|((^|\/)(\.credentials\.json|auth\.json|settings\.local\.json|tasks\.json|\.env[^/]*)$)/i;
+/**
+ * The only entries besides the expected and required ones (audit of 4 December 2026, finding 19): the release notes .vscodeignore
+ * lets in, and the names vsce writes itself (README.md as readme.md, CHANGELOG.md as changelog.md, LICENSE as LICENSE.txt, as in
+ * the 0.8.38 package). Anything else in a package is a problem. Compared in lower case.
+ */
+const DOCUMENTS = new Set(["docs/release-0.8.0.md", "docs/release-0.8.1.md", "docs/release-0.8.2.md", "docs/release-0.8.3.md", "readme.md", "changelog.md", "license.txt"]
+  .map((rel) => `extension/${rel}`));
 
 /** The archive's entries from its central directory: name, compression method, sizes and local-header offset. */
 function entries(buf) {
@@ -213,9 +220,9 @@ function inspect(vsix, { os, root = ROOT } = {}) {
     if (os === "linux" && /\.exe$/i.test(e.name)) problems.push(`Windows binary in the Linux package: ${e.name}`);
     if (FORBIDDEN_PREFIXES.some((p) => e.name.startsWith(p)) && !allowedTerminal.has(e.name)) problems.push(`must not be packaged: ${e.name}`);
     else if (FORBIDDEN_NAMES.test(e.name)) problems.push(`must not be packaged: ${e.name}`);
-    else if ((RUNTIME_PREFIXES.some((prefix) => e.name.toLowerCase().startsWith(prefix)) || /\.[cm]?js$/i.test(e.name)) && !expectedRuntime.has(e.name)) {
-      problems.push(`unexpected runtime file: ${e.name}`);
-    }
+    else if (expectedRuntime.has(e.name) || REQUIRED.some((r) => r.toLowerCase() === e.name.toLowerCase()) || DOCUMENTS.has(e.name.toLowerCase())) continue;
+    else if (RUNTIME_PREFIXES.some((prefix) => e.name.toLowerCase().startsWith(prefix)) || /\.[cm]?js$/i.test(e.name)) problems.push(`unexpected runtime file: ${e.name}`);
+    else problems.push(`must not be packaged: ${e.name}`);
   }
   const manifest = byName.get("extension/package.json");
   if (manifest) {

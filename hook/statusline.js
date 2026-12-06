@@ -25,15 +25,6 @@ process.stdin.setEncoding("utf8");
 process.stdin.on("error", () => {}).on("data", (c) => (data += c)).on("end", () => {
   let status = {};
   try { status = JSON.parse(data); } catch { /* print nothing */ }
-  // Context is a snapshot, not lifetime consumption. Never sum these fields.
-  const contextFile = process.argv[3];
-  const context = status.context_window;
-  if (contextFile && context && typeof context.used_percentage === "number" && Number.isFinite(context.used_percentage) && context.used_percentage >= 0 && context.used_percentage <= 100) {
-    try {
-      fs.mkdirSync(path.dirname(contextFile), { recursive: true });
-      writeAtomic(contextFile, JSON.stringify({ usedPercent: context.used_percentage, capacity: context.context_window_size, at: Date.now(), sessionId: status.session_id }));
-    } catch { /* monitoring never interrupts the working session */ }
-  }
   const r = status.rate_limits;
   const pct = (w) => (w && typeof w.used_percentage === "number" ? w.used_percentage : undefined);
   const five = pct(r && r.five_hour);

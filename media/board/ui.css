@@ -1,0 +1,217 @@
+/* Entomatical board, shared pieces (media/board/ui.js): tokens, resets, buttons, status colours, chips, ages, meters, group heads,
+   filter chips and the card summaries. Ported from the four-looks mock (docs/ui-critique/four-looks.html), its fixed colours
+   replaced by VS Code theme variables, so the board follows the user's theme. */
+
+/* Tokens on body, not .vs: the action menu and the Battle Royale overlay are body children outside the board and use them too.
+   Only the tokens that differ between the side bar and the editor tab sit on .vs, by its data-mode. */
+body {
+  --side: var(--vscode-sideBar-background, var(--vscode-editor-background));
+  --editor: var(--vscode-editor-background);
+  --raise: var(--vscode-editorWidget-background, var(--surface));
+  --card-side: color-mix(in srgb, var(--vscode-foreground) 6%, var(--side));
+  --card-ed: color-mix(in srgb, var(--vscode-foreground) 4%, var(--editor));
+  --fg: var(--text);
+  --strong: var(--vscode-editor-foreground, var(--text));
+  --muted: var(--text-muted);
+  --hair: color-mix(in srgb, var(--vscode-foreground) 10%, transparent);
+  --hair2: color-mix(in srgb, var(--vscode-foreground) 20%, transparent);
+  --sec: color-mix(in srgb, var(--vscode-foreground) 8%, transparent);
+  --sec-b: color-mix(in srgb, var(--vscode-foreground) 22%, transparent);
+  --track: color-mix(in srgb, var(--vscode-foreground) 14%, transparent);
+  --input: var(--vscode-input-background);
+  --inb: var(--vscode-input-border, var(--hair2));
+  --btn: var(--vscode-button-background);
+  --btn-fg: var(--vscode-button-foreground);
+  --btn-hover: var(--vscode-button-hoverBackground);
+  --accent: var(--btn);
+  --focus: var(--vscode-focusBorder);
+  --link: var(--vscode-textLink-foreground);
+  --selbg: color-mix(in srgb, var(--vscode-focusBorder) 16%, transparent);
+  --code: var(--vscode-textCodeBlock-background);
+  --shadow: var(--vscode-widget-shadow, rgba(0, 0, 0, .36));
+  --needs: var(--vscode-charts-orange);
+  --review: var(--vscode-charts-purple);
+  --running: var(--vscode-charts-blue);
+  --queued: var(--text-muted);
+  --done: var(--vscode-charts-green);
+  --err: var(--vscode-errorForeground);
+  --font-ui: var(--vscode-font-family);
+  --font-mono: var(--vscode-editor-font-family);
+}
+/* Light themes: the chart orange is too pale for text on a light background, so it is darkened toward the editor's text colour. */
+body.vscode-light { --needs: color-mix(in srgb, var(--vscode-charts-orange) 65%, var(--strong)); }
+.vs[data-mode="narrow"] { --bg: var(--side); --card: var(--card-side); --pad: 12px; }
+.vs[data-mode="wide"] { --bg: var(--editor); --card: var(--card-ed); --pad: 16px; }
+/* High contrast: no fills and no tints. Filled pieces get a border instead (below), and hover an outline. On body with the other
+   tokens, so the pieces outside .vs follow it too. */
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) {
+  --hair: var(--vscode-contrastBorder); --hair2: var(--vscode-contrastBorder);
+  --card-side: transparent; --card-ed: transparent; --sec: transparent; --selbg: transparent; --track: transparent;
+}
+
+/* Resets. media/board.css still styles every h3 small and upper-case; the board's headings undo that here. */
+.vs * { min-width: 0; }
+.vs :where(h2, h3) { margin: 0; text-transform: none; letter-spacing: normal; }
+.vs :where(.kids, .srows, .rows, .dense, .ib-nav) { list-style: none; margin: 0; padding: 0; }
+.vs :focus-visible { outline: 1px solid var(--focus); outline-offset: 1px; }
+@keyframes rot { to { transform: rotate(360deg); } }
+
+.vs .ic { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.4; stroke-linecap: round; stroke-linejoin: round; }
+.vs .spin { animation: rot 1.4s linear infinite; }
+.vs .vh { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.vs .sp { flex: 1; }
+.vs kbd { font: 11px var(--font-mono); padding: 1px 5px; border: 1px solid var(--hair2); border-radius: 3px; color: var(--muted); }
+
+/* Buttons. The global button rules of media/board.css still reach every button here, so each class below sets again every property
+   they set, and the kinds use two classes (.b.b-pri) to win over button.primary:hover and button.danger:hover whatever order the
+   stylesheets load in. A label wider than its row wraps inside the button instead of pushing past the edge. */
+.vs .b { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 28px; max-width: 100%; box-sizing: border-box;
+  padding: 4px 12px; border: 1px solid transparent; border-radius: 4px; background: none; color: var(--fg); cursor: pointer;
+  font: inherit; font-size: 13px; font-weight: 500; line-height: 18px; text-align: center; flex: none; }
+.vs .b.b-pri { background: var(--btn); color: var(--btn-fg); }
+.vs .b.b-pri:enabled:hover { background: var(--btn-hover); }
+.vs .b.b-sec { background: var(--sec); border-color: var(--sec-b); color: var(--strong); }
+.vs .b.b-sec:enabled:hover { background: color-mix(in srgb, var(--fg) 8%, var(--sec)); }
+.vs .b.b-ghost { background: none; color: var(--fg); padding-inline: 8px; }
+.vs .b.b-ghost:enabled:hover { background: var(--sec); }
+.vs .b.b-danger { background: none; border-color: color-mix(in srgb, var(--err) 55%, transparent); color: var(--err); }
+.vs .b.b-danger:enabled:hover { background: color-mix(in srgb, var(--err) 12%, transparent); }
+.vs .b.b-warn { background: none; border-color: color-mix(in srgb, var(--needs) 55%, transparent); color: var(--needs); }
+.vs .b.b-warn:enabled:hover { background: color-mix(in srgb, var(--needs) 12%, transparent); }
+.vs .b.b-ico { width: 28px; padding: 0; }
+.vs .b:disabled { opacity: .5; cursor: default; }
+/* A main button and its arrow (helpers.js withArrow): one shape, the arrow 24 px wide, a thin line between them. */
+.vs .split { display: inline-flex; flex: none; max-width: 100%; }
+.vs .split > .b:not(:last-child) { border-top-right-radius: 0; border-bottom-right-radius: 0; }
+.vs .split > .b.split-arrow { width: 24px; padding: 0; margin-left: -1px; border-top-left-radius: 0; border-bottom-left-radius: 0; }
+.vs .split > .b.b-pri.split-arrow { border-color: transparent; border-left-color: color-mix(in srgb, var(--btn-fg) 35%, transparent); }
+.vs .split > .b.b-sec.split-arrow { border-color: var(--sec-b); }
+.vs .lnk { min-height: 0; padding: 0; border: 0; border-radius: 0; background: none; color: var(--link); cursor: pointer;
+  font: inherit; text-decoration: underline; text-underline-offset: 2px; }
+.vs .lnk:hover { text-decoration-thickness: 2px; }
+
+/* Status and level colours: each class sets --c, which the pieces inside read. */
+.vs .s-needs { --c: var(--needs); }
+.vs .s-review { --c: var(--review); }
+.vs .s-running { --c: var(--running); }
+.vs .s-queued { --c: var(--queued); }
+.vs .s-done { --c: var(--done); }
+.vs .lv-ok { --c: var(--muted); }
+.vs .lv-warm { --c: var(--needs); }
+.vs .lv-hot { --c: var(--err); }
+.vs .pill { display: inline-flex; align-items: center; gap: 4px; height: 22px; box-sizing: border-box; padding: 0 8px 0 5px; border-radius: 11px;
+  font-size: 12px; font-weight: 600; color: var(--c); background: color-mix(in srgb, var(--c) 15%, transparent); white-space: nowrap; flex: none; }
+.vs .sti { display: inline-flex; color: var(--c); flex: none; }
+
+/* Chips replace media/board.css's .chip look. In a tile (below) or a table row a chip keeps to one line and ends in an ellipsis,
+   its tooltip holding the whole text (ui.js chipEl, titledChips); elsewhere a chip wider than its row wraps inside itself. */
+.vs .chip { display: inline-flex; align-items: center; gap: 4px; min-height: 20px; max-width: 100%; box-sizing: border-box; padding: 0 6px;
+  border: 1px solid var(--hair2); border-radius: 4px; background: none; color: var(--fg); font-size: 12px; line-height: 16px; flex: none; }
+.vs .chip.warn { color: var(--needs); border-color: color-mix(in srgb, var(--needs) 50%, transparent); }
+.vs .chip.err { color: var(--err); border-color: color-mix(in srgb, var(--err) 50%, transparent); }
+.vs .agent-tag { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; font-size: 12px; color: var(--muted); white-space: nowrap; flex: none; }
+.vs .agent-tag > :not(.pb) { overflow: hidden; text-overflow: ellipsis; }
+.vs .pb { display: inline-grid; place-items: center; width: 16px; height: 16px; box-sizing: border-box; border-radius: 3px; background: var(--sec);
+  border: 1px solid var(--hair2); font-size: 10px; font-weight: 700; color: var(--fg); flex: none; }
+.vs .age { font-size: 12px; color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; flex: none; }
+.vs .count { min-width: 20px; box-sizing: border-box; padding: 0 6px; border-radius: 9px; background: var(--sec); color: var(--muted);
+  font-size: 12px; font-weight: 600; line-height: 18px; text-align: center; flex: none; }
+
+/* The one status line: a single line, cut with an ellipsis (its tooltip has all of it). */
+.vs .ln { display: flex; align-items: center; gap: 6px; margin: 0; font-size: 13px; color: var(--fg); }
+.vs .ln > span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vs .ln.warn { color: var(--needs); }
+.vs .ln.err { color: var(--err); }
+.vs .ln.plain { color: var(--muted); }
+.vs .ln.live > span:last-child { font-family: var(--font-mono); font-size: 12px; }
+
+.vs .meter { display: inline-block; width: 36px; height: 6px; border-radius: 3px; background: var(--track); overflow: hidden; flex: none; }
+.vs .meter > i { display: block; height: 100%; border-radius: 3px; background: var(--c); }
+
+.vs .none { margin: 0; padding: 8px 0; color: var(--muted); }
+.vs .empty { margin: auto; display: flex; flex-direction: column; align-items: center; gap: 8px; text-align: center; padding: 32px 16px; max-width: 360px; }
+.vs .empty h3 { font-size: 16px; font-weight: 600; color: var(--strong); }
+.vs .empty p { margin: 0; color: var(--muted); }
+.vs .empty .acts { justify-content: center; margin-top: 8px; }
+
+/* Filter chips wrap onto a second line in a narrow panel rather than scroll sideways out of sight. */
+.vs .fchips { display: flex; flex-wrap: wrap; gap: 4px; flex: none; }
+.vs .fc { display: inline-flex; align-items: center; gap: 6px; min-height: 28px; box-sizing: border-box; padding: 0 10px; border: 1px solid var(--hair2);
+  border-radius: 14px; background: none; color: var(--fg); cursor: pointer; font: inherit; font-size: 12px; white-space: nowrap; flex: none; }
+.vs .fc:hover { background: var(--sec); }
+.vs .fc > b { font-weight: 600; color: var(--muted); }
+.vs .fc.on { background: var(--strong); color: var(--bg); border-color: var(--strong); }
+.vs .fc.on > b { color: inherit; }
+
+.vs .grp { display: flex; align-items: center; gap: 8px; padding: 8px 12px 4px; font-size: 12px; font-weight: 600; color: var(--strong); }
+.vs[data-mode="narrow"] .grp { padding: 4px 0 0; }
+.vs .grp-btn { display: flex; align-items: center; gap: 8px; flex: 1; min-height: 24px; margin: -2px -4px; padding: 2px 4px; border: 0; border-radius: 4px;
+  background: none; color: inherit; cursor: pointer; font: inherit; text-align: left; }
+.vs .grp-btn:hover { background: var(--sec); }
+
+/* The top row and its New task bar. The row wraps in a very narrow panel instead of squeezing the bar to nothing. */
+.vs .l-top { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.vs .newbar { flex: 1 1 auto; display: flex; align-items: center; gap: 8px; min-height: 28px; box-sizing: border-box; padding: 0 10px;
+  border: 1px solid var(--inb); border-radius: 4px; background: var(--input); color: var(--muted); cursor: pointer;
+  font: inherit; text-align: left; white-space: nowrap; overflow: hidden; }
+.vs .newbar:hover { color: var(--fg); }
+.vs .newbar > span { flex: 1; overflow: hidden; text-overflow: ellipsis; }
+
+/* Tiles (Lanes). Long titles stop at two lines; chips and actions wrap; nothing is wider than the tile from 180 px. */
+.vs .tile { display: flex; flex-direction: column; gap: 8px; padding: 12px; background: var(--card); border: 1px solid var(--hair); border-radius: 6px; cursor: pointer; }
+.vs .tile:hover { border-color: var(--hair2); }
+.vs .tile.on { border-color: var(--focus); box-shadow: 0 0 0 1px var(--focus); }
+.vs .t-h { display: flex; gap: 8px; align-items: baseline; justify-content: space-between; }
+.vs .tt { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; min-height: 0; padding: 0; border: 0; border-radius: 0;
+  background: none; color: var(--strong); cursor: pointer; font: inherit; font-size: 14px; font-weight: 600; line-height: 1.3; text-align: left; }
+.vs .t-m { display: flex; flex-wrap: wrap; gap: 6px 8px; align-items: center; }
+.vs .acts { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+/* Stop and More stay together at the right end, also when the row wraps. In a row narrower than the two of them
+   (a 180 px Focus hero), More drops below Stop at the right instead of sticking out of the row. */
+.vs .acts-end { display: inline-flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; align-items: center; margin-left: auto; flex: none;
+  max-width: 100%; }
+/* In a tile a chip keeps to one line and ends in an ellipsis when the tile is narrower; the full card shows it whole. */
+.vs .t-m .chip:not(details) { display: inline-block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; line-height: 18px; }
+.vs .t-m .chip:not(details) > .ic { vertical-align: top; margin: 1px 4px 0 0; }
+.vs .kids { display: flex; flex-direction: column; border: 1px solid var(--hair); border-radius: 4px; }
+.vs .kids > li + li { border-top: 1px solid var(--hair); }
+.vs .k-open { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 0; padding: 4px 8px; border: 0; border-radius: 0; background: none;
+  color: inherit; cursor: pointer; font: inherit; font-size: 12px; text-align: left; }
+.vs .k-open:hover { background: var(--sec); }
+.vs .k-t { flex: 1; color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vs .k-s { color: var(--c); font-weight: 600; white-space: nowrap; flex: none; }
+
+/* List rows (Inbox, Focus, Table narrow, a card's run section). */
+.vs .srow { display: flex; gap: 10px; padding: 8px 12px; border-left: 2px solid transparent; cursor: pointer; }
+.vs .srow:hover { background: var(--sec); }
+.vs .srow.on { background: var(--selbg); border-left-color: var(--focus); }
+.vs .srow > .sti { margin-top: 1px; }
+.vs .row-m { flex: 1; display: flex; flex-direction: column; gap: 3px; }
+.vs .row-t { display: flex; gap: 8px; align-items: baseline; justify-content: space-between; }
+.vs .srow .tt { font-size: 13px; -webkit-line-clamp: 1; }
+.vs[data-mode="narrow"] .srow .tt { -webkit-line-clamp: 2; }
+.vs .row-s { display: flex; gap: 8px; align-items: center; }
+.vs .row-s > .ln { flex: 1; }
+.vs .srow.kid { padding-left: 38px; }
+.vs .srow.kid .tt { font-weight: 500; }
+.vs .rows { background: var(--card); border: 1px solid var(--hair); border-radius: 6px; overflow: hidden; }
+.vs .rows > .srow { padding: 8px 10px; }
+.vs .rows > .srow + .srow { border-top: 1px solid var(--hair); }
+.vs .rows > .srow.kid { padding-left: 36px; }
+
+/* High contrast, the pieces: borders where the fills were, a dashed outline on hover, a solid one on the selected summary. */
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs :is(.b-pri, .b-sec) { border-color: var(--vscode-contrastBorder); }
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .b-danger { border-color: var(--err); }
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .b-warn { border-color: var(--needs); }
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .chip:is(.warn, .err) { border-color: currentColor; }
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .pill { background: none; border: 1px solid var(--c); }
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .count { border: 1px solid var(--vscode-contrastBorder); line-height: 16px; }
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .meter { outline: 1px solid var(--vscode-contrastBorder); }
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .fc.on { border-color: var(--vscode-contrastActiveBorder); }
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs :is(.b, .fc, .grp-btn, .k-open, .newbar):enabled:hover,
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs :is(.tile, .srow):hover { outline: 1px dashed var(--vscode-contrastActiveBorder); outline-offset: -1px; }
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs :is(.tile, .srow).on { outline: 1px solid var(--vscode-contrastActiveBorder); outline-offset: -1px; }
+
+@media (prefers-reduced-motion: reduce) {
+  .vs .spin { animation: none; }
+}

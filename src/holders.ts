@@ -11,6 +11,7 @@
 import { execFile } from "child_process";
 import * as fs from "fs";
 import * as path from "path";
+import { programPath } from "./program";
 
 /** One process that has the folder open. */
 export interface Holder {
@@ -30,6 +31,12 @@ export interface Holder {
   runs: boolean;
   /** Up to five things it has open there, relative to the folder; "." is the folder itself, as a working folder is. */
   paths: string[];
+  /**
+   * All it has open there are folders it only watches for changes: each is open with delete shared, and Windows deletes a folder
+   * under such a handle, though it will not rename one (Board.worktreeHeld). Card 6b0ece, 4 December 2026: Codex's server watches
+   * .agents\skills of each conversation it has loaded, and Finish kept the merged card's worktree for it.
+   */
+  watching?: boolean;
 }
 
 export interface HolderScan {
@@ -78,18 +85,19 @@ export async function scanHolders(folder: string, end: readonly Holder[] = [], t
       else resolve(value!);
     };
     const failed = (why: string) => finish(new Error(`what has ${folder} open could not be read: ${why}`));
-    const child = execFile("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", BOOT],
+    const child = execFile(programPath("powershell.exe"), ["-NoProfile", "-NonInteractive", "-EncodedCommand", BOOT],
       { env, encoding: "utf8", maxBuffer: 1 << 24, timeout: 60_000, windowsHide: true }, (err, stdout, stderr) => {
         if (settled) return;
         if (err) {
           if ((err as NodeJS.ErrnoException & { killed?: boolean }).killed && child.pid) {
-            execFile("taskkill", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true }, () => {});
+            execFile(programPath("taskkill"), ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true }, () => {});
           }
           return failed(String(stderr).trim().split(/\r?\n/).pop() || err.message);
         }
         try {
           const r = JSON.parse(stdout);
-          finish(undefined, { holders: (r.holders as Holder[]).map((h) => ({ ...h, pid: Number(h.pid), parent: Number(h.parent), created: String(h.created) })),
+          finish(undefined, { holders: (r.holders as (Holder & { count?: number; blocking?: number })[]).map((h) => ({ ...h, pid: Number(h.pid), parent: Number(h.parent), created: String(h.created),
+              watching: !h.runs && Number(h.count) > 0 && Number(h.blocking) === 0 })),
             ancestors: r.ancestors.map(Number), ended: r.ended.map(Number), failed: r.failed, unreadable: Number(r.unreadable) || 0 });
         } catch { failed("PowerShell gave no list"); }
       });
@@ -97,7 +105,7 @@ export async function scanHolders(folder: string, end: readonly Holder[] = [], t
     const late = setTimeout(() => {
       if (settled) return;
       if (child.pid) {
-        execFile("taskkill", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true }, () => {});
+        execFile(programPath("taskkill"), ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true }, () => {});
       } else {
         try { child.kill(); } catch { /* already gone */ }
       }
@@ -115,6 +123,7 @@ export async function scanHolders(folder: string, end: readonly Holder[] = [], t
  * a part of such an app (a browser's or an editor's own process: started by the same program, with Chromium's --type); and Codex's
  * server for the window's conversations, unless the folder is its working folder, which makes it the card's own. A git command the
  * board itself runs there (it reads each card's folder every few seconds) is left to end by itself: ended, it could leave a lock.
+ * One of these that only watches folders there (Holder.watching) does not keep the folder: Finish deletes it under them.
  */
 export function spared(h: Holder, self: { pid: number; ancestors: readonly number[] }): string | undefined {
   if (h.pid === self.pid || self.ancestors.includes(h.pid)) return "the VS Code window this board runs in";
@@ -132,6 +141,11 @@ export const holderName = (h: Pick<Holder, "name" | "pid">) => `${h.name || "a p
 export function endedText(ended: readonly Pick<Holder, "pid" | "name">[]): string {
   const names = ended.slice(0, 6).map(holderName).join(", ");
   return `Ended ${ended.length === 1 ? "the process" : `${ended.length} processes`} that still had its folder open: ${names}${ended.length > 6 ? " …" : ""}.`;
+}
+
+/** For the card's timeline, when its folder is not kept for a program Finish does not end that only watches a folder in it. */
+export function watchedText(left: readonly Pick<Holder, "pid" | "name">[]): string {
+  return `Its folder was not kept for ${left.slice(0, 6).map(holderName).join(", ")}${left.length > 6 ? " …" : ""}, which only ${left.length === 1 ? "watches" : "watch"} a folder in it for changes: a watched folder can still be deleted.`;
 }
 
 /** What is left with the folder open, and why each is: "the folder is still open in explorer.exe (process 12: an app with a window, which Finish does not end). Close it." */

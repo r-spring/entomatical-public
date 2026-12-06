@@ -8,6 +8,7 @@ import { runCards } from "./orchestrator";
 import { alive, readJson, saveJson, startWorker, type Receipt } from "./jobs";
 import { tempEnv, tempRoot } from "./workspace";
 import { rerootBoardPath } from "./moved";
+import { programPath } from "./program";
 
 /** How many run folders a card keeps under .entomatical/checks/<id>. */
 const KEEP_RUNS = 10;
@@ -16,7 +17,7 @@ const RETIRE_KILL_GRACE_MS = 5_000;
 /** Single git invocation returning HEAD oid and whether the worktree is clean (and on `branch` when specified). */
 function worktreeState(worktree: string, branch?: string): { revision?: string; clean: boolean } {
   try {
-    const out = execFileSync("git", ["status", "--porcelain=v2", "--branch", "--untracked-files=all", "--ignore-submodules=none"], {
+    const out = execFileSync(programPath("git"), ["status", "--porcelain=v2", "--branch", "--untracked-files=all", "--ignore-submodules=none"], {
       cwd: worktree, encoding: "utf8", windowsHide: true, stdio: ["ignore", "pipe", "ignore"], timeout: 5000,
       env: { ...process.env, GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0" },
     });
@@ -52,12 +53,15 @@ function runsJob(pid: number, run: string, strict: boolean): boolean {
   }
 }
 
-/** Windows: asynchronously checks whether pid runs the worker executable (node, or VS Code's own with ELECTRON_RUN_AS_NODE), so taskkill spares most reused pids. */
-function runsWorkerImage(pid: number, cb: (matches: boolean) => void): void {
-  execFile("tasklist", ["/FI", `PID eq ${pid}`, "/FO", "CSV", "/NH"], { encoding: "utf8", windowsHide: true, timeout: 5000 }, (err, stdout) => {
-    if (err) { cb(false); return; }
-    cb(stdout.trim().toLowerCase().startsWith(`"${path.basename(process.execPath).toLowerCase()}"`));
-  });
+/**
+ * Windows: the command line of pid, read once; undefined when it cannot be read (PowerShell failed or timed out) and "" when no such
+ * process is left. Audit of 4 December 2026, finding 16: the program's name, which tasklist gave, is VS Code's own for every worker
+ * and for every other VS Code process, so a reused pid passed that test.
+ */
+function windowsCommandLine(pid: number, cb: (line: string | undefined) => void): void {
+  const ps = Buffer.from(`(Get-CimInstance Win32_Process -Filter "ProcessId = ${pid}").CommandLine`, "utf16le").toString("base64");
+  execFile(programPath("powershell.exe"), ["-NoProfile", "-NonInteractive", "-EncodedCommand", ps], { encoding: "utf8", windowsHide: true, timeout: 15_000 },
+    (err, stdout) => cb(err ? undefined : stdout));
 }
 
 /** The run's receipt (or its launch record before the worker wrote one), and whether its worker still runs. */
@@ -381,7 +385,7 @@ export class TaskChecks {
   /** Ends the card's run that is still going, with the commands it started (a process group on Linux, the process tree on Windows). */
   stop(task: Task) {
     const current = this.runningWorker(task);
-    if (current) this.stopWorker(current.pid);
+    if (current) this.stopWorker(current.pid, current.run);
   }
 
   /** Capture which worker a transition will displace, without signalling it before the card commit. */
@@ -408,21 +412,26 @@ export class TaskChecks {
         this.stoppingPids.delete(pid);
         return false;
       }
-      this.stopWorker(pid);
+      this.stopWorker(pid, run);
       return true; // signalling is asynchronous; the owner checks the same job on its next poll
     });
     if (prune && remaining.length !== task.retiringChecks.length)
       this.board.recordRetiringChecks(task, remaining);
   }
 
-  private stopWorker(pid: number) {
-    // Windows names only the executable, so check the process image asynchronously before taskkill.
+  /** Windows: reads a process's command line; tests replace it. */
+  commandLine = windowsCommandLine;
+
+  /** run: the run folder the worker was started for, as its command line names it (jobs.ts startWorker). */
+  private stopWorker(pid: number, run: string) {
+    // Windows (finding 16 of the 4 December 2026 audit): the rule Linux has in runsJob. taskkill runs only when the process's command
+    // line names this run's job.json. One that cannot be read ends nothing: the run then ends by its heartbeat, as a dead worker's does.
     if (process.platform === "win32") {
       if (this.stoppingPids.has(pid)) return;
       this.stoppingPids.add(pid);
-      runsWorkerImage(pid, (matches) => {
-        if (!matches) { this.stoppingPids.delete(pid); return; }
-        execFile("taskkill", ["/PID", String(pid), "/T", "/F"], { windowsHide: true, timeout: 5000 }, () => {
+      this.commandLine(pid, (line) => {
+        if (!line?.includes(path.join(run, "job.json"))) { this.stoppingPids.delete(pid); return; }
+        execFile(programPath("taskkill"), ["/PID", String(pid), "/T", "/F"], { windowsHide: true, timeout: 5000 }, () => {
           this.stoppingPids.delete(pid);
         });
       });
@@ -443,8 +452,13 @@ export class TaskChecks {
     for (const name of fs.readdirSync(dir).filter((n) => /^\d+$/.test(n)).sort((a, b) => Number(b) - Number(a)).slice(KEEP_RUNS))
       try { fs.rmSync(path.join(dir, name), { recursive: true, force: true }); } catch { /* in use */ }
   }
-  /** Copies finished runs onto their cards. A worker that died mid-run is not run again by itself: its commands may have changed things. */
-  sync() {
+  /**
+   * Copies finished runs onto their cards. A worker that died mid-run is not run again by itself: its commands may have changed things.
+   * wokeAt (audit of 4 December 2026, finding 14): when the board's tick last saw that the PC had slept. On Windows a worker counts as
+   * dead once its heartbeat is a minute old by the clock, and after a sleep every heartbeat is. For 15 s after the wake (three
+   * heartbeats) a run with no final receipt is left as it is, so a worker that still runs is not recorded as interrupted.
+   */
+  sync(wokeAt = 0) {
     const transient = new Set(["EBUSY", "EPERM", "EAGAIN", "EACCES", "EIO", "EMFILE", "ENFILE"]);
     for (const task of this.board.tasks) {
       try { this.retire(task); } catch { /* retry next tick without aborting other cards */ }
@@ -467,6 +481,7 @@ export class TaskChecks {
             }
           }
         }
+        if ((!receipt || receipt.status === "running") && Date.now() - wokeAt < 15_000) continue; // just woke: its heartbeat may only be late
         const passed = receipt?.status === "complete" && receipt.checksPassed === true;
         const error = passed ? undefined : receipt?.status === "error" ? (receipt.error || "no reason given").replace(/^Error: /, "") : "Acceptance checks were interrupted. Retry checks when ready.";
         // Phase 4: a pass covers its revision only if the tree stayed clean at that HEAD for the whole run.

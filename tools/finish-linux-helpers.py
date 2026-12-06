@@ -24,7 +24,7 @@ def release(repo, folder, task, thread, candidates):
     if folder.parent not in (repo / ".entomatical/wt", repo / ".entomatical-speech/wt"):
         raise ValueError("The folder is outside this board's worktree directory.")
     expected = repo.resolve(strict=True) / folder.relative_to(repo)
-    original = expected.stat(follow_symlinks=False)
+    original = expected.lstat()
 
     protected = {1}
     pid = os.getpid()
@@ -42,8 +42,11 @@ def release(repo, folder, task, thread, candidates):
         fields = stat_fields(proc)
         if pid in protected or fields[19] != started.encode():
             return False
-        cwd = Path(os.readlink(proc / "cwd"))
-        if not cwd.is_relative_to(expected) or not os.path.samefile(cwd, proc / "cwd"):
+        link = os.readlink(proc / "cwd")
+        # A working folder deleted under the process reads "<folder> (deleted)"; it cannot be opened, so only its text is compared.
+        deleted = link.endswith(" (deleted)")
+        cwd = Path(link.removesuffix(" (deleted)"))
+        if not cwd.is_relative_to(expected) or (not deleted and not os.path.samefile(cwd, proc / "cwd")):
             return False
         uid = next((line for line in (proc / "status").read_bytes().splitlines() if line.startswith(b"Uid:")), None)
         if uid is None:
@@ -77,8 +80,9 @@ def release(repo, folder, task, thread, candidates):
                 signal.pidfd_send_signal(fd, signal.SIGTERM)
                 waiting[fd] = (pid, started, descendant == "1")
                 poll.register(fd, select.POLLIN)
-            except (FileNotFoundError, ProcessLookupError, PermissionError):
-                continue  # The independent cwd scan still reports anything left in the worktree.
+            except (FileNotFoundError, ProcessLookupError, PermissionError, OSError):
+                # OSError: a kernel before 5.3 has no pidfd_open (ENOSYS). The independent cwd scan still reports anything left in the worktree.
+                continue
 
         def wait_for_exit():
             deadline = time.monotonic() + 1

@@ -1,6 +1,6 @@
 # Entomatical user guide
 
-This guide covers Entomatical 0.8.39. Availability and native verification vary by provider, editor and operating system. Start with the [README](https://github.com/r-spring/entomatical-public#readme) for prerequisites and VSIX installation.
+This guide covers Entomatical 0.9.0. Availability and native verification vary by provider, editor and operating system. Start with the [README](https://github.com/r-spring/entomatical-public#readme) for prerequisites and VSIX installation.
 
 ## Set up the workspace
 
@@ -8,16 +8,79 @@ Entomatical needs three things in the window before the board runs: a folder ope
 
 All worktrees and temporary folders stay inside that folder, under the git-ignored `.entomatical/`: worktrees in `.entomatical/wt/<card>`, temporary folders in `.entomatical/tmp/`. Each card's sessions and acceptance checks get `.entomatical/tmp/<card>` as `TMP`, `TEMP` and `TMPDIR`, deleted when the card is finished or deleted; helper calls use `.entomatical/tmp/helpers`, dictation `.entomatical/tmp/speech`, and `npm test` in Entomatical's own repository `.entomatical/tmp/t-*`. A marker file, `.entomatical/tmp/ENTOMATICAL-TEMP-ROOT`, makes git (through `GIT_CEILING_DIRECTORIES`), `board.js` and the board's own searches stop there, so nothing made below it is taken for the repository or board above.
 
+## The board
+
+Open the board from the **Entomatical** view in the activity bar, or run **Entomatical: Open Board in Editor Tab** for more room. Both show the same cards in the same look.
+
+Every look sorts cards by status, in this order: **Needs you**, **Review**, **Running**, **Queued** and **Done**. Done stays folded until you open it.
+
+### Summaries and the open card
+
+Until you open it, a card is a short summary: its title, how long ago it changed, one status line (what it is doing, or what it needs from you), the agent, its chips and its main action, such as **Start**, **Focus**, **Resume**, **Finish** or **Open plan**. A run's master shows **Run of N cards** and lists the run's cards.
+
+1. Click a summary, or its title, to open the card. One card is open at a time, so opening another one closes the first.
+2. The open card has everything else, in sections that appear only when they have something to show: **Now**, **Plan**, **Cards in this run**, **Latest reply**, the card terminal, **Done when**, **Review**, **Agents**, **Prompts**, **Usage** and **Details**. The controls described in the rest of this guide are in the open card.
+3. **…** (More actions), or a right-click on a summary or a card, opens the card's menu: Rename, Switch account, Merge, Finish, Mark done, Delete task and the rest.
+4. Close the card with **Close**, with **Board** in the side bar, or with Escape where the card covers the board. In Table, click the open row again.
+
+The settings under Settings › Entomatical › Cards choose which parts the open card shows. They are all on unless you turned one off.
+
+### The top of the board
+
+- **New task** opens the composer (see [Create a task](#create-a-task)). In Focus it is the bar docked at the bottom.
+- **Search cards** keeps the cards whose title, session label, id, account, model, provider or status word holds every word you type. Escape in the box clears it. Inbox, Table and the wide Lanes have it; Focus and Lanes in the side bar do not.
+- The usage button shows the accounts closest to a limit and opens **Accounts** (see [Accounts and usage](#accounts-and-usage)).
+- **Settings** opens Entomatical's settings, as the gear in the view's title bar does.
+
+An error shows in a notice under the top row, for example when the workspace still needs setting up (with its **Set up** link). **Dismiss** hides it until a different error arrives. A board with no cards shows **No cards yet** with **New task** and **Load handoff**.
+
+The open card, the composer, the Lanes tab, the filter, the search, your place in Focus and Done's fold are kept when the board reloads.
+
+### Choose a look
+
+1. Open VS Code's Settings and go to **Entomatical › Themes**, or search for `entomatical.theme`.
+2. Pick **lanes**, **inbox**, **focus** or **table**. The board redraws in that look. The side bar and the editor tab always use the same one.
+
+| Look | Good for | Layout |
+|---|---|---|
+| Lanes (default) | Seeing every status side by side | A lane of short cards per status, with Done folded into a rail on the right (click it to show Done, **Fold Done** to fold it again). A card opens in a drawer on the right. **New task…** opens the composer over the board. |
+| Inbox | Going through cards one at a time | On the left: **New task**, a filter for each status with its count, the Usage block and **Settings**. In the middle: the list, grouped by status. On the right: the open card, the composer while it is open, or **Select a card.** |
+| Focus | Answering the cards that wait on you | The cards that wait on you are a queue: Needs you first, then Review. The first one fills the board. **Previous card** and **Next card** step through them ("1 of 3 waiting on you"), and **Up next** lists the rest. Running, Queued and Done are a short list beside it. Click any row to show that card in the big space. The composer is docked at the bottom, and **Task settings** beside it shows the account, model, effort and permissions it will use. |
+| Table | Many cards at once | One row per card, sorted by status, with Status, Task, Agent, Now and Updated columns and the main action. Filter chips sit beside the search. Click a row to open its card under it. **New task** opens the composer as a dialog. Under 1,040 px the Agent and Updated columns hide. |
+
+### In the side bar
+
+When the board is narrower than 720 px, as it usually is in the side bar, each look draws its narrow layout. An editor tab wider than that gets the wide one.
+
+- **Lanes:** five counters, one per status with its count, pick the lane you see. The arrow keys, Home and End move between them. An open card fills the panel, and **New task…** opens the composer as a sheet.
+- **Inbox:** the list, with search and filter chips (**All** and the five statuses). The open card and the composer each open as a page of their own.
+- **Focus:** the waiting card on top, then Up next and the other groups, with **New task…** at the bottom.
+- **Table:** a two-line list, "Sorted by status, Needs you first", with search and filter chips. A card opens under its row.
+- In every look the usage button reads **Usage** with the fullest account's percentage, and Settings is the gear icon. **Board** at the top of a card or composer page goes back to the list.
+
+### Accounts and usage
+
+The usage button at the top of the board shows each signed-in account's fullest usage window, the one closest to its limit: up to two at full width (one when the top row is short of room), with **+N** for the others, and the fullest one in the side bar. Before any reading arrives it reads **Accounts**. In Inbox the left rail has a **Usage** block with up to three accounts instead, and **All accounts** under it. A meter turns orange from 75% and red from 90%.
+
+Click the usage button, or **All accounts**, to open **Accounts** over the board:
+
+- Each account shows its provider and plan, a meter for each usage window, and a line with the reset time and when the reading was taken. **Manage login** under it signs in, signs in again or logs out.
+- **Default** marks the Claude account that new Claude chats use. **Use in IDE** on another Claude account makes it the default.
+- The up and down arrows set the order in which accounts are tried when a card hits a usage limit.
+- **Refresh usage** (the circular arrow) reads sign-ins and usage again. **Updated … ago** beside it says how old the newest reading is.
+- **Add account** adds a Claude, Codex, Grok or Antigravity account. **Sync models** asks the chosen provider which models it lists now.
+- **Close**, Escape or the usage button closes Accounts.
+
 ## Set up a provider
 
 Install the provider's CLI and complete its sign-in before starting work. It must be reachable from the editor's environment. An editor extension alone does not supply the standalone CLI Entomatical needs. Use available model/effort choices rather than a fixed model list. Provider access and usage remain your responsibility.
 
 | Provider | Session setup | Limits |
 |---|---|---|
-| Claude Code | Use `claude`. Where its editor extension is installed, tasks open in its panel: the first Start turns panel mode on and says which setting it changed. **Card terminal** on the form keeps a task in a terminal; **Entomatical: Open Tasks in Claude Code Panel** turns panel mode on by hand. | Panel mode configures Entomatical's process wrapper. CLI/editor upgrades can change this integration. |
+| Claude Code | Use `claude`. Where its editor extension is installed, tasks open in its panel: the first Start turns panel mode on and says which setting it changed. **Card terminal** in the composer keeps a task in a terminal; **Entomatical: Open Tasks in Claude Code Panel** turns panel mode on by hand. | Panel mode configures Entomatical's process wrapper. CLI/editor upgrades can change this integration. |
 | Codex | Use a separately installed `codex`. Sign in through **Entomatical: Add Codex Account** or the CLI. Tasks open in Codex's editor while the Codex extension is installed, else in a terminal. | One local Codex account. Hook and repository-trust approvals may be needed. |
-| Grok | Use its CLI and signed-in profile; the board's Grok connection controls start browser login. | On Linux and macOS, where the Grok extension (`pawelhuryn.grok-vscode-phuryn`) is installed, Entomatical points its `grok.cliPath` at the Grok relay (`~/.entomatical/entomatical-grok`, which runs the real `grok` named in `~/.entomatical/grok-inner`) and says so once; after a window reload, ordinary tasks open a new session in the Grok panel, in the task's worktree, with the prompt shown there as a quoted line, on the model and mode picked in that panel. **Stop** on the card reaches that session. After a window reload, **Focus** loads the card's conversation into the Grok panel again, with its earlier prompts shown as quoted blocks. Elsewhere, and with **Card terminal** ticked on the form, ordinary tasks use a card terminal and the agent's default model/effort. Unattended runs use the agent protocol and advertised choices. The relay relies on how the extension talks to its CLI, which an extension update can change. |
-| Antigravity | Use `agy` and **+ Connect Antigravity** for its Google sign-in. | Shared local sign-in. Where the Antigravity extension is installed, ordinary tasks open a conversation in its panel, in the task's worktree, on the model and mode picked in that panel; **Card terminal** on the form keeps the card terminal. Unattended runs use the agent protocol. Choices depend on CLI discovery. The panel integration uses the extension's commands and its local server, which an extension update can change. |
+| Grok | Use its CLI and signed-in profile; **Add account** › **Grok** in Accounts starts browser login. | On Linux and macOS, where the Grok extension (`pawelhuryn.grok-vscode-phuryn`) is installed, Entomatical points its `grok.cliPath` at the Grok relay (`~/.entomatical/entomatical-grok`, which runs the real `grok` named in `~/.entomatical/grok-inner`) and says so once; after a window reload, ordinary tasks open a new session in the Grok panel, in the task's worktree, with the prompt shown there as a quoted line, on the model and mode picked in that panel. **Stop** on the card reaches that session. After a window reload, **Focus** loads the card's conversation into the Grok panel again, with its earlier prompts shown as quoted blocks. Elsewhere, and with **Card terminal** on in the composer, ordinary tasks use a card terminal and the agent's default model/effort. Unattended runs use the agent protocol and advertised choices. The relay relies on how the extension talks to its CLI, which an extension update can change. |
+| Antigravity | Use `agy`; **Add account** › **Antigravity** in Accounts connects its Google sign-in. | Shared local sign-in. Where the Antigravity extension is installed, ordinary tasks open a conversation in its panel, in the task's worktree, on the model and mode picked in that panel; **Card terminal** in the composer keeps the card terminal. Unattended runs use the agent protocol. Choices depend on CLI discovery. The panel integration uses the extension's commands and its local server, which an extension update can change. |
 
 Grok and Antigravity terminals clear inherited API credentials to use their selected local sign-in. Initial prompts travel as process arguments, visible to local processes with permission to inspect them. Card-terminal output is held in memory and can be lost after reload or a new terminal start.
 
@@ -50,7 +113,15 @@ When resuming an older editor conversation, the board reapplies the selected per
 
 ## Create a task
 
-Choose a title, prompt, account and optional model/effort. **Default** leaves the provider's choice. The session's own model picker can still change that session.
+New tasks are written in the composer. It stays closed until you open it, and where it opens depends on the look: over the board in Lanes, in the right-hand pane in Inbox, in the dock at the bottom in Focus, and as a dialog in Table. In the side bar it is a sheet, or a page of its own in Inbox.
+
+1. Open it with **New task** (**New task…** in Lanes, the bar docked at the bottom in Focus). In Focus, **Task settings** beside the bar opens it too.
+2. Write the prompt in the box. **Dictate** (the microphone, called **Mic** in earlier versions) speaks it in; see [Optional speech](#optional-speech). **Attach** adds files. **Start from** under the box offers **Run a plan…** and **Load handoff**.
+3. Choose the **Account**, **Model** and **Effort**. **Default** leaves the provider's choice, and the session's own model picker can still change that session. Choose **Permissions**: while Bypass is picked, "Skips every check" shows under it. **Profile** and **Link to** are optional (see [Optional context links](#optional-context-links)).
+4. Set the switches you want: **Auto title**, **Plan first**, **Card terminal** and **Allow delegation**. **Refine draft** and **Improve prompt** below them are optional; see [Titles and prompt helpers](#titles-and-prompt-helpers).
+5. Select **Add task**, or press Ctrl+Enter. It stays dimmed until the prompt has text. The menus beside it choose where the task opens.
+
+**Close** (×) or Escape shuts the composer and keeps your draft. In Lanes and in the side bar, opening the composer closes the open card. In Inbox, Focus and Table at full width the card stays open, and shows again when the composer closes.
 
 New cards auto-start unless `entomatical.autoStart` is off. Positive `entomatical.maxRunning` limits automatic starts; `0` means no limit. Manual **Start** can go ahead despite that limit. A failed auto-start leaves the card saved for retry.
 
@@ -58,11 +129,11 @@ Start creates or reuses `.entomatical/wt/<id>` on `task/<id>`. Subtasks branch f
 
 **Card terminal** embeds a resizable terminal. Ordinary Antigravity and Grok cards open in their provider's panel when available. Grok's panel requires the relay. With no provider panel, an ordinary Antigravity card opens in VS Code's Terminal panel and Grok opens in its card terminal. **Focus** brings the session into view. Continue the conversation or answer a request directly in the panel or terminal.
 
-**Plan first** is Claude-only for an ordinary card's first turn. It restores the selected permission mode after that turn or plan approval. It is unavailable for other providers and does not replace orchestrator approval. Ticked, the form shows the **Planning prompt** the card is sent (`docs/orchestrator/PLANNER.md` with your task last): after you approve the plan, the card writes it as a plan file in `workflows/`, so **Run a plan…** lists it.
+**Plan first** is Claude-only for an ordinary card's first turn. It restores the selected permission mode after that turn or plan approval. It is unavailable for other providers and does not replace orchestrator approval. Switched on, the composer shows the **Planning prompt** the card is sent (`docs/orchestrator/PLANNER.md` with your task last): after you approve the plan, the card writes it as a plan file in `workflows/`, so **Run a plan…** lists it.
 
 ### Titles and prompt helpers
 
-The automatic-title checkbox currently reads **Haiku title**. A typed title wins and avoids its helper call. With no title, the checked option generates a name using a provider-specific helper; unchecked, the prompt's first line is used. The UI label does not imply one helper model across providers.
+The composer has no title box. With **Auto title** on, a provider-specific helper names the task; its tooltip says which model, and on a Claude account the task takes the title Claude Code gives its session. With it off, the prompt's first line is the title. The arrow beside **Auto title** picks the provider, model and effort of the naming helper.
 
 **Rename** and **Generate title with Haiku** use provider-specific naming paths. Claude terminal sessions can use `/rename` while idle; a session in another window must be renamed there. Saved-title readback does not guarantee immediate live-tab synchronization; reopening a Claude tab may be needed.
 
@@ -72,7 +143,7 @@ The automatic-title checkbox currently reads **Haiku title**. A typed title wins
 
 ### Completion rules
 
-A task's Done when is written with its prompt, by **Refine draft** or **Improve prompt**. The new-task form has no separate Done When button (removed on 28 November 2026), and **Add task** calls no model for one.
+A task's Done when is written with its prompt, by **Refine draft** or **Improve prompt**. The composer has no separate Done When button (removed on 28 November 2026), and **Add task** calls no model for one.
 
 - **Propose.** A Refine or Improve result lists the Done when it proposes under its text: the goal and numbered conditions, each with its evidence and either a suggested check from `workflows/checks.json` or “Evidence still to collect”. When a Done when is already applied to the draft, the proposal keeps its conditions and says which are new.
 - **Apply.** **Apply** (or **Apply Done when** when the draft was already clear) pins the text and its Done when together under the prompt box. The pair survives a reload. **Restore original** brings back the pair applied before; **Remove Done when** drops it and leaves the draft.
@@ -104,15 +175,15 @@ For a whole-run review, the board also lists requirements from your original req
 |---|---|
 | Queued | Saved; waiting for start, dependency or capacity. |
 | Running | Session activity is being observed. |
-| Needs input | Open the session to address a permission or interaction request. |
+| Needs you | Open the session to address a permission or interaction request. |
 | Review | A turn ended or the session stopped without its normal completion hook. Assess the work. |
 | Done | Marked done or completed through integration/cleanup; discarded work is distinguished in dependency handling. |
 | Asked you something | A heuristic detected a question in the last reply. |
 | Quiet / Repeating | No recent activity or repeated identical tool input. Neither stops work or changes state. |
 
-Prompt/tool hooks generally indicate Running, permission requests Needs input, and turn completion Review. Exits/interrupts have provider-specific handling. Cards show prompt/reply excerpts, latest reply, activity times and recorded workers. Quiet starts after ten minutes without activity and becomes orange at twenty; Repeating detects five identical consecutive calls. These hints are not diagnoses. A worker ending a turn does not establish its goal was achieved.
+Prompt/tool hooks generally indicate Running, permission requests Needs you, and turn completion Review. Exits/interrupts have provider-specific handling. A summary's status line says what the card is doing or what it needs; the open card shows prompts and replies, the latest reply, activity times and recorded workers. Quiet starts after ten minutes without activity and becomes orange at twenty; Repeating detects five identical consecutive calls. These hints are not diagnoses. A worker ending a turn does not establish its goal was achieved.
 
-Notifications open board-created sessions that need input or ended a turn; found sessions do not notify. `entomatical.notifications` controls them. The Done column starts collapsed. Secondary actions are in **More** or the card's native context menu; use source control for diffs.
+Notifications open board-created sessions that need input or ended a turn; found sessions do not notify. `entomatical.notifications` controls them. Done starts folded in every look. Secondary actions are in the card's **…** (More actions) menu, which is also its right-click menu; use source control for diffs.
 
 ### Stop, resume and switching
 
@@ -178,13 +249,7 @@ Linking after a conversation started does not retroactively send its context. A 
 
 ## Optional speech
 
-Speech is separate from coding-provider access. Speech settings are in VS Code's Settings under Entomatical → Speech: open them with the gear in the board's title bar, or **Entomatical: Speech Settings**. Select Local Whisper, Local Parakeet, OpenAI, Groq or Deepgram as the provider; the links in the settings' descriptions choose the folder and model or set the API key. A **Mic** click while speech is not set up opens these settings and says what is missing. Enable editor microphone access. Linux needs `arecord` from `alsa-utils`; Windows uses the packaged recorder. Local engines/models are separately installed.
-
-### Dictate into a terminal
-
-Focus a running VS Code terminal and press **F8**, or run **Entomatical: Dictate into Terminal**. F8 again stops recording and inserts any final transcript. The transcript goes to the terminal selected when recording began, even if focus moves. Entomatical inserts it as pasted text without pressing Enter. Review it before submitting it to a shell or coding agent. Closing that terminal cancels dictation and discards late text.
-
-This uses the same saved speech provider, model, API key and microphone as board dictation. The status bar shows recording/transcription progress; **Entomatical: Cancel Dictation** cancels it. F8 is bound while a VS Code terminal has focus; it is not a shortcut inside the board's embedded card terminal. If `terminal.integrated.sendKeybindingsToShell` is on, turn it off to use the shortcut. Entomatical adds its command to the global `terminal.integrated.commandsToSkipShell` setting so the shortcut stays in the editor. Live microphone acceptance for this shortcut remains pending on Windows and Linux.
+Speech is separate from coding-provider access. Speech settings are in VS Code's Settings under Entomatical → Speech: open them with the gear in the board's title bar, or **Entomatical: Speech Settings**. Select Local Whisper, Local Parakeet, OpenAI, Groq or Deepgram as the provider; the links in the settings' descriptions choose the folder and model or set the API key. A **Dictate** click while speech is not set up opens these settings and says what is missing. Enable editor microphone access. Linux needs `arecord` from `alsa-utils`; Windows uses the packaged recorder. Local engines/models are separately installed.
 
 ### Dictate into a terminal
 
@@ -204,20 +269,22 @@ Local record-then-transcribe uses temporary audio/transcript files and attempts 
 
 ## Usage and settings
 
-**Claude usage.** The Accounts row and picker label tiers such as `max_20x` as reported by Claude Code. The CLI tier alone cannot confirm account verification. The board shows account-wide percentages and withholds a window when its meters disagree. Model-specific meters such as Fable’s weekly limit are outside these totals.
+**Claude usage.** An account's row in Accounts and the account picker label tiers such as `max_20x` as reported by Claude Code. The CLI tier alone cannot confirm account verification. The board shows account-wide percentages and withholds a window when its meters disagree. Model-specific meters such as Fable’s weekly limit are outside these totals.
 
 Automatic account switching requires measured usage below 95% for both windows, or a CLI meter list that reports only weekly meters with account-wide weekly usage below 95%. If a valid list reports no applicable meters, Refresh clears the earlier numbers. A missing endpoint in any finished run makes that window’s total unknown for the task. Other windows with complete readings still contribute to their own totals.
 
 Refresh records when Entomatical received the CLI reply. Claude Code 2.1.331 can reuse a snapshot less than 60 seconds old. After a failed upstream fetch it can also return cached named readings without the original observation time. Two successful refreshes can therefore repeat one observation. They cannot independently establish how much allowance a turn consumed. The board marks its local reading stale after fifteen minutes and awaits another reading when a reset passes. If the CLI request itself fails, the board shows the error and retains the earlier reading.
 
-Codex reports the usage windows for its plan. For SuperGrok, Accounts shows the percentage used from the shared weekly allowance, the reset time when available, and when the board last read it. Refresh queries the selected Grok profile without starting a model turn. Cards can read the same figures with `board.js accounts`. The Grok and Antigravity rows also show local session token totals. Antigravity needs SQLite in the editor’s Node runtime for those totals. [Grok usage limits](https://docs.x.ai/grok/faq#how-do-supergroks-weekly-usage-limits-work)
+Codex reports the usage windows for its plan. For SuperGrok, Accounts shows the percentage used from the shared weekly allowance, the reset time when available, and when the board last read it. Refresh queries the selected Grok profile without starting a model turn. Cards can read the same figures with `board.js accounts`. [Grok usage limits](https://docs.x.ai/grok/faq#how-do-supergroks-weekly-usage-limits-work)
 
-**Session details** separates available input/cache/output measurements from context fullness. Codex counts reasoning inside output and does not report cache writes. Worker model/effort appears only when recorded. The Claude ledger's **Efficiency summary** reports calls per prompt, mean/last context and token share after the first completed turn, not quality. Unsupported/unread ledgers show **No ledger data yet**. The local ledger CLI, `node ~/.entomatical/ledger/ledger.js`, supports `summary <session>` and `compare --since <date>`; use your home-directory equivalent on Windows.
+**Session details** shows worker model/effort only when recorded. Cards show no token counts.
 | Setting | Purpose |
 |---|---|
-| (all) | The gear in the board's title bar opens them in VS Code's Settings. |
+| (all) | The gear in the board's title bar, or **Settings** on the board, opens them in VS Code's Settings. |
+| `entomatical.theme` | The board's look: `lanes` (the default), `inbox`, `focus` or `table`. See [Choose a look](#choose-a-look). |
+| `entomatical.cards.*` | Which parts the open card shows: prompts, session details, timeline, run report, agents, the review panel, the old rule comparison, what failed in a check, and blocked profile reasons. All on by default. |
 | `entomatical.autoStart`, `entomatical.maxRunning` | Automatic starts and capacity. |
-| `entomatical.memory` | Linux only. Set `claude`, `codex`, `grok`, or `antigravity` to a size such as `6G` or to `auto` (available memory minus 2 GiB, rounded down to MiB with a 4 GiB minimum). The default is `{}`, which leaves each CLI wrapper's default in effect. Applies to new terminal, card-terminal and headless sessions and to Claude panel launches. Codex panels pick up changes when their app-server next starts, and Grok panels (through the Grok relay) when their next session starts. The Antigravity extension panel manages its own processes. |
+| `entomatical.memory` | Linux only. Set `claude`, `codex`, `grok`, or `antigravity` to a size such as `6G` or to `auto` (available memory minus 2 GiB, rounded down to MiB with a 4 GiB minimum). The default is `{}`, which leaves each CLI wrapper's default in effect. Entomatical does not apply the limit itself: it hands the value, as `CLAUDE_SCOPE_MEM_MAX`, to a process wrapper of your own (the `claudeCode.claudeProcessWrapper` you had before Entomatical's, recorded in `~/.entomatical/inner-wrapper` and chained), which must set the limit, for example in a `systemd-run --user --scope -p MemoryMax=…` scope. Without such a wrapper no limit is set, and Entomatical says so once. Applies to new terminal, card-terminal and headless sessions and to Claude panel launches. Codex panels pick up changes when their app-server next starts, and Grok panels (through the Grok relay) when their next session starts. The Antigravity extension panel manages its own processes. |
 | `entomatical.notifications` | Session notifications. |
 | `entomatical.quietStartup` | Restore board/session focus, close secondary sidebar and turn off Codex open-on-startup; on by default. |
 | `entomatical.codexPath` | Codex CLI override. |
@@ -231,7 +298,6 @@ Codex reports the usage windows for its plan. For SuperGrok, Accounts shows the 
 ## Troubleshooting
 
 - **Missing CLI/account:** verify installation/sign-in in the editor environment and refresh Accounts. Check Codex path/WSL settings. An editor extension alone is insufficient.
-- **WSL is not answering:** use **Check Now**, recover WSL if necessary, then accept **Reload Window** when it answers. Shutting WSL down also ends its other running processes; preserve work before doing so. Entomatical will not switch these tasks to Windows Codex.
 - **WSL is not answering:** use **Check Now**, recover WSL if necessary, then accept **Reload Window** when it answers. Shutting WSL down also ends its other running processes; preserve work before doing so. Entomatical will not switch these tasks to Windows Codex.
 - **Waiting at start:** inspect provider folder-trust and hook approval in the session. One hook approval does not approve others.
 - **Worktree start failure:** inspect Git's error, existing branches/worktrees and Windows path length. Preserve remaining files before cleanup.

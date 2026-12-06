@@ -7,15 +7,15 @@ import * as path from "path";
 import { execFile } from "child_process";
 import { randomUUID } from "crypto";
 import { promisify } from "util";
-import { ACCOUNTS_ROOT, sameFolder, Usage, accountFolders, accountStatuses, authStatus, claudeAccountEnv, discoverAccounts, forgetAuthStatus, freshAuthStatus, meantFor, perPass, readUsage, USAGE_DIR, usageKey, writeFileAtomic } from "./sessions";
+import { ACCOUNTS_ROOT, sameFolder, Usage, accountFolders, accountKey, moveAccount, orderAccounts, accountStatuses, authStatus, claudeAccountEnv, discoverAccounts, forgetAuthStatus, freshAuthStatus, meantFor, perPass, readUsage, USAGE_DIR, usageKey, writeFileAtomic } from "./sessions";
 import { queryUsage } from "./usage";
 import { recordUsage } from "./usage-history";
-import { discoverAntigravityModels, queryGrokWeeklyQuota, type GrokWeeklyQuota } from "./acp";
+import { acpBinary, discoverAntigravityModels, queryGrokWeeklyQuota, type GrokWeeklyQuota } from "./acp";
 import { discoverClaudeModels } from "./claude-models";
 import { claudeListedModels } from "./models";
 import { CODEX_DIR, codexCommand, codexStatus, codexUsage, discoverCodex } from "./codex";
 import { claudeBinary } from "./worker";
-import { Recent, antigravityRecent, antigravitySignIn, grokRecent, grokSignIn } from "./providerUsage";
+import { antigravitySignIn, grokSignIn } from "./providerUsage";
 
 /** Cached per-account usage reading keyed by file identity/mtime/size so board renders do not re-parse or touch history on unchanged files. */
 const usageCache = new Map<string, { stamp: string; usage?: Usage; recordedAt?: number }>();
@@ -256,8 +256,6 @@ export interface AccountRow {
   sameAs?: string;
   /** An extra Grok profile can be moved to the trash; its default home cannot. */
   removable?: boolean;
-  /** Grok and Antigravity (F93): tokens their sessions used on this machine, from the CLIs' own files. */
-  recent?: Recent;
   /** Antigravity: when agy's log last recorded the sign-in. */
   seenAt?: number;
   /** The CLI's latest 5-hour and weekly quota reading for this folder, if any session has reported one. */
@@ -276,7 +274,7 @@ export function accountRows(): AccountRow[] {
   }] : [];
   const currentGrok = grokFolders();
   pruneGrokCaches(currentGrok);
-  return [...all.map((s) => {
+  return orderAccounts([...all.map((s) => { // the user's order within each provider (sessions.ts orderAccounts)
     const want = meantFor(s.configDir, expected());
     const twins = all.filter((o) => o !== s && o.loggedIn && s.loggedIn && o.email === s.email).map((o) => label(o.configDir));
     return {
@@ -294,18 +292,25 @@ export function accountRows(): AccountRow[] {
     };
   }), ...codexRow, ...currentGrok.map((dir): AccountRow => {
     const quota = grokQuotaState(dir);
-    const { recent } = providerInfo(`grok:${dir}`, () => ({ recent: grokRecent(dir) }));
     return { configDir: dir, provider: "grok", active: false, folder: dir === GROK_DEFAULT ? "Default (~/.grok)" : path.basename(dir),
-      removable: dir !== GROK_DEFAULT, loggedIn: !!quota, email: quota?.email, recent, weeklyQuota: quota?.reading,
+      removable: dir !== GROK_DEFAULT, loggedIn: !!quota, email: quota?.email, weeklyQuota: quota?.reading,
       usageRefreshing: usageRequests.has(dir), usageError: usageErrors.get(dir) };
   }), ...(state?.get<boolean>("antigravityAccount", false) ? [((): AccountRow => {
-    const { email, at, recent } = providerInfo("antigravity", () => ({ ...antigravitySignIn(), recent: antigravityRecent() }));
-    return { configDir: "", provider: "antigravity", active: false, folder: "Shared Google sign-in", loggedIn: !!email, email, seenAt: at, recent, usageRefreshing: false };
-  })()] : [])];
+    const { email, at } = providerInfo("antigravity", () => antigravitySignIn());
+    return { configDir: "", provider: "antigravity", active: false, folder: "Shared Google sign-in", loggedIn: !!email, email, seenAt: at, usageRefreshing: false };
+  })()] : [])]);
+}
+
+/** The Accounts section's arrows (the user, 4 December 2026): one place up (-1) or down (1) among the provider's accounts. */
+export function moveAccountRow(provider: unknown, configDir: unknown, by: -1 | 1): void {
+  const rows = accountRows();
+  const row = rows.find((r) => (r.provider ?? "") === (provider ?? "") && r.configDir === configDir);
+  if (!row) throw new Error("Unknown account.");
+  if (moveAccount(rows, accountKey(row), by)) changed.fire();
 }
 // F93: the Grok and Antigravity rows read the CLIs' own files; accountRows() runs on every board update, so each read is reused for a minute
 // and refreshed asynchronously off the synchronous render path.
-type ProviderInfo = { signedIn?: boolean; email?: string; at?: number; recent?: Recent };
+type ProviderInfo = { signedIn?: boolean; email?: string; at?: number };
 const providerCache = new Map<string, { at: number; info: ProviderInfo }>();
 const providerTimers = new Map<string, NodeJS.Timeout>();
 function providerInfo(key: string, read: () => ProviderInfo): ProviderInfo {
@@ -365,8 +370,12 @@ export async function useAccount(dir: unknown): Promise<void> {
 }
 
 export async function pickAccount(): Promise<void> {
-  await rescan();
-  const rows = accountRows().filter((r) => r.loggedIn && !r.expected && !r.provider);
+  // The picker opens at once from the last check (the user, 4 December 2026: waiting for a new one held it back for seconds); useAccount
+  // asks the CLI about the picked folder itself before it changes anything.
+  const scan = rescan();
+  scan.catch(() => undefined);
+  let rows = accountRows().filter((r) => r.loggedIn && !r.expected && !r.provider);
+  if (!rows.length) { await scan; rows = accountRows().filter((r) => r.loggedIn && !r.expected && !r.provider); }
   if (!rows.length) return addAccount();
   const pick = await vscode.window.showQuickPick(rows.map((r) => ({
     label: r.email || r.folder,
@@ -578,14 +587,8 @@ function knownGrok(dir: unknown): string {
   if (typeof dir !== "string" || !grokFolders().includes(dir)) throw new Error("Unknown Grok account folder.");
   return dir;
 }
-function providerBinary(provider: "grok" | "antigravity"): string {
-  const exe = process.platform === "win32" ? ".exe" : "";
-  const name = provider === "grok" ? "grok" : "agy";
-  const candidates = provider === "grok"
-    ? [path.join(os.homedir(), ".grok", "bin", name + exe)]
-    : [path.join(os.homedir(), ".gemini", "bin", name + exe), ...(process.env.LOCALAPPDATA ? [path.join(process.env.LOCALAPPDATA, "agy", "bin", name + exe)] : [])];
-  return candidates.find((file) => fs.existsSync(file)) ?? name;
-}
+/** The installed grok or agy, else its full path from PATH on Windows (acpBinary; audit of 3 December 2026, finding 1). */
+const providerBinary = (provider: "grok" | "antigravity"): string => acpBinary(provider);
 function providerTerminal(provider: "grok" | "antigravity", dir: string, login: boolean): vscode.Terminal {
   const keys = provider === "grok" ? ["XAI_API_KEY", "GROK_DEPLOYMENT_KEY"]
     : ["GEMINI_HOME", "GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "AGY_ADC_AUTH"];

@@ -12,7 +12,7 @@ import { AUTO_ROUNDS, FINISH_REVIEW_STEPS, REVIEW_WAITS, findingsText, runReview
 import { assertTaskCheckout, checkedOut, commitStaged, fallbackMessage, mergeInProgress, stageAll, vaultStatus, type FinishPlan } from "./finish";
 import { discardWorktree, git, mergeTask } from "./git";
 import { recordDecision } from "./helper-receipt";
-import { appendEntry, outcomeOf, wasLogged, type Level, type Outcome as LogOutcome } from "./error-log";
+import { appendEntry, errorTrace, outcomeOf, wasLogged, type Level, type Outcome as LogOutcome } from "./error-log";
 import { readJson, saveJson, type Receipt } from "./jobs";
 import { checkLimitsMs, readCatalogue } from "./checks";
 import { runCards, targetEffectRefusal } from "./orchestrator";
@@ -122,8 +122,8 @@ async function finishOnce(board: Board, master: Task, deps: AutoFinishDeps, revi
   const step = (text: string) => board.update(master, { selfFinish: { step: text } });
   const started = Date.now();
   // F103: an automatic finish that stops is a line in the board's error log; a review or Finish failure logged itself already.
-  const log = (level: Level, outcome: LogOutcome, message: string, stage = master.selfFinish?.step ?? "Starting") => appendEntry(board.dir, { level, action: "finish", outcome,
-    stage: `Automatic finish: ${stage}`, card: { id: master.id, title: master.title }, provider: master.provider ?? "claude", account: master.account, durationMs: Date.now() - started, message });
+  const log = (level: Level, outcome: LogOutcome, message: string, stage = master.selfFinish?.step ?? "Starting", detail?: string) => appendEntry(board.dir, { level, action: "finish", outcome,
+    stage: `Automatic finish: ${stage}`, card: { id: master.id, title: master.title }, provider: master.provider ?? "claude", account: master.account, durationMs: Date.now() - started, message, detail });
   const ask = (text: string) => {
     log("info", "waiting", text);
     board.waitForFinishInput(master, text);
@@ -333,10 +333,11 @@ async function finishOnce(board: Board, master: Task, deps: AutoFinishDeps, revi
     // Nothing more is deleted; the card names the step it stopped at, and the error. A running master keeps its column, and a
     // Done one (the failure came after the push) stays Done.
     const error = e instanceof Error ? e.message : String(e);
-    if (!wasLogged(e)) log("error", outcomeOf(e), error);
+    if (!wasLogged(e)) log("error", outcomeOf(e), error, undefined, errorTrace(e, [`Card ${master.id} "${master.title}": worktree ${master.worktree ?? "(none)"}, branch ${master.branch ?? "(none)"}.`]));
     board.update(master, { ...(landed || busy() ? {} : { status: "needs-input" as const }), ...(landed ? { finishAsked: undefined } : {}),
       selfFinish: { step: master.selfFinish?.step, error } });
-    board.runEvents.fire({ kind: "needsYou", master, task: master, text: error });
+    // failed (the user, 4 December 2026): the notice offers Close, Show Output and Try fixing it (extension.ts finishFailed).
+    board.runEvents.fire({ kind: "needsYou", master, task: master, text: error, ...(landed ? {} : { failed: true }) });
     return landed ? "finished" : "stopped";
   } finally { board.completing.delete(master.id); }
 }

@@ -131,8 +131,8 @@ End of the supplied material. Only the instructions before RECEIVING SESSION, PR
 
 Recorded October 27, 2026. The compile stage follows the clarification round: it turns the task-box text and the
 latest clarification answers into a task record, from which Entomatical renders the execution prompt. The source is
-`src/compile.ts` (`COMPILE_INSTRUCTION`, `compilePrompt`, `compileDraft`); the design note is
-`docs/compile-stage.md`. This is an authored engineering prompt adapted from the research document's candidate, not a
+`src/compile.ts` (`COMPILE_INSTRUCTION`, `compilePrompt`, `compileDraft`); current behavior is
+[docs/agents/README.md](agents/README.md#improve-prompt-compile-stage). This is an authored engineering prompt adapted from the research document's candidate, not a
 copied Anthropic recipe or a benchmark-validated optimizer. The record, renderer and controls have automated tests;
 improved task completion or token efficiency has not been established, and no live run was made in this session.
 
@@ -266,7 +266,7 @@ Entomatical returns a validated task record and renders it in code; the model do
 `text.provider-output.jsonl` and `text.result.json`. Fields: `promptVersion`, `input` (the exact stdin text), `draft`,
 `answers`, `requestedModel`, `requestedEffort`, `observedModel`, `usage`, `elapsedMs`, `status` (`ready` or
 `unfinished`), `format` (`xml`, `prose`, or `null` when unfinished), `at`. Usage is what the CLI reports for the
-call; there is no pre-execution token estimate.
+call; there is no pre-execution token estimate ([docs/agents/README.md](agents/README.md#token-counting)).
 
 ### Evidence boundary
 

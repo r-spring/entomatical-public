@@ -10,6 +10,7 @@ import { codexHomeIn, toWsl, wslCommand, WSL_PREFIX } from "./wsl";
 import { acpModelChoice, startAcp, type AcpProvider } from "./acp";
 import { claudeModelId, exactModel, isExactModel, newestOf, parseModel } from "./models";
 import { isTempRoot, makeTemp, tempRoot, workspaceRepo } from "./workspace";
+import { programPath } from "./program";
 
 /** A Claude short name (haiku, sonnet, fable, opus), or an exact id the claude binary lists (claude-opus-4-8; models.ts claudeChoices). */
 export type TextModel = string;
@@ -64,7 +65,7 @@ export function newestModel(models: Array<{ model: string; hidden?: boolean }>, 
 /** The claude binary to spawn: the native one on Windows when installed, else what PATH gives. */
 export function claudeBinary(): string {
   const native = path.join(os.homedir(), ".local", "bin", "claude.exe");
-  return process.platform === "win32" && fs.existsSync(native) ? native : "claude";
+  return process.platform === "win32" && fs.existsSync(native) ? native : programPath("claude");
 }
 
 export function environment(configDir: string) {
@@ -391,7 +392,7 @@ async function call(job: Job, dir: string, model: string, prompt: string, schema
     // On POSIX, kill the process group with SIGTERM and escalate to SIGKILL if it ignores SIGTERM.
     const kill = () => {
       if (process.platform === "win32") {
-        if (child.pid) execFile("taskkill", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true }, () => { try { child.kill(); } catch { /* exited */ } });
+        if (child.pid) execFile(programPath("taskkill"), ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true }, () => { try { child.kill(); } catch { /* exited */ } });
         else try { child.kill(); } catch { /* exited */ }
         return;
       }
@@ -758,7 +759,7 @@ export async function runChecks(jobFile: string) {
         try {
           // On POSIX every check gets its own process group so timeout kills and worker SIGTERM reach what the shell started too.
           child = process.platform === "win32"
-            ? spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", job.commands[i]], { cwd: job.cwd, env, windowsHide: true, stdio: ["ignore", log, log] })
+            ? spawn(programPath("powershell.exe", env), ["-NoProfile", "-NonInteractive", "-Command", job.commands[i]], { cwd: job.cwd, env, windowsHide: true, stdio: ["ignore", log, log] })
             : spawn("/bin/sh", ["-c", job.commands[i]], { cwd: job.cwd, env, stdio: ["ignore", log, log], detached: true });
         } finally {
           fs.closeSync(log);
@@ -768,7 +769,7 @@ export async function runChecks(jobFile: string) {
         const timer = limit ? setTimeout(() => {
           timedOut = true;
           if (process.platform === "win32") {
-            if (child.pid !== undefined) execFile("taskkill", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true }, (err) => { if (err) child.kill(); });
+            if (child.pid !== undefined) execFile(programPath("taskkill"), ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true }, (err) => { if (err) child.kill(); });
             else child.kill();
           } else if (gpid !== undefined) {
             try { process.kill(-gpid, "SIGKILL"); } catch { child.kill("SIGKILL"); }

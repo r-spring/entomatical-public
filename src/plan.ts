@@ -15,6 +15,7 @@ import { writeFileAtomic } from "./sessions";
 import { CODEX_PERMISSIONS, codexThreadPermissions } from "./codex";
 import { claudeName } from "./models";
 import { executionProblems, validateContract, type Contract, type Execution, type Input, type InputValues } from "./plan-contract";
+import { programPath } from "./program";
 
 /** Who decides that a step is finished: the board by its checks alone, or a reviewer model that also reads the step's changes. */
 export type Review = "checks" | "model";
@@ -535,7 +536,7 @@ export function placeOrchestratorBrief(docs: string, brief: string): void {
 
 /** Runs git in dir: { ok, out } with trimmed stdout, or stderr when it failed. Also used to archive a handoff (src/handoffs.ts). */
 export function git(dir: string, args: string[]): { ok: boolean; out: string } {
-  const r = spawnSync("git", ["-C", dir, ...args], { encoding: "utf8", windowsHide: true, timeout: 20000 });
+  const r = spawnSync(programPath("git"), ["-C", dir, ...args], { encoding: "utf8", windowsHide: true, timeout: 20000 });
   return { ok: r.status === 0, out: String((r.status === 0 ? r.stdout : r.stderr || r.stdout) || r.error || "").trim() };
 }
 /** Why the main checkout cannot take a commit now (the guards of hook/plan-folder.js commitPlan), or undefined. */

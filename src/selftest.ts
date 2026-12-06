@@ -5,6 +5,7 @@ import { Board, HookEvent, Status, accounts, isCardTerminal, paste, terminalName
 import { listProcesses } from "./arena";
 import { approveCodex, codexAccounts, codexArgs, codexBinary, codexCommand, codexModels, codexWsl, pendingApprovals } from "./codex";
 import { git } from "./git";
+import { programPath } from "./program";
 import { TEMP_MARKER } from "./workspace";
 
 // The native checks use real sessions. See docs/development.md for the disposable workspace and marker format.
@@ -405,7 +406,7 @@ export async function selfTest(board: Board) {
     const statusFile = path.join(dir, "status.jsonl").replace(/\\/g, "/");
     const settings = path.join(dir, "settings.json");
     fs.writeFileSync(settings, JSON.stringify({ statusLine: { type: "command", command: `node "${board.hookScript.replace(/\\/g, "/")}" "${statusFile}"` } }));
-    term3 = vscode.window.createTerminal({ name: "AB selftest statusline", shellPath: "claude", shellArgs: ["--settings", settings], cwd: task.worktree });
+    term3 = vscode.window.createTerminal({ name: "AB selftest statusline", shellPath: programPath("claude"), shellArgs: ["--settings", settings], cwd: task.worktree });
     await sleep(20_000);
     term3.sendText(paste("Reply with the word OK."), false);
     await sleep(30_000);
@@ -523,8 +524,6 @@ export async function codexSelfTest(board: Board) {
     await statusAt("review");
     const agents = board.subagentsOf(task);
     log("subagent", { count: agents.length, agents: agents.map((a) => ({ type: a.type, done: a.done, model: a.model, lifecycle: a.lifecycle })) });
-    const m = board.metrics.session(task);
-    log("measurement", { source: m.source, complete: m.complete, tokens: m.tokens, total: m.total, models: Object.keys(m.models), gaps: m.gaps });
     // Stop, then resume the same thread: it remembers the first answer.
     const thread = task.sessionId;
     term.dispose();

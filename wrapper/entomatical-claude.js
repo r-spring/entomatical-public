@@ -11,6 +11,11 @@
 // That session runs in the worktree, with CLAUDE_CONFIG_DIR set (or cleared for the main account) and
 // --settings <hooks file> added. pending.txt adds the first-prompt file and the session name (--name).
 // A sixth line can set the Linux scope's memory limit for either kind of start.
+// pending.txt is taken only when its seventh line names the one-time key the board made for it in ~/.entomatical/launch-keys
+// (launchKey below); the key is deleted with the claim. A window that still runs a build from before 4 December 2026 writes no
+// key, so its panel starts are not taken until that window is reloaded.
+// An eighth line "account" (either kind of start) says the card has an account: ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN and
+// CLAUDE_CODE_OAUTH_TOKEN are then removed from the session's environment, so it runs on that account's own sign-in.
 // It never reads or touches login data.
 //
 // The wrapper that claudeCode.claudeProcessWrapper named before Entomatical took the setting (for example a memory-cap
@@ -29,7 +34,7 @@ const { spawn } = require("child_process");
 const { StringDecoder } = require("string_decoder");
 
 const WIN = process.platform === "win32";
-const LINE_CAP = 1 << 20; // longest stdout line scanned for usage and metrics
+const LINE_CAP = 1 << 20; // longest stdout line scanned for usage readings
 
 // <tmp>/entomatical-wrapper.log: one line per decision, to diagnose launches. Past 1 MB it becomes .log.1 and a new one starts.
 function log(line) {
@@ -81,6 +86,23 @@ function findLaunchDir(from) {
   }
 }
 
+/**
+ * Audit of 4 December 2026, finding 2: a repository can commit .entomatical/launch/pending.txt, and a clone, a pull or a checkout
+ * makes it a second old, so it was taken for the next new chat: its settings file, account folder and first message. The board now
+ * makes an empty file with a random name in ~/.entomatical/launch-keys, outside every repository, and names it on the seventh line.
+ * Returns that key file when the line is a plain file name (no path parts) of a file there; undefined for any other pending.txt.
+ */
+function launchKey(lines) {
+  const name = lines[6];
+  if (typeof name !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(name)) return undefined;
+  const file = path.join(os.homedir(), ".entomatical", "launch-keys", name);
+  try {
+    return fs.lstatSync(file).isFile() ? file : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /** Applies a launch file if one matches (changes run.cwd, run.env, args); returns the task's first prompt for a new session. */
 function apply(args, run) {
   if (!args.some((a) => a === "stream-json" || a.startsWith("--input-format"))) return undefined; // not a chat session
@@ -109,6 +131,19 @@ function apply(args, run) {
       fresh = Date.now() - fs.statSync(pending).mtimeMs < 60_000; // as long as the board waits for the session to report in
     } catch {
       // none
+    }
+    // Only with the board's one-time key (launchKey): a pending.txt that came with the repository is left where it is.
+    if (fresh) {
+      let text;
+      try {
+        text = retry(() => fs.readFileSync(pending, "utf8"));
+      } catch {
+        fresh = false; // another process claimed it just now
+      }
+      if (fresh && !launchKey(text.split(/\r?\n/))) {
+        fresh = false;
+        log("pending.txt names no launch key of this machine's board on its line 7: left alone");
+      }
     }
     // Claim it by renaming, so only one process can take it.
     const mine = `${pending}.${process.pid}`;
@@ -140,11 +175,22 @@ function apply(args, run) {
       throw e; // given back, so the next start can take it
     }
   }
-  if (claimed) rmQuiet(launch);
+  if (claimed) {
+    const key = launchKey(lines); // of the file as claimed: it was checked before the rename, and may have been replaced since
+    rmQuiet(launch);
+    if (!key) return void log("the claimed pending.txt names no launch key: not used");
+    rmQuiet(key); // one start for each key
+  }
   if (lines.length < 3 || !fs.existsSync(lines[0]) || !fs.statSync(lines[0]).isDirectory()) return undefined;
   run.cwd = lines[0];
   if (lines[1]) run.env.CLAUDE_CONFIG_DIR = lines[1];
   else delete run.env.CLAUDE_CONFIG_DIR; // main-account tasks must not inherit the IDE default
+  // Audit of 4 December 2026, finding 4: line 8 says "account" when the card has one. Such a session runs on that account's sign-in,
+  // so the names the CLI would take a credential from in its place are removed, in any case Windows spells them. Without the line
+  // (a card with no account, or an older launch file) they are passed on. Only the names are read, never a value.
+  if (lines[7] === "account") {
+    for (const k of Object.keys(run.env)) if (["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"].includes(k.toUpperCase())) delete run.env[k];
+  }
   if (process.platform === "linux" && /^[1-9][0-9]*[MG]$/.test(lines[5])) run.env.CLAUDE_SCOPE_MEM_MAX = lines[5];
   if (lines[2] && fs.existsSync(lines[2])) {
     args.push("--settings", lines[2]);
@@ -167,7 +213,6 @@ function apply(args, run) {
     const messaging = lines[2].replace(/\.json$/, ".board-mcp.json");
     if (!run.strictMcp && messaging !== lines[2] && fs.existsSync(messaging)) args.push("--mcp-config", messaging);
   }
-  if (lines[2]) run.metricDir = path.join(path.dirname(path.dirname(lines[2])), "metrics");
   if (claimed && lines[4]) args.push("--name", lines[4]); // the panel tab follows the session_title_changed this makes
   if (prompt === undefined) return undefined;
   rmQuiet(lines[3]);
@@ -361,49 +406,11 @@ function modeStatus(line) {
   }
 }
 
-// Token measurement: per session, only usage metadata (never prompt or reply text),
-// to <metrics dir>/<session>.<producer>.jsonl, read by src/metrics.ts.
-const METRIC_TYPE = /^\s*\{\s*"type"\s*:\s*"(assistant|result|system)"/;
-function noteMetric(line, m) {
-  if (!m.dir) return;
-  const hit = METRIC_TYPE.exec(line);
-  if (!hit) return;
-  const type = hit[1];
-  try {
-    // Fast path for already-seen sessions: avoid JSON.parse on large assistant lines (up to 1 MiB) and non-reset system lines.
-    if (type !== "result" && m.last && m.sessions.has(m.last) && line.trimEnd().endsWith("}")) {
-      const needle = `"session_id":"${m.last}"`;
-      if (line.slice(0, 256).includes(needle) || line.slice(-256).includes(needle)) {
-        if (type === "assistant") { writeMetric(m.last, { kind: "activity" }, m); return; }
-        if (!line.includes('"conversation_reset"')) return;
-      }
-    }
-    const obj = JSON.parse(line);
-    const session = obj.session_id;
-    if (typeof session !== "string" || !SESSION_ID.test(session)) return;
-    m.last = session;
-    if (!m.sessions.has(session)) {
-      m.sessions.add(session);
-      writeMetric(session, { kind: "start", resumed: m.resumed }, m);
-    }
-    let record;
-    if (obj.type === "result") {
-      record = { kind: "result", subtype: obj.subtype };
-      if ("modelUsage" in obj) record.modelUsage = obj.modelUsage;
-      if ("uuid" in obj) record.eventId = obj.uuid;
-    } else if (obj.type === "assistant") record = { kind: "activity" };
-    else if (obj.subtype === "conversation_reset") record = { kind: "reset" };
-    else return;
-    writeMetric(session, record, m);
-  } catch (e) {
-    log(`metrics not written: ${e.message}`);
-  }
-}
-
-function writeMetric(session, record, m) {
-  Object.assign(record, { at: Date.now(), producer: m.producer, sequence: m.sequence++, sessionId: session, account: m.account });
-  fs.mkdirSync(m.dir, { recursive: true });
-  fs.appendFileSync(path.join(m.dir, `${session}.${m.producer}.jsonl`), JSON.stringify(record) + "\n");
+// The session the stream named last, for a rate_limit_event that names none (noteRateLimit).
+const SESSION_FIELD = /"session_id":"([0-9a-fA-F-]{8,64})"/;
+function noteSession(line, m) {
+  const hit = SESSION_FIELD.exec(line.slice(0, 256)) || SESSION_FIELD.exec(line.slice(-256));
+  if (hit) m.last = hit[1];
 }
 
 function main() {
@@ -438,8 +445,7 @@ function main() {
   const command = inner ? [inner, argv[0], ...args] : [argv[0], ...args];
   log(`cwd=${run.cwd} config=${run.env.CLAUDE_CONFIG_DIR ?? ""} prompt=${firstPrompt !== undefined} inner=${inner ?? ""} args=${JSON.stringify(args)}`);
   const key = usageKey(run.env.CLAUDE_CONFIG_DIR);
-  const metrics = { dir: run.metricDir ?? process.env.ENTOMATICAL_METRICS_DIR, resumed: resumeId(args) !== undefined,
-    producer: crypto.randomUUID().replace(/-/g, ""), sessions: new Set(), sequence: 0, account: key };
+  const seen = {}; // seen.last: the stream's last session id
 
   const cleanStrictMcp = () => {
     if (run.strictMcp) { const f = run.strictMcp; run.strictMcp = undefined; rmQuiet(f); }
@@ -492,7 +498,7 @@ function main() {
   process.stdin.on("end", () => child.stdin.end());
 
   // Bytes pass through untouched, at the pace VSCodium reads them (claude's stdout pauses while ours is full). Each
-  // complete line is also checked for a usage reading and token metrics; those lines are small, so a longer one is skipped.
+  // complete line is also checked for a usage reading and its session; those lines are small, so a longer one is skipped.
   // One line is added when apply() replaced the panel's --permission-mode with the card's: the panel's mode picker keeps the
   // mode it launched with (claudeCode.initialPermissionMode) and ignores the one system/init reports, so a bypass card showed
   // "Edit automatically" (Claude Code 2.1.335, 3 December 2026). Right after claude's first system/init line comes claude's own
@@ -536,8 +542,8 @@ function main() {
     for (let nl; (nl = text.indexOf("\n", from)) >= 0; from = nl + 1) { // only the new text is searched
       if (!skipping) {
         const line = pending + text.slice(from, nl);
-        noteRateLimit(line, key, metrics);
-        noteMetric(line, metrics);
+        noteSession(line, seen);
+        noteRateLimit(line, key, seen);
       }
       pending = "";
       skipping = false;

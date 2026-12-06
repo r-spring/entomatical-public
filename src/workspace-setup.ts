@@ -6,11 +6,12 @@ import * as fs from "fs";
 import * as path from "path";
 import { execFile } from "child_process";
 import * as vscode from "vscode";
+import { programPath } from "./program";
 
 type Run = (cmd: string, args: string[], cwd: string) => Promise<string>;
 
 const run: Run = (cmd, args, cwd) => new Promise((resolve, reject) => {
-  execFile(cmd, args, { cwd, encoding: "utf8", windowsHide: true, timeout: 120_000 }, (e, stdout, stderr) => {
+  execFile(programPath(cmd), args, { cwd, encoding: "utf8", windowsHide: true, timeout: 120_000 }, (e, stdout, stderr) => {
     if (e) reject(new Error(`${cmd} ${args[0]}: ${(stderr || e.message).trim().split("\n").slice(-3).join(" ")}`));
     else resolve(stdout.trim());
   });

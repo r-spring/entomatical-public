@@ -5,6 +5,7 @@ import * as vscode from "vscode";
 import { ANTIGRAVITY_AUTH_ENV } from "./acp";
 
 // Only fixed text goes through the shell. Pass the prompt and model flags straight to agy's argv.
+// shortcut: "node" is looked up by the user's terminal shell, which Entomatical does not control (audit of 3 December 2026, finding 1).
 const launch = [
   `node -e "const fs = require('node:fs'), file = process.env.ENTOMATICAL_AGY_LAUNCH;`,
   `delete process.env.ENTOMATICAL_AGY_LAUNCH;`,

@@ -1,4 +1,5 @@
 import { execFileSync } from "child_process";
+import { programPath } from "./program";
 
 type Offset = [fromMs: number, secondsEast: number | null];
 type HostClock = { hostTimezone?: string; hostTimeOffsets?: Offset[] };
@@ -37,7 +38,7 @@ export function hostClock(): HostClock {
   try {
     if (process.platform === "win32") {
       if (!cached.hostTimezone || cached.hostTimezone === "America/Vancouver") {
-        const id = execFileSync("tzutil.exe", ["/g"], { encoding: "utf8", windowsHide: true, timeout: 2000 }).trim();
+        const id = execFileSync(programPath("tzutil.exe"), ["/g"], { encoding: "utf8", windowsHide: true, timeout: 2000 }).trim();
         if (id === "British Columbia Standard Time") {
           cached.hostTimezone = "America/Vancouver";
           // This Windows ID denotes BC's permanent Pacific time from the final spring transition.

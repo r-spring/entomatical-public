@@ -2,6 +2,7 @@ import { spawn } from "child_process";
 import { createInterface } from "readline";
 import * as os from "os";
 import type { Usage } from "./sessions";
+import { programPath } from "./program";
 
 type NamedWindow = { utilization?: unknown; resets_at?: unknown };
 type ClaudeLimits = { five_hour?: NamedWindow | null; seven_day?: NamedWindow | null; limits?: unknown };
@@ -60,7 +61,7 @@ export function queryUsage(configDir: string, signal: AbortSignal, binary = "cla
     const strip = new Set(["CLAUDE_CONFIG_DIR", "CLAUDECODE", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"]);
     for (const key of Object.keys(env)) if (strip.has(key.toUpperCase())) delete env[key];
     if (configDir) env.CLAUDE_CONFIG_DIR = configDir;
-    const child = spawn(binary, ["--print", "--input-format", "stream-json", "--output-format", "stream-json",
+    const child = spawn(programPath(binary), ["--print", "--input-format", "stream-json", "--output-format", "stream-json",
       "--verbose", "--safe-mode", "--no-session-persistence"], { cwd: os.homedir(), env, windowsHide: true });
     let done = false;
     const reader = createInterface({ input: child.stdout });

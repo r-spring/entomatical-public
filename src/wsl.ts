@@ -1,6 +1,7 @@
 // Codex inside WSL, for a Windows machine whose Codex extension runs there (chatgpt.runCodexInWindowsSubsystemForLinux). the user,
 // 1 November 2026: "Codex has to run in WSL", so Entomatical starts the same WSL `codex` and reads the same WSL ~/.codex as the extension.
 // Pure helpers, no vscode: the text worker (worker.ts) uses them too.
+import { programPath } from "./program";
 
 /** A text job's codexPath that means "Codex in this WSL distro": `wsl:Ubuntu`. */
 export const WSL_PREFIX = "wsl:";
@@ -60,7 +61,7 @@ export const WSL_CODEX_SCRIPT = [
  */
 export function wslCommand(wsl: CodexWsl, args: string[], cwd?: string): { file: string; args: string[] } {
   if (cwd) toWsl(cwd, wsl.distro); // validate the distro before wsl.exe interprets the Windows path
-  return { file: "wsl.exe", args: ["-d", wsl.distro, ...(cwd ? ["--cd", cwd] : []), "--exec", "/bin/bash", "-lc", WSL_CODEX_SCRIPT, "codex", ...args] };
+  return { file: programPath("wsl.exe"), args: ["-d", wsl.distro, ...(cwd ? ["--cd", cwd] : []), "--exec", "/bin/bash", "-lc", WSL_CODEX_SCRIPT, "codex", ...args] };
 }
 
 /**

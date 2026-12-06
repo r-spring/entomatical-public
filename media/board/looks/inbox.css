@@ -1,0 +1,45 @@
+/* Inbox look (contract 4.2). Every selector starts with .vs[data-look="inbox"] (amendment A7). Wide: rail, list and inspector side
+   by side, each scrolling by itself. Narrow: one page at a time; each page is a .scroll region, styled in shell.css. */
+
+/* Wide. The one grid row is as tall as the board, so each pane scrolls inside it instead of growing the page. */
+.vs[data-look="inbox"] .ib { position: absolute; inset: 0; display: grid; grid-template-columns: 208px 380px minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
+.vs[data-look="inbox"] :is(.ib-rail, .ib-list, .ib-insp) { overflow: auto; scrollbar-width: thin; scrollbar-color: var(--hair2) transparent; }
+
+.vs[data-look="inbox"] .ib-rail { display: flex; flex-direction: column; gap: 12px; padding: 12px; border-right: 1px solid var(--hair); background: var(--side); }
+.vs[data-look="inbox"] .ib-rail > .b-ghost { justify-content: flex-start; }
+.vs[data-look="inbox"] .ib-rail > .ib-usage { margin-top: auto; }
+/* The filters override board.css's global button look (amendment A15). */
+.vs[data-look="inbox"] .ib-nav button { display: flex; align-items: center; gap: 8px; width: 100%; padding: 4px 7px; border: 1px solid transparent; border-radius: 4px;
+  background: none; color: var(--fg); font: inherit; text-align: left; white-space: nowrap; }
+.vs[data-look="inbox"] .ib-nav button:hover { background: var(--sec); }
+/* High contrast makes --selbg transparent, so there the border marks the pressed filter; contrastActiveBorder is unset in other themes. */
+.vs[data-look="inbox"] .ib-nav button.on { background: var(--selbg); color: var(--strong); font-weight: 600; border-color: var(--vscode-contrastActiveBorder, transparent); }
+.vs[data-look="inbox"] .ib-nav button > span:not(.sti, .count) { overflow: hidden; text-overflow: ellipsis; }
+.vs[data-look="inbox"] .ib-nav .count { margin-left: auto; }
+/* The rail stays still: Running's icon does not spin here, as in the mock. */
+.vs[data-look="inbox"] .ib-nav .spin { animation: none; }
+
+.vs[data-look="inbox"] .ib-list { border-right: 1px solid var(--hair); padding-bottom: 12px; }
+.vs[data-look="inbox"] .ib-find { display: flex; flex-direction: column; gap: 8px; padding: 12px 12px 4px; }
+.vs[data-look="inbox"] .find { width: auto; }
+.vs[data-look="inbox"][data-mode="wide"] .ib-groups > .none { padding: 8px 12px; }
+.vs[data-look="inbox"][data-mode="wide"] .ib-groups > .archived { margin: 8px 12px; }
+
+.vs[data-look="inbox"] .ib-insp { padding: 20px 24px; }
+.vs[data-look="inbox"] .ib-insp > * { max-width: 700px; }
+
+/* 720 to 1039 px: a narrower rail and list leave the open card room. */
+@media (max-width: 1039px) {
+  .vs[data-look="inbox"] .ib { grid-template-columns: 168px 280px minmax(0, 1fr); }
+  .vs[data-look="inbox"] .ib-insp { padding: 16px; }
+  /* The 168 px rail leaves an account name about 50 px beside its meter, so the name and window take their own line above it. */
+  .vs[data-look="inbox"] .ib-rail .ur { grid-template-columns: minmax(0, 1fr) 34px; row-gap: 4px; }
+  .vs[data-look="inbox"] .ib-rail .ur > span:first-child { grid-column: 1 / -1; }
+}
+
+/* Narrow. From 180 px up nothing scrolls sideways, so the top row and the filter chips wrap. */
+.vs[data-look="inbox"] .l-top { flex-wrap: wrap; }
+.vs[data-look="inbox"] .ib-chips .fchips { flex-wrap: wrap; overflow: visible; }
+.vs[data-look="inbox"][data-mode="narrow"] .ib-groups { display: flex; flex-direction: column; gap: 12px; }
+/* The pushed composer page already has the Board bar to go back, so the composer's own close button would be a second one. */
+.vs[data-look="inbox"] .ib-page .cmp-h > .b-ico { display: none; }

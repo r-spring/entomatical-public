@@ -7,6 +7,9 @@
  * A run in flight is a small run record in <board dir>/runs/ (startRun), removed when the run ends. One still there when a window
  * activates, whose extension host is gone, was cut off by a reload or a crash: logInterrupted logs it as interrupted.
  * Never logged: prompts, diffs, environment variables, tokens. Text fields are cut and pass through redact().
+ * A Finish that did not complete is logged verbosely (the user, 4 December 2026): its entry's detail (errorTrace) holds the card's
+ * worktree and branch, every error of the cause chain with the step, what was already done, git's or the runner's words and the stack,
+ * and the Output channel shows it under the summary line. The Finish dialog's "Try fixing it" points the card's session at this entry.
  *
  * F144 (the user, 3 December 2026: "we need to log failures from now on"): a Start that does not complete is logged the same way, with
  * the step it reached. Settings under Entomatical › Logging (setLogSettings): whether the file is written, its folder, its size, and
@@ -24,12 +27,14 @@ export interface LogEntry {
   at: string; level: Level; action: Action; outcome: Outcome; stage: string; card: { id: string; title: string };
   provider?: string; account?: string; model?: string; effort?: string; permission?: string;
   durationMs?: number; message: string; exitCode?: number | null; stderr?: string; receipt?: string; file?: string;
+  /** A Finish that did not complete (the user, 4 December 2026): errorTrace's whole account of it, which the Output channel shows too. */
+  detail?: string;
 }
 export type RunMeta = Pick<LogEntry, "provider" | "account" | "model" | "effort" | "permission" | "receipt" | "file">;
 
 export const LOG_NAME = "errors.jsonl";
 export const LOG_CAP = 2 * 1024 * 1024;
-const MESSAGE_MAX = 2000, STDERR_MAX = 2048;
+const MESSAGE_MAX = 2000, STDERR_MAX = 2048, DETAIL_MAX = 16 * 1024;
 
 /** What happens when the log reaches its size: trim drops the oldest half, rotate starts a new file, grow has no limit. */
 export type WhenFull = "trim" | "rotate" | "grow";
@@ -53,7 +58,7 @@ export const logSettings = (): Readonly<LogSettings> => settings;
 const repoOf = (boardDir: string) => (path.basename(boardDir) === ".entomatical" ? path.dirname(boardDir) : boardDir);
 /**
  * The board's error log: errors.jsonl in the board's folder, or, with Logging › Folder set, in a subfolder of it named after the board's
- * repository (<folder>/BookingTracker/errors.jsonl). ~ is the home folder; a relative folder is taken from the repository.
+ * repository (<folder>/my-project/errors.jsonl). ~ is the home folder; a relative folder is taken from the repository.
  */
 export function logFile(boardDir: string): string {
   if (!settings.folder) return path.join(boardDir, LOG_NAME);
@@ -133,6 +138,7 @@ export function appendEntry(boardDir: string, raw: Partial<LogEntry> & Pick<LogE
     message: redactAndClip(String(raw.message ?? ""), MESSAGE_MAX),
     ...(raw.exitCode !== undefined ? { exitCode: typeof raw.exitCode === "number" ? raw.exitCode : null } : {}),
     ...(typeof raw.stderr === "string" && raw.stderr.trim() ? { stderr: redactAndClip(raw.stderr.trim(), STDERR_MAX, true) } : {}),
+    ...(typeof raw.detail === "string" && raw.detail.trim() ? { detail: redactAndClip(raw.detail.trim(), DETAIL_MAX) } : {}),
   };
   const line = JSON.stringify(e) + "\n", file = logFile(boardDir);
   if (settings.enabled) try {
@@ -168,8 +174,31 @@ export function appendEntry(boardDir: string, raw: Partial<LogEntry> & Pick<LogE
     }
     fs.appendFileSync(file, line);
   } catch { /* the log is evidence, never a blocker */ }
-  try { sink?.(summary(e)); } catch { /* a closed channel */ }
+  try { sink?.(e.detail ? `${summary(e)}\n${indent(e.detail)}` : summary(e)); } catch { /* a closed channel */ }
   return e;
+}
+
+const indent = (text: string) => text.split("\n").map((l) => `    ${l}`).join("\n");
+/**
+ * Everything an error carries, for a Finish that did not complete (the user, 4 December 2026: "it must be logged verbosely"): context
+ * lines first (the card's worktree and branch), then each error of its cause chain with its own fields (the Finish step, what was
+ * already done, git's or the runner's words, the exit code) and its stack. appendEntry redacts it and cuts it to 16 KB.
+ */
+export function errorTrace(err: unknown, context: string[] = []): string {
+  const out = context.filter(Boolean), seen = new Set<unknown>();
+  let e: any = err;
+  for (let depth = 0; e !== undefined && e !== null && depth < 6 && !seen.has(e); depth++, e = typeof e === "object" ? e.cause : undefined) {
+    seen.add(e);
+    if (typeof e !== "object") { out.push(`${depth ? "Caused by: " : ""}${String(e)}`); break; }
+    out.push(`${depth ? "Caused by " : ""}${e.constructor?.name ?? "Error"}: ${typeof e.message === "string" ? e.message : String(e)}`);
+    for (const k of ["step", "remoteRef", "base", "baseTip", "code", "exitCode", "signal"]) if (e[k] !== undefined && e[k] !== "") out.push(`  ${k}: ${String(e[k])}`);
+    if (Array.isArray(e.done) && e.done.length) out.push(`  already done: ${e.done.join(" ")}`);
+    if (Array.isArray(e.files) && e.files.length) out.push(`  files: ${e.files.join(", ")}`);
+    for (const k of ["said", "why", "stderrTail", "stdout", "stderr", "output"]) if (typeof e[k] === "string" && e[k].trim()) out.push(`  ${k}:\n${indent(e[k].trim())}`);
+    const frames = typeof e.stack === "string" ? e.stack.split("\n").filter((l: string) => /^\s+at /.test(l)).slice(0, 15) : [];
+    if (frames.length) out.push(`  stack:\n${frames.join("\n")}`);
+  }
+  return out.join("\n");
 }
 
 /** What an error carries about its runner: exit code and stderr tail (worker.ts, finish.ts), also on its cause; a usage limit. */
@@ -206,8 +235,8 @@ export interface RunLog {
   /** The stage reached; kept in the run record, so an interrupted run says where it was. */
   stage(name: string): void;
   set(meta: RunMeta): void;
-  /** The run ended without completing; level error, unless given (a cancel is info). */
-  failed(err: unknown, opts?: { outcome?: Outcome; level?: Level; message?: string }): LogEntry;
+  /** The run ended without completing; level error, unless given (a cancel is info). A Finish's entry also gets errorTrace, after context. */
+  failed(err: unknown, opts?: { outcome?: Outcome; level?: Level; message?: string; context?: string[] }): LogEntry;
   /** Something worth a line that did not end the run (a fallback commit message). */
   note(level: Level, outcome: Outcome, message: string, err?: unknown): LogEntry;
   /** The run ended (completed, or already logged): removes its run record. */
@@ -236,10 +265,10 @@ export function startRun(boardDir: string, action: Action, card: { id: string; t
     }
   };
   write();
-  const entry = (level: Level, outcome: Outcome, message: string, err?: unknown) => {
+  const entry = (level: Level, outcome: Outcome, message: string, err?: unknown, detail?: string) => {
     const d = err === undefined ? undefined : errorDetail(err);
     return appendEntry(boardDir, { level, action, outcome, stage, card, ...m, durationMs: Date.now() - startedAt, message,
-      ...(d?.exitCode !== undefined ? { exitCode: d.exitCode } : {}), ...(d?.stderr ? { stderr: d.stderr } : {}) });
+      ...(d?.exitCode !== undefined ? { exitCode: d.exitCode } : {}), ...(d?.stderr ? { stderr: d.stderr } : {}), ...(detail ? { detail } : {}) });
   };
   const log: RunLog = {
     startedAt,
@@ -247,7 +276,9 @@ export function startRun(boardDir: string, action: Action, card: { id: string; t
     set(meta) { m = { ...m, ...meta }; write(); },
     failed(err, opts = {}) {
       const outcome = opts.outcome ?? outcomeOf(err, stage);
-      const e = entry(opts.level ?? (outcome === "cancelled" ? "info" : outcome === "interrupted" ? "warn" : "error"), outcome, opts.message ?? errorDetail(err).message, err);
+      const verbose = action === "finish" && outcome !== "cancelled";
+      const e = entry(opts.level ?? (outcome === "cancelled" ? "info" : outcome === "interrupted" ? "warn" : "error"), outcome, opts.message ?? errorDetail(err).message, err,
+        verbose ? errorTrace(err, opts.context) : undefined);
       log.end();
       if (err && typeof err === "object") try { Object.defineProperty(err, "logged", { value: true, configurable: true }); } catch { /* frozen */ }
       return e;

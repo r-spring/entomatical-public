@@ -202,6 +202,13 @@ export function memberPrompt(pkg: ReviewPackage, member: Member, round: number, 
   const example = (blocked: boolean) => JSON.stringify({ package: pkg.id, member: member.key, verdict: blocked ? "unable-to-assess" : "pass",
     criteria: pkg.rubric.criteria.map(c => ({ id: c.id, assessment: blocked ? "unknown" : "met" })), score: null, findings: [],
     missingEvidence: blocked ? ["The candidate's recorded check output could not be read."] : [] });
+  // F113 (5 December 2026): the brief once said "applicable requirement and acceptance IDs" without naming the fields, and both
+  // members wrote `requirement`, which validJudgment refuses. The example finding uses exactly the fields it accepts.
+  const material = pkg.rubric.severities.find((s) => s.material)?.id ?? pkg.rubric.severities[0]?.id ?? "";
+  const changes = JSON.stringify({ package: pkg.id, member: member.key, verdict: "changes-required",
+    criteria: pkg.rubric.criteria.map((c, i) => ({ id: c.id, assessment: i === 0 ? "not-met" : "met" })), score: null,
+    findings: [{ id: "F1", severity: material, text: "What is wrong and why it matters.", requirements: pkg.requirements.slice(0, 1).map((r) => r.id),
+      acceptance: pkg.acceptance.slice(0, 1).map((a) => a.id), evidence: "file:line or the command and its output that shows it" }], missingEvidence: [] });
   return `You are council member ${member.key}, round ${round}, checkpoint ${pkg.checkpoint} of governed run ${pkg.run}. Review package ${pkg.id} (the full package is at ${file}).
 Review independently and read-only: do not modify, create or commit files, open cards, delegate, or run board.js. Other members review the same package; you will not see their judgments.
 ${cand}
@@ -212,9 +219,11 @@ ${pkg.previous ? `Previous round ${pkg.previous.round} (${pkg.previous.outcome})
 End your reply with exactly one JSON block in a \`\`\`json fence, nothing after it:
 Passing example
 ${example(false)}
+Changes-required example
+${changes}
 Blocked example
 ${example(true)}
-For a failed criterion use not-met. For changes-required, include a material finding with its own id, rubric severity, text, applicable requirement and acceptance IDs, and specific evidence. A score may be null or a number from 0 to 10.
+For a failed criterion use not-met. For changes-required, include a material finding. A finding has only these fields: "id" (its own), "severity" (a rubric severity ID), "text", "requirements" (a list of requirement IDs), "acceptance" (a list of acceptance IDs) and "evidence" (specific evidence, as text). Any other field name, such as "requirement", makes the judgment invalid. A score may be null or a number from 0 to 10.
 Use the exact criterion IDs above. Leave missingEvidence empty when the evidence is sufficient. A nonempty list or an unknown assessment makes the round unable to assess. Name the specific missing evidence when that is the result. changes-required names at least one material finding; pass leaves no criterion not-met and no material finding.`;
 }
 

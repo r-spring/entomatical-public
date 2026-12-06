@@ -2,6 +2,7 @@ import * as fs from "fs";
 import * as path from "path";
 import * as vscode from "vscode";
 import { makeTemp } from "./workspace";
+import { programPath } from "./program";
 import { PROVIDERS, Provider, SpeechOptions, validateSpeech } from "./voice";
 import { parakeetDetails, runParakeet, speechEnv } from "./parakeet";
 import { hasWhisperHeader, hasParakeetHeader } from "./whisper-model";
@@ -178,7 +179,7 @@ export function registerSpeechSettings(context: vscode.ExtensionContext) {
       const options = localSelection(vscode.workspace.getConfiguration(PREFIX), "parakeet");
       if (!options.executable || !path.isAbsolute(options.executable) || !/^parakeet-cli(?:\.exe)?$/i.test(path.basename(options.executable))) throw new Error("Choose a Parakeet folder containing parakeet-cli.");
       const { execFile } = await import("child_process"), { promisify } = await import("util");
-      try { const result = await promisify(execFile)(options.executable!, ["--help"], { env: speechEnv(options.executable!), timeout: 10000, maxBuffer: 1024 * 1024, windowsHide: true }); await showText(result.stderr + result.stdout); }
+      try { const result = await promisify(execFile)(programPath(options.executable!), ["--help"], { env: speechEnv(options.executable!), timeout: 10000, maxBuffer: 1024 * 1024, windowsHide: true }); await showText(result.stderr + result.stdout); }
       catch { throw new Error("Parakeet help could not start. Check the configured executable."); }
     }),
     vscode.commands.registerCommand("entomatical.parakeetFiles", async () => {

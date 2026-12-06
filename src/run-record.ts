@@ -4,7 +4,7 @@
  *
  * Authorities stay separate: tasks.json (operational) and the profile/council files (configuration) are never written here; the archive's
  * copied evidence is immutable and hash-checked; an export and its measures are derived and can always be computed again. Unknown is never
- * zero: a reading that is missing is listed with its reason, and usage-window points are kept apart from tokens (another unit).
+ * zero: a reading that is missing is listed with its reason. Token counts were removed on 4 December 2026; usage-window points stay.
  */
 import * as crypto from "crypto";
 import * as fs from "fs";
@@ -41,11 +41,11 @@ export function redact<T>(v: T, key = ""): T {
 }
 
 // ---- evidence ----
-export type EvidenceKind = "events" | "measurement" | "council-package" | "operation" | "helper-receipt" | "checks" | "transcript";
+export type EvidenceKind = "events" | "council-package" | "operation" | "helper-receipt" | "checks" | "transcript";
 /** One piece of evidence the run refers to. `copy`: retained in the archive (relative to the archive folder), with its sha256. `gap`: why it is missing. */
 export interface Evidence { kind: EvidenceKind; card?: string; path: string; sha256?: string; size?: number; copy?: string; gap?: string }
 /** Copied into the archive: board-owned and small. Transcripts and check folders stay where they are and are referenced (size, or a gap). */
-const COPIED: EvidenceKind[] = ["events", "measurement", "council-package", "operation", "helper-receipt"];
+const COPIED: EvidenceKind[] = ["events", "council-package", "operation", "helper-receipt"];
 const sha256 = (b: Buffer | string) => crypto.createHash("sha256").update(b).digest("hex");
 const samePath = (a: string, b: string) => {
   const ra = path.resolve(a), rb = path.resolve(b);
@@ -55,7 +55,7 @@ export const within = (dir: string, p: string) => { const r = path.relative(dir,
 
 /**
  * Everything the run's cards refer to, found or not. `required` evidence that is missing is a gap: a council package or operation the run
- * names, a helper receipt a specification names, the events and measurement of a card that had a session, a transcript the card recorded.
+ * names, a helper receipt a specification names, the events of a card that had a session, a transcript the card recorded.
  */
 export function evidenceOf(dir: string, cards: Task[], ops: Operation[], eventsFile = (id: string) => path.join(dir, "events", `${id}.jsonl`)): Evidence[] {
   const out: Evidence[] = [], seen = new Set<string>();
@@ -70,7 +70,6 @@ export function evidenceOf(dir: string, cards: Task[], ops: Operation[], eventsF
   const ids = new Set(cards.map((t) => t.id));
   for (const t of cards) {
     add("events", eventsFile(t.id), t.id, !!t.sessionId);
-    add("measurement", path.join(dir, "measurements", `${t.id}.json`), t.id, !!t.sessionId);
     for (const r of t.spec?.revisions ?? []) if (r.receipt) add("helper-receipt", r.receipt, t.id, true);
     if (t.doneReview?.receipt) add("helper-receipt", t.doneReview.receipt, t.id, true);
     for (const r of t.governed?.council?.rounds ?? []) add("council-package", r.file, t.id, true);
@@ -188,14 +187,23 @@ export function keepReferenced(archiveDir: string, folders: string[]): boolean {
 
 // ---- identities ----
 /**
- * The build that ran a session, by provider: Claude from the ledger catalog (~/.entomatical/ledger/sessions.json), Codex from its rollout's
- * session_meta (codexHarness); Grok and Antigravity record none in their session files (acpHarness says why). `unknown` carries the reason.
+ * The build that ran a session, by provider: Claude from its transcript (each line carries the CLI's version and entrypoint), Codex from
+ * its rollout's session_meta (codexHarness); Grok and Antigravity record none in their session files (acpHarness says why). `unknown`
+ * carries the reason.
  */
-export type HarnessOf = (sessionId: string, provider?: string) => { version?: string; entrypoint?: string; unknown?: string } | undefined;
-export function ledgerHarness(ledgerDir: string): HarnessOf {
-  let cat: Record<string, { version?: string; entrypoint?: string }> = {};
-  try { cat = JSON.parse(fs.readFileSync(path.join(ledgerDir, "sessions.json"), "utf8")); } catch { /* no ledger: every harness unknown */ }
-  return (s, provider) => provider === "codex" ? codexHarness(s) : provider === "grok" || provider === "antigravity" ? acpHarness(provider) : cat[s];
+export type HarnessOf = (sessionId: string, provider?: string, transcript?: string) => { version?: string; entrypoint?: string; unknown?: string } | undefined;
+export const cliHarness: HarnessOf = (s, provider, transcript) => provider === "codex" ? codexHarness(s) : provider === "grok" || provider === "antigravity" ? acpHarness(provider) : claudeHarness(transcript);
+/** The version and entrypoint of the first transcript line in its first 64 KB that names them. */
+function claudeHarness(transcript?: string): { version?: string; entrypoint?: string; unknown?: string } {
+  if (!transcript) return { unknown: "claude: no transcript recorded for the session" };
+  let text: string;
+  try {
+    const fd = fs.openSync(transcript, "r");
+    try { const buf = Buffer.alloc(64 << 10); text = buf.toString("utf8", 0, fs.readSync(fd, buf, 0, buf.length, 0)); } finally { fs.closeSync(fd); }
+  } catch (e) { return { unknown: `claude: transcript unreadable: ${(e as NodeJS.ErrnoException).code ?? "error"}` }; }
+  const line = text.split("\n").find((l) => l.includes('"version":"'));
+  const version = line && /"version":"([^"]{1,40})"/.exec(line)?.[1], entrypoint = line && /"entrypoint":"([^"]{1,40})"/.exec(line)?.[1];
+  return version ? { version, entrypoint } : { unknown: `claude: no transcript line names the CLI version (${transcript})` };
 }
 
 export type Role = "root" | "coordinator" | "worker" | "council" | "judge" | "helper";
@@ -214,7 +222,7 @@ const profileId = (t: Task) => !t.profile ? { mode: "provider-defaults", recorde
 
 /** The exact identities that reconstruct one card: specification, execution configuration, profile, harness, source revisions and reviews. */
 export function identityOf(t: Task, role: Role, harness: HarnessOf) {
-  const spec = t.spec, last = spec?.revisions.at(-1), gov = t.governed, h = t.sessionId ? harness(t.sessionId, t.provider ?? "claude") : undefined;
+  const spec = t.spec, last = spec?.revisions.at(-1), gov = t.governed, h = t.sessionId ? harness(t.sessionId, t.provider ?? "claude", t.transcript) : undefined;
   // In v1, execution.permission is the saved card setting. Derive the managed judge policy separately.
   const judge = t.role === "judge" && t.headless ? standingJudgePermission(t.provider ?? "claude", t.permission) : undefined;
   return {
@@ -227,7 +235,7 @@ export function identityOf(t: Task, role: Role, harness: HarnessOf) {
       capabilities: spec.execution.capabilities, launches: spec.launches.map((l) => ({ at: l.at, kind: l.kind, revision: l.revision, replay: l.replay, promptSha256: l.promptSha256, drift: l.drift })) } : null,
     profile: profileId(t),
     harness: { provider: t.provider ?? "claude", session: t.sessionId ?? null, cli: h?.version ?? null, entrypoint: h?.entrypoint ?? null,
-      ...(t.sessionId && !h?.version ? { unknown: h?.unknown ?? (t.provider ? `${t.provider}: no harness reader for this provider` : "session not in the ledger catalog") } : {}) },
+      ...(t.sessionId && !h?.version ? { unknown: h?.unknown ?? (t.provider ? `${t.provider}: no harness reader for this provider` : "claude: unknown") } : {}) },
     governance: gov ? { revision: gov.revision, at: gov.at, setBy: gov.setBy, limits: gov.limits, delegation: gov.delegation, target: gov.target ?? null,
       profiles: Object.fromEntries(Object.entries(gov.profiles).map(([ref, sel]) => [ref, sel.mode === "strict" ? sel.snapshot.hash : "provider-defaults"])),
       council: gov.council ? { id: gov.council.snapshot.id, revision: gov.council.snapshot.revision, hash: gov.council.snapshot.hash,
@@ -242,35 +250,15 @@ export function identityOf(t: Task, role: Role, harness: HarnessOf) {
 }
 
 // ---- measurements ----
-export interface Tokens { input: number; cacheRead: number; cacheWrite: number; output: number }
-/** A saved measurement snapshot (metrics.ts persist, measurements/<card>.json). */
-export interface Snapshot { tokens: Tokens; total?: number; complete: boolean; source: string; gaps?: string[] }
 export interface RoleMeasure {
   /** Sessions in this role (cards that ran a model, or helper attempts). */
   sessions: number;
-  /** Complete token totals; partial = a lower bound (some source was missing); unknown = no reading, with its reason. */
-  measured: number; partial: number; unknown: { card: string; reason: string }[];
-  /** Cards in this role that never ran a session (a checks-only plan card, a council member that was unavailable has no card). Not zero tokens: no reading applies. */
+  /** Cards in this role that never ran a session (a checks-only plan card, a council member that was unavailable has no card). */
   noSession: string[];
-  /** Sum of the measured and partial readings; null when nothing was measured (never 0 for "unknown"). */
-  tokens: Tokens | null; total: number | null;
-  /** Percentage points each usage window moved while the cards ran: the account's window, other sessions on it included. Not tokens. */
+  /** Percentage points each usage window moved while the cards ran: the account's window, other sessions on it included. */
   points: Record<string, number>; pointsUnknown: string[];
 }
-const blank = (): RoleMeasure => ({ sessions: 0, measured: 0, partial: 0, unknown: [], noSession: [], tokens: null, total: null, points: {}, pointsUnknown: [] });
-const addTokens = (m: RoleMeasure, t: Tokens, total?: number) => {
-  m.tokens ??= { input: 0, cacheRead: 0, cacheWrite: 0, output: 0 };
-  for (const k of ["input", "cacheRead", "cacheWrite", "output"] as const) m.tokens[k] += t[k];
-  m.total = (m.total ?? 0) + (total ?? t.input + t.cacheRead + t.cacheWrite + t.output);
-};
-const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : undefined);
-/** A helper attempt's provider-reported usage, Claude's or Codex's shape (codex.ts usageOf: Codex's input includes its cached input). */
-export function helperTokens(u: any): Tokens | undefined {
-  const input = num(u?.input_tokens), output = num(u?.output_tokens);
-  if (input === undefined || output === undefined) return undefined;
-  if (u.cached_input_tokens !== undefined) { const cached = num(u.cached_input_tokens) ?? 0; return { input: Math.max(0, input - cached), cacheRead: cached, cacheWrite: num(u.cache_write_input_tokens) ?? 0, output }; }
-  return { input, cacheRead: num(u.cache_read_input_tokens) ?? 0, cacheWrite: num(u.cache_creation_input_tokens) ?? 0, output };
-}
+const blank = (): RoleMeasure => ({ sessions: 0, noSession: [], points: {}, pointsUnknown: [] });
 
 export type CardOutcome = "accepted" | "failed" | "unverified" | "open" | "review";
 /**
@@ -291,20 +279,13 @@ export function cardOutcome(t: Task, ops: Operation[]): { outcome: CardOutcome; 
 export interface HelperReceipt { file: string; card?: string; kind?: string; attempts: { provider?: string; model?: string; outcome?: string; usage?: unknown }[] }
 
 /** Every measurement section 12 asks for, per role and for the run; inputs are read-only and nothing is written. */
-export function measureRun(root: Task, cards: Task[], o: { snapshot: (t: Task) => Snapshot | undefined; ops: Operation[]; helpers: HelperReceipt[]; gaps: string[] }) {
+export function measureRun(root: Task, cards: Task[], o: { ops: Operation[]; helpers: HelperReceipt[]; gaps: string[] }) {
   const roles = Object.fromEntries(ROLES.map((r) => [r, blank()])) as Record<Role, RoleMeasure>;
-  const card: { id: string; role: Role; outcome: CardOutcome; basis: string; tokens: number | null; reading: string }[] = [];
+  const card: { id: string; role: Role; outcome: CardOutcome; basis: string }[] = [];
   for (const t of cards) {
     const role = roleOf(t, root, cards), m = roles[role], oc = cardOutcome(t, o.ops);
-    let reading: string, tokens: number | null = null;
-    if (!t.sessionId) { m.noSession.push(t.id); reading = "no session"; }
-    else {
-      m.sessions++;
-      const s = o.snapshot(t);
-      if (!s) { m.unknown.push({ card: t.id, reason: "no measurement snapshot" }); reading = "unknown: no measurement snapshot"; }
-      else if (s.source === "unknown") { const why = s.gaps?.[0] ?? "no measurable source"; m.unknown.push({ card: t.id, reason: why }); reading = `unknown: ${why}`; }
-      else { addTokens(m, s.tokens, s.total); tokens = s.total ?? s.tokens.input + s.tokens.cacheRead + s.tokens.cacheWrite + s.tokens.output; if (s.complete) { m.measured++; reading = s.source; } else { m.partial++; reading = `partial (${s.source}, a lower bound)`; } }
-    }
+    if (!t.sessionId) m.noSession.push(t.id);
+    else m.sessions++;
     // Keyed by account and window: windows of different accounts are different quantities. Concurrent cards on one account each see the
     // shared window move, so a sum over them is an upper bound (measuresText says so).
     let usable = false;
@@ -313,17 +294,12 @@ export function measureRun(root: Task, cards: Task[], o: { snapshot: (t: Task) =
       else if (!m.pointsUnknown.includes(t.id)) m.pointsUnknown.push(t.id);
     }
     if (!usable && t.sessionId && !m.pointsUnknown.includes(t.id)) m.pointsUnknown.push(t.id);
-    card.push({ id: t.id, role, ...oc, tokens, reading });
+    card.push({ id: t.id, role, ...oc });
   }
-  for (const h of o.helpers) for (const [i, a] of h.attempts.entries()) {
-    const m = roles.helper, who = `${h.kind ?? "helper"} ${path.basename(h.file)}#${i + 1}${h.card ? ` (${h.card})` : ""}`, t = helperTokens(a.usage);
-    m.sessions++;
-    if (t) { addTokens(m, t); m.measured++; } else m.unknown.push({ card: who, reason: a.usage === undefined || a.usage === null ? "usage not reported" : "usage in an unknown shape" });
-  }
+  for (const h of o.helpers) roles.helper.sessions += h.attempts.length;
   const total = blank();
   for (const m of Object.values(roles)) {
-    total.sessions += m.sessions; total.measured += m.measured; total.partial += m.partial; total.unknown.push(...m.unknown); total.noSession.push(...m.noSession); total.pointsUnknown.push(...m.pointsUnknown);
-    if (m.tokens) addTokens(total, m.tokens, m.total ?? undefined);
+    total.sessions += m.sessions; total.noSession.push(...m.noSession); total.pointsUnknown.push(...m.pointsUnknown);
     for (const [k, v] of Object.entries(m.points)) total.points[k] = Math.round(((total.points[k] ?? 0) + v) * 10) / 10;
   }
   // Requirement coverage: the root's accepted specification against what accepted children's submissions say they cover.
@@ -340,7 +316,6 @@ export function measureRun(root: Task, cards: Task[], o: { snapshot: (t: Task) =
   const ms = acceptedAt ? Date.parse(acceptedAt) - Date.parse(root.createdAt) : NaN;
   return {
     v: 1, roles, total, cards: card,
-    coverage: { sessions: total.sessions, measured: total.measured, partial: total.partial, unknown: total.unknown.length, text: `${total.measured} of ${total.sessions} sessions measured completely, ${total.partial} partial, ${total.unknown.length} unknown` },
     outcomes: { root: rootOutcome.outcome, basis: rootOutcome.basis, accepted: card.filter((c) => c.outcome === "accepted").length, failed: card.filter((c) => c.outcome === "failed").length,
       unverified: card.filter((c) => c.outcome === "unverified").length, open: card.filter((c) => c.outcome === "open").length, reviews: card.filter((c) => c.outcome === "review").length },
     requirements,
@@ -351,7 +326,7 @@ export function measureRun(root: Task, cards: Task[], o: { snapshot: (t: Task) =
       uncertain: o.ops.filter((x) => x.state === "uncertain").length, abandoned: o.ops.filter((x) => x.state === "abandoned").length, targetEffects: target.filter((x) => x.state === "committed").length },
     time: Number.isFinite(ms) ? { toAcceptedMs: ms, unknown: undefined } : { toAcceptedMs: undefined, unknown: rootOutcome.outcome === "accepted" ? "no acceptance time recorded" : `the run has no accepted result (${rootOutcome.basis})` },
     evidenceGaps: o.gaps,
-    unavailable: [...total.unknown.map((u) => `tokens of ${u.card}: ${u.reason}`), ...total.pointsUnknown.map((id) => `usage points of ${id}: no comparable reading`),
+    unavailable: [...total.pointsUnknown.map((id) => `usage points of ${id}: no comparable reading`),
       ...rounds.flatMap((r) => r.members.filter((m) => m.state === "unavailable").map((m) => `council ${r.checkpoint} round ${r.n} member ${m.key}: ${m.reason ?? "unavailable"}`))],
   };
 }
@@ -406,7 +381,7 @@ export function exportRun(dir: string, rec: { master: string; title?: string; ar
       const file = path.resolve(o.evidenceDir, e.copy);
       if (!within(o.evidenceDir, file)) { gaps.push(`${e.kind} copy ${e.copy} is outside the archive`); continue; }
       try {
-        if ((e.kind === "operation" || e.kind === "measurement" || e.kind === "helper-receipt") && fs.statSync(file).isFile()) {
+        if ((e.kind === "operation" || e.kind === "helper-receipt") && fs.statSync(file).isFile()) {
           const buf = fs.readFileSync(file);
           if (sha256(buf) !== e.sha256) { gaps.push(`${e.kind} copy altered: ${file}`); continue; }
           try { verifiedJson.set(e, JSON.parse(buf.toString("utf8"))); } catch { /* unreadable JSON handled by consumer */ }
@@ -426,14 +401,6 @@ export function exportRun(dir: string, rec: { master: string; title?: string; ar
       : rec.archivedAt ? ["archived before phase 6 (legacy): evidence was not inventoried or retained; live files are listed where they still exist", ...evidence.filter((e) => e.gap).map((e) => e.gap!)]
         : evidence.filter((e) => e.gap).map((e) => e.gap!);
   }
-  const copyOf = (kind: EvidenceKind, id: string) => evidence.find((e) => e.kind === kind && e.card === id && !e.gap);
-  const snapshot = (t: Task): Snapshot | undefined => {
-    if (rec.manifest && o.evidenceDir) {
-      const e = copyOf("measurement", t.id);
-      return e && verifiedJson.has(e) ? (verifiedJson.get(e) as Snapshot) : undefined;
-    }
-    try { return JSON.parse(fs.readFileSync(path.join(dir, "measurements", `${t.id}.json`), "utf8")); } catch { return undefined; }
-  };
   const helpers: HelperReceipt[] = rec.manifest && o.evidenceDir
     ? evidence.filter((e) => e.kind === "helper-receipt" && !e.gap && verifiedJson.has(e)).flatMap((e) => {
       const r = verifiedJson.get(e) as Record<string, unknown> | null;
@@ -447,7 +414,7 @@ export function exportRun(dir: string, rec: { master: string; title?: string; ar
     run: { root: root.id, title: rec.title ?? root.title, archivedAt: rec.archivedAt ?? null, plan: rec.plan ?? null, legacy, governed: !!root.governed },
     identities: rec.tasks.map((t) => identityOf(t, roleOf(t, root, rec.tasks), harness)),
     manifest: rec.manifest ?? null,
-    measures: measureRun(root, rec.tasks, { snapshot, ops, helpers, gaps }),
+    measures: measureRun(root, rec.tasks, { ops, helpers, gaps }),
     operations: ops.map((x) => ({ id: x.id, kind: x.kind, card: x.card, state: x.state, pre: x.pre, result: x.result ?? null, authorization: x.authorization ?? null, cleanup: x.cleanup ?? null })),
     cards: rec.tasks,
   });
@@ -462,16 +429,15 @@ export function readOps(m: Manifest, evidenceDir?: string): Operation[] {
 
 /** The measurements as Markdown lines (the archived run's report and tools/run-export.js --text): unknown stays "unknown", never 0. */
 export function measuresText(m: RunMeasures): string[] {
-  const tok = (r: RoleMeasure) => !r.sessions ? "none (no session)" : r.total === null ? "unknown" : `${r.total.toLocaleString("en")}${r.partial || r.unknown.length ? " (lower bound)" : ""}`;
   const pts = (r: RoleMeasure) => (Object.entries(r.points).map(([k, v]) => `${k} ${v} pp`).join(", ") || (r.pointsUnknown.length ? "unknown" : "none")) + (Object.keys(r.points).length && r.pointsUnknown.length ? ` (${r.pointsUnknown.length} card(s) unknown)` : "");
   const req = "unknown" in m.requirements ? `unknown (${m.requirements.unknown})` : `${m.requirements.covered.length} of ${m.requirements.total} covered by accepted work${m.requirements.uncovered.length ? `; uncovered: ${m.requirements.uncovered.join(", ")}` : ""}`;
   return [`Outcome: ${m.outcomes.root} (${m.outcomes.basis}); cards accepted ${m.outcomes.accepted}, failed ${m.outcomes.failed}, unverified ${m.outcomes.unverified}, open ${m.outcomes.open}, review cards ${m.outcomes.reviews}`,
     `Requirements: ${req}`, `Time to accepted result: ${m.time.toAcceptedMs !== undefined ? `${Math.round(m.time.toAcceptedMs / 60000)} min` : `unknown (${m.time.unknown})`}`,
-    `Measurement coverage: ${m.coverage.text}`, `Rework: ${m.rework.followUps} follow-ups, ${m.rework.autoRounds} automatic rounds, ${m.rework.councilRounds} council rounds (${m.rework.councilNotPassed} not passed); reassignments: ${m.reassignments.transfers} transfers, ${m.reassignments.accountSwitches} account switches`,
+    `Rework: ${m.rework.followUps} follow-ups, ${m.rework.autoRounds} automatic rounds, ${m.rework.councilRounds} council rounds (${m.rework.councilNotPassed} not passed); reassignments: ${m.reassignments.transfers} transfers, ${m.reassignments.accountSwitches} account switches`,
     `Integration: ${m.integration.attempts} attempts, ${m.integration.conflicts} conflicts, ${m.integration.uncertain} uncertain, ${m.integration.abandoned} abandoned; target effects ${m.integration.targetEffects}`,
-    "", "| Role | Sessions | Complete | Partial | Unknown | No session | Tokens | Usage window (not tokens) |", "|---|---|---|---|---|---|---|---|",
-    ...ROLES.map((r) => { const x = m.roles[r]; return `| ${r} | ${x.sessions} | ${x.measured} | ${x.partial} | ${x.unknown.length} | ${x.noSession.length} | ${tok(x)} | ${pts(x)} |`; }),
-    `| total | ${m.total.sessions} | ${m.total.measured} | ${m.total.partial} | ${m.total.unknown.length} | ${m.total.noSession.length} | ${tok(m.total)} | ${pts(m.total)} |`,
+    "", "| Role | Sessions | No session | Usage window |", "|---|---|---|---|",
+    ...ROLES.map((r) => { const x = m.roles[r]; return `| ${r} | ${x.sessions} | ${x.noSession.length} | ${pts(x)} |`; }),
+    `| total | ${m.total.sessions} | ${m.total.noSession.length} | ${pts(m.total)} |`,
     "Usage-window points are each account's window movement while the cards ran (other sessions on the account included); cards running at the same time on one account each count the same movement, so sums are upper bounds.",
     "", `Evidence gaps: ${m.evidenceGaps.length ? "" : "none"}`, ...m.evidenceGaps.map((g) => `- ${g}`), "", `Unavailable readings: ${m.unavailable.length ? "" : "none"}`, ...m.unavailable.map((u) => `- ${u}`)];
 }

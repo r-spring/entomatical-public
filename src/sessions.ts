@@ -5,6 +5,7 @@ import * as path from "path";
 import { execFile } from "child_process";
 import { promisify } from "util";
 import type { Account, Status } from "./board";
+import { programPath } from "./program";
 
 export interface LiveSession {
   pid: number;
@@ -72,7 +73,7 @@ export function claudeAccountEnv(configDir: string): Record<string, string | nul
 /** The claude binary to execute when the caller does not pass one: matches worker.ts:claudeBinary without circular imports. */
 function defaultClaudeBinary(): string {
   const native = path.join(os.homedir(), ".local", "bin", "claude.exe");
-  return process.platform === "win32" && fs.existsSync(native) ? native : "claude";
+  return process.platform === "win32" && fs.existsSync(native) ? native : programPath("claude");
 }
 
 /** Only the current CLI response can confirm an attempted login. */
@@ -85,7 +86,7 @@ export async function freshAuthStatus(configDir: string, binary = defaultClaudeB
   let stdout = "";
   let success = true;
   try {
-    stdout = (await promisify(execFile)(binary, ["auth", "status"], { cwd: os.homedir(), env, timeout: 30_000, windowsHide: true })).stdout;
+    stdout = (await promisify(execFile)(programPath(binary, env), ["auth", "status"], { cwd: os.homedir(), env, timeout: 30_000, windowsHide: true })).stdout;
   } catch (e) {
     const error = e as { code?: number; stdout?: string };
     if (error.code !== 1) return undefined;
@@ -172,9 +173,52 @@ export function usableAccounts(all: AccountStatus[], saved: Record<string, strin
   return list.map((a) => (dupes.has(a.name) ? { ...a, name: `${a.name} (${a.configDir ? path.basename(a.configDir!) : "~/.claude"})` } : a));
 }
 
-/** The other signed-in Claude account folders ("" = ~/.claude), in account order: where a helper call goes when this one hits a usage limit. */
-export const otherAccountDirs = (configDir: string, all: Account[] = found) =>
+/** The other signed-in Claude account folders ("" = ~/.claude), in the user's order (orderAccounts): where a helper call goes when this one hits a usage limit. */
+export const otherAccountDirs = (configDir: string, all: Account[] = orderAccounts(found)) =>
   all.map((a) => a.configDir ?? "").filter((d, i, dirs) => !sameFolder(d, configDir) && dirs.findIndex((e) => sameFolder(e, d)) === i);
+
+/**
+ * The account list is a priority list, grouped by provider (the user, 4 December 2026): the Accounts section's arrows move an account
+ * up or down among its provider's accounts, and a Claude card that hits its 5-hour or weekly limit moves to the first account below
+ * the top that still has room (Board.nextAccount). Kept in the usage folder, so every window and workspace of this machine shares it.
+ */
+export const accountOrderFile = () => path.join(USAGE_DIR, "account-order.json");
+const PROVIDER_ORDER = ["claude", "codex", "grok", "antigravity"];
+/** An account's place in the order: its provider and folder. Codex and Antigravity have one account each. */
+export const accountKey = (a: { provider?: string; configDir?: string }) =>
+  a.provider === "codex" || a.provider === "antigravity" ? a.provider : `${a.provider ?? "claude"}:${a.configDir ? norm(a.configDir) : ""}`;
+let orderRead: { at: number; keys: string[] } | undefined;
+/** The saved order, read again at most once a second: the list is asked for many times in one redraw. */
+export function accountOrder(): string[] {
+  if (orderRead && Date.now() - orderRead.at < 1000) return orderRead.keys;
+  let keys: string[] = [];
+  try {
+    const saved: unknown = JSON.parse(fs.readFileSync(accountOrderFile(), "utf8"));
+    if (Array.isArray(saved)) keys = saved.filter((k): k is string => typeof k === "string");
+  } catch { /* none saved yet: discovery order */ }
+  orderRead = { at: Date.now(), keys };
+  return keys;
+}
+/** The accounts by provider (Claude, Codex, Grok, Antigravity), each provider's in the saved order; unsaved ones after, as found. */
+export function orderAccounts<T extends { provider?: string; configDir?: string }>(list: readonly T[], keys = accountOrder()): T[] {
+  const group = (a: T) => { const i = PROVIDER_ORDER.indexOf(a.provider ?? "claude"); return i < 0 ? PROVIDER_ORDER.length : i; };
+  const rank = (a: T) => { const i = keys.indexOf(accountKey(a)); return i < 0 ? keys.length : i; };
+  return list.map((a, i) => ({ a, i })).sort((x, y) => group(x.a) - group(y.a) || rank(x.a) - rank(y.a) || x.i - y.i).map((x) => x.a);
+}
+/** Moves an account of `list` one place up (-1) or down (1) among its provider's; false when it is already first or last there. */
+export function moveAccount<T extends { provider?: string; configDir?: string }>(list: readonly T[], key: string, by: -1 | 1): boolean {
+  const ordered = orderAccounts(list);
+  const i = ordered.findIndex((a) => accountKey(a) === key), j = i + by;
+  if (i < 0 || j < 0 || j >= ordered.length || (ordered[i].provider ?? "claude") !== (ordered[j].provider ?? "claude")) return false;
+  [ordered[i], ordered[j]] = [ordered[j], ordered[i]];
+  const keys = ordered.map(accountKey);
+  // A signed-out or removed account keeps its saved place behind the listed ones, for when it is back.
+  const saved = [...keys, ...accountOrder().filter((k) => !keys.includes(k))];
+  fs.mkdirSync(USAGE_DIR, { recursive: true });
+  writeFileAtomic(accountOrderFile(), JSON.stringify(saved));
+  orderRead = { at: Date.now(), keys: saved };
+  return true;
+}
 
 export const inside = (root: string, p: string) => {
   const rel = path.relative(root, p);
@@ -419,6 +463,27 @@ export function claimOwner(file: string, pid = process.pid, now = Date.now(), st
   return read()?.pid === pid;
 }
 
+/**
+ * The machine-wide owner file of the 15-minute usage check. It was the call ledger's (removed 4 December 2026), and older builds still
+ * claim it, so a window of either never runs the check beside the other.
+ */
+export const MACHINE_OWNER = path.join(process.env.ENTOMATICAL_LEDGER_DIR || path.join(os.homedir(), ".entomatical", "ledger"), "owner.json");
+/** Runs `job` every `everyMs` in one window per machine: each window claims `file` every `claimMs` (taken over after 3 missed claims). */
+export function whileMachineOwner(everyMs: number, job: () => unknown, file = MACHINE_OWNER, claimMs = 30_000, pid = process.pid) {
+  let owned = false;
+  const claim = () => {
+    try { fs.mkdirSync(path.dirname(file), { recursive: true }); owned = claimOwner(file, pid, Date.now(), 3 * claimMs, undefined, true); } catch { owned = false; }
+  };
+  // Another window may have taken the file since this one's last claim.
+  const mine = () => { try { const o = JSON.parse(fs.readFileSync(file, "utf8")); return typeof o?.pid !== "number" || o.pid === pid; } catch { return true; } };
+  const claimer = setInterval(claim, claimMs), first = setTimeout(claim, 5_000);
+  first.unref?.();
+  const runner = setInterval(() => {
+    if (owned && mine()) Promise.resolve().then(job).catch((e) => console.error(`Entomatical: scheduled job failed: ${e instanceof Error ? e.message : String(e)}`));
+  }, everyMs);
+  return { dispose: () => { clearInterval(claimer); clearTimeout(first); clearInterval(runner); } };
+}
+
 // The CLI keeps <config dir>/sessions/<pid>.json while it runs: pid, sessionId, cwd, name, status (busy | idle).
 // Undocumented; seen in CLI 2.1.299 and 2.1.300. Read only.
 // A crashed session's file whose pid got reused would read as alive. On Linux the CLI writes procStart, its process's start time
@@ -469,7 +534,7 @@ export async function processStart(pid: number): Promise<string | undefined> {
     // The pid is a checked integer, and nothing else is put in the command. Get-Process is refused the start time of a process that
     // runs elevated or as another user ("Access is denied"); CIM reads it for those too, to the microsecond (sameStart).
     const ps = `$ErrorActionPreference = 'Stop'; try { (Get-Process -Id ${pid}).StartTime.ToFileTimeUtc() } catch { $p = Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}'; if ($p -and $p.CreationDate) { $p.CreationDate.ToFileTimeUtc() } }`;
-    const out = (await promisify(execFile)("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", ps], { timeout: 15_000, windowsHide: true })).stdout.trim();
+    const out = (await promisify(execFile)(programPath("powershell.exe"), ["-NoProfile", "-NonInteractive", "-Command", ps], { timeout: 15_000, windowsHide: true })).stdout.trim();
     return /^\d+$/.test(out) ? out : undefined;
   } catch { return undefined; }
 }
@@ -739,7 +804,8 @@ export const REPLY_CAP = 600;
 
 const CACHE_LIMIT = 256;
 const TITLE_CACHE_LIMIT = 512;
-const AGENT_CACHE_LIMIT = 512;
+const AGENT_PARSE_CACHE_LIMIT = 512;
+const AGENT_SUMMARY_CACHE_LIMIT = 4096;
 const REPLY_CACHE_LIMIT = 512;
 const TITLE_MAX_LINE = 256 * 1024;
 
@@ -856,6 +922,9 @@ export interface Subagent {
 /** Most bytes of one subagent transcript read per pass. */
 export const MAX_SUBAGENT_READ = 8 * 1024 * 1024;
 
+// Keep lightweight summaries across board redraws. The smaller cache keeps tool IDs and offsets for incremental reads.
+// A redraw visits more than 512 transcript paths on some boards, including copies found under resumed sessions.
+const agentSummaries = new Map<string, { key: string; agent: Subagent }>();
 const agentCache = new Map<string, { key: string; agent: Subagent; offset: number; identity: string; toolIds: Set<string> }>();
 
 /** One line describing a tool call, e.g. "Read src/board.ts". */
@@ -867,17 +936,28 @@ function toolLine(name: string, input: Record<string, unknown>): string {
 /** One subagent transcript (`agent-<id>.jsonl`). Missing file returns undefined. */
 export function readSubagent(file: string): Subagent | undefined {
   let st: fs.Stats;
-  try { st = fs.statSync(file); } catch (e) { if ((e as NodeJS.ErrnoException)?.code === "ENOENT") agentCache.delete(file); return undefined; }
-  const key = `${st.size}:${st.mtimeMs}`;
+  try { st = fs.statSync(file); } catch (e) {
+    if ((e as NodeJS.ErrnoException)?.code === "ENOENT") {
+      agentSummaries.delete(file);
+      agentCache.delete(file);
+    }
+    return undefined;
+  }
+  const identity = `${st.dev}:${st.ino}`;
+  const key = `${identity}:${st.size}:${st.mtimeMs}`;
+  const summary = lruGet(agentSummaries, file);
+  if (summary?.key === key) return summary.agent;
   const hit = lruGet(agentCache, file);
-  if (hit?.key === key) return hit.agent;
+  if (hit?.key === key) {
+    lruSet(agentSummaries, file, { key, agent: hit.agent }, AGENT_SUMMARY_CACHE_LIMIT);
+    return hit.agent;
+  }
   let meta: Record<string, string> = {};
   try {
     meta = JSON.parse(fs.readFileSync(file.replace(/\.jsonl$/, ".meta.json"), "utf8"));
   } catch {
     // older layout without a meta file
   }
-  const identity = `${st.dev}:${st.ino}`;
   const previous = hit && hit.identity === identity && st.size >= hit.offset && st.size !== hit.offset ? hit : undefined;
   let offset = previous?.offset ?? 0;
   const toolIds = previous?.toolIds ?? new Set<string>();
@@ -889,7 +969,13 @@ export function readSubagent(file: string): Subagent | undefined {
   // MAX_SUBAGENT_READ bytes; steps then count only the tail that was read.
   const start = Math.max(offset, st.size - MAX_SUBAGENT_READ);
   let fd: number;
-  try { fd = fs.openSync(file, "r"); } catch (e) { if ((e as NodeJS.ErrnoException)?.code === "ENOENT") agentCache.delete(file); return undefined; } // deleted since the stat
+  try { fd = fs.openSync(file, "r"); } catch (e) {
+    if ((e as NodeJS.ErrnoException)?.code === "ENOENT") {
+      agentSummaries.delete(file);
+      agentCache.delete(file);
+    }
+    return undefined;
+  }
   const buffer = Buffer.alloc(st.size - start);
   let count: number;
   try { count = fs.readSync(fd, buffer, 0, buffer.length, start); } finally { fs.closeSync(fd); }
@@ -916,7 +1002,8 @@ export function readSubagent(file: string): Subagent | undefined {
     }
   }
   const agent: Subagent = { id: path.basename(file).slice(6, -6), type: meta.agentType ?? "agent", description: meta.description ?? "", done, steps, doing, updated: st.mtimeMs, model, parentId: meta.parentAgentId, lifecycle: "transcript" };
-  lruSet(agentCache, file, { key, agent, offset, identity, toolIds }, AGENT_CACHE_LIMIT);
+  lruSet(agentCache, file, { key, agent, offset, identity, toolIds }, AGENT_PARSE_CACHE_LIMIT);
+  lruSet(agentSummaries, file, { key, agent }, AGENT_SUMMARY_CACHE_LIMIT);
   return agent;
 }
 

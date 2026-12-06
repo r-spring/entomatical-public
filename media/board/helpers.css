@@ -1,0 +1,74 @@
+/* The composer's helpers: the Refine draft and Improve prompt block in div.cmp-help, the results it shows (Refine's in div.refine-result,
+   Improve's in div.compilation, the applied Done when in div.compilation.done-pin), and the F102 action menu. The block's rules sit
+   under .vs so they win over ui.css's .vs .b and the global element rules of media/board.css whatever the link order. */
+
+/* Refinement and compilation */
+.vs .cmp-help > div { flex: 1 1 100%; }
+.vs .refinement { display: flex; flex-direction: column; gap: 8px; margin: 0; font-size: 12px; line-height: 1.45; color: var(--muted); }
+.vs .refinement :is(p, ol, ul) { margin: 0; }
+.vs .refinement [role="status"] { color: var(--fg); }
+.vs .refinement .muted { margin: 0; font-size: inherit; color: var(--muted); }
+/* An alert (a changed draft, a refused Apply, an error) is marked by a bar, so a long one stays easy to read. */
+.vs .refinement [role="alert"] { padding-left: 8px; border-left: 2px solid var(--needs); color: var(--fg); }
+.vs .refinement .row { gap: 8px; }
+/* A long label ("Improve prompt: Astra 6·high") wraps inside its button instead of pushing past the panel's edge at 180 px. */
+.vs .refinement .b { height: auto; min-height: 28px; max-width: 100%; padding-block: 3px; white-space: normal; }
+.vs .refinement .split { flex: 0 1 auto; max-width: 100%; }
+.vs .refinement .split > .b:first-child { flex: 0 1 auto; }
+
+/* One bordered box per result. Text and rows take a whole line; buttons next to each other share one. */
+.vs .refinement :is(.refine-result, .compilation) { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 12px;
+  border: 1px solid var(--hair2); border-radius: 6px; }
+.vs .refinement :is(.refine-result, .compilation) > :not(.b) { flex: 1 1 100%; }
+/* A result's button row (Apply and Show changes, Use answers and Improve with these answers) shares its line with the buttons after it
+   (Restore original, Keep, Dismiss) instead of leaving them a line each. */
+.vs .refinement :is(.refine-result, .compilation) > .row { display: contents; }
+/* Each question with its reason and answer box stands apart from the one before. */
+.vs .refinement label + label { margin-top: 4px; }
+/* The wider left border takes its extra pixel from the padding, so the text lines up with the other boxes. */
+.vs .refinement .done-pin { padding-left: 11px; border-left: 2px solid var(--done); }
+
+/* Text boxes: an answer you type looks like an input; returned text is read-only, on a code-block ground in the editor's font. */
+.vs .refinement textarea { display: block; width: 100%; margin: 0; padding: 6px 8px; border: 1px solid var(--inb); border-radius: 4px;
+  background: var(--input); color: var(--fg); font-size: 12px; line-height: 1.45; }
+.vs .refinement textarea:focus { border-color: var(--focus); }
+.vs .refinement textarea[readonly] { border-color: var(--hair2); background: var(--code); font-family: var(--font-mono); }
+.vs .refinement label { display: flex; flex-direction: column; gap: 4px; color: var(--fg); }
+.vs .refinement details > summary { width: fit-content; cursor: pointer; color: var(--muted); }
+.vs .refinement details[open] > summary { margin-bottom: 4px; }
+.vs .refinement details > p + p { margin-top: 4px; }
+.vs .refinement .conflicts { padding-inline-start: 18px; color: var(--fg); }
+.vs .refinement .conflicts li + li { margin-top: 8px; }
+
+/* Done when: proposed under a result's text, set off by a hairline; its goal, then numbered conditions with their evidence. */
+.vs .refinement .done-proposal { display: flex; flex-direction: column; gap: 4px; padding-top: 8px; border-top: 1px solid var(--hair); }
+.vs .refinement .done-proposal > p:first-child { font-weight: 600; color: var(--strong); }
+.vs .refinement .done-list { display: flex; flex-direction: column; gap: 4px; color: var(--fg); }
+.vs .refinement .done-list > p { color: var(--strong); }
+.vs .refinement .done-list ol { padding-inline-start: 18px; }
+.vs .refinement .done-list li + li { margin-top: 4px; }
+
+/* F102's action menu (helpers.js openActionMenu) is a body child outside .vs, so it uses the body tokens. media/board.css still holds
+   the older .split-menu rules (position, hidden, max-height); these win over its colours and layout by specificity. */
+.split-menu.action-menu { min-width: min(180px, calc(100vw - 16px)); gap: 0; padding: 4px; font-size: 13px; color: var(--fg);
+  background: var(--raise); border: 1px solid var(--hair2); border-radius: 6px; box-shadow: 0 8px 24px -4px var(--shadow);
+  overscroll-behavior: contain; scrollbar-width: thin; }
+.split-menu.action-menu .split-group { flex-direction: column; flex-wrap: nowrap; align-items: stretch; gap: 0; padding: 2px 0; }
+.split-menu.action-menu .split-group + .split-group { border-top: 1px solid var(--hair); }
+.split-menu.action-menu .split-group:last-of-type { margin-bottom: 4px; border-bottom: 1px solid var(--hair); }
+.split-menu.action-menu .split-group > span { min-width: 0; padding: 4px 8px 2px; font-size: 12px; font-weight: 600; color: var(--muted); }
+/* contain keeps a long note from widening the menu: it wraps at the width the rows set. */
+.split-menu.action-menu .split-group > .split-note { flex-basis: auto; padding: 2px 8px 4px; font-weight: 400; line-height: 1.4; contain: inline-size; }
+.split-menu.action-menu button { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 26px; padding: 3px 8px; border: 0;
+  border-radius: 4px; background: none; color: var(--fg); font-size: 13px; text-align: start; white-space: normal; }
+/* Every row keeps room for the check mark, so the picked row's text lines up with the others. */
+.split-menu.action-menu button::before { content: ""; flex: none; width: 8px; height: 4px; margin: 0 3px 3px 1px; }
+.split-menu.action-menu [role="menuitemradio"][aria-checked="true"] { font-weight: 600; color: var(--strong); background: none; }
+.split-menu.action-menu [role="menuitemradio"][aria-checked="true"]::before { border-left: 1.5px solid currentColor; border-bottom: 1.5px solid currentColor;
+  transform: rotate(-45deg); }
+.split-menu.action-menu button:is(:hover, :focus-visible):not(:disabled) { background: var(--selbg); color: var(--strong); }
+.split-menu.action-menu button:focus-visible { outline: 1px solid var(--focus); outline-offset: -1px; }
+.split-menu.action-menu button:disabled { opacity: 0.5; cursor: default; }
+/* High contrast has no selection fill (--selbg is transparent there): the hovered row gets an outline instead. */
+body.vscode-high-contrast .split-menu.action-menu button:hover:not(:disabled),
+body.vscode-high-contrast-light .split-menu.action-menu button:hover:not(:disabled) { outline: 1px dashed var(--vscode-contrastActiveBorder); outline-offset: -1px; }

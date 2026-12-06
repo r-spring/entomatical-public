@@ -27,7 +27,9 @@
 //   Models: Claude opus, sonnet, haiku, fable each run the fixed full id in src/models.ts CLAUDE_MODEL_IDS; another version the claude binary lists runs by its full id (`models` lists them), and any other Claude full id runs its family's current one. For Codex sol, terra, luna, astra; Grok grok, build; and Antigravity's from models, a short name always runs the newest version of that model, and a full id of any version runs the newest too. `models` lists each name with the id it runs now (--effort: Codex efforts, or the agent's thought levels).
 //   node ~/.entomatical/board.js send <id> --text-file F | --text T
 //   node ~/.entomatical/board.js mcp                           stdio MCP tools board_send and board_receive for this card
-//   node ~/.entomatical/board.js stop|resume|done|cancel|adopt <id>
+//   node ~/.entomatical/board.js stop|start|resume|done|cancel|adopt <id>
+//                               stop, start (= resume; starts a card that never ran), cancel and send work on ANY card on the board when you are told to;
+//                               done and adopt only on cards you hold. A card you do not hold: its holder is told
 //   node ~/.entomatical/board.js claim <id> --reason "<text>"   take control of a card whose holders have finished (owner done, cancelled or idle 30 min, the card not live)
 //   node ~/.entomatical/board.js claim-tree <root> --reason "<text>"   claim every open card a finished or idle run left behind; live cards stay and are listed
 //   node ~/.entomatical/board.js request-takeover <id> --reason "<text>"   ask the user (Approve or Deny) when claim is refused; a live owner may hand it over first
@@ -52,7 +54,9 @@
 // ~/.entomatical/operator-token, stop|resume|done|cancel|send|transfer|approve|deny act as the card's buttons do (handoff: transfer's old name). The request carries an
 // HMAC of the token, never the token. Kept out of the help text on purpose: it is not for agents.
 // Write verbs drop a request in <repo>/.entomatical/inbox/<nonce>.json and wait for inbox/done/<nonce>.json (spec 4.1): `add` up to 90 s,
-// every other verb up to 20 s. A client that gives up removes its request, so nothing it no longer waits for starts later.
+// every other verb up to 20 s. A client that gives up removes its request, so nothing it no longer waits for starts later. A request
+// the board has started on (inbox/started/<nonce>) is never removed: the client waits for it up to 10 minutes. No answer prints
+// "no answer yet:" and exits 2; "refused:" and exit 1 mean the board answered with a refusal.
 "use strict";
 const fs = require("fs");
 const path = require("path");
@@ -253,7 +257,7 @@ function showText(repo, id, now = Date.now(), lastCount = 5) {
   const waiting = record?.chips?.find((x) => x.startsWith("notices waiting"));
   if (waiting) chips.push(waiting);
   out.push(`chips: ${chips.join(", ") || "none"}`);
-  // Cost: prompts from the events, points the account moved during its runs, the context window's last reading.
+  // Cost: prompts from the events and the points the account moved during its runs.
   const prompts = events.filter((e) => e.hook_event_name === "UserPromptSubmit" && e.agent_id === undefined).length;
   const calls = events.filter((e) => e.hook_event_name === "PostToolUse" && e.agent_id === undefined).length;
   const isAcp = task.provider === "grok" || task.provider === "antigravity";
@@ -269,10 +273,7 @@ function showText(repo, id, now = Date.now(), lastCount = 5) {
     }
     return `+${Math.round(points * 10) / 10} pp ${label}`;
   };
-  let context;
-  if (!isAcp) try { context = JSON.parse(fs.readFileSync(path.join(repo, ".entomatical", "metrics", `${id}.context.json`), "utf8")); } catch { /* none */ }
-  out.push(`cost: ${prompts} prompt${prompts === 1 ? "" : "s"} · ${calls} tool call${calls === 1 ? "" : "s"}` + (isAcp ? " · Provider usage unavailable" : finished.length ? ` · account moved ${movement("week", 10080, "weekly")}, ${movement("fiveHour", 300, "5-hour")}` : " · No ledger data yet")
-    + (context && typeof context.usedPercent === "number" ? ` · context ${context.usedPercent}% at last reading` : ""));
+  out.push(`cost: ${prompts} prompt${prompts === 1 ? "" : "s"} · ${calls} tool call${calls === 1 ? "" : "s"}` + (isAcp ? " · Provider usage unavailable" : finished.length ? ` · account moved ${movement("week", 10080, "weekly")}, ${movement("fiveHour", 300, "5-hour")}` : ""));
   out.push(`branch: ${task.branch ?? "none"}  worktree: ${task.worktree ?? "none"}${task.account ? `  account: ${task.account}` : ""}${task.model ? `  model: ${task.model}` : ""}`);
   const last = events.filter((e) => e.agent_id === undefined).slice(-lastCount);
   if (last.length) out.push("events:", ...last.map((e) => `  ${time(e.t)} ${label(e)}`));
@@ -407,7 +408,7 @@ function readArgText(argv, fileFlag, textFlag) {
 }
 /** The operator's signature (src/operator.ts operatorMac): HMAC-SHA256 of the nonce and the request without `mac`. */
 const operatorMac = (token, nonce, req) => crypto.createHmac("sha256", token).update(`${nonce}\n${JSON.stringify(req)}`).digest("hex");
-const OPERATOR_VERBS = ["stop", "resume", "done", "cancel", "send", "transfer", "handoff", "approve", "deny"];
+const OPERATOR_VERBS = ["stop", "start", "resume", "done", "cancel", "send", "transfer", "handoff", "approve", "deny"];
 /**
  * F95: the verb `transfer` was `handoff` until 27 November 2026; both are accepted. The request says "transfer" to a host that lists it
  * in capabilities.json, and "handoff" to an older one, which knows no other name.
@@ -573,8 +574,11 @@ function prunePendingAdds(rootDir, keepKey) {
   }
 }
 
-/** Writes the request and waits for the owner window's answer. */
-async function request(repo, body, env, timeoutMs = 20_000, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), token) {
+/** How long a request the board has started on is waited for, counted from the board's mark (finding 6 of the audit of 4 December 2026). */
+const STARTED_WAIT_MS = 600_000;
+
+/** Writes the request and waits for the owner window's answer. With none, the result has `noAnswer` and says whether the board had `started`. */
+async function request(repo, body, env, timeoutMs = 20_000, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), token, startedMs = STARTED_WAIT_MS) {
   const inbox = path.join(repo, ".entomatical", "inbox");
   fs.mkdirSync(path.join(inbox, "done"), { recursive: true });
   let nonce = `${Date.now().toString(36)}-${crypto.randomBytes(4).toString("hex")}`;
@@ -628,33 +632,54 @@ async function request(repo, body, env, timeoutMs = 20_000, sleep = (ms) => new 
       throw e;
     }
   }
-  for (const end = Date.now() + timeoutMs; Date.now() < end; await sleep(200)) {
-    if (fs.existsSync(done)) {
-      let answer;
-      try { answer = JSON.parse(fs.readFileSync(done, "utf8")); } catch { continue; }
-      if (pending) {
-        fs.closeSync(fs.openSync(pending, "a", 0o600));
-        // Clean up earlier acknowledged slots in this key directory and sweep old pending-adds.
-        try {
-          for (const f of fs.readdirSync(pendingDir)) {
-            const m = /^(\d+)(?:\.ack)?$/.exec(f);
-            if (m && parseInt(m[1], 10) < pendingGen) fs.rmSync(path.join(pendingDir, f), { force: true });
-          }
-        } catch { /* best effort */ }
-        prunePendingAdds(pendingRoot);
-      }
-      return answer;
+  const read = () => {
+    if (!fs.existsSync(done)) return undefined;
+    let answer;
+    try { answer = JSON.parse(fs.readFileSync(done, "utf8")); } catch { return undefined; } // mid-write: read again
+    if (pending) {
+      fs.closeSync(fs.openSync(pending, "a", 0o600));
+      // Clean up earlier acknowledged slots in this key directory and sweep old pending-adds.
+      try {
+        for (const f of fs.readdirSync(pendingDir)) {
+          const m = /^(\d+)(?:\.ack)?$/.exec(f);
+          if (m && parseInt(m[1], 10) < pendingGen) fs.rmSync(path.join(pendingDir, f), { force: true });
+        }
+      } catch { /* best effort */ }
+      prunePendingAdds(pendingRoot);
     }
+    return answer;
+  };
+  // Audit of 4 December 2026, finding 6. The board writes inbox/started/<nonce> when it starts on a request and removes it with the
+  // answer (src/board.ts processInbox). While that mark is there the request is being carried out: this waits on, until the mark is
+  // startedMs old (a dead board must not hold a caller for ever), and never deletes the request. With no mark the short limit holds
+  // and the request is withdrawn: deleted first, then one more look, because the board writes its mark before it checks that the
+  // request is still there. So "withdrawn" is said only of a request the board did not carry out.
+  const started = path.join(inbox, "started", nonce), begin = Date.now();
+  let marked = false, withdrawn = false;
+  for (;; await sleep(200)) {
+    const answer = read();
+    if (answer) return answer;
+    let markedAt;
+    try { markedAt = fs.statSync(started, { throwIfNoEntry: false })?.mtimeMs; } catch { /* being removed */ }
+    marked = markedAt !== undefined;
+    if (marked) { if (Date.now() - markedAt >= startedMs) break; continue; }
+    if (withdrawn) break;
+    if (Date.now() - begin < timeoutMs) continue;
+    fs.rmSync(file, { force: true }); withdrawn = true; // nobody waits for it now: not started later (the board's 2-minute limit covers a killed client)
   }
-  fs.rmSync(file, { force: true }); // nobody waits for it now: not started later (the board's 2-minute limit covers a killed client)
-  return { error: `No answer from the board in ${Math.round(timeoutMs / 1000)} s. It may be busy with another request, or no VS Code window owns this repo's board. The request may still have been carried out: check with board.js list --mine (or show <id>) before you send it again.` };
+  const late = read(); // written between the last two looks
+  if (late) return late;
+  const seconds = (ms) => Math.round(ms / 1000);
+  return marked
+    ? { noAnswer: true, started: true, error: `The board started on this request over ${seconds(startedMs)} s ago and has not answered. The request is not withdrawn and may still be carried out: do not send it again, check with board.js list --mine (or show <id>). If no VS Code window owns this repo's board, tell the user.` }
+    : { noAnswer: true, started: false, error: `The board did not start on this request in ${seconds(timeoutMs)} s. The request is withdrawn and nothing was done. The board may be busy with another request, or no VS Code window owns this repo's board. Send it again later.` };
 }
 async function writeVerb(argv, repo, env, timeoutMs, home) {
   const verb = argv[0];
   const token = operatorToken(argv, env, home);
   if (token && !OPERATOR_VERBS.includes(verb)) throw new Error(`From the user's terminal: ${OPERATOR_VERBS.filter((v) => v !== "handoff").join(", ")}. ${verb} needs a card's session (ENTOMATICAL_TASK).`);
   if (!token && (verb === "approve" || verb === "deny")) throw new Error(`${verb} answers a takeover request and is the user's: use Approve or Deny on the notification.`);
-  const id = ["send", "stop", "resume", "done", "cancel", "adopt", "discard", "switch", "claim", "claim-tree", "request-takeover", "approve", "deny", "integrate", "readiness"].includes(verb) ? resolveId(argv[1], env) : undefined;
+  const id = ["send", "stop", "start", "resume", "done", "cancel", "adopt", "discard", "switch", "claim", "claim-tree", "request-takeover", "approve", "deny", "integrate", "readiness"].includes(verb) ? resolveId(argv[1], env) : undefined;
   let body;
   switch (verb) {
     case "claim": case "claim-tree": case "request-takeover": {
@@ -696,6 +721,7 @@ async function writeVerb(argv, repo, env, timeoutMs, home) {
       break;
     }
     case "send": { const text = readArgText(argv.slice(2), "--text-file", "--text"); if (!text) throw new Error("send needs --text-file (or --text)."); body = { op: "send", id, text }; break; }
+    case "start": body = { op: "resume", id }; break; // F153: start is resume's other name
     case "stop": case "resume": case "done": case "cancel": case "adopt": case "discard": case "integrate": case "readiness": body = { op: verb, id }; break;
     case "screen": { const lines = opt(argv, "--lines"); body = { op: "screen", id: resolveId(argv[1], env), ...(lines ? { lines: Number(lines) } : {}) }; break; }
     case "type": {
@@ -847,7 +873,7 @@ async function messagingServer(repo, io) {
             if (!bound) throw new Error("This messaging server is no longer bound to the card's session.");
             const caller = env.ENTOMATICAL_TASK ? { ...env, CLAUDE_CODE_SESSION_ID: undefined, CODEX_THREAD_ID: undefined, ENTOMATICAL_SESSION: bound } : env;
             const reply = await submitRequest(repo, body, caller, io.timeoutMs);
-            send({ id, result: { isError: !!reply.error, content: [{ type: "text", text: reply.error ?? (sending ? reply.note : JSON.stringify(reply.messages ?? [])) }] } });
+            send({ id, result: { isError: !!reply.error, content: [{ type: "text", text: reply.noAnswer ? `no answer yet: ${reply.error}` : reply.error ?? (sending ? reply.note : JSON.stringify(reply.messages ?? [])) }] } });
           } catch (e) { send({ id, result: { isError: true, content: [{ type: "text", text: e.message }] } }); }
         })();
         inflight.add(run);
@@ -926,7 +952,7 @@ function reloadWindows(io) {
 async function main(argv, io = { cwd: process.cwd(), env: process.env, write: (s) => process.stdout.write(s), written: (s) => new Promise((done, fail) => process.stdout.write(s, (e) => (e ? fail(e) : done()))) }) {
   const verb = argv[0];
   if (verb === "reload-windows") return reloadWindows(io);
-  const read = ["list", "show", "wait", "watch", "listen", "mcp", "events", "models", "accounts", "capabilities", "overview"], write = ["add", "send", "receive", "stop", "resume", "done", "cancel", "adopt", "rebind", "ready", "note", "plan", "discard", "switch", "finish", "screen", "type",
+  const read = ["list", "show", "wait", "watch", "listen", "mcp", "events", "models", "accounts", "capabilities", "overview"], write = ["add", "send", "receive", "stop", "start", "resume", "done", "cancel", "adopt", "rebind", "ready", "note", "plan", "discard", "switch", "finish", "screen", "type",
     "claim", "claim-tree", "request-takeover", "transfer", "handoff", "turn-done", "submit", "integrate", "readiness", "council"];
   if (!verb || flag(argv, "--help") || !(read.includes(verb) || write.includes(verb) || OPERATOR_VERBS.includes(verb))) {
     io.write(fs.readFileSync(__filename, "utf8").split("\n").filter((l) => l.startsWith("//   ")).map((l) => l.slice(5)).join("\n") + "\n");
@@ -982,7 +1008,9 @@ async function main(argv, io = { cwd: process.cwd(), env: process.env, write: (s
       return listen(repo, io.env, io.written ?? io.write);
     default: {
       const result = await writeVerb(argv, repo, io.env, io.timeoutMs, io.home);
-      if (verb === "add" && flag(argv, "--json")) { io.write(JSON.stringify(result) + "\n"); return result.error || result.launchError ? 1 : 0; }
+      if (verb === "add" && flag(argv, "--json")) { io.write(JSON.stringify(result) + "\n"); return result.noAnswer ? 2 : result.error || result.launchError ? 1 : 0; }
+      // No answer is not a refusal (finding 6 of the audit of 4 December 2026): exit 2, and the text says whether the board had started.
+      if (result.noAnswer) { io.write(`no answer yet: ${result.error}\n`); return 2; }
       if (result.error) { io.write(`refused: ${result.error}\n`); return 1; }
       if (verb === "screen") { io.write(`${result.text ?? ""}\n-- ${result.live ? "live" : "ended"}, ${result.cols}x${result.rows}; the user last typed here: ${result.userInputAt ?? "never"}\n`); return 0; }
       if (verb === "receive") { io.write(JSON.stringify(result.messages || [], null, 2) + "\n"); return 0; }

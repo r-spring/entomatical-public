@@ -194,6 +194,9 @@ function finish(event, env = process.env, pending, commit = commitPlan) {
 }
 
 if (require.main === module) {
+  // Windows: Node looks for "git" in the working folder first, here the card's folder, so a git.exe left there would run.
+  // With this variable in the starting process it looks in PATH only (src/program.ts).
+  process.env.NoDefaultCurrentDirectoryInExePath = "1";
   let data = "";
   process.stdin.setEncoding("utf8");
   process.stdin.on("error", () => {}).on("data", (c) => (data += c)).on("end", () => {

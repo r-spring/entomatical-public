@@ -3,6 +3,7 @@ import { execFile, execFileSync, spawn, type ChildProcess } from "child_process"
 import * as fs from "fs";
 import * as path from "path";
 import { StringDecoder } from "string_decoder";
+import { programPath } from "./program";
 
 export interface GitOptions {
   timeoutMs?: number;
@@ -31,7 +32,7 @@ function defaultTimeout(args: string[]): number {
 function killGitChild(child: ChildProcess, detachedPosix: boolean) {
   const pid = child.pid;
   if (process.platform === "win32") {
-    if (pid) execFile("taskkill", ["/PID", String(pid), "/T", "/F"], { windowsHide: true }, () => {});
+    if (pid) execFile(programPath("taskkill"), ["/PID", String(pid), "/T", "/F"], { windowsHide: true }, () => {});
     else try { child.kill(); } catch { /* already gone */ }
     return;
   }
@@ -67,7 +68,8 @@ function runGit(cwd: string, args: string[], trim: boolean, env?: NodeJS.Process
       if (err) reject(err);
       else resolve(out!);
     };
-    const child = execFile("git", args, { cwd, windowsHide: true, maxBuffer: 1 << 26, env: gitEnv(env) }, (err, stdout, stderr) => {
+    const childEnv = gitEnv(env);
+    const child = execFile(programPath("git", childEnv), args, { cwd, windowsHide: true, maxBuffer: 1 << 26, env: childEnv }, (err, stdout, stderr) => {
       if (settled) return;
       if (err) {
         const said = `${stdout ?? ""}\n${stderr ?? ""}`.trim();
@@ -98,6 +100,7 @@ function runGit(cwd: string, args: string[], trim: boolean, env?: NodeJS.Process
 
 /**
  * Runs git and returns trimmed stdout; a failure throws an Error carrying git's own output (merge conflicts print to stdout, most errors to stderr).
+ * Git is started by its full path from PATH (program.ts): by its bare name, Windows would first run a git.exe left in `cwd`, a card's folder.
  * GIT_OPTIONAL_LOCKS=0: a status or diff must never take index.lock in a worktree where an agent may be running its own git command.
  * GIT_TERMINAL_PROMPT=0 + finite timeout: prevents permanent hangs on credential prompts, stalled remotes, or hung hooks.
  */
@@ -136,7 +139,8 @@ export function gitHead(cwd: string, args: string[], maxChars: number, env?: Nod
   const timeoutMs = options?.timeoutMs ?? defaultTimeout(args);
   const detachedPosix = process.platform !== "win32";
   return new Promise<{ text: string; truncated: boolean }>((resolve, reject) => {
-    const child = spawn("git", args, { cwd, windowsHide: true, detached: detachedPosix, stdio: ["ignore", "pipe", "pipe"], env: gitEnv(env) });
+    const childEnv = gitEnv(env);
+    const child = spawn(programPath("git", childEnv), args, { cwd, windowsHide: true, detached: detachedPosix, stdio: ["ignore", "pipe", "pipe"], env: childEnv });
     const decoder = new StringDecoder("utf8");
     const chunks: string[] = [];
     let length = 0, stderr = "", settled = false;
@@ -308,7 +312,7 @@ export function linkModules(repo: string, worktree: string): boolean {
     // An empty node_modules (npm never ran there) is no use to link; npm writes .package-lock.json when it installs.
     if (!fs.existsSync(path.join(worktree, "package.json")) || !fs.existsSync(path.join(target, ".package-lock.json")) || fs.existsSync(link)) return false;
     // A repo's "node_modules/" ignores a folder, not a link to one: without this, status and Finish's add -A see the link (Linux, 6 Nov 2026).
-    const exclude = path.resolve(worktree, execFileSync("git", ["rev-parse", "--git-path", "info/exclude"], { cwd: worktree, windowsHide: true, encoding: "utf8" }).trim());
+    const exclude = path.resolve(worktree, execFileSync(programPath("git"), ["rev-parse", "--git-path", "info/exclude"], { cwd: worktree, windowsHide: true, encoding: "utf8" }).trim());
     const listed = fs.existsSync(exclude) ? fs.readFileSync(exclude, "utf8") : "";
     if (!/^\/?node_modules$/m.test(listed)) {
       fs.mkdirSync(path.dirname(exclude), { recursive: true });
@@ -350,6 +354,8 @@ export function inWorktreeRoot(repo: string, folder: string, dirs = [".entomatic
 
 /** Removes a task's worktree folder and branch. Only folders under <repo>\.entomatical\wt are ever removed. */
 export async function discardWorktree(repo: string, worktree: string, branch: string, legacySpeech = false): Promise<void> {
+  // Audit of 3 December 2026, finding 2: only a card's own branch is ever deleted, never "main" or a name git would take as an option.
+  if (typeof branch !== "string" || !/^task\/[A-Za-z0-9_-]{1,128}$/.test(branch)) throw new Error(`${JSON.stringify(String(branch).slice(0, 60))} is not a card's branch (task/<id>), so nothing was deleted.`);
   if (!inWorktreeRoot(repo, worktree, [legacySpeech ? ".entomatical-speech" : ".entomatical"])) throw new Error(`${worktree} is not a task worktree of this repo.`);
   // May fail: already gone, locked or in use. The steps below finish the job or throw. No global prune: it would also drop the user's
   // own worktrees on a drive that is not mounted; remove --force already clears this folder's entry when the folder is missing.

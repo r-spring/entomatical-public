@@ -1,0 +1,70 @@
+/* Accounts: the popover's content (account rows, priority arrows, provider names, usage meters, sign-in details), the usage button
+   and the Inbox rail's usage block. Where the popover sits is shell.css's; everything here fits a 180 px side bar. */
+/* Accounts */
+.vs .accounts { display: flex; flex-direction: column; }
+.vs .accounts header, .vs .accounts footer { display: flex; align-items: center; gap: 8px; padding: 8px 8px 8px 12px; }
+.vs .accounts header h3 { flex: 0 1 auto; font-size: 14px; color: var(--strong); white-space: nowrap; }
+/* The age takes the room left beside the title and gives it up first, so the buttons never leave a narrow popover. */
+.vs .accounts header .age { flex: 1 1 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: right; }
+.vs .accounts footer { flex-wrap: wrap; border-top: 1px solid var(--hair); }
+/* Add account and the Sync models row's provider menu: one height, no stray margin from board.css's global select rule. */
+.vs .accounts footer select { flex: 0 1 auto; height: 28px; margin: 0; padding: 0 6px; }
+.vs .accounts footer .row { gap: 8px; }
+.vs .accounts .row > label { display: flex; align-items: center; gap: var(--s1); } /* Sync models' "Models" and its provider menu */
+.vs .accounts .account { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border-top: 1px solid var(--hair); }
+/* Name first, at its own width; the badge or use button and the arrows (.ac-a) follow on the same line while all fit, else they
+   move together to the next line, at the right. A name wider than the line stays on one line and ends in an ellipsis. */
+.vs .ac-h { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 8px; }
+/* At most the line less the 16 px initial and its gap, so a long name never wraps away from its initial. */
+.vs .ac-n { flex: 1 1 auto; max-width: calc(100% - 24px); display: flex; flex-direction: column; line-height: 1.3; }
+.vs .ac-n > * { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vs .ac-n b { color: var(--strong); font-weight: 600; }
+.vs .ac-a { display: inline-flex; flex: none; align-items: center; gap: 8px; margin-left: auto; }
+.vs .ac-n > span, .vs .ac-x { font-size: 12px; color: var(--muted); }
+.vs .ac-x { margin: 0; overflow-wrap: anywhere; }
+.vs .accounts .ac-x.warn { color: var(--needs); }
+.vs .badge { flex: none; font-size: 12px; font-weight: 600; color: var(--strong); padding: 1px 8px; border-radius: 4px; background: var(--sec); border: 1px solid var(--hair2); }
+/* The priority arrows (4 December 2026): small, after the name, so the name keeps its room. */
+.vs .account-order { display: inline-flex; flex: none; gap: 2px; }
+.vs .account-order .b-ico { width: 24px; height: 24px; }
+.vs .ac-m { display: grid; grid-template-columns: 56px minmax(0, 1fr) 38px; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); }
+.vs .ac-m > span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vs .ac-m > .ac-x { grid-column: 2 / 4; }
+.vs .ac-m .meter { width: auto; }
+.vs .ac-m b { color: var(--c); text-align: right; font-variant-numeric: tabular-nums; }
+.vs .ac-m.lv-ok b { color: var(--fg); }
+.provider.claude { color: var(--claude-color); }
+.provider.codex { color: var(--codex-color); }
+.provider.grok { color: var(--grok-color); }
+.provider.antigravity { color: var(--antigravity-color); }
+/* High contrast themes keep their own text colour; the name itself still says which provider it is, and stripes become borders. */
+body.vscode-high-contrast .provider, body.vscode-high-contrast-light .provider { color: inherit; }
+/* Shut, Manage login sits beside the status text; open, it takes the whole next line, so its buttons are not stacked one per line. */
+.vs .account-status { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--s2); font-size: 12px; color: var(--muted); }
+.vs .account-status > span { flex: 1 1 0; min-width: 0; overflow-wrap: anywhere; }
+.vs .account-status .account-login { margin-left: auto; flex-shrink: 0; text-align: right; }
+.vs .account-status .account-login[open] { flex: 1 1 100%; }
+.vs .account-login summary { cursor: pointer; }
+.vs .account-login .row { justify-content: flex-end; gap: 8px; margin-top: 8px; }
+
+/* The usage button: the fullest windows at a glance; it opens Accounts. As high as the board's other 28 px controls. */
+.vs .usage-btn { display: inline-flex; align-items: center; gap: 10px; height: 28px; min-height: 0; padding: 0 8px; border: 1px solid var(--hair2);
+  border-radius: 4px; background: none; color: var(--fg); font: inherit; font-size: 13px; flex: none; cursor: pointer; }
+.vs .usage-btn:hover { background: var(--sec); }
+.vs .u { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; white-space: nowrap; }
+.vs .u b { color: var(--c); font-variant-numeric: tabular-nums; }
+.vs .u-n { max-width: 96px; overflow: hidden; text-overflow: ellipsis; } /* a long account name in the wide button */
+.vs .u-w, .vs .u-more { color: var(--muted); font-size: 12px; }
+
+/* The Inbox rail's usage block, at the foot of the rail. */
+.vs .ib-usage { margin-top: auto; display: flex; flex-direction: column; gap: 6px; padding-top: 12px; border-top: 1px solid var(--hair); }
+.vs .ib-usage h3 { font-size: 12px; font-weight: 600; color: var(--muted); }
+.vs .ib-usage .lnk { align-self: flex-start; font-size: 12px; }
+.vs .ur { display: grid; grid-template-columns: minmax(0, 1fr) 44px 34px; align-items: center; gap: 8px; font-size: 12px; }
+/* Only the name shortens with an ellipsis; the window word after it ("5-hour") keeps its width, so it never leaves the row. */
+.vs .ur .ur-l { display: flex; align-items: baseline; gap: 4px; min-width: 0; white-space: nowrap; }
+.vs .ur .ur-n { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.vs .ur .meter { width: auto; }
+.vs .ur b { color: var(--c); text-align: right; font-variant-numeric: tabular-nums; }
+.vs .ur.lv-ok b { color: var(--fg); }
+.vs .ur small { flex: none; color: var(--muted); }

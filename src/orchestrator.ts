@@ -113,6 +113,8 @@ export function validateRequest(raw: unknown, nonce: string): { request: Request
     };
     if (op === "add") {
       request.title = str("title", TITLE_CAP, true)!.trim(); request.prompt = str("prompt", PROMPT_CAP, true)!;
+      // A title is one line (audit of 4 December 2026, finding 12): the board puts it into its own lines, such as a message's header.
+      if (/[\r\n\u2028\u2029]/.test(request.title)) return e("title must be one line: it holds a line break");
       request.parent = str("parent", 6, false) ?? null;
       if (request.parent && !ID.test(request.parent)) return e("parent is not a card id");
       request.account = str("account", 200, false) ?? null; request.model = str("model", 40, false) ?? null; request.effort = str("effort", 20, false) ?? null; request.permission = str("permission", 20, false) ?? null;
@@ -525,14 +527,23 @@ export function governedRefusal(req: Request, by: Task, target: Task | undefined
   return undefined;
 }
 
+/**
+ * F153 (the user, 4 December 2026): any card may stop, start (resume) or cancel any card on the board, as the user's own terminal does
+ * (Board.handleOperator), when it is told to; `send` was already open to every card. A card it holds keeps its run's rules below.
+ */
+export const ANY_CARD_OPS: readonly string[] = ["stop", "resume", "cancel"];
+
 /** Section 8, in order: the one-line refusal, or undefined when the request may go ahead. */
 export function refusal(req: Request, tasks: Task[], ctx: RightsContext): string | undefined {
-  // turn-done is a Grok or Antigravity card terminal's own turn end (F87), not orchestration: it works with the orchestrator off.
-  if (!ctx.enabled && req.op !== "turn-done") return "Orchestrator disabled (entomatical.orchestrator.enabled is off)";
   const by = tasks.find((t) => t.id === req.by);
+  // "Try fixing it" (the user, 4 December 2026): a card whose Finish did not complete, sent the error by the user, finishes itself with
+  // `finish self` once it fixed the cause, whether or not it orchestrates, and with the orchestrator off. Its case below has the rest.
+  const fixing = req.op === "finish" && !req.id && !!by?.finishFix && !by.finishFix.auto;
+  // turn-done is a Grok or Antigravity card terminal's own turn end (F87), not orchestration: it works with the orchestrator off.
+  if (!ctx.enabled && req.op !== "turn-done" && !fixing) return "Orchestrator disabled (entomatical.orchestrator.enabled is off)";
   if ((req.op === "receive" || req.op === "send" || req.op === "rebind") && tasks.some(t => t !== by && t.id === req.by)) return "Ambiguous card id on this board.";
   // A card terminal's ancestors may read and type in it whether or not they orchestrate (F89).
-  if (!by || (!by.orchestrator && !["send", "receive", "rebind", "screen", "type", "turn-done", "submit", "readiness"].includes(req.op))) return req.op === "turn-done" ? `No card ${req.by}` : "Not an orchestrator";
+  if (!by || (!by.orchestrator && !fixing && !["send", "receive", "rebind", "screen", "type", "turn-done", "submit", "readiness", ...ANY_CARD_OPS].includes(req.op))) return req.op === "turn-done" ? `No card ${req.by}` : "Not an orchestrator";
   // Knowing a card id is not enough to act for it. Detached sessions bind explicitly; ordinary requests need the current controller.
   if (!req.session?.trim()) return "Not bound: the request names no session. Run board.js inside the card's own session; a chat that only knows the card id cannot act for it";
   const identity = boundSession(by);
@@ -549,6 +560,11 @@ export function refusal(req: Request, tasks: Task[], ctx: RightsContext): string
   const root = runRoot(by, tasks) ?? by;
   const caps = ctx.capsOf(root);
   const target = req.id ? tasks.find((t) => t.id === req.id) : undefined;
+  // F153: a card the caller does not hold. Governed runs keep their own rules, from either side.
+  if (target && ANY_CARD_OPS.includes(req.op) && !isOwn(by, target, tasks)) {
+    const gov = governedRootOf(by, tasks) ?? governedRootOf(target, tasks);
+    return gov ? `${req.op}: governed run ${gov.id} keeps its own rules; message the card's holder instead (board.js send)` : undefined;
+  }
   if (req.id) {
     if (!target) return `No card ${req.id}`;
     // `finish <id>` also takes a card of the user's own (no opener); its own case below decides the rest.
@@ -684,6 +700,10 @@ export function refusal(req: Request, tasks: Task[], ctx: RightsContext): string
       // Adopt clears takenOver (moveCards continueWork) and moves the cards under it, so the user's takeover must refuse it (CORE-GOV-02).
       { const taken = [target!, ...runCards(target!.id, tasks)].find((t) => t.takenOver);
         if (taken) return `adopt: the user took card ${taken.id}${taken === target ? "" : ` under ${target!.id}`} over himself; it stays his. ${askHint(target!.id)}.`; }
+      // Audit of 4 December 2026, finding 8: finish self merges and pushes every Done card of the run that still has a branch
+      // (src/auto-finish.ts), so a Done card, which the user may have chosen not to merge, is never taken into a run.
+      { const done = [target!, ...runCards(target!.id, tasks)].find((t) => t.status === "done");
+        if (done) return `adopt: card ${done.id}${done === target ? "" : ` under ${target!.id}`} is Done. This run's finish would merge and push its branch, so a Done card stays as it is; nothing was moved.`; }
       // Grok and Antigravity cards are adopted like any other and then run unattended over ACP (runHeadlessAcp). One open in its
       // provider's own terminal is not: the board cannot steer that terminal, so it is stopped first.
       { const open = [target!, ...runCards(target!.id, tasks)].find((t) => (t.provider === "grok" || t.provider === "antigravity") && t.cardTerminalStarted && ctx.live?.(t));
@@ -768,6 +788,10 @@ export function refusal(req: Request, tasks: Task[], ctx: RightsContext): string
       // A battle's cards race on one task: the user compares their branches and finishes the one he picks, as with a battle card that
       // does not orchestrate. finish self would merge and push the first one done (a47807).
       if (by.battle) return BATTLE_FINISH_REFUSAL;
+      // "Try fixing it": the user's own Finish runs again at this card's Stop (Board.handleRequest, finishRetry), not the run's self-finish.
+      if (by.finishFix && !by.finishFix.auto) return by.status === "done" || by.cancelled ? `finish: card ${by.id} is ${by.cancelled ? "cancelled" : "done"}`
+        : !by.worktree ? "finish: nothing to finish (the card has no worktree)"
+        : by.finishFix.asked ? "finish: already asked; the board runs the user's Finish again when this turn ends" : undefined;
       if (by.orchestrator?.root) return "finish: only the master asks to finish";
       if (!by.worktree) return "finish: nothing to finish (the card has no worktree)";
       const open = runCards(by.id, tasks).filter((t) => t.status !== "done" && !t.cancelled).length;
@@ -827,6 +851,15 @@ export function checksWait(task: Task, tasks: Task[]): string | undefined {
   return open ? `${open} card${open === 1 ? "" : "s"} of its run still open` : undefined;
 }
 
+/**
+ * A card's message as its reader gets it (audit of 4 December 2026, finding 12): the board's header, the card's text, and a closing
+ * line the board writes. A line of the text that starts like either of the board's two lines gets "> " in front, so a card can neither
+ * end its message early nor start a second one inside it: everything between the two lines is that card's. The title goes on one
+ * line (a card made before a title had to be one line).
+ */
+export const cardMessage = (id: string, title: string, text: string) =>
+  `Message from card ${id} (${title.replace(/\s*[\r\n\u2028\u2029]+\s*/g, " ")}):\n${text.replace(/^(?=[ \t]*(?:Message from card|End of the message from card)\b)/gim, "> ")}\nEnd of the message from card ${id}.`;
+
 /** The line the board writes before a child's prompt (4.1), so a reader or a resumed session knows who asked. */
 export const prefixPrompt = (title: string, id: string, prompt: string, date = new Date()) =>
   `Opened by orchestrator "${title}" (${id}) on ${date.toISOString().slice(0, 10)}.\n\n${prompt}`;
@@ -845,6 +878,7 @@ export const masterPrompt = (brief: string, prompt: string) =>
  * (measured on card f69592, 27 November 2026). The path is absolute and quoted, as cardTerminalTurnNote's is. A Monitor lasts 30
  * minutes at most.
  */
+// shortcut: the shell that runs this text looks up "node", and Entomatical does not control it (audit of 3 December 2026, finding 1).
 export const panelListenNote = (cli: string) =>
   `You run in the Claude Code panel. Start \`node "${cli}" listen\` with the Monitor tool (timeout_ms 1800000) as soon as you begin, unless one is running. A high-priority alert means run board.js receive now, during this turn. Child and plan notices can also wake you. When the Monitor expires, start it again.`;
 

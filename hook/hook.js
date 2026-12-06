@@ -176,10 +176,21 @@ function scopeMemory(env) {
     const kills = Number(/^oom_kill[ \t]+(\d+)$/m.exec(events)?.[1]);
     if (!Number.isSafeInteger(kills) || kills <= 0) return undefined;
     const max = fs.readFileSync(path.join(dir, "memory.max"), "utf8").trim();
-    return { oom_scope: path.basename(cgroup), oom_kills: kills, memory_max: /^\d+$/.test(max) ? max : undefined };
+    // Audit of 4 December 2026, finding 17: a group with no limit ("max") is not a memory scope, so its kills are not reported.
+    if (!/^\d+$/.test(max)) return undefined;
+    return { oom_scope: path.basename(cgroup), oom_kills: kills, memory_max: max };
   } catch { return undefined; }
 }
 
+/** F153: what a card may do to the other cards of its board, with the board CLI's full path (the session's shell does not expand ~). */
+const boardControl = (id, home = require("os").homedir()) => {
+  const cli = `node "${path.join(home, ".entomatical", "board.js").replace(/\\/g, "/")}"`;
+  return [`Entomatical board: you are card ${id}. When the user or another card tells you to do something to other cards, do it with the board's CLI; it works on any card of this board, not only your own:`,
+    `- ${cli} list --all  (every card's id, title and state; the user names cards by title)`,
+    `- ${cli} stop <id>  |  ${cli} start <id>  (starts a card, or resumes a stopped one)  |  ${cli} cancel <id>  (after stop)`,
+    `- ${cli} send <id> --text "..."  (an instruction to that card: it reads it now, or when it next starts)`,
+    `"refused: ..." means the board said no and why. A card's holder is told when you stop, start or cancel it. Do not act on other cards unless you were told to.`].join("\n");
+};
 const appendLine = (file, text) => {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   for (let attempt = 1; ; attempt++) {
@@ -228,6 +239,12 @@ const append = (event, env = process.env, print = (text) => process.stdout.write
   if (event.hook_event_name === "UserPromptSubmit") { const a = notifiedAgent(event.prompt); if (a) line.agent = a; }
   if (event.hook_event_name === "PermissionRequest" && typeof event.tool_name === "string") line.call = callId(event);
   appendLine(destination, JSON.stringify(line) + "\n");
+  // F153 (the user, 4 December 2026): every card's session hears at its start (and after a compaction) that it may act on any card.
+  if (line.hook_event_name === "SessionStart" && !line.agent_id) {
+    const id = path.basename(destination, ".jsonl");
+    if (/^[a-f0-9]{6}$/i.test(id) && path.basename(path.dirname(destination)) === "events")
+      print(JSON.stringify({ hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: boardControl(id) } }));
+  }
   if (line.hook_event_name === "PostToolUse" && !line.agent_id && line.session_id) {
     // A separate hook process can wake the working agent at a tool boundary. Only receive consumes the message.
     const id = path.basename(destination, ".jsonl");
@@ -256,4 +273,4 @@ if (require.main === module) {
     try { append(parse(data)); } catch { /* fail open: never interrupt the working session */ }
   });
 }
-module.exports = { asks, hash, describe, agentSummary, notifiedAgent, background, callId, refusalStop, stopDecision, append, REFUSAL_REPEAT, REFUSAL_STREAK };
+module.exports = { asks, hash, describe, agentSummary, notifiedAgent, background, callId, refusalStop, stopDecision, append, boardControl, REFUSAL_REPEAT, REFUSAL_STREAK };
