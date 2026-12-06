@@ -5,7 +5,7 @@ import * as crypto from "crypto";
 import * as os from "os";
 import { execFile, execFileSync } from "child_process";
 import { promisify } from "util";
-import { Board, LIMIT_NOTE, Task, accounts, claudeCommand, paste } from "./board";
+import { Board, LIMIT_NOTE, PanelHoldsOlder, Task, accounts, claudeCommand, paste } from "./board";
 import { measuresText } from "./run-record";
 import { BOARD_CSP } from "./cardTerminal";
 import { git } from "./git";
@@ -2222,11 +2222,27 @@ async function handleMessage(board: Board | undefined, m: Record<string, unknown
         // ?.: the stand-in boards of older handler tests lack it; Board always has it.
         if (m.type !== "startTerminal" && board.startsInProviderPanel?.(task)) { await board.startInProviderPanel(task); started(); break; }
         if (m.type === "start" && task.launchIn === "panel") throw new Error("The provider's panel is unavailable in this window. Select Terminal beside Start.");
+        // F131 (6 December 2026): an Antigravity panel card's conversation goes on in the terminal (Continue in terminal); nothing starts
+        // over. ?.: the stand-in boards of older handler tests lack it.
+        if (m.type === "startTerminal" && board.continuesInTerminal?.(task)) {
+          const go = "Continue in terminal";
+          const choice = await vscode.window.showInformationMessage(`Continue "${task.title}" in a terminal?`, { modal: true,
+            detail: `The terminal opens this card's conversation from ${task.providerPanel!.name}, with everything in it. Nothing starts over.\n\nWhile the card is in the terminal, type there, not in the panel: the panel keeps showing the conversation as it was. Open in panel takes the card back.\n\nagy notes in the terminal that the conversation is already open: that is this window's panel. Go on without /fork, which would start a separate conversation.` }, go);
+          if (choice !== go) break;
+          board.mustOwn();
+          if (board.get(task.id) !== task) throw new Error("The card changed while awaiting confirmation.");
+          await board.startCardTerminal(task, false, false, true);
+          started();
+          break;
+        }
         if (task.sessionId || task.providerPanel || (task as typeof task & { cardTerminalStarted?: boolean }).cardTerminalStarted) {
           const hadTerminal = (task as typeof task & { cardTerminalStarted?: boolean }).cardTerminalStarted;
+          const agy = task.provider === "antigravity";
           const detail = [task.sessionId ? "The earlier ACP conversation and its recorded history remain available; the terminal does not resume it." : "",
-            task.providerPanel ? `The conversation in ${task.providerPanel.name} stays there; the terminal does not continue it, and the card stops following it.` : "",
-            hadTerminal ? "The previous terminal output will be replaced. Entomatical cannot verify whether the provider saved that conversation." : "",
+            task.providerPanel && !hadTerminal ? `The conversation in ${task.providerPanel.name} stays there; the terminal does not continue it, and the card stops following it.` : "",
+            task.providerPanel && hadTerminal ? `The conversation in ${task.providerPanel.name} stays there; Open in panel goes back to it.` : "",
+            hadTerminal && agy ? "The previous terminal output will be replaced. That terminal's conversation stays in Antigravity's store: Resume opens it again, a new terminal does not." : "",
+            hadTerminal && !agy ? "The previous terminal output will be replaced. Entomatical cannot verify whether the provider saved that conversation." : "",
             "This starts a new conversation."].filter(Boolean).join("\n\n");
           const choice = await vscode.window.showWarningMessage(`Start a new terminal conversation for "${task.title}"?`,
             { modal: true, detail }, "Start new terminal");
@@ -2273,6 +2289,28 @@ async function handleMessage(board: Board | undefined, m: Record<string, unknown
       } catch (e) { timer.done("failed"); throw e; }
       break;
     }
+    case "openInPanel": {
+      // F131 (6 December 2026): an Antigravity card that runs in a terminal goes back to its conversation in the panel.
+      board.mustOwn();
+      if (task.agyTerminal?.conversation && !task.agyTerminal.hub) {
+        // Its terminal ran a conversation of its own (Start terminal on a build before 6 December 2026, or a new one since): the two
+        // cannot be joined, so the user is told which one the card goes on with.
+        const go = "Open in panel";
+        const choice = await vscode.window.showWarningMessage(`Go back to the panel conversation of "${task.title}"?`, { modal: true,
+          detail: `This card's terminal ran a conversation of its own. ${task.providerPanel?.name ?? "The panel"} opens the card's earlier conversation, which does not hold what was said in that terminal; the work itself is in the worktree.\n\nThe terminal's conversation stays in Antigravity's store.` }, go);
+        if (choice !== go) break;
+        board.mustOwn();
+        if (board.get(task.id) !== task) throw new Error("The card changed while awaiting confirmation.");
+      }
+      try { await board.returnToProviderPanel(task); }
+      catch (e) {
+        if (!(e instanceof PanelHoldsOlder)) throw e;
+        const reload = "Reload Window";
+        // Not modal: the card and its buttons stay as they are, and Resume still continues it in the terminal.
+        if (await vscode.window.showWarningMessage(`Entomatical: ${e.message}`, reload) === reload) await vscode.commands.executeCommand("workbench.action.reloadWindow");
+      }
+      break;
+    }
     case "setAcpOption":
       (board as unknown as { selectAcpOption: (task: import("./board").Task, id: string, value: string) => void }).selectAcpOption(task, text(m.optionId), text(m.value));
       break;
@@ -2288,9 +2326,15 @@ async function handleMessage(board: Board | undefined, m: Record<string, unknown
     case "resume": {
       if (task.spec) readSpec(task.spec); // an unreadable specification refuses the resume before any effect
       profileFirst(board, task); // before a headless card is converted to a taken-over one
-      // An in-card terminal that was interrupted (Stop, exit, window reload) continues in a new terminal on the same card and worktree.
+      // An in-card terminal that was interrupted (Stop, exit, window reload) continues in a new terminal on the same card and worktree;
+      // an Antigravity one opens the same conversation again (Board.startCardTerminal).
       if (task.provider === "grok" || task.provider === "antigravity") {
-        if (!task.cardTerminalStarted) throw new Error(task.providerPanel ? "Use Focus to open this card's provider panel." : "Use Start terminal to open a terminal for this card.");
+        if (!task.cardTerminalStarted) {
+          // A card in its provider's panel resumes there: its conversation is opened, never replaced.
+          if (!task.providerPanel) throw new Error("Use Start terminal to open a terminal for this card.");
+          await board.openProviderPanel(task);
+          break;
+        }
         board.mustOwn();
         await board.startCardTerminal(task, true);
       } else if (await resumeTask(board, task, m.openIn === "panel" || m.openIn === "terminal" ? m.openIn : undefined) !== "continued") break; // F132: the pick beside Resume

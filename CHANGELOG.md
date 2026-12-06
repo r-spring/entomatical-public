@@ -2,6 +2,21 @@
 
 Source changes are listed below. Check [GitHub Releases](https://github.com/r-spring/entomatical-public/releases) for published releases and any attached packages.
 
+## 0.9.1
+
+### Changed
+
+- Restored the status and provider colour skin across all four board looks: a status stripe on the left edge, a provider bar on the top edge, coloured provider badges and names, status accents on filter chips, Inbox navigation and Lanes counter tabs, orange emphasis on **Needs you** cards, and muted titles on **Done** cards (with high-contrast theme overrides).
+
+### Fixed
+
+- A card in the Antigravity or Grok panel shows **Focus** first again. In 0.9.0 the one button on its summary was **Start terminal**, and pressing it replaced the card's conversation with a new one.
+- An Antigravity card keeps one conversation. **Continue in terminal** opens the panel's conversation in a terminal with everything in it, and **Open in panel** takes the card back. While the panel still shows the conversation as it was before the terminal added to it, Open in panel says so and offers Reload Window.
+- **Resume** on an ended Antigravity terminal opens the same conversation again. Before, it started a new one and told it the earlier work was in the worktree. This also holds for a terminal an earlier version started: its conversation is found by the card's worktree.
+- A card that lost its panel conversation to Start terminal in 0.9.0 gets **Open in panel**: the conversation was never deleted.
+- Continue in terminal does not stop at agy's first-run welcome screen (colour scheme, imports) when agy's own terminal has already been set up on the machine.
+- A start in the Antigravity panel right after a window reload no longer fails with "does not offer" the card's model while the panel is still listing its models.
+
 ## 0.9.0
 
 ### Added

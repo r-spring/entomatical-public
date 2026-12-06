@@ -24,7 +24,8 @@ function inboxNone(text) {
 function inboxNavItems(model) {
   return ["all", ...STATUS_ORDER].map((k) => {
     const on = boardUi.filter === k;
-    const b = el("button", { className: on ? "on" : "", onclick: () => setUi({ filter: k }) },
+    const cls = [k === "all" ? "" : STATUS_INFO[k].cls, on ? "on" : ""].filter(Boolean).join(" ");
+    const b = el("button", { className: cls, onclick: () => setUi({ filter: k }) },
       k === "all" ? icon("filter") : statusIcon(k),
       el("span", { textContent: k === "all" ? "All cards" : STATUS_INFO[k].word }),
       countBadge(model.counts[k]));

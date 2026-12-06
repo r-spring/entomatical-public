@@ -1,7 +1,10 @@
 import * as vscode from "vscode";
 import * as fs from "fs";
 import * as path from "path";
-import { Board, HookEvent, Status, accounts, isCardTerminal, paste, terminalName } from "./board";
+import { Board, HookEvent, PanelHoldsOlder, Status, Task, accounts, isCardTerminal, paste, terminalName } from "./board";
+import { antigravityModelOk } from "./acp";
+import { AGY_HUB_STORE, agyStoreDir, agyStored } from "./agyStore";
+import { sqlite } from "./providerUsage";
 import { listProcesses } from "./arena";
 import { approveCodex, codexAccounts, codexArgs, codexBinary, codexCommand, codexModels, codexWsl, pendingApprovals } from "./codex";
 import { git } from "./git";
@@ -184,9 +187,17 @@ export async function panelTest(board: Board) {
   log("end", {});
 }
 
+const PANEL_TEST_TITLE = "provider panel";
+const message = (e: unknown) => e instanceof Error ? e.message : String(e);
+
 /**
  * Antigravity panel check (F131): needs the Antigravity extension in an Extension Development Host, signed in and past its first-run
- * page, and the Antigravity row connected on the board (Accounts). A real conversation runs: three short turns, the last one stopped.
+ * page, and the Antigravity row connected on the board (Accounts). A real conversation runs, on Neon at low effort where agy lists it:
+ * a start, a follow-up and a stopped turn in the panel; then the same conversation in a terminal (Continue in terminal, a turn typed
+ * there, Open in panel refused while the panel holds the older copy, Stop, Resume and a turn that must know the earlier ones). The test
+ * then arms itself again and reloads the window: its second run takes the card back to the panel (Open in panel), where a follow-up
+ * must know what the terminal added, and opens it (Focus). Last, a second card starts in a terminal, the record of its conversation is
+ * taken away as a build before 6 December 2026 left such cards, and Resume must open that conversation again. The host stays open.
  * Results: <repo>/.entomatical/selftest-provider-panel-result.jsonl.
  */
 export async function providerPanelTest(board: Board) {
@@ -197,12 +208,18 @@ export async function providerPanelTest(board: Board) {
     for (const end = Date.now() + ms; Date.now() < end && !ok(); ) await sleep(1000);
     return ok();
   };
+  const earlier = board.tasks.find((t) => t.title === PANEL_TEST_TITLE && t.provider === "antigravity" && !!t.cardTerminalStarted && !!t.providerPanel?.conversation && t.status !== "done");
+  if (earlier) { await providerPanelReturn(board, earlier, log, until); return; }
   log("begin", {});
   try {
     const account = board.accountList().find((a) => a.provider === "antigravity");
     if (!account) throw new Error("No Antigravity account on the board: connect it under Accounts first.");
     const marker = "panel-check.txt";
-    const task = board.add("provider panel", `Run exactly this shell command once, without changing directory first, then reply with just the word DONE:\n\nnode -e "require('fs').writeFileSync('${marker}', process.cwd())"`, account.name);
+    // The models are listed a little after activation (agy models); without a cheap one the card names none and the panel's pick runs.
+    await until(() => antigravityModelOk("gemini-4-neon-low"), 30_000);
+    const model = antigravityModelOk("gemini-4-neon-low") ? "gemini-4-neon-low" : undefined;
+    const task = board.add(PANEL_TEST_TITLE, `Run exactly this shell command once, without changing directory first, then reply with just the word DONE:\n\nnode -e "require('fs').writeFileSync('${marker}', process.cwd())"`, account.name, undefined, model);
+    log("card", { model: task.model ?? null, effort: task.effort ?? null });
     const now = () => board.get(task.id) ?? task;
     const state = () => ({ status: now().status, interrupted: now().interrupted ?? false, live: board.live().includes(task.id), own: board.own().includes(task.id) });
     log("default", { extension: board.providerPanel("antigravity")?.extension, startsInPanel: board.startsInProviderPanel(task), route: board.routeOf(task, "panel").mode });
@@ -232,6 +249,143 @@ export async function providerPanelTest(board: Board) {
     log("after-stop", state());
     await board.openProviderPanel(now());
     log("open", { ok: true });
+
+    // The same conversation in a terminal (6 December 2026). The panel's server and agy's store say how far each has read it.
+    const conversation = now().providerPanel!.conversation!, panel = board.providerPanel("antigravity")!;
+    const read = panelRead(panel, conversation);
+    const term = () => board.terminal(now());
+    const args = () => {
+      try { return JSON.parse(fs.readFileSync((term()!.creationOptions as vscode.TerminalOptions).env!.ENTOMATICAL_AGY_LAUNCH!, "utf8")).args as string[]; }
+      catch { return null; }
+    };
+    const typed = async (text: string) => { term()!.sendText(text, false); await sleep(1500); term()!.sendText("\r", false); };
+    const stopped = async () => { board.stop(now()); return until(() => !board.live().includes(task.id), 20_000); };
+    // Whether agy's first-run questions are behind it in the panel's store: the terminal's start must see to that (agyPastWelcome).
+    const welcomed = () => {
+      try { return JSON.parse(fs.readFileSync(path.join(agyStoreDir(AGY_HUB_STORE), "cache", "onboarding.json"), "utf8")).onboardingComplete === true; }
+      catch { return false; }
+    };
+    log("in-step", { sqlite: !!sqlite(), welcomed: welcomed(), ...(await read()) });
+    log("continues", { can: board.continuesInTerminal(now()) });
+    const before = (await read()).stored ?? 0;
+    await board.startCardTerminal(now(), false, false, true);
+    log("terminal", { welcomed: welcomed(), args: args(), cardTerminalStarted: now().cardTerminalStarted ?? null, vscodeTerminal: now().vscodeTerminal ?? null,
+      agyTerminal: now().agyTerminal ?? null, panelRecord: now().providerPanel ?? null, ...state() });
+    await sleep(12_000);
+    term()?.sendText("\r", false); // agy asks whether to trust a folder its terminal has not seen; Enter on an empty box does nothing
+    await sleep(6_000);
+    await typed("Do not use any tool. Reply with just the word MANGO.");
+    // The turn has ended once the store's step count has passed what it was and stood still for 8 s.
+    let steps = -1, since = Date.now();
+    for (const end = Date.now() + 120_000; Date.now() < end; await sleep(2000)) {
+      const n = agyStored(AGY_HUB_STORE, conversation)?.steps ?? -1;
+      if (n !== steps) { steps = n; since = Date.now(); } else if (n > before && Date.now() - since >= 8000) break;
+    }
+    log("terminal-turn", { before, after: steps, ...(await read()), ...state() });
+    try { await board.returnToProviderPanel(now()); log("return-while-running", { refused: false }); }
+    catch (e) { log("return-while-running", { refused: true, message: message(e) }); }
+    log("terminal-stopped", { ended: await stopped(), ...state() });
+    try { await board.returnToProviderPanel(now()); log("return-to-older", { refused: false, ...state() }); }
+    catch (e) { log("return-to-older", { refused: true, older: e instanceof PanelHoldsOlder, message: message(e), cardTerminalStarted: now().cardTerminalStarted ?? null }); }
+
+    // Resume opens that conversation again; what it writes must name the panel's word and the terminal's.
+    await board.startCardTerminal(now(), true);
+    log("resume", { args: args(), agyTerminal: now().agyTerminal ?? null, ...state() });
+    await sleep(12_000);
+    const fruits = path.join(now().worktree!, "fruits.txt");
+    await typed("Do not read any file. Run exactly one shell command that writes the two fruit words you replied with earlier in this conversation, in that order and separated by a comma, to the file fruits.txt in the current directory. Then reply with just the word DONE.");
+    const wrote = await until(() => fs.existsSync(fruits), 150_000);
+    await sleep(10_000);
+    log("resume-turn", { wrote, fruits: wrote ? fs.readFileSync(fruits, "utf8").trim() : null, ...(await read()), ...state() });
+    log("resume-stopped", { ended: await stopped(), ...state() });
+
+    // The way back needs a window whose server has not read the conversation: this test again, after a reload.
+    fs.writeFileSync(path.join(board.dir, "selftest-provider-panel"), JSON.stringify({ test: "selftest-provider-panel", repo: real(board.repo), head: await git(board.repo, ["rev-parse", "HEAD"]), armedAt: Date.now() }));
+    log("reload", {});
+    // Not awaited: the command's promise is cancelled as the window goes, which is the reload and not a failure of this test.
+    void vscode.commands.executeCommand("workbench.action.reloadWindow").then(undefined, () => undefined);
+    return;
+  } catch (e) {
+    log("error", { message: e instanceof Error ? e.stack : String(e) });
+  }
+  log("end", {});
+}
+
+/** How far this window's Antigravity server (held) and agy's store (stored) have a conversation: its step count in each, null when not there. */
+function panelRead(panel: NonNullable<ReturnType<Board["providerPanel"]>>, conversation: string) {
+  return async () => {
+    let held: number | null = null, listed = false;
+    try { const c = (await panel.conversations?.())?.get(conversation); listed = !!c; held = c?.steps ?? null; } catch { /* a server that cannot be asked */ }
+    return { listed, held, stored: agyStored(AGY_HUB_STORE, conversation)?.steps ?? null };
+  };
+}
+
+/** providerPanelTest's second run, in the reloaded window: the card that went on in a terminal goes back to its panel. */
+async function providerPanelReturn(board: Board, task: Task, log: (step: string, data: object) => void, until: (ok: () => boolean, ms: number) => Promise<boolean>) {
+  log("after-reload", {});
+  try {
+    const now = () => board.get(task.id) ?? task;
+    const state = () => ({ status: now().status, interrupted: now().interrupted ?? false, live: board.live().includes(task.id), own: board.own().includes(task.id) });
+    const conversation = task.providerPanel!.conversation!, panel = board.providerPanel("antigravity");
+    if (!panel) throw new Error("The Antigravity extension is not in this window after the reload.");
+    const read = panelRead(panel, conversation);
+    log("reloaded-server", { sqlite: !!sqlite(), cardTerminalStarted: now().cardTerminalStarted ?? null, agyTerminal: now().agyTerminal ?? null, ...(await read()), ...state() });
+    await board.returnToProviderPanel(now());
+    log("returned", { cardTerminalStarted: now().cardTerminalStarted ?? null, agyTerminal: now().agyTerminal ?? null, panelRecord: now().providerPanel ?? null, ...state() });
+    await sleep(6000);
+    log("opened", await read());
+    // A follow-up from the board, in the panel: it must know the word the terminal added.
+    const fruits = path.join(now().worktree!, "fruits-panel.txt");
+    await board.sendToProviderPanel(now(), "Do not read any file. Run exactly one shell command that writes the two fruit words you replied with earlier in this conversation, in that order and separated by a comma, to the file fruits-panel.txt in the current directory. Then reply with just the word DONE.");
+    log("panel-follow-up", state());
+    const ended = await until(() => now().status === "review" && fs.existsSync(fruits), 180_000);
+    log("panel-follow-up-ended", { ended, fruits: fs.existsSync(fruits) ? fs.readFileSync(fruits, "utf8").trim() : null, ...(await read()), ...state() });
+    await board.openProviderPanel(now());
+    log("focus", { ok: true });
+    // Into the terminal and straight back, nothing typed: the panel's copy is whole, so the way back is open.
+    await board.startCardTerminal(now(), false, false, true);
+    await sleep(15_000);
+    board.stop(now());
+    await until(() => !board.live().includes(task.id), 20_000);
+    log("terminal-untouched", { ...(await read()), ...state() });
+    try { await board.returnToProviderPanel(now()); log("return-untouched", { refused: false, cardTerminalStarted: now().cardTerminalStarted ?? null }); }
+    catch (e) { log("return-untouched", { refused: true, older: e instanceof PanelHoldsOlder, message: message(e) }); }
+    log("conversation", { id: conversation });
+
+    // A card that starts in a terminal: the board reads its conversation from the terminal's log. Then, as a build before 6 December
+    // 2026 left such a card (no record of that conversation), Resume must find it by agy's own note for the worktree and know its turn.
+    const account = board.accountList().find((a) => a.provider === "antigravity");
+    if (!account) throw new Error("No Antigravity account on the board.");
+    // No "do not use any tool" here: the turn's last line asks the agent to run `board.js turn-done`, which is what moves the card to Review.
+    const card = board.add("provider terminal", "Reply with just the word PLUM.", account.name, undefined, task.model);
+    const at = () => board.get(card.id) ?? card, term = () => board.terminal(at());
+    const args = () => {
+      try {
+        const run = JSON.parse(fs.readFileSync((term()!.creationOptions as vscode.TerminalOptions).env!.ENTOMATICAL_AGY_LAUNCH!, "utf8")).args as string[];
+        return run.map((a) => a.replace(/^(--prompt-interactive|--log-file)=[\s\S]*$/, "$1=…"));
+      } catch { return null; }
+    };
+    const ends = async () => { board.stop(at()); return until(() => !board.live().includes(card.id), 20_000); };
+    await board.startCardTerminal(at());
+    const first = args();
+    await sleep(12_000);
+    term()?.sendText("\r", false); // folder trust; the prompt then runs
+    const learned = await until(() => !!at().agyTerminal?.conversation, 30_000);
+    const turned = await until(() => at().status === "review", 120_000);
+    const ran = at().agyTerminal?.conversation ?? null;
+    log("terminal-card", { args: first, learned, turned, conversation: ran, status: at().status, ended: await ends() });
+    board.update(at(), { agyTerminal: undefined });
+    await board.startCardTerminal(at(), true);
+    log("legacy-resume", { args: args(), same: !!ran && at().agyTerminal?.conversation === ran, status: at().status });
+    await sleep(12_000);
+    const plum = path.join(at().worktree!, "plum.txt");
+    term()?.sendText("Do not read any file. Run exactly one shell command that writes the fruit word you replied with earlier in this conversation to the file plum.txt in the current directory. Then reply with just the word DONE.", false);
+    await sleep(1500);
+    term()?.sendText("\r", false);
+    const wrote = await until(() => fs.existsSync(plum), 150_000);
+    await sleep(5000);
+    log("legacy-resume-turn", { wrote, plum: wrote ? fs.readFileSync(plum, "utf8").trim() : null, ended: await ends() });
+    log("terminal-conversation", { id: ran });
   } catch (e) {
     log("error", { message: e instanceof Error ? e.stack : String(e) });
   }

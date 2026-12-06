@@ -69,19 +69,26 @@ function statusPill(key) {
 }
 
 const providerLabel = (t) => t.provider === "codex" ? "Codex" : ACP_NAMES[t.provider] || "Claude";
+const providerKey = (t) => t.provider || "claude";
 // F143: the last six letters and digits of the session id, as the card's session label shows them.
 const sessionShort = (t) => (t.sessionId || t.providerPanel?.conversation || "").replace(/[^a-z0-9]/gi, "").slice(-6).toUpperCase();
 
 /** Who runs the card: a provider initial, then (short) provider and model, or (full) also effort and account. mini: the initial only. */
 function agentTag(t, how) {
-  const provider = providerLabel(t);
+  const provider = providerLabel(t), key = providerKey(t);
   const badge = el("span", { className: "pb", title: provider, textContent: provider[0] });
-  if (how === "mini") return el("span", { className: "agent-tag" }, badge, el("span", { className: "vh", textContent: provider }));
-  const parts = [provider, modelText(t)];
-  if (how === "full") parts.push(t.effort && `${t.effort} effort`, t.account);
-  const text = parts.filter(Boolean).join(" · ");
+  if (how === "mini") {
+    const tag = el("span", { className: "agent-tag" }, badge, el("span", { className: "vh", textContent: provider }));
+    tag.dataset.provider = key;
+    return tag;
+  }
+  const rest = [modelText(t), ...(how === "full" ? [t.effort && `${t.effort} effort`, t.account] : [])].filter(Boolean);
+  const text = [provider, ...rest].join(" · ");
   // The text is cut with an ellipsis in a narrow tile; the tooltip keeps all of it.
-  return el("span", { className: "agent-tag" }, badge, el("span", { textContent: text, title: text }));
+  const label = el("span", { title: text }, el("span", { className: "provider-name", textContent: provider }), ...(rest.length ? [` · ${rest.join(" · ")}`] : []));
+  const tag = el("span", { className: "agent-tag" }, badge, label);
+  tag.dataset.provider = key;
+  return tag;
 }
 
 // A chip in a tile or a table row stays on one line and ends in an ellipsis (ui.css), so its tooltip keeps its whole text
@@ -174,7 +181,9 @@ function groupHead(key, count, onToggle, open) {
 
 function filterChips(model, filter, onPick) {
   const chip = (key, label, n) => {
-    const b = el("button", { className: key === filter ? "fc on" : "fc", onclick: () => onPick(key) }, label, el("b", { textContent: String(n) }));
+    const b = el("button", { className: key === filter ? "fc on" : "fc", onclick: () => onPick(key) },
+      key === "all" ? null : attrs(el("span", { className: "fc-dot" }), { "aria-hidden": "true" }), label, el("b", { textContent: String(n) }));
+    if (key !== "all") b.classList.add(STATUS_INFO[key].cls);
     b.setAttribute("aria-pressed", String(key === filter));
     b.dataset.focusKey = `filter:${key}`;
     return b;
@@ -192,7 +201,7 @@ function filterChips(model, filter, onPick) {
 function summaryRoot(tag, className, m, ...kids) {
   const on = boardUi.sel === m.id;
   const root = el(tag, { className: `${className} ${STATUS_INFO[m.status].cls}${on ? " on" : ""}` }, ...kids);
-  Object.assign(root.dataset, { id: m.id, status: m.status, vscodeContext: m.context });
+  Object.assign(root.dataset, { id: m.id, status: m.status, provider: providerKey(m.t), vscodeContext: m.context });
   if (m.battle) root.dataset.battle = m.t.battle;
   if (on) root.setAttribute("aria-current", "true");
   return root;
@@ -218,7 +227,9 @@ function summaryKids(kids) {
     const status = columnOf(k), { word, cls } = STATUS_INFO[status];
     const open = el("button", { className: "k-open" }, statusIcon(status), el("span", { className: "k-t", textContent: k.title }), el("span", { className: "k-s", textContent: word }));
     Object.assign(open.dataset, { id: k.id, open: "", focusKey: `kid:${k.id}` });
-    return el("li", { className: cls }, open);
+    const item = el("li", { className: cls }, open);
+    item.dataset.provider = providerKey(k);
+    return item;
   }));
 }
 

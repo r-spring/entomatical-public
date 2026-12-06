@@ -71,6 +71,9 @@ export interface PanelConversation {
   projectId?: string;
   created?: number;
   lastInput?: number;
+  /** How many steps the extension holds of it, and when it last changed there (agyStore.ts compares them with agy's store). */
+  steps?: number;
+  modified?: number;
   /** Its last turn was cancelled, or ended with an error. */
   cancelled?: boolean;
   failed?: boolean;
@@ -99,6 +102,8 @@ export interface ProviderPanel {
 export interface PanelRecord { extension: string; name: string; conversation?: string; drives?: boolean }
 
 export const ANTIGRAVITY_EXTENSION = "google.google-antigravity";
+/** What the board calls that extension's panel (PanelRecord.name). */
+export const ANTIGRAVITY_PANEL_NAME = "the Antigravity panel";
 /** The webview type of the editor tab the Antigravity extension moves its chat into (read from 1.13.0). */
 export const ANTIGRAVITY_TAB = "jetski-web.editor";
 /** The Grok extension's id in lower case (its manifest says PawelHuryn.grok-vscode-phuryn). */
@@ -135,13 +140,14 @@ export function antigravityConversations(answer: unknown, platform: NodeJS.Platf
   for (const [id, raw] of Object.entries(all as Record<string, unknown>)) {
     if (!raw || typeof raw !== "object") continue;
     const s = raw as { status?: unknown; createdTime?: unknown; lastUserInputTime?: unknown; latestExecutorTerminationReason?: unknown;
-      workspaces?: unknown; trajectoryMetadata?: { workspaceUris?: unknown; projectId?: string } };
+      stepCount?: unknown; lastModifiedTime?: unknown; workspaces?: unknown; trajectoryMetadata?: { workspaceUris?: unknown; projectId?: string } };
     const listed = [...(Array.isArray(s.workspaces) ? s.workspaces.map((w) => (w as { workspaceFolderAbsoluteUri?: unknown })?.workspaceFolderAbsoluteUri) : []),
       ...(Array.isArray(s.trajectoryMetadata?.workspaceUris) ? s.trajectoryMetadata.workspaceUris : [])];
     const reason = typeof s.latestExecutorTerminationReason === "string" ? s.latestExecutorTerminationReason : "";
     out.set(id, { running: s.status !== "CASCADE_RUN_STATUS_IDLE",
       folders: [...new Set(listed.filter((u): u is string => typeof u === "string" && !!u).map((u) => normalFolder(u, platform)))],
       projectId: s.trajectoryMetadata?.projectId, created: time(s.createdTime), lastInput: time(s.lastUserInputTime),
+      steps: typeof s.stepCount === "number" ? s.stepCount : undefined, modified: time(s.lastModifiedTime),
       cancelled: reason.endsWith("_USER_CANCELED") || undefined, failed: reason.endsWith("_ERROR") || undefined });
   }
   return out;
@@ -164,9 +170,11 @@ export function antigravityPanel(host: PanelHost): ProviderPanel {
   };
   const conversations = async () => antigravityConversations(await hub("GetAllCascadeTrajectories", {}), platform);
   const panelModel = async (model: string, effort?: string) => {
-    const { clientModelConfigs = [] } = await hub("GetCascadeModelConfigData", {}, true) as {
-      clientModelConfigs?: { modelId: string; modelOrAlias?: { model?: string } }[];
-    };
+    type Configs = { clientModelConfigs?: { modelId: string; modelOrAlias?: { model?: string } }[] };
+    let { clientModelConfigs = [] } = await hub("GetCascadeModelConfigData", {}, true) as Configs;
+    // A server that has just started answers with no models until it has read the sign-in (seen 5 December 2026: none at once,
+    // twenty 1 s later). An empty list is "not yet", so it is asked again for 10 s before a model is called not offered.
+    for (let i = 0; !clientModelConfigs.length && i < 20; i++) { await sleep(500); ({ clientModelConfigs = [] } = await hub("GetCascadeModelConfigData", {}) as Configs); }
     const ids = clientModelConfigs.map(c => c.modelId).filter(Boolean);
     // Older cards store a family and a separate effort. Current cards store the exact picker ID.
     let id = model;
@@ -256,7 +264,7 @@ export function antigravityPanel(host: PanelHost): ProviderPanel {
       throw new Error("The message is in the Antigravity panel's box, but the panel did not send it. Press Enter there.");
   };
   return {
-    extension: ANTIGRAVITY_EXTENSION, name: "the Antigravity panel", drives: true, conversations: () => conversations(),
+    extension: ANTIGRAVITY_EXTENSION, name: ANTIGRAVITY_PANEL_NAME, drives: true, conversations: () => conversations(),
     async start(cwd, prompt, _title, repo, model, effort) {
       // Older cards can lack a saved model. On Linux the hub requires one, so use the board menu's default.
       const pick = model || (platform === "linux" ? antigravityChoices()[0][0] : undefined);

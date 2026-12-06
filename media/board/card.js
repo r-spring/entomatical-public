@@ -80,6 +80,11 @@ const REVIEW_TIP = "Review this card's work against its Done when, on Fable or A
 const FINISH_TIP = "Close the session, commit, merge with the remote's latest, push, update the local branch, then delete the worktree. Stops the card's own work if it is still running, never another card's. Shows the plan first; stops and keeps the worktree if a step fails, and if the remote (GitHub) does not accept it, asks the task's session whether to fix the cause.";
 // F131: the card's conversation runs in an extension panel (Task.providerPanel), not in a terminal.
 const inProviderPanel = (t) => isAcpTask(t) && !!t.providerPanel && !t.cardTerminalStarted;
+// F131 (6 December 2026): an Antigravity card has one conversation, and a terminal can open it as well as the panel (src/agyStore.ts),
+// so the card moves between the two without starting over. A Grok conversation cannot be opened that way.
+const CONTINUE_IN_TERMINAL_TIP = "Open this card's conversation in a terminal instead of the panel, with everything in it. Nothing starts over.";
+const OPEN_IN_PANEL_TIP = "Go back to this card's conversation in the Antigravity panel.";
+const REOPEN_TERMINAL_TIP = "Open this card's conversation again in a terminal on the same worktree.";
 
 // The keys of the card's native right-click menu (package.json webview/context), read from the nearest data-vscode-context. The More
 // button opens the same menu.
@@ -165,7 +170,8 @@ function cardActions(t, full) {
   }
   // O5: a blocked strict card offers the user's explicit switch; the host shows what would be inherited before it records the choice.
   if (t.profile?.mode === "strict" && t.profileBlocked && !live && t.status !== "done") add("profileDefaults", button("Run with Provider defaults instead", () => send("profileDefaults", { id: t.id }), "Drop this card's strict capability profile and inherit the account's own MCP servers, skills and plugins. You see the list first; the choice is recorded on the card."));
-  // An in-card terminal that ended (Stop, exit, window reload): Resume continues the card in a new terminal; Start terminal starts over.
+  // A card's terminal that ended (Stop, exit, window reload): Resume continues the card in a new terminal, which for Antigravity opens
+  // the same conversation again (t.agyTerminal names it once the board has read it); Start terminal starts over.
   const terminalResume = isAcpTask(t) && !!t.cardTerminalStarted && !!t.worktree && !live && !t.cancelled;
   const inPanel = inProviderPanel(t);
   // A checks-only plan card runs no session (F72): the board runs its steps and merges them into it; Finish is its one action.
@@ -177,18 +183,25 @@ function cardActions(t, full) {
       add("start", Object.assign(button("Start", () => { send("start", { id: t.id, launchIn: choice.value }); startIn.delete(t.id); }), { className: "primary" }), choice);
     } else add("start", act("Start", "start", "primary"));
   }
-  if (terminalResume) add("terminalResume", Object.assign(button("Resume", () => send("resume", { id: t.id }), "Continue this card in a new terminal on the same worktree. The provider's earlier terminal conversation is not reopened."), { className: "primary" }));
+  if (terminalResume) add("terminalResume", Object.assign(button("Resume", () => send("resume", { id: t.id }), t.agyTerminal?.conversation ? REOPEN_TERMINAL_TIP
+    : "Continue this card in a new terminal on the same worktree. The provider's earlier terminal conversation is not reopened."), { className: "primary" }));
   if ((t.openedBy || t.orchestrator) && !live && !t.cancelled && !t.sessionId) add("cancel", act("Cancel card", "cancel"));
   // codexEditorTurn: a turn only Codex's editor holds (after a crash it never ends); Stop then moves the card to Review, Interrupted.
   const stop = own || (t.codexPanelControls || t.codexEditorTurn) && (t.status === "running" || t.status === "needs-input") ? dress(act("Stop", "stop", "danger"), "b-danger", "stop") : null;
   if (inPanel) {
-    // F131: Focus opens the conversation in its panel. Start terminal opens a new conversation.
+    // F131: Focus opens the conversation in its panel. An Antigravity conversation can go on in a terminal instead (the host checks
+    // that agy's store still holds it); for Grok, Start terminal opens a new conversation.
     if (!live && !review) add("focus", act("Focus", "open"));
-    if (!live && t.worktree && t.status !== "done") add("startTerminal", act("Start terminal", "startTerminal"));
+    if (!live && t.worktree && t.status !== "done") add("startTerminal", t.provider === "antigravity" && t.providerPanel.conversation
+      ? Object.assign(button("Continue in terminal", () => send("startTerminal", { id: t.id }), CONTINUE_IN_TERMINAL_TIP), { className: "secondary" })
+      : act("Start terminal", "startTerminal"));
   } else if (t.sessionId && t.worktree && isAcpTask(t)) {
     if (!live) add("startTerminal", act("Start terminal", "startTerminal"));
-  } else if (terminalResume) add("startTerminal", act("Start terminal", "startTerminal"));
-  else if (t.sessionId && t.worktree && (!live || reviewEditor || t.idleBackground || t.interrupted && t.status === "review" || t.resuming)) {
+  } else if (terminalResume) {
+    // An Antigravity card that left its panel for a terminal goes back to it (the host refuses while the panel holds an older copy).
+    if (t.provider === "antigravity" && t.providerPanel?.conversation && hasProviderPanel("antigravity")) add("openInPanel", Object.assign(button("Open in panel", () => send("openInPanel", { id: t.id }), OPEN_IN_PANEL_TIP), { className: "secondary" }));
+    add("startTerminal", act("Start terminal", "startTerminal"));
+  } else if (t.sessionId && t.worktree && (!live || reviewEditor || t.idleBackground || t.interrupted && t.status === "review" || t.resuming)) {
     // F91: a headless run its own hook stopped after refused calls continues in the same session with Bypass permissions.
     if (t.refusalStop && !live) add("resumeBypass", Object.assign(button("Resume with Bypass", () => send("resumeBypass", { id: t.id }), REFUSAL_RESUME_TIP), { className: "primary" }));
     // F132: an orchestrator the user added on a Claude account resumes in a terminal or in the Claude Code panel. The choice beside
@@ -234,9 +247,12 @@ function cardActions(t, full) {
   const main = (t.refusalStop ? pick("resume") : null)
     || (!full && t.plan && !t.approved ? [dress(button("Open plan", () => openCard(t.id)), "b-pri")] : null)
     || (checks.fix ? [dress(checks.fix, "b-pri"), dress(checks.retry, "b-sec")] : null)
-    || pick("runPlan") || pick("start") || pick("terminalResume") || pick("startTerminal")
+    // What continues the card's own conversation comes first: Resume on an ended terminal, Focus on a card at rest in its provider's
+    // panel. Start terminal is last: it starts a new conversation, so it is never the one button of a card that has another way on
+    // (in 0.9.0 it came before Focus, and a panel card's summary offered nothing else).
+    || pick("runPlan") || pick("start") || pick("terminalResume") || (inPanel ? pick("focus") : null)
     || (review ? reviewMain() : null)
-    || pick("focus") || pick("resume") || pick("handBack", "b-sec") || pick("cancel", "b-sec") || [];
+    || pick("focus") || pick("resume") || pick("handBack", "b-sec") || pick("cancel", "b-sec") || pick("startTerminal") || [];
   const rest = !full ? [] : actions.flatMap(({ key, els }) => els.map((e) => e.tagName !== "BUTTON" ? e
     : key === "resumeBypass" ? dress(e, "b-warn", "shield") : dress(e, "b-sec")));
   return { main, rest, stop };

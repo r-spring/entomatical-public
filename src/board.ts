@@ -67,7 +67,8 @@ import { archiveHandoffFile, handoffDir, handoffOfPrompt, writeHandoffPrompt } f
 import { cardTerminalTab } from "./cardTerminalTab";
 import { CardSessionTerminal, CardTerminals, TERMINAL_KEYS, argvFits } from "./cardTerminal";
 import { launchAgyTerminal } from "./agyTerminal";
-import { GROK_RELAY_DIR, grokRelayStates, type PanelConversation, type PanelRecord, type ProviderPanel } from "./providerPanel";
+import { ANTIGRAVITY_EXTENSION, ANTIGRAVITY_PANEL_NAME, GROK_RELAY_DIR, grokRelayStates, type PanelConversation, type PanelRecord, type ProviderPanel } from "./providerPanel";
+import { AGY_CLI_STORE, AGY_HUB_STORE, agyConversationChanged, agyConversationFile, agyConversationIn, agyLastConversation, agyLogConversation, agyPastWelcome, agyStored } from "./agyStore";
 import { inCardTerminal } from "./battle";
 import { BATTLE_APPROVED_NOTICE, planCapacityWait } from "./orchestrator";
 import { recordDecision } from "./helper-receipt";
@@ -128,6 +129,13 @@ export interface Task {
    * conversation's id when the extension gives one. Such a card has no sessionId; it is live while its status is running.
    */
   providerPanel?: PanelRecord;
+  /**
+   * F131 (6 December 2026): the Antigravity conversation this card's terminal runs, so Resume opens the same one again (agyStore.ts).
+   * log: the terminal's own log (agy --log-file), which names the conversation it made, until that id has been read. hub: it is the
+   * panel's conversation, in the panel's store: the terminal was started from a panel card and continues it. Such a card keeps its
+   * providerPanel beside cardTerminalStarted, so Open in panel can take it back.
+   */
+  agyTerminal?: { conversation?: string; hub?: boolean; log?: string };
   /** Battle Royale (battle.ts): one random id shared by the cards one battle made, one per provider. Unset on every other card. */
   battle?: string;
   /** Common starting commit and the result selected by manual Finish. */
@@ -557,6 +565,8 @@ export const CARD_TERMINAL_RESUME_NOTE = "Your earlier terminal session on this 
  * ran the placed copy of an older build, which had no turn-done).
  */
 // shortcut: the shell that runs this text looks up "node", and Entomatical does not control it (audit of 3 December 2026, finding 1).
+/** The first prompt of an unattended card's terminal that opened its own conversation again (a battle's card: nobody types there). */
+export const CARD_TERMINAL_CONTINUE_NOTE = "Your terminal session on this task was interrupted and has been opened again, with this conversation as it was. Check git status, then go on with the task where you stopped; do not redo work that is finished.";
 export const cardTerminalTurnNote = (cli: string) => `Entomatical: as the last step of every turn, run: node "${cli}" turn-done`;
 /** F132: how long a panel session's "listening" mark counts (tools/board.js listen writes it every 2 s). Tests shorten the wait. */
 export const PANEL_LISTEN_MS = 10_000;
@@ -690,6 +700,13 @@ export function leftoverFiles(dir: string, max = 10): string[] {
 class CleanupBlocked extends Error {}
 /** F120: `board.js finish <id>` met uncommitted files after its last check. It never writes a commit; Board.finishLanded turns this into its refusal. */
 class NeverCommits extends Error {}
+/**
+ * F131: Open in panel was refused because this window's Antigravity server still holds the card's conversation as it was before a
+ * terminal added to it (Board.returnToProviderPanel). The extension offers a window reload, which makes the server read it again.
+ */
+export class PanelHoldsOlder extends Error {
+  constructor() { super("This window's Antigravity panel still holds this conversation as it was before the terminal added to it. Reload the window, then use Open in panel; or use Resume to go on in the terminal."); }
+}
 
 const BUSY = new Set(["EPERM", "EBUSY", "ENOTEMPTY", "EACCES"]);
 const CHECKS_RUNNING = "Acceptance checks are still running. Wait for them, or use Retry checks to start them again.";
@@ -1271,6 +1288,8 @@ export class Board implements vscode.Disposable {
       });
       this.guard(() => this.checks.sync(this.wokeAt));
       void this.pollProviderPanels().catch((e) => console.error("Entomatical: provider panels", e)); // F131: cards in an extension panel follow what the panel reports
+      // F131 (6 December 2026): an Antigravity terminal's conversation, so Resume opens the same one; and the panel conversation of a card whose record an earlier build dropped.
+      this.guard(() => { this.learnAgyConversations(); this.recoverPanelConversations(); });
       for (const task of [...this.tasks]) if (task.awaitingPlanExit && !this.hasProcess(task)) {
         if (!this.perCard(task, () => {
           const plan = this.get(task.awaitingPlanExit);
@@ -1386,10 +1405,11 @@ export class Board implements vscode.Disposable {
    * F131: the sessions that are a card's conversation in a provider panel: every card's recorded conversation, and each live Grok relay
    * session that carries a board start (`launch`), for the moment between the relay sending its prompt and the board recording the id.
    * Their processes run outside the board (the panel's `grok agent stdio`, the Antigravity hub), so a scan finds them; they are never
-   * a found card and never make a card live: a panel card follows pollProviderPanels only.
+   * a found card and never make a card live: a panel card follows pollProviderPanels only. The conversation an Antigravity card's
+   * terminal runs is one of them as well: it is that card's, wherever a scan meets it.
    */
   private panelSessions(): Set<string> {
-    const ids = new Set(this.tasks.map((t) => t.providerPanel?.conversation).filter((c): c is string => !!c));
+    const ids = new Set(this.tasks.flatMap((t) => [t.providerPanel?.conversation, t.agyTerminal?.conversation]).filter((c): c is string => !!c));
     try { for (const [id, st] of grokRelayStates(this.grokRelayDir)) if (st.launch) ids.add(id); }
     catch { /* an unreadable state folder: only the recorded conversations */ }
     return ids;
@@ -5355,6 +5375,8 @@ export class Board implements vscode.Disposable {
         if (!card) return;
         if (card.vscodeTerminal && (card.status === "running" || card.status === "needs-input"))
           this.update(card, { status: "review", interrupted: true }, undefined, true);
+        // What an Antigravity terminal added to its panel conversation is counted now, while the store still says so (agyMostSteps).
+        if (card.agyTerminal?.hub && card.agyTerminal.conversation) this.agyMostSteps(card.agyTerminal.conversation);
         if (card.terminalLaunch && launchState(card, this.events(id)) === "dispatched")
           this.update(card, { terminalLaunch: { ...card.terminalLaunch, exited: true, exitCode: t.exitStatus?.code } });
         this.deliverNotices(id);
@@ -7642,7 +7664,7 @@ export class Board implements vscode.Disposable {
       ...(clearManagedAcp ? { headless: undefined, pendingPermission: undefined } : {}),
       ...(acp ? { controller: undefined, takenOver: undefined } : {}),
       // F131: a conversation in an extension panel stays there; the new session is told the earlier work is in the worktree, as after any session.
-      sessionId: undefined, transcript: undefined, cardTerminalStarted: undefined, cliEditorTab: undefined, vscodeTerminal: undefined, providerPanel: undefined, codexEditor: undefined, codexEditorPolicy: undefined, codexPanelBridge: undefined, codexStopped: undefined, panel: undefined, status: "queued", continued: task.sessionId || task.providerPanel ? true : task.continued });
+      sessionId: undefined, transcript: undefined, cardTerminalStarted: undefined, cliEditorTab: undefined, vscodeTerminal: undefined, providerPanel: undefined, agyTerminal: undefined, codexEditor: undefined, codexEditorPolicy: undefined, codexPanelBridge: undefined, codexStopped: undefined, panel: undefined, status: "queued", continued: task.sessionId || task.providerPanel ? true : task.continued });
     return "start";
   }
 
@@ -9376,11 +9398,75 @@ export class Board implements vscode.Disposable {
   }
 
   /**
-   * Start a fresh provider-owned terminal conversation; old ACP history and session id remain intact.
-   * resume: the card's earlier terminal was interrupted (Stop, exit, window reload). No CLI flag the repo knows reopens that
-   * conversation, so a new terminal on the same card and worktree gets the task prompt behind CARD_TERMINAL_RESUME_NOTE.
+   * The conversation an Antigravity terminal of this card opens again (`agy --conversation`), while agy's store still holds its file
+   * (agyStore.ts): the panel's when the terminal continues a panel card, else the one the card's last terminal ran, read from that
+   * terminal's log when it has not been read yet. undefined: there is none to open, and the terminal starts a new conversation.
    */
-  startCardTerminal(task: Task, resume = false, editorTab = resume && !!task.cliEditorTab): Promise<void> {
+  private agyReopen(task: Task, resume: boolean, fromPanel: boolean): { id: string; hub: boolean } | undefined {
+    if (fromPanel) {
+      const id = task.providerPanel?.conversation;
+      return id && agyConversationFile(AGY_HUB_STORE, id, this.agyHome) ? { id, hub: true } : undefined;
+    }
+    if (!resume) return undefined;
+    const hub = !!task.agyTerminal?.hub;
+    // A terminal the board has no word of (its log was never written): the conversation agy itself notes for the card's worktree.
+    const id = task.agyTerminal?.conversation ?? (task.agyTerminal?.log ? agyLogConversation(task.agyTerminal.log) : undefined)
+      ?? (!hub && task.worktree ? agyLastConversation(AGY_CLI_STORE, task.worktree, this.agyHome) : undefined);
+    return id && agyConversationFile(hub ? AGY_HUB_STORE : AGY_CLI_STORE, id, this.agyHome) ? { id, hub } : undefined;
+  }
+
+  /** The home folder agy's stores are under; tests point it elsewhere. */
+  agyHome: string | undefined;
+
+  /** Each new Antigravity terminal's conversation, read from its log once agy has written it (the board's tick asks). */
+  private learnAgyConversations() {
+    for (const t of this.tasks) {
+      const log = t.agyTerminal?.log;
+      if (!log || t.agyTerminal!.conversation || t.status === "done") continue;
+      // agy writes the line within a second of starting. A log that still lacks it after two minutes of asking is left alone; Resume reads it once more.
+      const tries = this.agyLogTries.get(log) ?? 0;
+      if (tries >= 120) continue;
+      const conversation = agyLogConversation(log);
+      if (!conversation) { this.agyLogTries.set(log, tries + 1); continue; }
+      this.agyLogTries.delete(log);
+      this.update(t, { agyTerminal: { conversation, ...(t.agyTerminal!.hub ? { hub: true } : {}) } });
+    }
+  }
+  private readonly agyLogTries = new Map<string, number>();
+
+  /**
+   * F131 (6 December 2026): what a build before that day did not keep of an Antigravity card that runs in a terminal, found by its
+   * worktree. The panel conversation, in the panel's store: Start terminal dropped the record, so the card could not go back to its
+   * panel. The terminal's own conversation, as agy notes it: no build recorded it, so Resume started a new one.
+   */
+  private agyRecovered = false;
+  private recoverPanelConversations() {
+    if (this.agyRecovered) return;
+    for (const t of this.tasks) {
+      if (t.provider !== "antigravity" || !t.cardTerminalStarted || !t.worktree || t.status === "done") continue;
+      const panel = t.providerPanel ? undefined : agyConversationIn(AGY_HUB_STORE, t.worktree, this.agyHome);
+      const terminal = t.agyTerminal ? undefined : agyLastConversation(AGY_CLI_STORE, t.worktree, this.agyHome);
+      if (panel || terminal) this.update(t, {
+        ...(panel ? { providerPanel: { extension: ANTIGRAVITY_EXTENSION, name: ANTIGRAVITY_PANEL_NAME, conversation: panel, drives: true } } : {}),
+        ...(terminal ? { agyTerminal: { conversation: terminal } } : {}) });
+    }
+    this.agyRecovered = true; // after the loop: a save this window could not make is tried again on the next tick
+  }
+
+  /** Whether Start terminal on this panel card continues its conversation in the terminal: an Antigravity card whose conversation agy's store holds. */
+  continuesInTerminal(task: Task): boolean {
+    return task.provider === "antigravity" && !task.cardTerminalStarted && !!this.agyReopen(task, false, true);
+  }
+
+  /**
+   * Start a provider-owned terminal on the card; old ACP history and session id remain intact.
+   * resume: the card's earlier terminal was interrupted (Stop, exit, window reload). An Antigravity terminal opens the same
+   * conversation again when agy's store holds it (agyReopen), and sends nothing: the user types what is next, as after a Claude Resume;
+   * an unattended card (a battle's) is told to go on. Otherwise (Grok, whose CLI names no such flag, or a conversation that cannot be
+   * found) a new terminal on the same card and worktree gets the task prompt behind CARD_TERMINAL_RESUME_NOTE.
+   * fromPanel: an Antigravity panel card's conversation continues in the terminal, from the panel's store.
+   */
+  startCardTerminal(task: Task, resume = false, editorTab = resume && !!task.cliEditorTab, fromPanel = false): Promise<void> {
     return this.once(task, async () => {
       if (task.provider !== "grok" && task.provider !== "antigravity") throw new Error("Choose Grok or Antigravity for a terminal card.");
       if (resume && !task.cardTerminalStarted) throw new Error("This card has no terminal to resume. Use Start.");
@@ -9397,8 +9483,11 @@ export class Board implements vscode.Disposable {
       // start changes nothing on the card (F92): Antigravity's is the newest id `agy models` lists of the card's family (fix 11), and a
       // card with none is refused (agy does not say which model is its default); Grok's is the default `grok models` names, or the card's
       // resolved there.
-      if (provider === "antigravity" && !task.model) throw new Error("This Antigravity card names no model, and agy does not say which model it would use by default. Add a new Antigravity card with a model (Opus, Argon or Carbon), or move this card to another account.");
-      const model = provider === "antigravity" ? await this.agyLaunchModel(task.model!) : await this.grokLaunchModel(task);
+      // A conversation that is opened again needs none: a panel card without a model runs on the one picked in the panel, and agy
+      // opens its conversation without the flag.
+      const reopens = provider === "antigravity" && !!this.agyReopen(task, resume, fromPanel);
+      if (provider === "antigravity" && !task.model && !reopens) throw new Error("This Antigravity card names no model, and agy does not say which model it would use by default. Add a new Antigravity card with a model (Opus, Argon or Carbon), or move this card to another account.");
+      const model = provider === "grok" ? await this.grokLaunchModel(task) : task.model ? await this.agyLaunchModel(task.model) : undefined;
       this.mustOwnActive();
       if (this.get(task.id) !== task || task.provider !== provider || task.configDir !== configDir || this.live().includes(task.id)) throw new Error("The card changed while its terminal was starting.");
       await this.ensureWorktree(task, "launch");
@@ -9407,7 +9496,14 @@ export class Board implements vscode.Disposable {
       check();
       if (this.get(task.id) !== task || task.provider !== provider || task.configDir !== configDir || this.live().includes(task.id)) throw new Error("The card changed while its terminal was starting.");
       this.gate(task, mode);
-      const prompt = `${resume ? `${CARD_TERMINAL_RESUME_NOTE}
+      // Antigravity (6 December 2026): the terminal opens the card's own conversation again where there is one; it gets no prompt
+      // then, except on a card nobody sits at.
+      const reopen = provider === "antigravity" ? this.agyReopen(task, resume, fromPanel) : undefined;
+      if (fromPanel && !reopen) throw new Error("Antigravity's store no longer holds this card's panel conversation, so a terminal cannot continue it. Focus opens it in the panel.");
+      const unattended = inCardTerminal(task) && !!(task.openedBy || task.orchestrator);
+      const prompt = reopen ? (unattended ? `${CARD_TERMINAL_CONTINUE_NOTE}
+
+${cardTerminalTurnNote(this.boardCli)}` : "") : `${resume ? `${CARD_TERMINAL_RESUME_NOTE}
 
 ` : ""}${this.promptFor(task)}
 
@@ -9417,21 +9513,31 @@ ${cardTerminalTurnNote(this.boardCli)}`;
       const permission = task.permission || PROVIDER_DEFAULT_PERMISSION;
       const choices = { model, effort: task.effort, permission };
       if (task.sentModel !== model) this.update(task, { sentModel: model }); // Session details name the exact id the terminal got
-      const request = { id: task.id, provider, cwd: task.worktree!, configDir, prompt, env: this.taskEnv(task), ...choices };
+      const env = this.taskEnv(task);
+      // A new Antigravity conversation's id is read from the terminal's own log (learnAgyConversations); one opened again is known.
+      const log = provider === "antigravity" && !reopen ? path.join(env.TMPDIR, `agy-${Date.now().toString(36)}.log`) : undefined;
+      const extraArgs = reopen ? [...(reopen.hub ? [`--app_data_dir=${AGY_HUB_STORE}`] : []), `--conversation=${reopen.id}`] : log ? [`--log-file=${log}`] : [];
+      // agy's first-run questions would stand before a conversation of the panel's store (agyStore.ts).
+      if (reopen?.hub) agyPastWelcome(this.agyHome);
+      // A reopened conversation waits for the user: Review (no longer Interrupted), with its terminal live. Antigravity keeps the record of
+      // its panel conversation, so Open in panel can go back to it (returnToProviderPanel); a Grok conversation stays in its panel, as before.
+      const record: Partial<Task> = { cardTerminalStarted: true, providerPanel: provider === "antigravity" ? task.providerPanel : undefined,
+        agyTerminal: provider !== "antigravity" ? undefined : reopen ? { conversation: reopen.id, ...(reopen.hub ? { hub: true } : {}) } : { log },
+        status: reopen && !prompt ? "review" : "running", interrupted: undefined, held: undefined, controller: undefined, takenOver: undefined };
+      const request = { id: task.id, provider, cwd: task.worktree!, configDir, prompt, env, extraArgs, ...choices };
       if (native) {
         const file = acpBinary("antigravity");
-        const args = [...antigravityArgs(choices), `--prompt-interactive=${prompt}`];
+        const args = [...antigravityArgs(choices), ...extraArgs, ...(prompt ? [`--prompt-interactive=${prompt}`] : [])];
         if (!argvFits(file, args)) throw new Error("The initial terminal prompt is too long for this system's command line (Windows: 32,767 characters in all; Linux: 128 KiB).");
         const term = launchAgyTerminal({ ...request, name: terminalName(task), file, args });
         this.terminals.set(task.id, term);
         try {
-          this.update(task, { cardTerminalStarted: true, vscodeTerminal: true, cliEditorTab: undefined, providerPanel: undefined,
-            status: "running", interrupted: undefined, held: undefined, controller: undefined, takenOver: undefined });
+          this.update(task, { ...record, vscodeTerminal: true, cliEditorTab: undefined });
         } catch (error) { term.dispose(); throw error; }
+        if (resume && !reopen) this.agyNotReopened(task);
         return;
       }
       const session = this.cardTerminals.start(request);
-      // F131: a card that ran in its provider's extension panel is a terminal card from here on; that conversation stays in the panel.
       let tab: vscode.Terminal | undefined;
       try {
         if (editorTab) {
@@ -9440,8 +9546,7 @@ ${cardTerminalTurnNote(this.boardCli)}`;
           this.cliTabs.set(task.id, tab);
           tab.show();
         }
-        this.update(task, { cardTerminalStarted: true, cliEditorTab: editorTab || undefined, vscodeTerminal: undefined, providerPanel: undefined,
-          status: "running", interrupted: undefined, held: undefined, controller: undefined, takenOver: undefined });
+        this.update(task, { ...record, cliEditorTab: editorTab || undefined, vscodeTerminal: undefined });
       } catch (error) {
         if (tab) {
           if (this.cliTabs.get(task.id) === tab) this.cliTabs.delete(task.id);
@@ -9450,7 +9555,56 @@ ${cardTerminalTurnNote(this.boardCli)}`;
         this.cardTerminals.stop(task.id, session.generation);
         throw error;
       }
+      if (provider === "antigravity" && resume && !reopen) this.agyNotReopened(task);
     });
+  }
+
+  /** Says, once per Resume, that an Antigravity terminal could not open the card's earlier conversation and started a new one. */
+  private agyNotReopened(task: Task) {
+    void vscode.window.showWarningMessage(`Entomatical: could not find the earlier Antigravity conversation of “${task.title}” in agy's store, so its terminal started a new one. It is told the earlier work is in the worktree.`);
+  }
+
+  /**
+   * F131 (6 December 2026): Open in panel. An Antigravity card that runs in a terminal goes back to its conversation in the panel.
+   * Refused while its terminal runs. Refused, as PanelHoldsOlder, while this window's Antigravity server still holds that conversation
+   * as it was before a terminal added to it: the server reads a conversation once, so a turn sent there would go on from the older
+   * copy and what the terminal added would be lost (agyStore.ts). A window reload makes it read the conversation again.
+   */
+  async returnToProviderPanel(task: Task): Promise<void> {
+    const conversation = task.providerPanel?.conversation;
+    if (task.provider !== "antigravity" || !task.cardTerminalStarted || !conversation || task.status === "done") throw new Error("This card has no conversation in the Antigravity panel to go back to.");
+    this.mustOwn();
+    if (this.live().includes(task.id)) throw new Error("This card's terminal is still running. Stop it first.");
+    const panel = this.providerPanel("antigravity");
+    if (!panel || panel.extension !== task.providerPanel!.extension) throw new Error("The Antigravity panel is not available in this window: its extension is off or not installed. Resume continues the card in a terminal.");
+    // Asked whichever conversation the card's last terminal ran: an earlier terminal of the card may have added to the panel's.
+    let held: PanelConversation | undefined;
+    try { held = (await panel.conversations?.())?.get(conversation); } catch { held = undefined; } // a server that cannot be asked has not read it
+    this.mustOwn();
+    if (this.get(task.id) !== task || this.live().includes(task.id)) throw new Error("The card changed while its panel was asked.");
+    if (held) {
+      const most = this.agyMostSteps(conversation), changed = agyConversationChanged(AGY_HUB_STORE, conversation, this.agyHome);
+      // Fewer steps than the store has shown; where its count cannot be read, a file changed well after the server's copy was.
+      if (most !== undefined && held.steps !== undefined ? most > held.steps : !!changed && !!held.modified && changed > held.modified + 60_000) throw new PanelHoldsOlder();
+    }
+    this.forgetCardTerminal(task.id);
+    // Interrupted stays as it is: a terminal stopped in the middle of a turn left unfinished work, and the panel is where it goes on.
+    this.update(task, { cardTerminalStarted: undefined, vscodeTerminal: undefined, cliEditorTab: undefined, agyTerminal: undefined,
+      ...(task.status === "review" ? {} : { status: "review" as Status, interrupted: true }) }, undefined, true);
+    await this.openProviderPanel(this.get(task.id) ?? task);
+  }
+
+  /**
+   * The most steps agy's store has shown for a panel conversation, read now and when a terminal on it closed (terminalClosed). Kept for
+   * this window's life only: the window's server, which holds the conversation as it was before the terminal, at some point writes its
+   * own lower count over the store's (seen 6 December 2026: 17 fell to 9 across a window reload), so the store's count of the moment
+   * cannot say alone what a terminal added. A reload starts a server that reads the conversation again, and this with it.
+   */
+  private readonly agySteps = new Map<string, number>();
+  private agyMostSteps(conversation: string): number | undefined {
+    const now = agyStored(AGY_HUB_STORE, conversation, this.agyHome)?.steps, seen = this.agySteps.get(conversation);
+    if (now !== undefined && now > (seen ?? -1)) this.agySteps.set(conversation, now);
+    return this.agySteps.get(conversation);
   }
 
   // ---- Provider panels (F131): a Grok or Antigravity card's conversation in a VS Code extension's own panel (providerPanel.ts). ----
@@ -9532,7 +9686,9 @@ ${cardTerminalTurnNote(this.boardCli)}`;
   /** Shows the card's conversation in its extension panel. */
   async openProviderPanel(task: Task): Promise<void> {
     const panel = this.panelOf(task);
-    if (!panel) throw new Error(`${task.providerPanel?.name ?? "Its extension panel"} is not available in this window: the extension is off, or (Grok) grok.cliPath no longer names the Grok relay.`);
+    if (!panel) throw new Error(task.provider === "antigravity"
+      ? `${task.providerPanel?.name ?? "The Antigravity panel"} is not available in this window: its extension is off or not installed. Continue in terminal opens the same conversation in a terminal.`
+      : `${task.providerPanel?.name ?? "Its extension panel"} is not available in this window: the extension is off, or (Grok) grok.cliPath no longer names the Grok relay.`);
     // The worktree, while it exists: a Grok conversation no relay carries (after a reload) is loaded again there.
     await panel.open(task.providerPanel!.conversation, task.worktree && fs.existsSync(task.worktree) ? task.worktree : undefined);
   }

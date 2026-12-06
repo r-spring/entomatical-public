@@ -41,11 +41,11 @@
 /* Narrow: five counter tabs over the one lane they pick. */
 .vs[data-look="lanes"] .counters { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 4px; }
 .vs[data-look="lanes"] .ctr { display: flex; flex-direction: column; align-items: center; padding: 6px 0 5px; border: 1px solid var(--hair);
-  border-bottom-width: 2px; border-radius: 6px; background: var(--card); color: var(--fg); font: inherit; }
+  border-bottom: 2px solid color-mix(in srgb, var(--c) 70%, transparent); border-radius: 6px; background: var(--card); color: var(--fg); font: inherit; }
 .vs[data-look="lanes"] .ctr b { font-size: 16px; line-height: 1.2; color: var(--strong); font-variant-numeric: tabular-nums; }
 /* Each word stays whole: "Needs you" breaks onto two lines when its counter is too narrow for it. */
 .vs[data-look="lanes"] .ctr span { max-width: 100%; font-size: 10.5px; line-height: 1.25; text-align: center; white-space: normal; color: var(--muted); }
-.vs[data-look="lanes"] .ctr.s-needs b { color: var(--c); }
+.vs[data-look="lanes"] .ctr:is(.s-needs, .s-review, .s-running) b { color: var(--c); }
 .vs[data-look="lanes"] .ctr[aria-selected="true"] { border-color: var(--c); background: color-mix(in srgb, var(--c) 12%, var(--card)); }
 .vs[data-look="lanes"] .ctr[aria-selected="true"] b, .vs[data-look="lanes"] .ctr[aria-selected="true"] span { color: var(--c); }
 /* Under 260 px only the numbers fit; each tab's aria-label still names its lane. */

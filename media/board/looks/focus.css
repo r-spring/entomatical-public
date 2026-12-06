@@ -29,8 +29,10 @@
 .vs[data-look="focus"] .f-col > .grp,
 .vs[data-look="focus"] .f-body > .grp { padding: 4px 0 0; }
 
-.vs[data-look="focus"] .hero { container-type: inline-size; background: var(--card); border: 1px solid var(--hair2); border-radius: 8px; padding: 20px; }
-.vs[data-look="focus"][data-mode="narrow"] .hero { padding: 12px; }
+.vs[data-look="focus"] .hero { container-type: inline-size; }
+.vs[data-look="focus"] .hero > .card:not([data-battle]) { padding: 20px; border-radius: 8px; border-color: var(--hair2); border-left-color: var(--c); }
+.vs[data-look="focus"][data-mode="narrow"] .hero > .card:not([data-battle]) { padding: 12px; }
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs[data-look="focus"] .hero > .card:not([data-battle]) { border-color: var(--vscode-contrastBorder); }
 /* The pager sits at the end of the hero's top line; its words wrap rather than push the board sideways. */
 .vs[data-look="focus"] .pager { margin-left: auto; display: inline-flex; align-items: center; gap: 2px; max-width: 100%; font-size: 12px; color: var(--muted); }
 /* A hero too narrow for the status, the age and the pager on one line (the side bar, an editor tab near 720 px) gives the pager a

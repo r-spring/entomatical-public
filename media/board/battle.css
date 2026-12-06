@@ -13,12 +13,11 @@ button.battle-armed { font-size: 1.6em; font-weight: 700; }
    heavy, on the battle cards' title, provider name and tag, on the button and in the popup. Nothing here moves. */
 .vs .card[data-battle] .d-title, .vs :is(.tile, .srow, tr.r)[data-battle] .tt, .battle-head, button.battle-button, .battle-dialog {
   font-family: var(--battle-font); text-transform: uppercase; font-style: italic; font-weight: 900; letter-spacing: 0.04em; }
-/* Each battle card's provider neon. A summary has no data-provider, so it takes the neon of the provider its agent tag names. A run
-   child's row draws no agent tag and keeps Claude's. */
+/* Each battle card's provider neon (cards and summaries all carry data-provider). */
 .vs :is(.card, .tile, .srow, tr.r)[data-battle] { --neon: var(--claude-neon); --glow: 0 0 8px color-mix(in srgb, var(--neon) 55%, transparent); }
-.vs .card[data-battle][data-provider="codex"], .vs :is(.tile, .srow, tr.r)[data-battle]:has(.pb[title="Codex"]) { --neon: var(--codex-neon); }
-.vs .card[data-battle][data-provider="grok"], .vs :is(.tile, .srow, tr.r)[data-battle]:has(.pb[title="Grok"]) { --neon: var(--grok-neon); }
-.vs .card[data-battle][data-provider="antigravity"], .vs :is(.tile, .srow, tr.r)[data-battle]:has(.pb[title="Antigravity"]) { --neon: var(--antigravity-neon); }
+.vs :is(.card, .tile, .srow, tr.r)[data-battle][data-provider="codex"] { --neon: var(--codex-neon); }
+.vs :is(.card, .tile, .srow, tr.r)[data-battle][data-provider="grok"] { --neon: var(--grok-neon); }
+.vs :is(.card, .tile, .srow, tr.r)[data-battle][data-provider="antigravity"] { --neon: var(--antigravity-neon); }
 /* A battle card in full: a neon frame with a 4 px top edge and a glow. The card's other text and its terminal keep their own look. */
 .vs .card[data-battle] { padding: 12px; border: 1px solid var(--neon); border-top-width: 4px; border-radius: 6px; box-shadow: var(--glow); }
 /* In a narrow panel the frame keeps 8 px inside, so the action row keeps the width a plain card has. */

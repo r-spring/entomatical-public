@@ -11,6 +11,8 @@ import { programPath } from "./program";
 const REPLAY_LIMIT = 512 * 1024;
 const EXITED_REPLAY_LIMIT = 64 * 1024;
 const INPUT_LIMIT = 64 * 1024;
+/** The agy flags the board may add to an Antigravity card terminal (CardTerminalManager.start). */
+const AGY_EXTRA_ARG = /^--(?:conversation=[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|app_data_dir=antigravity|log-file=[^\0]+)$/;
 
 class OutputRing {
   private chunks: string[] = [];
@@ -296,13 +298,21 @@ export class CardTerminals {
     const entry = this.entries.get(id);
     return entry && { ...entry.state, snapshot: entry.output.text() };
   }
-  start(request: { id: string; provider: AcpProvider; cwd: string; configDir?: string; prompt: string; env?: Record<string, string>; notice?: string; model?: string; effort?: string; permission?: string }): CardTerminalState {
+  /**
+   * extraArgs: fixed agy flags the board adds (Board.startCardTerminal): `--conversation=<id>` to open the card's conversation again,
+   * with `--app_data_dir=antigravity` when the panel holds it, or `--log-file=<file>` on a new one. Only a terminal that opens a
+   * conversation again may start without a prompt: it shows that conversation and waits.
+   */
+  start(request: { id: string; provider: AcpProvider; cwd: string; configDir?: string; prompt: string; env?: Record<string, string>; notice?: string; model?: string; effort?: string; permission?: string; extraArgs?: string[] }): CardTerminalState {
     const { id, provider, cwd, configDir, prompt, env, notice } = request;
     this.check(id);
     if (this.has(id)) throw new Error("A terminal is already running on this card.");
     if (!path.isAbsolute(cwd)) throw new Error("The task must have an absolute working directory.");
-    if (typeof prompt !== "string" || !prompt.trim() || prompt.includes("\0")) throw new Error("The initial terminal prompt must not be empty or contain NUL.");
     if (provider !== "grok" && provider !== "antigravity") throw new Error("Interactive card terminals support Grok and Antigravity only.");
+    const extra = provider === "antigravity" ? request.extraArgs ?? [] : [];
+    if (extra.some((a) => !AGY_EXTRA_ARG.test(a))) throw new Error("The board passes only a conversation, its store or a log file to an Antigravity terminal.");
+    const reopens = extra.some((a) => a.startsWith("--conversation="));
+    if (typeof prompt !== "string" || (!prompt.trim() && !reopens) || prompt.includes("\0")) throw new Error("The initial terminal prompt must not be empty or contain NUL.");
     const command = acpCommand(provider, configDir);
     // Discard ambient controller identity before installing the board-issued task environment.
     for (const key of Object.keys(command.env)) if (["ENTOMATICAL_SESSION", "CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID"].includes(key.toUpperCase())) delete command.env[key];
@@ -313,7 +323,7 @@ export class CardTerminals {
     // and permission mode of either provider. A model is only ever an exact id (the user, 17 November 2026): the
     // board resolves it first (Board.startCardTerminal), and a short name or alias reaching here is refused.
     if (request.model) exactModel(provider, request.model);
-    const args = provider === "grok" ? [...grokArgs(request), "--", prompt] : [...antigravityArgs(request), `--prompt-interactive=${prompt}`];
+    const args = provider === "grok" ? [...grokArgs(request), "--", prompt] : [...antigravityArgs(request), ...extra, ...(prompt.trim() ? [`--prompt-interactive=${prompt}`] : [])];
     // An orchestrator's brief alone is over 9,000 characters (F89), so only the OS's own argv limit applies.
     if (!argvFits(file, args)) throw new Error("The initial terminal prompt is too long for this system's command line (Windows: 32,767 characters in all; Linux: 128 KiB).");
     const { pid: _pid, ...state } = this.open(id, file, args, cwd, command.env, provider);

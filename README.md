@@ -8,7 +8,7 @@ Entomatical was previously called AgentBoard. Its settings and data folders used
 
 Connect Claude Code, Codex, Grok or Antigravity. Keep a small fix on one card, split a larger job into subtasks, or approve a coordinated run with a defined scope and limits. The board keeps the task, session status and review controls together while you work.
 
-[Release notes for 0.9.0](https://github.com/r-spring/entomatical-public/releases/tag/v0.9.0)
+[Release notes for 0.9.1](https://github.com/r-spring/entomatical-public/releases/tag/v0.9.1)
 
 ## From prompt to reviewed change
 
