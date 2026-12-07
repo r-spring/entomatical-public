@@ -12,11 +12,13 @@ export class HeadlessActivity implements vscode.Disposable, vscode.TextDocumentC
   private readonly boardChange: vscode.Disposable;
   private readonly visibleChange?: vscode.Disposable;
   private readonly closeDoc?: vscode.Disposable;
-  private readonly timer: NodeJS.Timeout;
+  private timer?: NodeJS.Timeout;
   private boardCooldown?: ReturnType<typeof setTimeout>;
   private boardPending = false;
   private readonly contents = new Map<string, string>();
+  private readonly stamps = new Map<string, string>();
   private readonly fresh = new Set<string>();
+  private readonly lazyTimer: boolean;
 
   constructor(private readonly board: Board) {
     this.registration = vscode.workspace.registerTextDocumentContentProvider(SCHEME, this);
@@ -25,10 +27,26 @@ export class HeadlessActivity implements vscode.Disposable, vscode.TextDocumentC
     this.closeDoc = vscode.workspace?.onDidCloseTextDocument?.((doc) => {
       if (doc.uri?.scheme !== SCHEME) return;
       this.contents.delete(doc.uri.path);
+      this.stamps.delete(doc.uri.path);
       this.fresh.delete(doc.uri.path);
+      this.syncTimer(false);
     });
-    // The stream can grow without a hook event. Only visible/open activity documents are refreshed.
+    // Start the 3s poller lazily in VS Code when an activity document is visible; keep eager timer for minimal test doubles without visibleTextEditors.
+    this.lazyTimer = Array.isArray(vscode.window?.visibleTextEditors);
+    if (!this.lazyTimer) this.startTimer();
+    else this.syncTimer(this.activeDocs().refreshUris.length > 0);
+  }
+
+  private startTimer() {
+    if (this.timer) return;
     this.timer = setInterval(() => this.refresh(), 3000);
+    this.timer.unref?.();
+  }
+
+  private syncTimer(hasVisible: boolean) {
+    if (!this.lazyTimer) return;
+    if (hasVisible) this.startTimer();
+    else if (this.timer) { clearInterval(this.timer); this.timer = undefined; }
   }
 
   private onBoardChange() {
@@ -78,10 +96,20 @@ export class HeadlessActivity implements vscode.Disposable, vscode.TextDocumentC
     return { refreshUris: [...refreshByPath.values()], keepPaths };
   }
 
+  private stampFor(uri: vscode.Uri): string | undefined {
+    const fn = (this.board as unknown as { cardActivityStamp?: (id: string) => string }).cardActivityStamp;
+    if (typeof fn !== "function") return undefined;
+    return fn.call(this.board, uri.path.slice(1).replace(/\.md$/, ""));
+  }
+
   private refresh() {
     const { refreshUris, keepPaths } = this.activeDocs();
+    this.syncTimer(refreshUris.length > 0);
     for (const uri of refreshUris) {
+      const stamp = this.stampFor(uri);
+      if (stamp !== undefined && this.stamps.get(uri.path) === stamp && this.contents.has(uri.path)) continue;
       const next = this.render(uri);
+      if (stamp !== undefined) this.stamps.set(uri.path, stamp);
       if (this.contents.get(uri.path) !== next) {
         this.contents.set(uri.path, next);
         this.fresh.add(uri.path);
@@ -91,6 +119,7 @@ export class HeadlessActivity implements vscode.Disposable, vscode.TextDocumentC
     for (const key of this.contents.keys()) {
       if (!keepPaths.has(key)) {
         this.contents.delete(key);
+        this.stamps.delete(key);
         this.fresh.delete(key);
       }
     }
@@ -103,6 +132,8 @@ export class HeadlessActivity implements vscode.Disposable, vscode.TextDocumentC
     }
     const content = this.render(uri);
     this.contents.set(uri.path, content);
+    const stamp = this.stampFor(uri);
+    if (stamp !== undefined) this.stamps.set(uri.path, stamp);
     return content;
   }
 
@@ -126,7 +157,7 @@ export class HeadlessActivity implements vscode.Disposable, vscode.TextDocumentC
   }
 
   dispose() {
-    clearInterval(this.timer);
+    if (this.timer) { clearInterval(this.timer); this.timer = undefined; }
     if (this.boardCooldown) { clearTimeout(this.boardCooldown); this.boardCooldown = undefined; }
     this.boardPending = false;
     this.visibleChange?.dispose();
@@ -135,6 +166,7 @@ export class HeadlessActivity implements vscode.Disposable, vscode.TextDocumentC
     this.registration.dispose();
     this.changed.dispose();
     this.contents.clear();
+    this.stamps.clear();
     this.fresh.clear();
   }
 }

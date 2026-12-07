@@ -390,16 +390,36 @@ function sourced(unit: string, format: RenderedFormat, atoms: string[], ids: str
  */
 const PROSE_STRENGTH: Record<Strength, string> = { mandatory: "", preference: "Preferred: ", exclusion: "Exclusion: ", tradeoff: "Accepted tradeoff: " };
 const PROSE_UNRESOLVED: Record<Unresolved, string> = { "not-provided": "Not provided: ", "not-applicable": "Not applicable: ", "user-delegated": "Delegated to you: ", "must-ask": "Must ask before proceeding: " };
+function hasSentence(text: string, sentence: string): boolean {
+  let from = 0;
+  while (from <= text.length) {
+    const idx = text.indexOf(sentence, from);
+    if (idx < 0) return false;
+    const beforeOk = idx === 0 || (idx >= 2 && /[.!?]/.test(text[idx - 2]) && text[idx - 1] === " ");
+    const end = idx + sentence.length;
+    const afterOk = end === text.length || text[end] === " ";
+    if (beforeOk && afterOk) return true;
+    from = idx + 1;
+  }
+  return false;
+}
 function proseLabels(view: ExecutorView, text: string, missing: string[], extra: string[]) {
   const st = (s: ExecutorStatement) => (s.assumed ? ASSUMED : "") + s.text;
-  const labelled = (label: string, body: string) => text.includes(label + body) && (label !== "" || !Object.values(PROSE_STRENGTH).some((l) => l && text.includes(l + body)));
+  const reqUnit = (label: string, r: ExecutorView["requirements"][number]) => {
+    const body = label + st(r) + (r.rationale ? RATIONALE + r.rationale : "");
+    return /[.!?]$/.test(body) ? body : `${body}.`;
+  };
   for (const [label, key] of Object.entries(PERMISSION_LABEL)) {
     const items = view.permissions[key];
     if (items.length && !text.includes(label + items.map(st).join("; "))) missing.push(`permissions.${key} not under "${label.trim()}" in prose`);
   }
   view.requirements.forEach((r, i) => {
-    if (!labelled(PROSE_STRENGTH[r.strength], st(r))) missing.push(`requirements[${i}] not stated as ${r.strength} in prose`);
-    for (const [s, l] of Object.entries(PROSE_STRENGTH)) if (l && s !== r.strength && text.includes(l + st(r))) extra.push(`requirements[${i}] stated as ${s} in prose`);
+    if (!hasSentence(text, reqUnit(PROSE_STRENGTH[r.strength], r))) missing.push(`requirements[${i}] not stated as ${r.strength} in prose`);
+    for (const [s, l] of Object.entries(PROSE_STRENGTH)) {
+      if (s === r.strength) continue;
+      if (view.requirements.some((other) => other.strength === s && st(other) === st(r) && other.rationale === r.rationale)) continue;
+      if (hasSentence(text, reqUnit(l, r))) extra.push(`requirements[${i}] stated as ${s} in prose`);
+    }
   });
   view.success.criteria.forEach((a, i) => { if (!text.includes("Done when: " + st(a))) missing.push(`success.criteria[${i}] not under "Done when" in prose`); });
   view.unresolved.forEach((u, i) => {

@@ -2,7 +2,7 @@
    filter chips and the card summaries. Ported from the four-looks mock (docs/ui-critique/four-looks.html), its fixed colours
    replaced by VS Code theme variables, so the board follows the user's theme. */
 
-/* Tokens on body, not .vs: the action menu and the Battle Royale overlay are body children outside the board and use them too.
+/* Tokens on body, not .vs: the action menu is a body child outside the board and uses them too.
    Only the tokens that differ between the side bar and the editor tab sit on .vs, by its data-mode. */
 body {
   --side: var(--vscode-sideBar-background, var(--vscode-editor-background));
@@ -37,13 +37,21 @@ body {
   --queued: var(--status-queued);
   --done: var(--status-done);
   --err: var(--vscode-errorForeground);
+  --meter-ok: var(--vscode-charts-green, #3fa95a);
+  --meter-warn: var(--vscode-charts-yellow, #cca700);
+  --meter-hot: var(--vscode-errorForeground, #f14c4c);
   --font-ui: var(--vscode-font-family);
   --font-mono: var(--vscode-editor-font-family);
 }
-/* Light themes: the chart orange is too pale for text on a light background, so it is darkened toward the editor's text colour. */
-body.vscode-light { --needs: color-mix(in srgb, var(--vscode-charts-orange, #d18616) 65%, var(--strong)); }
-.vs[data-mode="narrow"] { --bg: var(--side); --card: var(--card-side); --pad: 12px; }
-.vs[data-mode="wide"] { --bg: var(--editor); --card: var(--card-ed); --pad: 16px; }
+/* Light themes: darken warm/traffic-light tones toward readable contrast on light backgrounds. */
+body.vscode-light {
+  --needs: color-mix(in srgb, var(--vscode-charts-orange, #d18616) 65%, var(--strong));
+  --meter-ok: #1a7f37;
+  --meter-warn: #9a6700;
+  --meter-hot: var(--vscode-errorForeground, #cf222e);
+}
+.vs[data-mode="narrow"] { --bg: var(--side); --card: var(--card-side); --pad: 8px; }
+.vs[data-mode="wide"] { --bg: var(--editor); --card: var(--card-ed); --pad: 10px; }
 /* High contrast: no fills and no tints. Filled pieces get a border instead (below), and hover an outline. On body with the other
    tokens, so the pieces outside .vs follow it too. */
 body:is(.vscode-high-contrast, .vscode-high-contrast-light) {
@@ -102,9 +110,9 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) {
 .vs [data-provider="codex"] { --p: var(--codex-color); }
 .vs [data-provider="grok"] { --p: var(--grok-color); }
 .vs [data-provider="antigravity"] { --p: var(--antigravity-color); }
-.vs .lv-ok { --c: var(--muted); }
-.vs .lv-warm { --c: var(--needs); }
-.vs .lv-hot { --c: var(--err); }
+.vs .lv-ok { --c: var(--meter-ok); }
+.vs .lv-warm { --c: var(--meter-warn); }
+.vs .lv-hot { --c: var(--meter-hot); }
 .vs .pill { display: inline-flex; align-items: center; gap: 4px; height: 22px; box-sizing: border-box; padding: 0 8px 0 5px; border-radius: 11px;
   font-size: 12px; font-weight: 600; color: var(--c); background: color-mix(in srgb, var(--c) 15%, transparent); white-space: nowrap; flex: none; }
 .vs .sti { display: inline-flex; color: var(--c); flex: none; }
@@ -122,6 +130,14 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) {
   border: 1px solid color-mix(in srgb, var(--p, var(--hair2)) 60%, transparent);
   font-size: 10px; font-weight: 700; color: var(--p, var(--fg)); flex: none; }
 .vs .provider-name { color: var(--p, var(--fg)); font-weight: 600; }
+/* Compact agent colour key (F166): shows all four providers in their configured colours; clicking opens entomatical.agentColors in Settings. */
+.vs .agent-key { display: inline-flex; flex-wrap: wrap; align-items: center; align-self: flex-start; gap: 4px 8px; max-width: 100%; min-height: 22px;
+  margin: 0; padding: 2px 4px; border: 1px solid transparent; border-radius: 4px; background: none; color: var(--muted); cursor: pointer; font: inherit; font-size: 11px; line-height: 16px; }
+.vs .agent-key:hover { background: var(--sec); border-color: var(--hair); }
+.vs .ak-item { display: inline-flex; align-items: center; gap: 4px; padding: 0 6px; border-radius: 9px; white-space: nowrap;
+  background: color-mix(in srgb, var(--p) 14%, transparent); border: 1px solid color-mix(in srgb, var(--p) 45%, transparent); }
+.vs .ak-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--p); flex: none; }
+.vs .ak-name { color: var(--p); font-weight: 600; }
 .vs .age { font-size: 12px; color: var(--muted); white-space: nowrap; font-variant-numeric: tabular-nums; flex: none; }
 .vs .count { min-width: 20px; box-sizing: border-box; padding: 0 6px; border-radius: 9px; background: var(--sec); color: var(--muted);
   font-size: 12px; font-weight: 600; line-height: 18px; text-align: center; flex: none; }
@@ -136,12 +152,13 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) {
 
 .vs .meter { display: inline-block; width: 36px; height: 6px; border-radius: 3px; background: var(--track); overflow: hidden; flex: none; }
 .vs .meter > i { display: block; height: 100%; border-radius: 3px; background: var(--c); }
+.vs .meter > i[data-zero] { min-width: 3px; }
 
-.vs .none { margin: 0; padding: 8px 0; color: var(--muted); }
-.vs .empty { margin: auto; display: flex; flex-direction: column; align-items: center; gap: 8px; text-align: center; padding: 32px 16px; max-width: 360px; }
+.vs .none { margin: 0; padding: 6px 0; color: var(--muted); }
+.vs .empty { margin: auto; display: flex; flex-direction: column; align-items: center; gap: 6px; text-align: center; padding: 20px 12px; max-width: 360px; }
 .vs .empty h3 { font-size: 16px; font-weight: 600; color: var(--strong); }
 .vs .empty p { margin: 0; color: var(--muted); }
-.vs .empty .acts { justify-content: center; margin-top: 8px; }
+.vs .empty .acts { justify-content: center; margin-top: 6px; }
 
 /* Filter chips wrap onto a second line in a narrow panel rather than scroll sideways out of sight. */
 .vs .fchips { display: flex; flex-wrap: wrap; gap: 4px; flex: none; }
@@ -157,41 +174,43 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) {
 .vs .fc.on:is(.s-needs, .s-review, .s-running) { background: color-mix(in srgb, var(--c) 18%, var(--bg)); color: var(--strong); border-color: var(--c); }
 .vs .fc.on:is(.s-needs, .s-review, .s-running) .fc-dot { background: var(--c); }
 
-.vs .grp { display: flex; align-items: center; gap: 8px; padding: 8px 12px 4px; font-size: 12px; font-weight: 600; color: var(--strong); }
+.vs .grp { display: flex; align-items: center; gap: 6px; padding: 6px 10px 3px; font-size: 12px; font-weight: 600; color: var(--strong); }
 .vs .grp.s-needs { color: var(--needs); }
-.vs[data-mode="narrow"] .grp { padding: 4px 0 0; }
-.vs .grp-btn { display: flex; align-items: center; gap: 8px; flex: 1; min-height: 24px; margin: -2px -4px; padding: 2px 4px; border: 0; border-radius: 4px;
+.vs[data-mode="narrow"] .grp { padding: 3px 0 0; }
+.vs .grp-btn { display: flex; align-items: center; gap: 6px; flex: 1; min-height: 24px; margin: -2px -4px; padding: 2px 4px; border: 0; border-radius: 4px;
   background: none; color: inherit; cursor: pointer; font: inherit; text-align: left; }
 .vs .grp-btn:hover { background: var(--sec); }
 
 /* The top row and its New task bar. The row wraps in a very narrow panel instead of squeezing the bar to nothing. */
-.vs .l-top { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
-.vs .newbar { flex: 1 1 auto; display: flex; align-items: center; gap: 8px; min-height: 28px; box-sizing: border-box; padding: 0 10px;
-  border: 1px solid var(--inb); border-radius: 4px; background: var(--input); color: var(--muted); cursor: pointer;
-  font: inherit; text-align: left; white-space: nowrap; overflow: hidden; }
-.vs .newbar:hover { color: var(--fg); }
-.vs .newbar > span { flex: 1; overflow: hidden; text-overflow: ellipsis; }
+.vs .l-top { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.vs[data-mode="narrow"] .l-top { gap: 4px; }
+.vs[data-mode="narrow"] .l-top > .b-pri { padding-inline: 10px; }
+.vs .newbar { flex: 0 0 auto; display: inline-flex; align-items: center; gap: 6px; min-height: 28px; box-sizing: border-box; padding: 0 10px;
+  border: 1px solid var(--inb); border-radius: 4px; background: var(--input); color: var(--fg); cursor: pointer;
+  font: inherit; font-weight: 500; text-align: left; white-space: nowrap; }
+.vs .newbar:hover { background: var(--sec); color: var(--strong); }
+.vs .newbar > span { overflow: hidden; text-overflow: ellipsis; }
 
 /* Tiles (Lanes). F52 skin: 3 px left stripe in status colour, 2 px top edge in provider colour, Needs you tint/title, Done muted title. */
-.vs .tile { position: relative; display: flex; flex-direction: column; gap: 8px; padding: 12px; background: var(--card); border: 1px solid var(--hair);
-  border-radius: 6px; overflow: hidden; cursor: pointer; }
-.vs .tile:not([data-battle]) { border-left: 3px solid var(--c); }
-.vs .tile:not([data-battle])::before { content: ""; position: absolute; top: 0; left: 0; right: 0; height: 2px; background: var(--p); pointer-events: none; }
+.vs .tile { position: relative; display: flex; flex-direction: column; gap: 5px; padding: 8px 10px; background: var(--card); border: 1px solid var(--hair);
+  border-radius: 6px; overflow: hidden; cursor: pointer; contain: layout style; content-visibility: auto; contain-intrinsic-size: auto 130px; }
+.vs .tile { border-left: 3px solid var(--c); }
+.vs .tile::before { content: ""; position: absolute; top: 0; left: 0; right: 0; height: 2px; background: var(--p); pointer-events: none; }
 .vs .tile:hover { border-color: var(--hair2); }
-.vs .tile:not([data-battle]):hover { border-left-color: var(--c); }
+.vs .tile:hover { border-left-color: var(--c); }
 .vs .tile.on { border-color: var(--focus); box-shadow: 0 0 0 1px var(--focus); }
-.vs .tile.on:not([data-battle]) { border-left-color: var(--c); }
-.vs .tile.s-needs:not([data-battle]) { background: color-mix(in srgb, var(--needs) 8%, var(--card)); }
-.vs .tile.s-needs:not([data-battle]) .tt { color: var(--needs); }
-.vs .tile.s-done:not([data-battle]) .tt { color: var(--muted); font-weight: 500; }
+.vs .tile.on { border-left-color: var(--c); }
+.vs .tile.s-needs { background: color-mix(in srgb, var(--needs) 8%, var(--card)); }
+.vs .tile.s-needs .tt { color: var(--needs); }
+.vs .tile.s-done .tt { color: var(--muted); font-weight: 500; }
 .vs .t-h { display: flex; gap: 8px; align-items: baseline; justify-content: space-between; }
 .vs .tt { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; min-height: 0; padding: 0; border: 0; border-radius: 0;
   background: none; color: var(--strong); cursor: pointer; font: inherit; font-size: 14px; font-weight: 600; line-height: 1.3; text-align: left; }
-.vs .t-m { display: flex; flex-wrap: wrap; gap: 6px 8px; align-items: center; }
-.vs .acts { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.vs .t-m { display: flex; flex-wrap: wrap; gap: 4px 6px; align-items: center; }
+.vs .acts { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 /* Stop and More stay together at the right end, also when the row wraps. In a row narrower than the two of them
    (a 180 px Focus hero), More drops below Stop at the right instead of sticking out of the row. */
-.vs .acts-end { display: inline-flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; align-items: center; margin-left: auto; flex: none;
+.vs .acts-end { display: inline-flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; align-items: center; margin-left: auto; flex: none;
   max-width: 100%; }
 /* In a tile a chip keeps to one line and ends in an ellipsis when the tile is narrower; the full card shows it whole. */
 .vs .t-m .chip:not(details) { display: inline-block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; line-height: 18px; }
@@ -206,30 +225,30 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) {
 .vs .k-s { color: var(--c); font-weight: 600; white-space: nowrap; flex: none; }
 
 /* List rows (Inbox, Focus, Table narrow, a card's run section). F52 skin: 3 px status stripe on left, 2 px provider edge on top. */
-.vs .srow { position: relative; display: flex; gap: 10px; padding: 8px 12px; border-left: 3px solid transparent; cursor: pointer; }
-.vs .srow:not([data-battle]) { border-left-color: var(--c); }
-.vs .srow:not([data-battle])::before { content: ""; position: absolute; top: 0; left: 0; right: 0; height: 2px; background: var(--p); pointer-events: none; }
+.vs .srow { position: relative; display: flex; gap: 8px; padding: 6px 10px; border-left: 3px solid transparent; cursor: pointer;
+  contain: layout style; content-visibility: auto; contain-intrinsic-size: auto 56px; }
+.vs .srow { border-left-color: var(--c); }
+.vs .srow::before { content: ""; position: absolute; top: 0; left: 0; right: 0; height: 2px; background: var(--p); pointer-events: none; }
 .vs .srow:hover { background: var(--sec); }
-.vs .srow.on { background: var(--selbg); border-left-color: var(--focus); }
-.vs .srow.on:not([data-battle]) { border-left-color: var(--c); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--focus) 55%, transparent); }
-.vs .srow.s-needs:not([data-battle]) { background: color-mix(in srgb, var(--needs) 8%, transparent); }
-.vs .srow.s-needs:not([data-battle]):hover { background: color-mix(in srgb, var(--needs) 14%, transparent); }
-.vs .srow.s-needs.on:not([data-battle]) { background: color-mix(in srgb, var(--needs) 12%, var(--selbg)); }
-.vs .srow.s-needs:not([data-battle]) .tt { color: var(--needs); }
-.vs .srow.s-done:not([data-battle]) .tt { color: var(--muted); font-weight: 500; }
+.vs .srow.on { background: var(--selbg); border-left-color: var(--c); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--focus) 55%, transparent); }
+.vs .srow.s-needs { background: color-mix(in srgb, var(--needs) 8%, transparent); }
+.vs .srow.s-needs:hover { background: color-mix(in srgb, var(--needs) 14%, transparent); }
+.vs .srow.s-needs.on { background: color-mix(in srgb, var(--needs) 12%, var(--selbg)); }
+.vs .srow.s-needs .tt { color: var(--needs); }
+.vs .srow.s-done .tt { color: var(--muted); font-weight: 500; }
 .vs .srow > .sti { margin-top: 1px; }
-.vs .row-m { flex: 1; display: flex; flex-direction: column; gap: 3px; }
-.vs .row-t { display: flex; gap: 8px; align-items: baseline; justify-content: space-between; }
+.vs .row-m { flex: 1; display: flex; flex-direction: column; gap: 2px; }
+.vs .row-t { display: flex; gap: 6px; align-items: baseline; justify-content: space-between; }
 .vs .srow .tt { font-size: 13px; -webkit-line-clamp: 1; }
 .vs[data-mode="narrow"] .srow .tt { -webkit-line-clamp: 2; }
-.vs .row-s { display: flex; gap: 8px; align-items: center; }
+.vs .row-s { display: flex; gap: 6px; align-items: center; }
 .vs .row-s > .ln { flex: 1; }
-.vs .srow.kid { padding-left: 38px; }
+.vs .srow.kid { padding-left: 32px; }
 .vs .srow.kid .tt { font-weight: 500; }
 .vs .rows { background: var(--card); border: 1px solid var(--hair); border-radius: 6px; overflow: hidden; }
-.vs .rows > .srow { padding: 8px 10px; }
+.vs .rows > .srow { padding: 6px 8px; }
 .vs .rows > .srow + .srow { border-top: 1px solid var(--hair); }
-.vs .rows > .srow.kid { padding-left: 36px; }
+.vs .rows > .srow.kid { padding-left: 30px; }
 
 /* High contrast, the pieces: borders where the fills were, a dashed outline on hover, a solid one on the selected summary. */
 body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs :is(.b-pri, .b-sec) { border-color: var(--vscode-contrastBorder); }
@@ -241,13 +260,21 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .count { border:
 body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .meter { outline: 1px solid var(--vscode-contrastBorder); }
 body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .fc.on { background: transparent; color: var(--strong); border-color: var(--vscode-contrastActiveBorder); }
 body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .fc.on .fc-dot { background: currentColor; }
-body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs :is(.tile, .srow, .card):not([data-battle])::before { display: none; }
-body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs :is(.tile, .srow, .card):not([data-battle]) { background: transparent; border-color: var(--vscode-contrastBorder); }
-body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs :is(.pb, .provider-name) { color: inherit; background: transparent; border-color: var(--vscode-contrastBorder); }
-body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs :is(.b, .fc, .grp-btn, .k-open, .newbar):enabled:hover,
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs :is(.tile, .srow, .card)::before { display: none; }
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs :is(.tile, .srow, .card),
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .srow.s-needs:is(:hover, .on) { background: transparent; border-color: var(--vscode-contrastBorder); }
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs :is(.pb, .provider-name, .ak-item, .ak-name) { color: inherit; background: transparent; border-color: var(--vscode-contrastBorder); }
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .ak-dot { background: currentColor; }
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs :is(.b, .fc, .grp-btn, .k-open, .newbar, .agent-key, .usage-btn, .rail, .dock-set):enabled:hover,
 body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs :is(.tile, .srow):hover { outline: 1px dashed var(--vscode-contrastActiveBorder); outline-offset: -1px; }
 body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs :is(.tile, .srow).on { outline: 1px solid var(--vscode-contrastActiveBorder); outline-offset: -1px; }
 
 @media (prefers-reduced-motion: reduce) {
   .vs .spin { animation: none; }
 }
+/* FR-03 unread dot & FR-04 pin indicator on summaries (without altering F52 status/provider skins). */
+.vs .unread-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--running); flex: none; align-self: center; }
+.vs .s-needs .unread-dot { background: var(--needs); }
+.vs .pin-mark { display: inline-flex; align-items: center; color: var(--muted); flex: none; }
+.vs .pin-mark .ic { width: 13px; height: 13px; }
+.vs .fc-stale { --c: var(--needs); }

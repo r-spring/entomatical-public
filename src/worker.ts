@@ -11,6 +11,8 @@ import { acpModelChoice, startAcp, type AcpProvider } from "./acp";
 import { claudeModelId, exactModel, isExactModel, newestOf, parseModel } from "./models";
 import { isTempRoot, makeTemp, tempRoot, workspaceRepo } from "./workspace";
 import { programPath } from "./program";
+import { claudeBinary, claudeCommand } from "./sessions";
+import { formatRefusalFor, limitOf, loginOf, parseLimitMessage, recordRefusal, recordSuccess, type LimitInfo } from "./limits";
 
 /** A Claude short name (haiku, sonnet, fable, opus), or an exact id the claude binary lists (claude-opus-4-8; models.ts claudeChoices). */
 export type TextModel = string;
@@ -62,16 +64,18 @@ export function newestModel(models: Array<{ model: string; hidden?: boolean }>, 
   return found;
 }
 
-/** The claude binary to spawn: the native one on Windows when installed, else what PATH gives. */
-export function claudeBinary(): string {
-  const native = path.join(os.homedir(), ".local", "bin", "claude.exe");
-  return process.platform === "win32" && fs.existsSync(native) ? native : programPath("claude");
-}
+/** The claude binary to spawn: centralized in sessions.ts so .exe is preferred and .cmd/.bat shims resolve cleanly. */
+export { claudeBinary, claudeCommand };
 
+const STRIP_WORKER_ENV = new Set([
+  "CLAUDECODE", "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_EFFORT_LEVEL",
+  "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN",
+  "OPENAI_API_KEY", "CODEX_API_KEY", "ENTOMATICAL_OPERATOR_TOKEN",
+]);
 export function environment(configDir: string) {
   const env = { ...process.env };
   // Providers own their authentication. Do not inherit an unrelated task's provider/account.
-  for (const key of ["CLAUDECODE", "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_EFFORT_LEVEL", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "OPENAI_API_KEY"]) delete env[key];
+  for (const key of Object.keys(env)) if (STRIP_WORKER_ENV.has(key.toUpperCase())) delete env[key];
   if (configDir) env.CLAUDE_CONFIG_DIR = configDir;
   // A helper folder in the workspace's .entomatical/tmp: git must not climb from there into the repository (workspace.ts).
   const repo = workspaceRepo();
@@ -127,17 +131,32 @@ export function parseClaudeResponse(parsed: any, member: string, requestedModel 
     attribution: { method, primaryModel: actual, auxiliaryModels: models.filter(model => model !== actual) } } };
 }
 
+export interface ProviderFailure {
+  message?: string;
+  limited: boolean;
+  window?: string;
+  model?: string;
+  resetsAt?: number;
+  until?: number;
+  untilKnown?: boolean;
+}
+
 /**
  * The provider's own reason for a failed call, and whether it was a usage limit. Seen 28 Oct 2026: a Claude account over its
  * Fable limit exits 1 with nothing on stderr; its JSON holds a rejected rate_limit_event and a result "You've reached your Fable limit…".
  */
-export function providerFailure(stdout: string, stderr: string, claude: boolean): { message?: string; limited: boolean } {
-  let message: string | undefined, limited = false;
+export function providerFailure(stdout: string, stderr: string, claude: boolean, parsedClaude?: unknown): ProviderFailure {
+  let message: string | undefined, limited = false, resetsAt: number | undefined;
   if (claude) {
     let events: any[] = [];
-    try { const parsed = JSON.parse(stdout); events = Array.isArray(parsed) ? parsed : [parsed]; } catch { /* not JSON: stderr is all there is */ }
+    try { const parsed = parsedClaude !== undefined ? parsedClaude : JSON.parse(stdout); events = Array.isArray(parsed) ? parsed : [parsed]; } catch { /* not JSON: stderr is all there is */ }
     for (const e of events) {
-      if (e?.type === "rate_limit_event" && e.rate_limit_info?.status === "rejected") limited = true;
+      if (e?.type === "rate_limit_event" && e.rate_limit_info?.status === "rejected") {
+        limited = true;
+        if (typeof e.rate_limit_info.resetsAt === "number" && Number.isFinite(e.rate_limit_info.resetsAt) && e.rate_limit_info.resetsAt > 0) {
+          resetsAt = e.rate_limit_info.resetsAt;
+        }
+      }
       if (e?.type === "assistant" && e.error === "rate_limit") limited = true;
       if (e?.type === "result" && (e.is_error || e.api_error_status)) {
         if (typeof e.result === "string" && e.result.trim()) message = e.result.trim();
@@ -148,9 +167,21 @@ export function providerFailure(stdout: string, stderr: string, claude: boolean)
     for (const line of stdout.split("\n").filter(Boolean)) {
       try { const e = JSON.parse(line); const m = e?.error?.message ?? (e?.type === "error" ? e.message : undefined); if (typeof m === "string" && m.trim()) message = m.trim(); } catch { /* partial line */ }
     }
-    if (message && /\b429\b|rate limit|usage limit/i.test(message)) limited = true;
   }
-  return { message: message ?? (stderr.trim().split("\n").filter(Boolean).at(-1) || undefined), limited };
+  const finalMessage = message ?? (stderr.trim().split("\n").filter(Boolean).at(-1) || undefined);
+  const parsed = parseLimitMessage(claude ? "claude" : "codex", finalMessage, { resetsAt, errorCode: limited ? "rate_limit" : undefined });
+  if (parsed) {
+    return {
+      message: finalMessage,
+      limited: true,
+      window: parsed.window,
+      ...(parsed.model ? { model: parsed.model } : {}),
+      ...(resetsAt !== undefined ? { resetsAt } : {}),
+      ...(parsed.until !== undefined ? { until: parsed.until } : {}),
+      untilKnown: parsed.untilKnown,
+    };
+  }
+  return { message: finalMessage, limited: false };
 }
 const accountLabel = (configDir: string) => (configDir ? path.basename(configDir) : "~/.claude");
 
@@ -317,19 +348,48 @@ async function call(job: Job, dir: string, model: string, prompt: string, schema
   let streaming = !!job.onOutput;
   // The packet is supplied on stdin; no shell interpolation or command-line prompt length limits.
   // A Claude call that hits a usage limit runs again on the next signed-in account (the CLI holds each folder's own login).
+  // Accounts already marked limited in the limit record are skipped up front (FR-26 item 12).
   const accounts = claude ? [job.configDir, ...(job.fallbackConfigDirs ?? []).filter((d) => d !== job.configDir)] : [job.configDir];
   const limitedOn: string[] = [];
   const attempts: HelperAttempt[] = [];
   const operationStarted = Date.now();
   let result: CallResult | undefined;
+  let skippedLimit: { label: string; limit: LimitInfo } | undefined;
+  const runnableAccounts: string[] = [];
   for (const configDir of accounts) {
+    const acct = { name: claude ? accountLabel(configDir) : "Codex", provider: claude ? "claude" : "codex", configDir: claude ? configDir : "" };
+    const hit = limitOf(acct, claude ? model : undefined);
+    if (hit) {
+      const label = claude ? accountLabel(configDir) : "Codex";
+      limitedOn.push(label);
+      skippedLimit ??= { label, limit: hit };
+      if (claude) job.onOutput?.(`Skipping ${label} (${hit.window}); trying the next signed-in account.`);
+      continue;
+    }
+    runnableAccounts.push(configDir);
+  }
+  if (!runnableAccounts.length && skippedLimit) {
+    const reason = formatRefusalFor(skippedLimit.label, skippedLimit.limit, skippedLimit.limit.model ? model : undefined);
+    const message = claude
+      ? `Every signed-in Claude account hit a usage limit (${limitedOn.join(", ")}). ${reason}`
+      : reason;
+    throw Object.assign(new Error(message), {
+      limited: true,
+      allLimited: true,
+      accounts: limitedOn,
+      reason,
+      attempts,
+      durationMs: Date.now() - operationStarted,
+    });
+  }
+  for (const configDir of runnableAccounts) {
     try {
       result = { ...(await attemptOnce(configDir)), configDir, attempts, durationMs: Date.now() - operationStarted, inputKey };
       if (limitedOn.length) result.note = `${limitedOn.join(", ")} hit a usage limit, so ${accountLabel(configDir)} answered instead.`;
       break;
     } catch (e) {
       const limited = !!(e as { limited?: boolean }).limited;
-      if (!limited || configDir === accounts.at(-1)) {
+      if (!limited || configDir === runnableAccounts.at(-1)) {
         // Every account was limited only when the last one was too; textJob moves Fable to Opus on allLimited. A cancel, timeout or
         // other failure after an earlier limit is reported as what it was (it used to read "every account hit a usage limit").
         const labels = [...limitedOn, accountLabel(configDir)], reason = e instanceof Error ? e.message : String(e);
@@ -367,7 +427,12 @@ async function call(job: Job, dir: string, model: string, prompt: string, schema
     const agents = claude ? undefined : codexAgentsNote(wslDistro);
     if (agents) job.onOutput?.(agents);
     const exec = neutralExecutionDir();
-    const run = wslDistro ? wslCommand({ distro: wslDistro }, args, exec.dir) : { file: binary, args };
+    const spawnEnv = wslDistro ? { ...environment(configDir), WSL_UTF8: "1" } : environment(configDir);
+    const run: { file: string; args: string[]; verbatim?: true } = wslDistro
+      ? wslCommand({ distro: wslDistro }, args, exec.dir)
+      : claude
+        ? claudeCommand(binary, args, spawnEnv)
+        : { file: binary, args };
     // The inline schema is long and already saved beside the receipt; the recorded argv names that file instead.
     const shownArgs = run.args.map((a, i) => (run.args[i - 1] === "--json-schema" ? `<${path.basename(schemaFile)}>` : a));
     const record: HelperAttempt = { n: attempts.length + 1, provider: claude ? "claude" : "codex", account: claude ? accountLabel(configDir) : "the Codex account",
@@ -383,7 +448,7 @@ async function call(job: Job, dir: string, model: string, prompt: string, schema
     const removeExec = () => { try { fs.rmSync(exec.dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch { /* left for the OS to clean */ } };
     // WSL_UTF8: wsl.exe's own messages come as UTF-16 otherwise (F20-4, 3482f4's review).
     // On POSIX, spawn detached into its own process group so cancel/timeout kills helper subprocesses too.
-    const child = spawn(run.file, run.args, { cwd: exec.dir, env: wslDistro ? { ...environment(configDir), WSL_UTF8: "1" } : environment(configDir), windowsHide: true, detached: process.platform !== "win32" });
+    const child = spawn(run.file, run.args, { cwd: exec.dir, env: spawnEnv, windowsHide: true, detached: process.platform !== "win32", ...(run.verbatim ? { windowsVerbatimArguments: true } : {}) });
     // Decode as streams: a multi-byte character split across two chunks used to become U+FFFD and could be applied into a draft (F19-1).
     child.stdout.setEncoding("utf8"); child.stderr.setEncoding("utf8");
     let killTimer: NodeJS.Timeout | undefined;
@@ -392,8 +457,10 @@ async function call(job: Job, dir: string, model: string, prompt: string, schema
     // On POSIX, kill the process group with SIGTERM and escalate to SIGKILL if it ignores SIGTERM.
     const kill = () => {
       if (process.platform === "win32") {
-        if (child.pid) execFile(programPath("taskkill"), ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true }, () => { try { child.kill(); } catch { /* exited */ } });
-        else try { child.kill(); } catch { /* exited */ }
+        if (child.pid) execFile(programPath("taskkill"), ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true }, (err) => {
+          if (err && child.exitCode === null && child.signalCode === null) try { child.kill(); } catch { /* exited */ }
+        });
+        else if (child.exitCode === null && child.signalCode === null) try { child.kill(); } catch { /* exited */ }
         return;
       }
       const pid = child.pid;
@@ -483,7 +550,7 @@ async function call(job: Job, dir: string, model: string, prompt: string, schema
       if (e.code === "EPIPE" || e.code === "ERR_STREAM_DESTROYED" || e.code === "EOF") return;
       signal.removeEventListener("abort", cancel); clearKillTimer(); end("failed", e); kill(); removeExec(); reject(e);
     });
-    child.on("close", code => {
+    child.on("close", async code => {
       signal.removeEventListener("abort", cancel);
       clearKillTimer();
       removeExec();
@@ -495,25 +562,42 @@ async function call(job: Job, dir: string, model: string, prompt: string, schema
         // A streamed Claude call is saved and parsed as the same JSON array a non-streamed one prints.
         if (claude && stream) stdout = JSON.stringify(events);
         // The raw output is kept even after a cancel: it is evidence. Each attempt also gets its own copy, so a later attempt cannot overwrite it.
-        fs.writeFileSync(providerOutput, stdout);
+        await fs.promises.writeFile(providerOutput, stdout);
         record.providerOutput = path.basename(providerOutput);
-        Object.assign(record, providerTelemetry(stdout, claude));
+        let parsedClaude: unknown;
+        if (claude) {
+          if (stream) parsedClaude = events;
+          else try { parsedClaude = JSON.parse(stdout); } catch { /* unparseable: handled below */ }
+        }
+        Object.assign(record, providerTelemetry(stdout, claude, parsedClaude));
         if (code !== 0 && claude && stream && /unknown option|unrecognized|thinking-display|include-partial-messages/i.test(stderr)) {
           end("no-stream", "This Claude CLI does not support streamed output.");
           throw Object.assign(new Error("This Claude CLI does not support streamed output."), { noStream: true });
         }
         if (code !== 0) {
-          const failure = providerFailure(stdout, stderr, claude);
+          const failure = providerFailure(stdout, stderr, claude, parsedClaude);
+          if (failure.limited) {
+            try {
+              const acct = { name: claude ? accountLabel(configDir) : "Codex", provider: claude ? "claude" : "codex", configDir: claude ? configDir : "" };
+              recordRefusal({ provider: claude ? "claude" : "codex", login: loginOf(acct), model: failure.model, window: failure.window, until: failure.until, untilKnown: failure.untilKnown, at: Date.now(), source: `helper:${job.member}`, message: failure.message });
+            } catch { /* best effort */ }
+          }
           throw Object.assign(new Error(`${claude ? "Claude" : "Codex"} on ${claude ? accountLabel(configDir) : "the Codex account"} stopped (exit ${code}): ${failure.message || "it gave no reason; check its sign-in and model access"}`), { limited: failure.limited, reason: failure.message,
             exitCode: code, stderrTail: stderr.slice(-2048) }); // F103: the error log keeps the runner's exit code and the end of its stderr
         }
         let value: any, actual = model, usage: unknown;
         if (claude) {
           let answer;
-          try { answer = parseClaudeResponse(JSON.parse(stdout), job.member, model); }
+          try { answer = parseClaudeResponse(parsedClaude !== undefined ? parsedClaude : JSON.parse(stdout), job.member, model); }
           catch (e) {
-            const failure = providerFailure(stdout, stderr, true);
-            if (failure.limited) throw Object.assign(new Error(`Claude on ${accountLabel(configDir)} hit a usage limit: ${failure.message || e}`), { limited: true, reason: failure.message });
+            const failure = providerFailure(stdout, stderr, true, parsedClaude);
+            if (failure.limited) {
+              try {
+                const acct = { name: accountLabel(configDir), provider: "claude", configDir };
+                recordRefusal({ provider: "claude", login: loginOf(acct), model: failure.model, window: failure.window, until: failure.until, untilKnown: failure.untilKnown, at: Date.now(), source: `helper:${job.member}`, message: failure.message });
+              } catch { /* best effort */ }
+              throw Object.assign(new Error(`Claude on ${accountLabel(configDir)} hit a usage limit: ${failure.message || e}`), { limited: true, reason: failure.message });
+            }
             throw e;
           }
           value = answer.value; actual = answer.model; usage = answer.usage;
@@ -522,18 +606,25 @@ async function call(job: Job, dir: string, model: string, prompt: string, schema
           value = answer.value; usage = answer.usage;
           if (record.outcome === "running") { out?.(answer.text, "answer"); out?.("Answer received."); }
         }
-        if (record.outcome === "cancelled") { keepAttemptOutput(); return; } // cancelled while the answer arrived: the cancel stands
+        if (record.outcome === "cancelled") { await keepAttemptOutput(); return; } // cancelled while the answer arrived: the cancel stands
         end("answered");
+        try {
+          const acct = { name: claude ? accountLabel(configDir) : "Codex", provider: claude ? "claude" : "codex", configDir: claude ? configDir : "" };
+          recordSuccess({ provider: claude ? "claude" : "codex", login: loginOf(acct), model: claude ? actual : undefined, at: started, kind: "stop" });
+        } catch { /* best effort */ }
         job.onOutput?.(`${actual} answered after ${Math.round((Date.now() - started) / 1000)} s.`);
         resolve({ value, model: actual, usage, elapsedMs: Date.now() - started });
-      } catch (e) { end((e as { limited?: boolean }).limited ? "limited" : "failed", e); keepAttemptOutput(); reject(e); }
+      } catch (e) { end((e as { limited?: boolean }).limited ? "limited" : "failed", e); await keepAttemptOutput(); reject(e); }
     });
     // An attempt that did not answer keeps its own copy, so the next attempt's output cannot overwrite it; the answer stays in the
     // canonical file only (one copy per attempt, item 6 of session 3482f4's second review).
-    function keepAttemptOutput() {
-      if (!fs.existsSync(providerOutput)) return;
-      record.providerOutput = `${key}.attempt-${record.n}.provider-output.jsonl`;
-      try { fs.copyFileSync(providerOutput, path.join(dir, record.providerOutput)); } catch { /* evidence only */ }
+    async function keepAttemptOutput() {
+      if (!record.providerOutput) return;
+      const copyName = `${key}.attempt-${record.n}.provider-output.jsonl`;
+      try {
+        await fs.promises.copyFile(providerOutput, path.join(dir, copyName));
+        record.providerOutput = copyName;
+      } catch { /* evidence only */ }
     }
     child.stdin.end(prompt);
   });
@@ -550,6 +641,11 @@ async function call(job: Job, dir: string, model: string, prompt: string, schema
   async function acpAttempt(provider: AcpProvider, attempts: HelperAttempt[]): Promise<CallResult> {
     const name = provider === "grok" ? "Grok" : "Antigravity", started = Date.now();
     const account = provider === "grok" ? accountLabel(job.configDir) : "the shared Antigravity sign-in";
+    const acct = { name: account, provider, configDir: job.configDir };
+    const existingLimit = limitOf(acct, model || undefined);
+    if (existingLimit) {
+      throw Object.assign(new Error(formatRefusalFor(account, existingLimit, existingLimit.model ? model : undefined)), { limited: true, allLimited: true });
+    }
     if (signal.aborted) throw new Error("Text generation cancelled.");
     const exec = neutralExecutionDir();
     const record: HelperAttempt = { n: attempts.length + 1, provider, account, model, effort, stream: !!job.onOutput,
@@ -614,20 +710,28 @@ async function call(job: Job, dir: string, model: string, prompt: string, schema
       };
       await Promise.race([turn(), cancelled, usedTool]);
     } catch (e) {
-      end("failed", e);
+      const msg = e instanceof Error ? e.message : String(e);
+      const parsed = parseLimitMessage(provider, msg);
+      if (parsed) {
+        try {
+          recordRefusal({ provider, login: loginOf(acct), model: parsed.model, window: parsed.window, until: parsed.until, untilKnown: parsed.untilKnown, at: Date.now(), source: `helper:${job.member}`, message: msg });
+        } catch { /* best effort */ }
+      }
+      end(parsed ? "limited" : "failed", e);
       throw e instanceof Error && /^(Agent exited|Agent did not initialize)/.test(e.message) ? new Error(`${name} on ${account} stopped: ${e.message} Check its sign-in.`) : e;
     } finally {
       signal.removeEventListener("abort", onAbort);
       try { session?.close(); } catch { /* already closed */ }
-      try { fs.rmSync(exec.dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch { /* left for the OS to clean */ }
+      void fs.promises.rm(exec.dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }).catch(() => { /* left for the OS to clean */ });
       // The agent's public answer text and turn outcome are the evidence; thoughts and tool input are not kept.
-      try { fs.writeFileSync(providerOutput, JSON.stringify({ provider, stopReason: stopReason ?? null, answer }) + "\n"); record.providerOutput = path.basename(providerOutput); } catch { /* evidence only */ }
+      try { await fs.promises.writeFile(providerOutput, JSON.stringify({ provider, stopReason: stopReason ?? null, answer }) + "\n"); record.providerOutput = path.basename(providerOutput); } catch { /* evidence only */ }
     }
     if (stopReason !== "end_turn") { const e = new Error(`${name} on ${account} ended its turn with ${stopReason ?? "no outcome"}, not an answer.`); end("failed", e); throw e; }
     const value = jsonAnswer(answer);
     if (!value) { const e = new Error(`${name} returned no structured answer; inspect its saved provider output.`); end("failed", e); throw e; }
     end("answered");
     const actual = record.reported.model ?? model;
+    try { recordSuccess({ provider, login: loginOf(acct), model: actual || undefined, at: started, kind: "stop" }); } catch { /* best effort */ }
     out?.(`${actual || name} answered after ${Math.round((Date.now() - started) / 1000)} s.`);
     return { value, model: actual, usage: null, elapsedMs: Date.now() - started };
   }
@@ -644,12 +748,12 @@ export function jsonAnswer(text: string): Record<string, unknown> | undefined {
 }
 
 /** What the provider itself reported about an attempt: its model, cwd and CLI version (Claude's init event), usage and cost estimate. */
-function providerTelemetry(stdout: string, claude: boolean): Pick<HelperAttempt, "reported" | "usage" | "costUsd"> {
+function providerTelemetry(stdout: string, claude: boolean, parsedClaude?: unknown): Pick<HelperAttempt, "reported" | "usage" | "costUsd"> {
   const reported: HelperAttempt["reported"] = { model: null, cwd: null, version: null };
   let usage: unknown = null, costUsd: number | null = null;
   try {
     if (claude) {
-      const parsed = JSON.parse(stdout), events: any[] = Array.isArray(parsed) ? parsed : [parsed];
+      const parsed = parsedClaude !== undefined ? parsedClaude : JSON.parse(stdout), events: any[] = Array.isArray(parsed) ? parsed : [parsed];
       const init = events.find((e) => e?.type === "system" && e.subtype === "init");
       if (typeof init?.cwd === "string") reported.cwd = init.cwd;
       if (typeof init?.claude_code_version === "string") reported.version = init.claude_code_version;
@@ -769,8 +873,10 @@ export async function runChecks(jobFile: string) {
         const timer = limit ? setTimeout(() => {
           timedOut = true;
           if (process.platform === "win32") {
-            if (child.pid !== undefined) execFile(programPath("taskkill"), ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true }, (err) => { if (err) child.kill(); });
-            else child.kill();
+            if (child.pid !== undefined) execFile(programPath("taskkill"), ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true }, (err) => {
+              if (err && child.exitCode === null && child.signalCode === null) try { child.kill(); } catch { /* exited */ }
+            });
+            else if (child.exitCode === null && child.signalCode === null) try { child.kill(); } catch { /* exited */ }
           } else if (gpid !== undefined) {
             try { process.kill(-gpid, "SIGKILL"); } catch { child.kill("SIGKILL"); }
           } else {

@@ -117,7 +117,7 @@ export type VoiceEvents = { text: (sentence: string) => void; recording: () => v
 export const LIVE_STEP_SECONDS = 1;
 function startRecorder(recorder: string) {
   const args = /\.exe$/i.test(recorder) ? [] : ["-q", "-f", "S16_LE", "-r", "16000", "-c", "1", "-t", "raw", "-"];
-  return spawn(programPath(recorder), args, { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+  return spawn(programPath(recorder), args, { env: speechEnv(recorder), stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
 }
 
 /** Bounded record-then-transcribe. Audio is uploaded only after Stop. Parakeet with `on.partial` also transcribes the recording so far, locally, while it runs. */
@@ -147,6 +147,7 @@ export function dictate(options: SpeechOptions, on: VoiceEvents, recorder = "are
     if (stopping || controller.signal.aborted) return;
     lastSpeech = Date.now();
     timer = setTimeout(() => void stop(), 120_000);
+    timer.unref?.();
     on.recording();
   });
   rec.once("error", () => fail("The microphone recorder could not start. On Linux install alsa-utils; on Windows rebuild the recorder. Check microphone permissions."));
@@ -210,6 +211,7 @@ export function dictate(options: SpeechOptions, on: VoiceEvents, recorder = "are
     const wav = wavBuf.subarray(0, 44 + pcmLen);
     wavBuf = undefined;
     deadline = setTimeout(() => fail("Transcription timed out. Try a shorter recording or a smaller local model."), 120_000);
+    deadline.unref?.();
     try { const text = await transcribe(wav, options, controller.signal); if (!controller.signal.aborted && text) on.text(text); }
     catch (e) { if (!controller.signal.aborted) on.error(e instanceof Error ? e.message : "Transcription failed."); }
     finally { clearTimeout(deadline); }
@@ -316,6 +318,7 @@ export function dictateStream(options: SpeechOptions, on: VoiceEvents, recorder 
     if (stopping || cancelled) return;
     lastSpeech = Date.now();
     timer = setTimeout(() => void stop(), 120_000);
+    timer.unref?.();
     on.recording();
   });
   proc.once("error", () => fail("Live Whisper could not start. Check the whisper-stream file and microphone permissions."));

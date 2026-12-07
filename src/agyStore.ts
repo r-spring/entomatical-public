@@ -1,24 +1,13 @@
 /**
- * Where agy keeps an Antigravity conversation, read so a card can open the same conversation again (F131, 6 December 2026).
+ * Where agy keeps an Antigravity terminal conversation, read so a terminal card can resume the same conversation and follow live turns.
  *
- * Seen with agy 1.5.25 and the Antigravity extension 1.14.0 on Windows, 5 and 6 December 2026 (docs/evidence/parity-win-2026-12-06/F131.md):
- *   - agy has one store per "app data dir" under ~/.gemini: `antigravity-cli` for its terminal and `agy acp`, `antigravity` for the
- *     server the editor extension runs for a window (`agy --hub --app_data_dir=antigravity`). A conversation is `conversations/<id>.db`
- *     there, and `conversation_summaries.db` beside that folder has one row for it (step_count, last_modified_time, workspace_uris).
+ * Seen with agy 1.5.25 on Windows:
+ *   - agy keeps its terminal store under `~/.gemini/antigravity-cli`, with `conversations/<id>.db` and `conversation_summaries.db`.
  *   - `agy --conversation=<id>` opens a conversation of the terminal's own store again, with everything in it; an id the store does not
  *     hold ends agy with "conversation … not found". `agy --continue` takes the store's most recent conversation whatever the folder,
  *     so it is never used.
- *   - `agy --app_data_dir=antigravity --conversation=<id>` opens a conversation the panel started, in a terminal. While the window's
- *     server has it too, agy says "Conversation already open" there and goes on; what is typed is answered and stored.
- *   - agy asks its first-run questions (a colour scheme, then what to import) in every store whose `cache/onboarding.json` does not
- *     say `onboardingComplete`, before it opens the conversation it was started for. Only agy's terminal writes that file, so the
- *     panel's store does not have it until a terminal has been through the questions there (agyPastWelcome).
  *   - A terminal started with `--log-file=<file>` writes "Created conversation <id>" there as it starts, before its folder-trust
- *     question is answered. An interactive terminal's row names no folder; the store's `cache/last_conversations.json` names the
- *     last conversation of each folder a terminal ran in.
- *   - A window's server reads a conversation once. After a terminal has added to it, the server still answers with what it read, and
- *     a turn sent there goes on from that older copy (LoadTrajectory changes nothing). Only a server that has not read the
- *     conversation, as after a window reload, sees what the terminal added.
+ *     question is answered. The store's `cache/last_conversations.json` names the last conversation of each folder a terminal ran in.
  * None of this is a documented interface: every read is checked, and what cannot be read is "unknown", never "not there".
  */
 import * as fs from "fs";
@@ -52,41 +41,113 @@ export function agyConversationChanged(store: string, id: string, home?: string)
   return at || undefined;
 }
 
-type Row = { conversation_id?: unknown; step_count?: unknown; last_modified_time?: unknown; last_user_input_time?: unknown; workspace_uris?: unknown };
+export const AGY_BUSY_STATUS = /RUNNING|BUSY|CANCELING/;
+/** CortexStepStatus.WAITING in Antigravity's conversation SQLite (`steps.status`). */
+export const AGY_STEP_STATUS_WAITING = 9;
 
-/** The rows of a store's summaries that `where` selects; undefined when they cannot be read (no SQLite in this host, no file). */
-function rows(store: string, home: string | undefined, where: string, args: string[]): Row[] | undefined {
+const AGY_WAIT_CACHE_LIMIT = 128;
+const agyWaitCache = new Map<string, { stamp: string; waiting: boolean }>();
+
+/**
+ * Whether an Antigravity conversation SQLite file currently has any step paused waiting on the user (`steps.status = 9`, e.g.
+ * `ask_question` or an approval prompt). Cached by main DB + WAL stat stamps so unchanged polls do no SQLite I/O.
+ */
+export function agyConversationFileWaiting(file: string): boolean {
+  const Db = sqlite()?.DatabaseSync;
+  if (!Db) return false;
+  let st: fs.Stats;
+  try { st = fs.statSync(file); } catch { agyWaitCache.delete(file); return false; }
+  if (!st.isFile() || !st.size) return false;
+  let walStamp = "";
+  try { const ws = fs.statSync(`${file}-wal`); walStamp = `${ws.size}:${ws.mtimeMs}`; } catch { /* no WAL */ }
+  const stamp = `${st.ino}:${st.size}:${st.mtimeMs}|${walStamp}`;
+  const hit = agyWaitCache.get(file);
+  if (hit && hit.stamp === stamp) {
+    agyWaitCache.delete(file);
+    agyWaitCache.set(file, hit);
+    return hit.waiting;
+  }
+  let waiting = false;
+  try {
+    const db = new Db(file, { readOnly: true });
+    try {
+      waiting = !!db.prepare(`SELECT 1 FROM steps WHERE status = ${AGY_STEP_STATUS_WAITING} LIMIT 1`).get();
+    } finally { db.close(); }
+  } catch { waiting = false; }
+  if (agyWaitCache.has(file)) agyWaitCache.delete(file);
+  agyWaitCache.set(file, { stamp, waiting });
+  while (agyWaitCache.size > AGY_WAIT_CACHE_LIMIT) agyWaitCache.delete(agyWaitCache.keys().next().value!);
+  return waiting;
+}
+
+/** Whether an Antigravity conversation in `store` currently has a step paused waiting for user input or approval. */
+export function agyConversationWaiting(store: string, id: string, home?: string): boolean {
+  const file = agyConversationFile(store, id, home);
+  return file ? agyConversationFileWaiting(file) : false;
+}
+
+const isFlag = (v: unknown) => v === 1 || v === true;
+
+/**
+ * Conversation IDs in an open `conversation_summaries.db` that have at least one non-killed running descendant (subagent/swarm worker).
+ * Gracefully returns an empty set when the database lacks `parent_conversation_id` or `killed` columns.
+ */
+export function agyRunningAncestors(db: { prepare(sql: string): { all(...args: unknown[]): unknown[]; get(...args: unknown[]): unknown } }): Set<string> {
+  const busy = new Set<string>();
+  try {
+    let active: { conversation_id?: unknown; parent_conversation_id?: unknown; status?: unknown; not_fully_idle?: unknown }[];
+    try {
+      active = db.prepare(
+        "SELECT conversation_id, parent_conversation_id, status, not_fully_idle FROM conversation_summaries WHERE ((status != 'CASCADE_RUN_STATUS_IDLE' AND status != '') OR not_fully_idle = 1) AND killed = 0 AND parent_conversation_id != ''"
+      ).all() as typeof active;
+    } catch {
+      active = db.prepare(
+        "SELECT conversation_id, parent_conversation_id, status FROM conversation_summaries WHERE status != 'CASCADE_RUN_STATUS_IDLE' AND status != '' AND killed = 0 AND parent_conversation_id != ''"
+      ).all() as typeof active;
+    }
+    if (!active.length) return busy;
+    const parentOf = db.prepare("SELECT parent_conversation_id FROM conversation_summaries WHERE conversation_id = ?");
+    for (const row of active) {
+      if (!isFlag(row.not_fully_idle) && !AGY_BUSY_STATUS.test(typeof row.status === "string" ? row.status : "")) continue;
+      const seen = new Set<string>(typeof row.conversation_id === "string" ? [row.conversation_id] : []);
+      let cur = typeof row.parent_conversation_id === "string" ? row.parent_conversation_id : "";
+      for (let hops = 0; cur && !seen.has(cur) && hops < 16; hops++) {
+        seen.add(cur);
+        busy.add(cur);
+        const up = parentOf.get(cur) as { parent_conversation_id?: unknown } | undefined;
+        cur = typeof up?.parent_conversation_id === "string" ? up.parent_conversation_id : "";
+      }
+    }
+  } catch { /* older schema without parent_conversation_id/killed */ }
+  return busy;
+}
+
+/**
+ * Whether an Antigravity conversation (or any non-killed subagent/swarm descendant) is currently running in `store`.
+ * Returns `undefined` when the store, row, or status column cannot be read (unknown, never guessed).
+ */
+export function agyConversationRunning(store: string, id: string, home?: string): boolean | undefined {
+  if (!ID.test(id)) return undefined;
   const Db = sqlite()?.DatabaseSync;
   if (!Db) return undefined;
   try {
     const db = new Db(path.join(agyStoreDir(store, home), "conversation_summaries.db"), { readOnly: true });
-    try { return db.prepare(`SELECT conversation_id, step_count, last_modified_time, last_user_input_time, workspace_uris FROM conversation_summaries WHERE ${where}`).all(...args) as Row[]; }
-    finally { db.close(); }
+    try {
+      let row: { status?: unknown; not_fully_idle?: unknown; killed?: unknown } | undefined;
+      try {
+        row = db.prepare("SELECT status, not_fully_idle, killed FROM conversation_summaries WHERE conversation_id = ?").get(id) as typeof row;
+      } catch {
+        row = db.prepare("SELECT status FROM conversation_summaries WHERE conversation_id = ?").get(id) as typeof row;
+      }
+      if (!row) return undefined;
+      if (isFlag(row.killed)) return false;
+      if (isFlag(row.not_fully_idle)) return true;
+      const status = typeof row.status === "string" ? row.status : "";
+      if (!status) return undefined;
+      if (AGY_BUSY_STATUS.test(status)) return true;
+      return agyRunningAncestors(db).has(id);
+    } finally { db.close(); }
   } catch { return undefined; }
-}
-const time = (v: unknown) => { const t = typeof v === "string" ? Date.parse(v.replace(" ", "T").replace(/(\.\d{3})\d+/, "$1")) : NaN; return Number.isFinite(t) ? t : undefined; };
-const folders = (v: unknown, platform: NodeJS.Platform): string[] => {
-  try { const list = JSON.parse(typeof v === "string" && v ? v : "[]"); return Array.isArray(list) ? list.filter((u): u is string => typeof u === "string" && !!u).map((u) => normalFolder(u, platform)) : []; }
-  catch { return []; }
-};
-
-/** What the store's summary says of a conversation: how many steps it has and when it last changed. undefined: it could not be read. */
-export function agyStored(store: string, id: string, home?: string): { steps: number; modified?: number } | undefined {
-  if (!ID.test(id)) return undefined;
-  const row = rows(store, home, "conversation_id = ?", [id])?.[0];
-  return row && typeof row.step_count === "number" ? { steps: row.step_count, modified: time(row.last_modified_time) } : undefined;
-}
-
-/**
- * The conversation a store holds for a folder: the one last written to, of those whose row names that folder and whose file is still
- * there (a deleted conversation's row stays). The panel's store names the card's worktree; an interactive terminal's row names none.
- */
-export function agyConversationIn(store: string, folder: string, home?: string, platform: NodeJS.Platform = process.platform): string | undefined {
-  const want = normalFolder(folder, platform);
-  const found = (rows(store, home, "workspace_uris != ''", []) ?? [])
-    .filter((r): r is Row & { conversation_id: string } => typeof r.conversation_id === "string" && folders(r.workspace_uris, platform).includes(want) && !!agyConversationFile(store, r.conversation_id, home))
-    .sort((a, b) => (time(b.last_user_input_time) ?? 0) - (time(a.last_user_input_time) ?? 0));
-  return found[0]?.conversation_id;
 }
 
 /**
@@ -104,27 +165,6 @@ export function agyLastConversation(store: string, folder: string, home?: string
     .filter((e): e is [string, string] => typeof e[1] === "string" && normalFolder(e[0], platform) === want && !!agyConversationFile(store, e[1], home))
     .map(([, id]) => ({ id, at: agyConversationChanged(store, id, home) ?? 0 }))
     .sort((a, b) => b.at - a.at)[0]?.id;
-}
-
-/**
- * Before a terminal opens a conversation of the panel's store: agy would first ask its first-run questions there (see the top of this
- * file), and the card's conversation would not be on the screen. When the terminal's own store says they have been answered and the
- * panel's store does not, the panel's store gets a copy of that small file. A machine whose agy terminal has never been set up is left
- * as it is: agy asks there, as in any first terminal. True when the panel's store is past the questions.
- */
-export function agyPastWelcome(home?: string): boolean {
-  const file = (store: string) => path.join(agyStoreDir(store, home), "cache", "onboarding.json");
-  const done = (store: string) => {
-    try { return (JSON.parse(fs.readFileSync(file(store), "utf8")) as { onboardingComplete?: unknown } | null)?.onboardingComplete === true; }
-    catch { return false; }
-  };
-  if (done(AGY_HUB_STORE)) return true;
-  if (!done(AGY_CLI_STORE)) return false;
-  try {
-    fs.mkdirSync(path.dirname(file(AGY_HUB_STORE)), { recursive: true });
-    fs.copyFileSync(file(AGY_CLI_STORE), file(AGY_HUB_STORE));
-    return true;
-  } catch { return false; }
 }
 
 /** The conversation a terminal's own log names as made or opened at its start (`agy --log-file`). */

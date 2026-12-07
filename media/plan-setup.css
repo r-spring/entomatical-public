@@ -27,6 +27,7 @@
 .plan-setup-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; margin-bottom: 8px; }
 .plan-setup-field > span { font-weight: 600; }
 .plan-setup select, .plan-setup textarea, .plan-setup input { width: 100%; min-width: 0; max-width: 100%; color: var(--vscode-input-foreground, inherit); background: var(--vscode-input-background, transparent); border: 1px solid var(--vscode-input-border, #777); border-radius: 3px; padding: 6px; font: inherit; }
+.plan-setup select option:disabled { color: var(--plan-muted); }
 .plan-setup textarea { resize: vertical; }
 .plan-setup small, .plan-setup-note, .plan-setup-source { color: var(--plan-muted); }
 .plan-setup details { margin-top: 8px; padding: 10px; border: 1px solid var(--plan-line); border-radius: 5px; min-width: 0; }
@@ -49,5 +50,7 @@
 .plan-setup-status.is-ready { color: var(--vscode-testing-iconPassed, #73c991); }
 .plan-setup-status.is-error { color: var(--vscode-errorForeground, #e66); }
 .plan-setup-permission-note { color: var(--vscode-editorWarning-foreground, #cca700); font-size: .9em; }
+.plan-setup-approval { margin: 8px 0; padding: 8px 10px; border: 1px solid var(--plan-line); border-radius: 5px; font-size: .88em; }
+.plan-setup-approval p { margin: 3px 0; font-family: var(--vscode-editor-font-family, monospace); }
 .plan-setup-review { max-height: min(38vh, 260px); overflow-y: auto; }
 .plan-setup :focus-visible { outline: 2px solid var(--vscode-focusBorder, #58a); outline-offset: 2px; }

@@ -9,7 +9,14 @@
 // loads that session into the extension's new one. Answers to the relay's own requests (ids "ento-...") never reach the extension.
 // Node built-ins only: it runs before Entomatical's own code is loaded.
 "use strict";
-const fs = require("fs"), net = require("net"), os = require("os"), path = require("path"), { spawn } = require("child_process");
+const fs = require("fs"), os = require("os"), path = require("path"), { spawn } = require("child_process");
+const NL_RE = /\r?\n/;
+const MEM_LIMIT_RE = /^mem=([1-9][0-9]*[MG])$/;
+const SAFE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
+const RESERVED_PREFIX_RE = /^(taken|failed)-/;
+const PENDING_ID_RE = /^[A-Za-z0-9-]{1,64}$/;
+let _waitBuf;
+const waitMs = (ms) => Atomics.wait((_waitBuf ??= new Int32Array(new SharedArrayBuffer(4))), 0, 0, ms);
 
 const self = fs.realpathSync(__filename);
 const real = (f) => { try { return fs.realpathSync(f); } catch { return undefined; } };
@@ -17,7 +24,7 @@ const runnable = (f) => {
   try { if (!fs.statSync(f).isFile()) return false; fs.accessSync(f, fs.constants.X_OK); return real(f) !== self; } catch { return false; }
 };
 function readInner() {
-  try { return fs.readFileSync(path.join(os.homedir(), ".entomatical", "grok-inner"), "utf8").split(/\r?\n/, 2); } catch { return []; }
+  try { return fs.readFileSync(path.join(os.homedir(), ".entomatical", "grok-inner"), "utf8").split(NL_RE, 2); } catch { return []; }
 }
 /** ~/.entomatical/grok-inner's first line, else the first runnable grok on PATH that is not this relay. */
 function realGrok(inner) {
@@ -109,7 +116,7 @@ if (!grok) {
   process.stderr.write("entomatical-grok: no grok found (~/.entomatical/grok-inner names none, and none is on PATH)\n");
   process.exit(127);
 }
-const limit = process.platform === "linux" ? /^mem=([1-9][0-9]*[MG])$/.exec(memory)?.[1] : undefined;
+const limit = process.platform === "linux" ? MEM_LIMIT_RE.exec(memory)?.[1] : undefined;
 const env = limit ? { ...process.env, CLAUDE_SCOPE_MEM_MAX: limit } : undefined;
 
 if (!(args[0] === "agent" && args.includes("stdio"))) { // --version, login and the like: straight through
@@ -118,12 +125,27 @@ if (!(args[0] === "agent" && args.includes("stdio"))) { // --version, login and 
   child.on("exit", (code, signal) => process.exit(exitCode(code, signal)));
   for (const s of win ? ["SIGTERM", "SIGINT"] : ["SIGTERM", "SIGINT", "SIGHUP"]) process.on(s, () => child.kill(s));
 } else {
+  const net = require("net");
   const dir = path.join(os.homedir(), ".entomatical", "grok-relay");
   const quietMs = Number(process.env.ENTOMATICAL_GROK_QUIET_MS) || 2500; // the extension's own setup requests come first; tests shorten it
   const warn = (what, e) => process.stderr.write(`entomatical-grok: ${what}: ${e instanceof Error ? e.message : e}\n`);
-  const writeAtomic = (file, text) => { const tmp = `${file}.${process.pid}.tmp`; fs.writeFileSync(tmp, text, { mode: 0o600 }); fs.renameSync(tmp, file); };
+  const writeAtomic = (file, text) => {
+    const tmp = `${file}.${process.pid}.tmp`;
+    try {
+      fs.writeFileSync(tmp, text, { mode: 0o600 });
+      for (let attempt = 1; ; attempt++) {
+        try { fs.renameSync(tmp, file); return; } catch (e) {
+          if (attempt >= 5 || (e.code !== "EPERM" && e.code !== "EBUSY")) throw e;
+          waitMs(25);
+        }
+      }
+    } catch (e) {
+      try { fs.rmSync(tmp, { force: true }); } catch { /* gone */ }
+      throw e;
+    }
+  };
   // Session ids become file names here.
-  const safeId = (id) => typeof id === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(id) && id !== "pending" && !/^(taken|failed)-/.test(id);
+  const safeId = (id) => typeof id === "string" && SAFE_ID_RE.test(id) && id !== "pending" && !RESERVED_PREFIX_RE.test(id);
 
   /**
    * A board Start's pending.json, when it is meant for this process: written for this window's folder less than 60 s ago. It names
@@ -134,7 +156,7 @@ if (!(args[0] === "agent" && args.includes("stdio"))) { // --version, login and 
       fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
       fs.chmodSync(dir, 0o700);
       const file = path.join(dir, "pending.json");
-      const fits = (p) => !!p && typeof p.id === "string" && /^[A-Za-z0-9-]{1,64}$/.test(p.id) && (typeof p.prompt === "string" || safeId(p.resume))
+      const fits = (p) => !!p && typeof p.id === "string" && PENDING_ID_RE.test(p.id) && (typeof p.prompt === "string" || safeId(p.resume))
         && typeof p.cwd === "string" && typeof p.from === "string"
         && real(p.from) === real(process.cwd()) && fs.statSync(p.cwd).isDirectory();
       if (Date.now() - fs.statSync(file).mtimeMs > 60_000) return undefined;
@@ -173,23 +195,33 @@ if (!(args[0] === "agent" && args.includes("stdio"))) { // --version, login and 
   const toGrok = (msg) => { if (!child.stdin.destroyed && !child.stdin.writableEnded) return child.stdin.write(JSON.stringify(msg) + "\n"); return true; };
   const toExt = (msg) => { if (!process.stdout.destroyed && !process.stdout.writableEnded) process.stdout.write(JSON.stringify(msg) + "\n"); };
 
-  /** Each session this process carries: { running, cancelled, failed, launch, ino, server }. */
+  /** Each session this process carries: { running, waiting, waitingIds, cancelled, failed, launch, ino, server }. */
   const sessions = new Map();
   /** Open session/prompt requests, by JSON id: their session. */
   const prompts = new Map();
+  /** Open agent->client requests waiting on the user (permission, ask_user_question, exit_plan_mode, elicitation), by JSON id -> session id. */
+  const pendingUserRequests = new Map();
+  const USER_WAIT_METHOD_RE = /^(?:session\/request_permission|elicitation\/create|_?x\.ai\/(?:ask_user_question|exit_plan_mode))$|ask_user|ask_question|exit_plan|request_permission|user_input|request_approval/i;
   const newIds = new Set();
   let launchNew, launchSession, launched = false, quiet, seq = 0;
   /** A resume start: the extension's session/new, held until grok has loaded the card's session (`loading` meanwhile). */
   let held, loading = false;
-  const quote = (text) => text.split(/\r?\n/).map((l) => `> ${l}`).join("\n");
+  const quote = (text) => text.split(NL_RE).map((l) => `> ${l}`).join("\n");
 
   const save = (id) => {
     const s = sessions.get(id);
     if (!s) return;
     try {
       writeAtomic(path.join(dir, `${id}.json`), JSON.stringify({ pid: process.pid, cwd, running: s.running,
+        ...(s.waiting ? { waiting: true } : {}),
         ...(s.cancelled ? { cancelled: true } : {}), ...(s.failed ? { failed: true } : {}), ...(s.launch ? { launch: s.launch } : {}), updated: new Date().toISOString() }));
     } catch (e) { warn(`state ${id}`, e); } // the extension's traffic still passes
+  };
+  const clearWaiting = (id, s) => {
+    if (!s?.waitingIds?.size) return;
+    for (const key of s.waitingIds) pendingUserRequests.delete(key);
+    s.waitingIds.clear();
+    s.waiting = false;
   };
   const closeSession = (id, s) => {
     try { s.server?.close(); } catch { /* closing */ }
@@ -202,6 +234,7 @@ if (!(args[0] === "agent" && args.includes("stdio"))) { // --version, login and 
     for (const [id, s] of sessions) {
       if (s.running || id === launchSession) continue;
       closeSession(id, s);
+      clearWaiting(id, s);
       sessions.delete(id);
       for (const [k, sid] of prompts) if (sid === id) prompts.delete(k);
       if (sessions.size < MAX_SESSIONS) break;
@@ -248,7 +281,7 @@ if (!(args[0] === "agent" && args.includes("stdio"))) { // --version, login and 
   const carry = (id) => {
     if (!safeId(id) || sessions.has(id)) return;
     evictSessions();
-    const s = { running: false };
+    const s = { running: false, waiting: false, waitingIds: new Set() };
     sessions.set(id, s);
     save(id);
     const sock = path.join(dir, `${id}.sock`);
@@ -278,6 +311,22 @@ if (!(args[0] === "agent" && args.includes("stdio"))) { // --version, login and 
   const arm = () => { clearTimeout(quiet); quiet = setTimeout(launch, quietMs); };
 
   lines(process.stdin, (line) => {
+    if (pendingUserRequests.size > 0 && line.includes('"id"') && !line.includes('"method"')) {
+      const m = parse(line);
+      if (!("method" in m) && m.id !== undefined) {
+        const key = JSON.stringify(m.id);
+        const sid = pendingUserRequests.get(key);
+        if (sid) {
+          pendingUserRequests.delete(key);
+          const s = sessions.get(sid);
+          if (s?.waitingIds) {
+            s.waitingIds.delete(key);
+            const next = s.waitingIds.size > 0;
+            if (s.waiting !== next) { s.waiting = next; save(sid); }
+          }
+        }
+      }
+    }
     if (line.includes('"session/')) {
       const m = parse(line), p = m.params && typeof m.params === "object" ? m.params : undefined;
       if (m.method === "session/new" && m.id !== undefined && pending?.resume && held === undefined) {
@@ -297,20 +346,35 @@ if (!(args[0] === "agent" && args.includes("stdio"))) { // --version, login and 
   }, { maxLen: MAX_STDIO_LINE, onOverflow: toChild });
   process.stdin.on("end", () => child.stdin.end());
   lines(child.stdout, (line) => {
-    const maybeAnswer = (prompts.size > 0 || newIds.size > 0) && line.includes('"id"');
+    const maybeAnswer = (prompts.size > 0 || newIds.size > 0) && line.includes('"id"') && (line.includes('"result"') || line.includes('"error"'));
     const maybeEnto = line.includes('"ento-');
     const maybeReplay = loading && line.includes('"user_message_chunk"');
-    if (!maybeAnswer && !maybeEnto && !maybeReplay) {
+    const maybeUserReq = line.includes('"method"') && line.includes('"id"');
+    if (!maybeAnswer && !maybeEnto && !maybeReplay && !maybeUserReq) {
       toStdout(line + "\n");
       return;
     }
     const m = parse(line);
+    if (maybeUserReq && typeof m.method === "string" && m.id !== undefined && USER_WAIT_METHOD_RE.test(m.method)) {
+      const sid = (typeof m.params?.sessionId === "string" && sessions.has(m.params.sessionId) ? m.params.sessionId : undefined)
+        ?? (launchSession && sessions.has(launchSession) ? launchSession : undefined)
+        ?? (sessions.size === 1 ? sessions.keys().next().value : undefined);
+      if (sid) {
+        const s = sessions.get(sid);
+        const key = JSON.stringify(m.id);
+        pendingUserRequests.set(key, sid);
+        s.waitingIds.add(key);
+        if (!s.waiting) { s.waiting = true; save(sid); }
+      }
+    }
     const answer = !("method" in m) && m.id !== undefined, key = answer ? JSON.stringify(m.id) : undefined;
     if (answer && prompts.has(key)) {
       const id = prompts.get(key), s = sessions.get(id);
       prompts.delete(key);
       if (s) {
-        Object.assign(s, { running: false, cancelled: !m.error && m.result?.stopReason === "cancelled", failed: !!m.error });
+        const stillRunning = [...prompts.values()].includes(id);
+        if (!stillRunning) clearWaiting(id, s);
+        Object.assign(s, { running: stillRunning, cancelled: !stillRunning && !m.error && m.result?.stopReason === "cancelled", failed: !stillRunning && !!m.error });
         save(id);
       }
     }

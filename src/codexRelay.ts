@@ -19,6 +19,7 @@ export interface RelayHandlers {
   onFatalError?(error: Error): void;
   onResult?(message: Message): void;
   onNotification?(message: Message): void;
+  onServerRequest?(message: Message): void;
 }
 export interface RelayConnection {
   readonly initialized: boolean;
@@ -30,13 +31,20 @@ export interface RelayConnection {
 }
 
 const MAX_RELAY_BUFFER = 16 * 1024 * 1024;
+const PROOF_RE = /^[a-f0-9]{64}$/;
 
 export function relayConnection(socket = relaySocket(process.pid)): RelayConnection {
   const providers = new Set<RelayHandlers>();
   const watchers = new Set<{ threadId: string; done: (v: boolean) => void }>();
   let sock: net.Socket | undefined, ready = false, disposed = false, connecting: Promise<boolean> | undefined;
-  const each = (fn: (h: RelayHandlers) => void) => { for (const h of [...providers]) try { fn(h); } catch { /* one provider's fault */ } };
-  const clearWatchers = () => { for (const w of [...watchers]) w.done(false); };
+  const each = (fn: (h: RelayHandlers) => void) => {
+    if (!providers.size) return;
+    for (const h of [...providers]) try { fn(h); } catch { /* one provider's fault */ }
+  };
+  const clearWatchers = () => {
+    if (!watchers.size) return;
+    for (const w of [...watchers]) w.done(false);
+  };
 
   const receive = (raw: string, first: () => void) => {
     let e: { dir?: string; line?: string; ready?: boolean };
@@ -48,6 +56,8 @@ export function relayConnection(socket = relaySocket(process.pid)): RelayConnect
       if (ready && !was) each((h) => h.onInitialized?.());
       return;
     }
+    if (e.dir === "ext>" && !watchers.size) return;
+    if (e.dir === "srv>" && !providers.size) return;
     let m: Message;
     try { m = JSON.parse(e.line ?? ""); } catch { return; }
     if (!m || typeof m !== "object") return;
@@ -56,6 +66,7 @@ export function relayConnection(socket = relaySocket(process.pid)): RelayConnect
         const msg = { ...m, id: m.id.slice(5) };
         each((h) => h.onResult?.(msg));
       } else if (m.method !== undefined && m.id === undefined) each((h) => h.onNotification?.(m));
+      else if (m.method !== undefined && m.id !== undefined) each((h) => h.onServerRequest?.(m));
     } else if (e.dir === "ext>" && m.method !== undefined && m.id !== undefined) {
       const p = m.params ?? {};
       for (const w of [...watchers]) if (p.threadId === w.threadId || p.conversationId === w.threadId) w.done(true);
@@ -67,7 +78,7 @@ export function relayConnection(socket = relaySocket(process.pid)): RelayConnect
     let address = socket, proof: string | undefined;
     if (process.platform === "win32") {
       try { proof = fs.readFileSync(socket, "utf8"); } catch { return resolve(false); }
-      if (!/^[a-f0-9]{64}$/.test(proof)) return resolve(false);
+      if (!PROOF_RE.test(proof)) return resolve(false);
       address = `\\\\.\\pipe\\entomatical-codex-${createHash("sha256").update(proof).digest("hex")}`;
     }
     const c = net.connect(address);
@@ -130,14 +141,17 @@ export function relayConnection(socket = relaySocket(process.pid)): RelayConnect
       if (sock && !sock.destroyed && sock.writable) return Promise.resolve(true);
       return connecting ??= (async () => {
         const end = Date.now() + waitMs;
+        let pollMs = 20;
         try {
           for (;;) {
             if (disposed) return false;
             const remaining = Math.max(1, end - Date.now());
             if (fs.existsSync(socket) && await once(remaining)) return true;
             if (disposed || Date.now() >= end) return false;
+            const wait = Math.min(pollMs, Math.max(1, end - Date.now()));
+            pollMs = Math.min(200, Math.round(pollMs * 1.5));
             await new Promise((r) => {
-              const t = setTimeout(r, Math.min(200, Math.max(1, end - Date.now())));
+              const t = setTimeout(r, wait);
               t.unref?.();
             });
           }

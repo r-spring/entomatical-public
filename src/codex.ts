@@ -4,13 +4,14 @@
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
-import { ChildProcess, execFile, execFileSync, spawn, spawnSync } from "child_process";
+import { ChildProcess, execFile, spawn, spawnSync } from "child_process";
 import { createInterface } from "readline";
 import type { Account, Status } from "./board";
 import { CodexWsl, fromWsl, rememberCodexHome, toWsl, WSL_PREFIX, wslCommand, wslEnv } from "./wsl";
 import { isTempRoot } from "./workspace";
-import { Exchange, inRepo, inside, LiveSession, perPass, readUsage, REPLY_CAP, Subagent, Usage, USAGE_DIR, usageKey, UsageWindow, writeFileAtomic } from "./sessions";
+import { Exchange, inRepo, inside, LiveSession, lruGet, lruSet, perPass, readUsage, REPLY_CAP, Subagent, Usage, USAGE_DIR, usageKey, UsageWindow, writeFileAtomic } from "./sessions";
 import { exactModel } from "./models";
+import { argvFits } from "./cardTerminal";
 import { codexShellEnv, programPath } from "./program";
 
 /** The CLI's own folder. There is one Codex account: whichever this folder is signed into. */
@@ -25,6 +26,7 @@ export const codexWsl = () => wsl;
  */
 export function useCodexWsl(distro: string | undefined, home: string) {
   wsl = distro ? { distro } : undefined;
+  cachedWsl = distro ? { distro, home } : undefined;
   if (distro) rememberCodexHome(distro, home);
   CODEX_DIR = home;
   SESSIONS = path.join(CODEX_DIR, "sessions");
@@ -33,31 +35,40 @@ export function useCodexWsl(distro: string | undefined, home: string) {
   rolloutMetaCache.clear();
   savedUsageAt = 0;
 }
-/**
- * The distro the Codex extension picks (its first distro whose name starts with "ubuntu", from `wsl.exe --list --quiet`, which
- * prints UTF-16) and Codex's home there as a Windows path. Undefined when WSL or such a distro is missing.
- */
-export function findCodexWsl(): { distro: string; home: string } | undefined {
-  try {
-    // Keep the synchronous startup probe tightly bounded; if WSL is slow or hung, callers fall back to async findCodexWslLater().
-    const distro = ubuntuIn(execFileSync(programPath("wsl.exe"), WSL_LIST, { encoding: "utf16le", timeout: 2_000, windowsHide: true }));
-    if (!distro) return undefined;
-    const home = execFileSync(programPath("wsl.exe"), wslHomeArgs(distro), { encoding: "utf8", timeout: 3_000, windowsHide: true }).trim();
-    return home ? { distro, home } : undefined;
-  } catch { return undefined; }
-}
+let cachedWsl: { distro: string; home: string } | undefined;
+let wslProbeInFlight: Promise<{ distro: string; home: string } | undefined> | undefined;
 const WSL_LIST = ["--list", "--quiet"];
 const ubuntuIn = (list: string) => list.replace(/\0/g, "").split(/\r?\n/).map((s) => s.trim()).find((s) => s.toLowerCase().startsWith("ubuntu"));
 const wslHomeArgs = (distro: string) => ["-d", distro, "--exec", "/bin/bash", "-lc", 'wslpath -w "${CODEX_HOME:-$HOME/.codex}"'];
-/** findCodexWsl without blocking the extension host: for the retries while WSL does not answer. */
-export async function findCodexWslLater(): Promise<{ distro: string; home: string } | undefined> {
-  const run = (args: string[], encoding: BufferEncoding) => new Promise<string | undefined>((ok) => {
-    try { execFile(programPath("wsl.exe"), args, { encoding, timeout: 15_000, windowsHide: true }, (e, out) => ok(e ? undefined : String(out))); }
-    catch { ok(undefined); }
+async function probeCodexWsl(listTimeoutMs: number, homeTimeoutMs: number): Promise<{ distro: string; home: string } | undefined> {
+  const run = (args: string[], encoding: BufferEncoding, timeout: number) => new Promise<string | undefined>((ok) => {
+    try {
+      const child = execFile(programPath("wsl.exe"), args, { encoding, timeout, windowsHide: true }, (e, out) => ok(e ? undefined : String(out)));
+      child.unref?.();
+    } catch { ok(undefined); }
   });
-  const distro = ubuntuIn((await run(WSL_LIST, "utf16le")) ?? "");
-  const home = distro && (await run(wslHomeArgs(distro), "utf8"))?.trim();
-  return distro && home ? { distro, home } : undefined;
+  const distro = ubuntuIn((await run(WSL_LIST, "utf16le", listTimeoutMs)) ?? "");
+  if (!distro) return undefined;
+  const home = (await run(wslHomeArgs(distro), "utf8", homeTimeoutMs))?.trim();
+  if (!home) return undefined;
+  cachedWsl = { distro, home };
+  return cachedWsl;
+}
+/**
+ * The distro the Codex extension picks (its first distro whose name starts with "ubuntu", from `wsl.exe --list --quiet`, which
+ * prints UTF-16) and Codex's home there as a Windows path. Async and cached so Windows activation never blocks on WSL.
+ */
+export function findCodexWsl(): Promise<{ distro: string; home: string } | undefined> {
+  if (cachedWsl) return Promise.resolve(cachedWsl);
+  if (wslProbeInFlight) return wslProbeInFlight;
+  const probe = probeCodexWsl(3_000, 5_000);
+  wslProbeInFlight = probe.finally(() => { if (wslProbeInFlight === probe) wslProbeInFlight = undefined; });
+  return wslProbeInFlight;
+}
+/** findCodexWsl without blocking the extension host: for the retries while WSL does not answer (longer timeouts). */
+export async function findCodexWslLater(): Promise<{ distro: string; home: string } | undefined> {
+  if (cachedWsl) return cachedWsl;
+  return probeCodexWsl(15_000, 15_000);
 }
 
 /**
@@ -89,12 +100,32 @@ export const codexTextPath = () => (wsl ? `${WSL_PREFIX}${wsl.distro}` : (native
 export const toCodexPath = (p: string) => (wsl ? toWsl(p, wsl.distro) : p);
 export const fromCodexPath = (p: string) => (wsl ? fromWsl(p, wsl.distro) : p);
 
+const CODEX_STRIP_ALWAYS = new Set(["ENTOMATICAL_OPERATOR_TOKEN"]);
+const CODEX_ACCOUNT_CRED_KEYS = new Set(["OPENAI_API_KEY", "CODEX_API_KEY"]);
+const WIN_MAX_CMDLINE = 32_767;
+const winCmdLineLength = (parts: string[]) => parts.reduce((n, a) => n + a.length + (a.match(/["\\]/g)?.length ?? 0) + 3, 0);
+
+function cleanCodexEnv(env: NodeJS.ProcessEnv, accountBound: boolean): NodeJS.ProcessEnv {
+  const clean: NodeJS.ProcessEnv = { ...env };
+  for (const key of Object.keys(clean)) {
+    const upper = key.toUpperCase();
+    if (CODEX_STRIP_ALWAYS.has(upper) || (accountBound && CODEX_ACCOUNT_CRED_KEYS.has(upper))) delete clean[key];
+  }
+  return clean;
+}
+
 /** How to start `codex <args>` in `cwd`: in WSL mode through wsl.exe, otherwise the binary itself. `env` gets what must cross into WSL. */
-export function codexCommand(args: string[], cwd?: string, env: NodeJS.ProcessEnv = process.env): { file: string; args: string[]; env: NodeJS.ProcessEnv } {
+export function codexCommand(args: string[], cwd?: string, env: NodeJS.ProcessEnv = process.env, accountBound = true): { file: string; args: string[]; env: NodeJS.ProcessEnv } {
+  const clean = cleanCodexEnv(env, accountBound);
   // Windows: never the Store alias pwsh, which Codex's sandbox cannot start (codexShellEnv).
-  if (!wsl) { nativeAllowed(); return { file: codexBinary(), args, env: codexShellEnv(env) }; }
-  // TMPDIR: the card's temporary folder in the workspace (workspace.ts), as its /mnt path, so WSL Codex does not use the distro's /tmp.
-  return { ...wslCommand(wsl, args, cwd), env: wslEnv(env, ["ENTOMATICAL_EVENTS", "ENTOMATICAL_REPO", "TMPDIR"], ["ENTOMATICAL_TASK", "ENTOMATICAL_RUNTIME", "ENTOMATICAL_SESSION", "ENTOMATICAL_NO_SYNC", "ENTOMATICAL_PARENT", "ENTOMATICAL_ROOT", "ENTOMATICAL_TERMINAL_LAUNCH"]) };
+  const run = !wsl
+    ? (nativeAllowed(), { file: codexBinary(), args, env: codexShellEnv(clean) })
+    // TMPDIR: the card's temporary folder in the workspace (workspace.ts), as its /mnt path, so WSL Codex does not use the distro's /tmp.
+    : { ...wslCommand(wsl, args, cwd), env: wslEnv(clean, ["ENTOMATICAL_EVENTS", "ENTOMATICAL_REPO", "TMPDIR"], ["ENTOMATICAL_TASK", "ENTOMATICAL_RUNTIME", "ENTOMATICAL_SESSION", "ENTOMATICAL_NO_SYNC", "ENTOMATICAL_PARENT", "ENTOMATICAL_ROOT", "ENTOMATICAL_TERMINAL_LAUNCH"]) };
+  if (!argvFits(run.file, run.args)) {
+    throw new Error("The Codex prompt or follow-up is too long for this system's command line (Windows: 32,767 characters in all; Linux: 128 KiB). Shorten the prompt or put large reference text in a file in the worktree.");
+  }
+  return run;
 }
 
 let binary: string | undefined;
@@ -286,6 +317,7 @@ export function appServer<T>(work: (request: Request) => Promise<T>,
     };
     const cancel = () => finish(new Error("Cancelled."));
     const timer = setTimeout(() => finish(new Error("Codex did not answer in time. Check its sign-in and try again.")), timeoutMs);
+    timer.unref?.();
     signal?.addEventListener("abort", cancel, { once: true });
     child.on("error", (e) => finish(e));
     child.on("exit", () => finish(new Error("Codex exited before answering.")));
@@ -360,28 +392,67 @@ export async function codexConfigModel(cwd: string): Promise<string | undefined>
   } catch { return undefined; }
 }
 
-/** Asks the CLI who it is signed in as and which models that account may use. */
-export async function discoverCodex(): Promise<void> {
-  try {
-    status = await appServer(async (request) => {
-      const account = (await request("account/read", {}))?.account;
-      if (!account) return { loggedIn: false, models: [] };
-      const rows: CodexModel[] = (await listModels(request)).filter((m) => typeof m?.model === "string").map((m) => ({
-        model: m.model as string,
-        efforts: (Array.isArray(m.supportedReasoningEfforts) ? m.supportedReasoningEfforts : [])
-          .map((e: any) => (typeof e === "string" ? e : e?.reasoningEffort)).filter((e: unknown): e is string => typeof e === "string"),
-        defaultEffort: typeof m.defaultReasoningEffort === "string" ? m.defaultReasoningEffort : undefined,
-        ...(m.isDefault === true ? { isDefault: true } : {}),
-        ...(m.hidden === true ? { hidden: true } : {}),
-      }));
-      const models = [...rows.filter((m) => !m.hidden), ...rows.filter((m) => m.hidden)]; // every list shows the hidden ones last
-      return { loggedIn: true, email: typeof account.email === "string" ? account.email.toLowerCase() : undefined, plan: account.planType ?? undefined, models };
-    });
-  } catch (e) {
-    // A slow or busy CLI keeps the last good answer, so Codex tasks and menus do not vanish until the next scan.
-    const error = e instanceof Error ? e.message : String(e);
-    status = (e as NodeJS.ErrnoException).code === "ENOENT" ? undefined : status?.loggedIn ? { ...status, error } : { loggedIn: false, models: [], error };
+export interface CodexDiscoverResult { usage?: Usage; usageError?: string }
+
+interface CodexDiscoverOutcome { ok: boolean; loggedIn: boolean; models: CodexModel[]; error?: string; discovered?: CodexDiscoverResult }
+
+let codexDiscoverInFlight: { withUsage: boolean; promise: Promise<CodexDiscoverOutcome> } | undefined;
+
+function runDiscoverCodex(withUsage: boolean): Promise<CodexDiscoverOutcome> {
+  if (codexDiscoverInFlight && (!withUsage || codexDiscoverInFlight.withUsage)) {
+    return codexDiscoverInFlight.promise;
   }
+  const run = (async (): Promise<CodexDiscoverOutcome> => {
+    try {
+      const result = await appServer(async (request) => {
+        const account = (await request("account/read", {}))?.account;
+        if (!account) return { next: { loggedIn: false, models: [] } as CodexStatus };
+        const rows: CodexModel[] = (await listModels(request)).filter((m) => typeof m?.model === "string").map((m) => ({
+          model: m.model as string,
+          efforts: (Array.isArray(m.supportedReasoningEfforts) ? m.supportedReasoningEfforts : [])
+            .map((e: any) => (typeof e === "string" ? e : e?.reasoningEffort)).filter((e: unknown): e is string => typeof e === "string"),
+          defaultEffort: typeof m.defaultReasoningEffort === "string" ? m.defaultReasoningEffort : undefined,
+          ...(m.isDefault === true ? { isDefault: true } : {}),
+          ...(m.hidden === true ? { hidden: true } : {}),
+        }));
+        const models = [...rows.filter((m) => !m.hidden), ...rows.filter((m) => m.hidden)]; // every list shows the hidden ones last
+        const next: CodexStatus = { loggedIn: true, email: typeof account.email === "string" ? account.email.toLowerCase() : undefined, plan: account.planType ?? undefined, models };
+        if (!withUsage) return { next };
+        try {
+          const usage = parseCodexUsage((await request("account/rateLimits/read", {}))?.rateLimits);
+          return { next, discovered: { usage } as CodexDiscoverResult };
+        } catch (e) {
+          return { next, discovered: { usageError: e instanceof Error ? e.message : String(e) } as CodexDiscoverResult };
+        }
+      });
+      status = result.next;
+      return { ok: true, loggedIn: status.loggedIn, models: status.models, ...(result.discovered ? { discovered: result.discovered } : {}) };
+    } catch (e) {
+      // A slow or busy CLI keeps the last good answer, so Codex tasks and menus do not vanish until the next scan.
+      const error = e instanceof Error ? e.message : String(e);
+      status = (e as NodeJS.ErrnoException).code === "ENOENT" ? undefined : status?.loggedIn ? { ...status, error } : { loggedIn: false, models: [], error };
+      return { ok: false, loggedIn: status?.loggedIn ?? false, models: [], error };
+    }
+  })();
+  const entry = { withUsage, promise: run };
+  codexDiscoverInFlight = entry;
+  void run.finally(() => { if (codexDiscoverInFlight === entry) codexDiscoverInFlight = undefined; });
+  return run;
+}
+
+/** Asks the CLI who it is signed in as and which models that account may use. Returns refresh outcome separately from the retained cache. */
+export async function discoverCodexResult(): Promise<{ ok: boolean; loggedIn: boolean; models: CodexModel[]; error?: string }> {
+  const { ok, loggedIn, models, error } = await runDiscoverCodex(false);
+  return { ok, loggedIn, models, ...(error !== undefined ? { error } : {}) };
+}
+
+/** Asks the CLI who it is signed in as, which models that account may use, and optionally its rate limits in one app-server session. */
+export function discoverCodex(): Promise<void>;
+export function discoverCodex(options: { withUsage: true }): Promise<CodexDiscoverResult | undefined>;
+export function discoverCodex(options: { withUsage: boolean }): Promise<CodexDiscoverResult | undefined>;
+export function discoverCodex(options?: { withUsage?: boolean }): Promise<CodexDiscoverResult | void> {
+  const withUsage = options?.withUsage === true;
+  return runDiscoverCodex(withUsage).then((r) => (withUsage ? r.discovered : undefined));
 }
 
 /** The signed-in Codex account. Named apart from a Claude account that uses the same email. */
@@ -477,7 +548,7 @@ export function codexThreadPermissions(task: { permission?: string; role?: strin
 }
 
 /** Arguments for an interactive Codex session in a terminal. Its environment must carry ENTOMATICAL_EVENTS (the task's events file). */
-export function codexArgs(o: { model?: string; effort?: string; permission?: string; role?: string; editorDefaults?: boolean; hook?: string; prompt?: string; resume?: string }): string[] {
+export function codexArgs(o: { model?: string; effort?: string; permission?: string; role?: string; editorDefaults?: boolean; hook?: string; prompt?: string; resume?: string; platform?: NodeJS.Platform }): string[] {
   const { approvalPolicy, sandbox } = o.editorDefaults ? codexThreadPermissions(o) : codexPermissionOverrides(o);
   const permission = [...(approvalPolicy ? ["-c", `approval_policy="${approvalPolicy}"`] : []), ...(sandbox ? ["-c", `sandbox_mode="${sandbox}"`] : [])];
   // Only an exact id goes to Codex (the user, 17 November 2026); the board resolves short names and the default first (codexLaunchModel).
@@ -485,15 +556,24 @@ export function codexArgs(o: { model?: string; effort?: string; permission?: str
   // A resume runs where it is started (the task's worktree), not in the folder Codex's thread store remembers. In WSL that store
   // lower-cases /mnt paths, and Codex, which compares trust keys exactly on Linux, then stopped on its "Trust this folder?" screen
   // for the lower-case copy (codex-cli 0.166.0, 2 November 2026). tui.resume_cwd also skips Codex's "which folder?" prompt.
-  if (o.resume !== undefined) return ["resume", ...options, "-c", 'tui.resume_cwd="current"', o.resume || "--last", ...(o.prompt ? [o.prompt] : [])]; // --last: the newest session in this worktree
-  return [...options, "--", o.prompt ?? ""];
+  const args = o.resume !== undefined
+    ? ["resume", ...options, "-c", 'tui.resume_cwd="current"', o.resume || "--last", ...(o.prompt ? [o.prompt] : [])] // --last: the newest session in this worktree
+    : [...options, "--", o.prompt ?? ""];
+  if ((o.platform ?? process.platform) === "win32") {
+    // Reserve headroom for the executable / wsl.exe wrapper arguments against Windows' 32,767-char CreateProcessW limit.
+    const estimated = winCmdLineLength(args) + 512;
+    if (estimated > WIN_MAX_CMDLINE) {
+      throw new Error(`The Codex prompt is too long for a Windows command line (${estimated.toLocaleString("en")} characters exceeds Windows' 32,767-character limit). Shorten the prompt or move long instructions into a file in the repository.`);
+    }
+  }
+  return args;
 }
 
 /** Deliver a continuation to the editor's existing thread, using the CLI's queue rather than another conversation or writer. */
-export function queueCodexMessage(thread: string, prompt: string, cwd: string): Promise<void> {
+export async function queueCodexMessage(thread: string, prompt: string, cwd: string): Promise<void> {
   const run = codexCommand(["queue", "--thread", thread, "--message", prompt, "--resume"], cwd);
   // A wake warning can accompany delivery to an existing writer. The caller confirms a new turn in the rollout or hooks.
-  return new Promise((resolve, reject) => {
+  await new Promise<void>((resolve, reject) => {
     execFile(run.file, run.args, { cwd, env: run.env, timeout: 30_000, windowsHide: true }, (error) => error ? reject(error) : resolve());
   });
 }
@@ -693,17 +773,6 @@ const MAX_ROLLOUT_LINE = 64 * 1024 * 1024;
 const ROLLOUT_CACHE_LIMIT = 256;
 const LOCATED_CACHE_LIMIT = 256;
 
-function lruGet<K, V>(map: Map<K, V>, key: K): V | undefined {
-  const v = map.get(key);
-  if (v !== undefined) { map.delete(key); map.set(key, v); }
-  return v;
-}
-function lruSet<K, V>(map: Map<K, V>, key: K, value: V, limit: number): void {
-  if (map.has(key)) map.delete(key);
-  map.set(key, value);
-  while (map.size > limit) map.delete(map.keys().next().value!);
-}
-
 interface RolloutEntry {
   identity: string; offset: number; modified: bigint; changed: bigint;
   head: Buffer; end: Buffer; fragments: Buffer[]; fragmentBytes: number; skipping: boolean; state: Rollout;
@@ -812,7 +881,8 @@ function apply(s: Rollout, r: any) {
       const input = typeof p.input === "string" ? p.input : typeof p.arguments === "string" ? p.arguments : "";
       s.steps++;
       s.doing = firstLine(`${p.name ?? "tool"} ${input}`);
-      s.pending.set(p.call_id, p.name === "apply_patch" || input.includes("require_escalated"));
+      const waits = p.name === "apply_patch" || p.name === "request_user_input" || p.name === "request_option_picker" || p.name === "ask_user_question" || input.includes("require_escalated");
+      s.pending.set(p.call_id, waits);
     } else if (p.type === "custom_tool_call_output" || p.type === "function_call_output") s.pending.delete(p.call_id);
   }
 }
@@ -1028,7 +1098,7 @@ export function codexSubagents(file: string): Subagent[] {
     const childFile = rolloutFor(id), child = childFile ? readRollout(childFile) : undefined;
     let updated = a.updated;
     try { if (childFile) updated = Math.max(updated, fs.statSync(childFile).mtimeMs); } catch { /* keep the parent's time */ }
-    return { id, type: child?.nickname || a.nickname || child?.role || "agent", description: a.path ?? child?.agentPath ?? "", done: a.kind === "completed" || (!!child?.done && child.turn !== "running"),
+    return { id, type: child?.nickname || a.nickname || child?.role || "agent", description: a.path ?? child?.agentPath ?? "", done: child?.turn === "running" ? false : a.kind === "completed" || !!child?.done,
       steps: child?.steps ?? 0, doing: child?.doing ?? (a.kind === "started" ? "starting" : a.kind), updated, model: child?.model, lifecycle: "transcript" as const };
   });
 }

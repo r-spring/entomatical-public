@@ -5,7 +5,7 @@ import * as path from "path";
 // F84 (the user, 4 November 2026): a session or a terminal can reload every VS Code window on the machine while the user is away,
 // with `node ~/.entomatical/board.js reload-windows`. That writes this file; each installed Entomatical window polls it and reloads
 // itself when the request is newer than the window's own start, so a reloaded window never reloads again for the same request.
-export const RELOAD_FILE = path.join(os.homedir(), ".entomatical", "reload-request.json");
+const RELOAD_FILE = path.join(os.homedir(), ".entomatical", "reload-request.json");
 
 /** True when the file's request was made after this window started. */
 export function wantsReload(text: string, startedAt: number): boolean {
@@ -24,15 +24,20 @@ export function wantsReload(text: string, startedAt: number): boolean {
  */
 const MAX_RELOAD_BYTES = 4096;
 
-export function watchReloadRequests(startedAt: number, reload: () => void, file = RELOAD_FILE, interval = 2000): { dispose(): void } {
+export function watchReloadRequests(startedAt: number, reload: () => void, file = RELOAD_FILE, interval = 2000, staggerMs = 0): { dispose(): void } {
   let done = false;
   let timer: ReturnType<typeof setInterval> | undefined;
+  let delayTimer: ReturnType<typeof setTimeout> | undefined;
   let lastMtime: number | undefined, lastCtime: number | undefined, lastSize: number | undefined, lastIno: number | undefined;
   const stop = () => {
     done = true;
     if (timer !== undefined) {
       clearInterval(timer);
       timer = undefined;
+    }
+    if (delayTimer !== undefined) {
+      clearTimeout(delayTimer);
+      delayTimer = undefined;
     }
   };
   const check = () => {
@@ -57,8 +62,21 @@ export function watchReloadRequests(startedAt: number, reload: () => void, file 
     }
     lastMtime = stat.mtimeMs; lastCtime = stat.ctimeMs; lastSize = stat.size; lastIno = stat.ino;
     if (wantsReload(text, startedAt)) {
-      stop();
-      reload();
+      done = true;
+      if (timer !== undefined) {
+        clearInterval(timer);
+        timer = undefined;
+      }
+      const delay = staggerMs > 0 ? Math.floor(Math.random() * staggerMs) : 0;
+      if (delay > 0) {
+        delayTimer = setTimeout(() => {
+          delayTimer = undefined;
+          reload();
+        }, delay);
+        delayTimer.unref?.();
+      } else {
+        reload();
+      }
     }
   };
   check();

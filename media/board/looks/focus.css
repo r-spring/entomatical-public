@@ -5,10 +5,10 @@
 .vs[data-look="focus"] .f-main { position: relative; inset: auto; flex: 1 1 auto; min-height: 0; }
 
 /* Summary line: the counts of the first four statuses, then usage and Settings */
-.vs[data-look="focus"] .f-sum { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 16px; }
+.vs[data-look="focus"] .f-sum { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; }
 /* In an editor tab too narrow for one line, usage and Settings wrap together and stay at the right, as on one line. */
 .vs[data-look="focus"][data-mode="wide"] .f-sum { justify-content: flex-end; }
-.vs[data-look="focus"] .f-counts { display: flex; align-items: baseline; flex-wrap: wrap; gap: 8px 16px; }
+.vs[data-look="focus"] .f-counts { display: flex; align-items: baseline; flex-wrap: wrap; gap: 6px 12px; }
 .vs[data-look="focus"] .f-ct { display: inline-flex; align-items: baseline; gap: 5px; color: var(--fg); white-space: nowrap; }
 .vs[data-look="focus"] .f-ct b { font-size: 16px; color: var(--c); font-variant-numeric: tabular-nums; }
 /* A count of 0 keeps its place but not its status colour: an orange 0 need you would call for attention when nothing waits. */
@@ -20,19 +20,19 @@
 .vs[data-look="focus"] .l-top { flex-wrap: wrap; }
 
 /* Body: the hero and Up next, then Running, Queued and Done; two columns in an editor tab, one in the side bar */
-.vs[data-look="focus"] .f-grid { display: grid; grid-template-columns: minmax(0, 1fr) 280px; gap: 24px; align-items: start; }
+.vs[data-look="focus"] .f-grid { display: grid; grid-template-columns: minmax(0, 1fr) 280px; gap: 14px; align-items: start; }
 @media (min-width: 1040px) {
   .vs[data-look="focus"] .f-grid { grid-template-columns: minmax(0, 1fr) 340px; }
 }
 .vs[data-look="focus"] .f-col,
-.vs[data-look="focus"][data-mode="narrow"] .f-body { display: flex; flex-direction: column; gap: 8px; }
+.vs[data-look="focus"][data-mode="narrow"] .f-body { display: flex; flex-direction: column; gap: 6px; contain: layout style; }
 .vs[data-look="focus"] .f-col > .grp,
-.vs[data-look="focus"] .f-body > .grp { padding: 4px 0 0; }
+.vs[data-look="focus"] .f-body > .grp { padding: 2px 0 0; }
 
 .vs[data-look="focus"] .hero { container-type: inline-size; }
-.vs[data-look="focus"] .hero > .card:not([data-battle]) { padding: 20px; border-radius: 8px; border-color: var(--hair2); border-left-color: var(--c); }
-.vs[data-look="focus"][data-mode="narrow"] .hero > .card:not([data-battle]) { padding: 12px; }
-body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs[data-look="focus"] .hero > .card:not([data-battle]) { border-color: var(--vscode-contrastBorder); }
+.vs[data-look="focus"] .hero > .card { padding: 12px 14px; border-radius: 8px; border-color: var(--hair2); border-left-color: var(--c); }
+.vs[data-look="focus"][data-mode="narrow"] .hero > .card { padding: 10px; }
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs[data-look="focus"] .hero > .card { border-color: var(--vscode-contrastBorder); }
 /* The pager sits at the end of the hero's top line; its words wrap rather than push the board sideways. */
 .vs[data-look="focus"] .pager { margin-left: auto; display: inline-flex; align-items: center; gap: 2px; max-width: 100%; font-size: 12px; color: var(--muted); }
 /* A hero too narrow for the status, the age and the pager on one line (the side bar, an editor tab near 720 px) gives the pager a
@@ -41,17 +41,17 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs[data-look="focus
   .vs[data-look="focus"] .pager { flex: 1 0 100%; margin-left: 0; justify-content: space-between; }
 }
 
-.vs[data-look="focus"] .f-idle { display: flex; flex-direction: column; gap: 4px; padding: 20px; border: 1px dashed var(--hair2); border-radius: 8px; }
-.vs[data-look="focus"][data-mode="narrow"] .f-idle { padding: 12px; }
+.vs[data-look="focus"] .f-idle { display: flex; flex-direction: column; gap: 4px; padding: 14px; border: 1px dashed var(--hair2); border-radius: 8px; }
+.vs[data-look="focus"][data-mode="narrow"] .f-idle { padding: 10px; }
 .vs[data-look="focus"] .f-idle h3 { font-size: 14px; font-weight: 600; color: var(--strong); }
 .vs[data-look="focus"] .f-idle p { margin: 0; color: var(--muted); }
 
 /* Dock */
-.vs[data-look="focus"] .dock { position: relative; z-index: 2; flex: none; overflow: auto; box-sizing: border-box; padding: 10px var(--pad); background: var(--bg);
+.vs[data-look="focus"] .dock { position: relative; z-index: 2; flex: none; overflow: auto; box-sizing: border-box; padding: 6px var(--pad); background: var(--bg);
   border-top: 1px solid var(--hair2); box-shadow: 0 -10px 24px -14px var(--shadow); scrollbar-width: thin; scrollbar-color: var(--hair2) transparent; }
 /* Open, the dock grows with the composer and scrolls past this height. It leaves the board 280 px, enough for the hero's head and
    actions in an editor tab, or half the height in a panel under 560 px. */
-.vs[data-look="focus"] .dock.open { max-height: max(50%, calc(100% - 280px)); padding: 16px var(--pad); }
+.vs[data-look="focus"] .dock.open { max-height: max(50%, calc(100% - 280px)); padding: 6px var(--pad); }
 .vs[data-look="focus"] .dock-mini { display: flex; align-items: center; gap: 8px; max-width: 1000px; margin: 0 auto; }
 .vs[data-look="focus"] .dock-panel { max-width: 760px; margin: 0 auto; }
 .vs[data-look="focus"] .dock-set { display: inline-flex; align-items: center; gap: 6px; flex: 0 1 auto; max-width: 45%; height: 32px; padding: 0 10px;

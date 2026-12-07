@@ -16,6 +16,15 @@ const launch = [
   `child.on('close', code => { fs.rmSync(file, { force: true }); process.exitCode = code ?? 1; });"`,
 ].join(" ");
 
+const activeCleanups = new Set<() => void>();
+
+export function disposeAgyTerminals(): void {
+  for (const cleanup of [...activeCleanups]) {
+    try { cleanup(); } catch { /* ignore */ }
+  }
+  activeCleanups.clear();
+}
+
 export function launchAgyTerminal(o: { name: string; cwd: string; env: Record<string, string>; file: string; args: string[]; notice?: string }): vscode.Terminal {
   const settings = vscode.workspace.getConfiguration("entomatical.antigravity.terminal");
   const shellPath = settings.get<string>("shellPath", "").trim();
@@ -36,6 +45,7 @@ export function launchAgyTerminal(o: { name: string; cwd: string; env: Record<st
     throw error;
   }
 
+  let cleaned = false;
   const send = () => {
     clearTimeout(fallback);
     ready.dispose();
@@ -44,16 +54,55 @@ export function launchAgyTerminal(o: { name: string; cwd: string; env: Record<st
   };
   const ready = vscode.window.onDidChangeTerminalShellIntegration(({ terminal }) => { if (terminal === term) send(); });
   const fallback = setTimeout(send, 2000);
-  const finished = (stat: fs.Stats) => { if (stat.nlink === 0) term.dispose(); };
-  const closed = vscode.window.onDidCloseTerminal(terminal => {
-    if (terminal !== term) return;
+  fallback.unref?.();
+
+  let dirWatcher: fs.FSWatcher | undefined;
+  let usingWatchFile = false;
+  const finishedStat = (stat: fs.Stats) => { if (stat.nlink === 0) term.dispose(); };
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    activeCleanups.delete(cleanup);
     closed.dispose();
     ready.dispose();
     clearTimeout(fallback);
-    fs.unwatchFile(file, finished);
-    fs.rmSync(file, { force: true });
+    if (dirWatcher) {
+      try { dirWatcher.close(); } catch { /* ignore */ }
+      dirWatcher = undefined;
+    }
+    if (usingWatchFile) {
+      fs.unwatchFile(file, finishedStat);
+      usingWatchFile = false;
+    }
+    try { fs.rmSync(file, { force: true }); } catch { /* ignore */ }
+  };
+
+  const closed = vscode.window.onDidCloseTerminal(terminal => {
+    if (terminal !== term) return;
+    cleanup();
   });
-  fs.watchFile(file, { interval: 500, persistent: false }, finished);
+  activeCleanups.add(cleanup);
+
+  const base = path.basename(file);
+  try {
+    dirWatcher = fs.watch(path.dirname(file), { persistent: false }, (_event, name) => {
+      if (name && name !== base) return;
+      if (!fs.existsSync(file)) term.dispose();
+    });
+    dirWatcher.on("error", () => {
+      if (cleaned) return;
+      try { dirWatcher?.close(); } catch { /* ignore */ }
+      dirWatcher = undefined;
+      if (!usingWatchFile) {
+        usingWatchFile = true;
+        fs.watchFile(file, { interval: 1000, persistent: false }, finishedStat);
+      }
+    });
+  } catch {
+    usingWatchFile = true;
+    fs.watchFile(file, { interval: 1000, persistent: false }, finishedStat);
+  }
+  if (!fs.existsSync(file)) term.dispose();
   if (term.shellIntegration) send();
   term.show(preserveFocus);
   return term;

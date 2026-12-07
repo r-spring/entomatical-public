@@ -26,10 +26,23 @@ export interface QueueTask {
 /** Holds a session slot: in Running, or started and not yet reporting (queued with a session id). */
 export const active = (t: QueueTask) => t.status === "running" || (t.status === "queued" && !!t.sessionId);
 
+const queueByIdCache = new WeakMap<QueueTask[], { length: number; map: Map<string, QueueTask> }>();
+function taskById(tasks: QueueTask[], id: string): QueueTask | undefined {
+  let hit = queueByIdCache.get(tasks);
+  if (!hit || hit.length !== tasks.length) {
+    const map = new Map<string, QueueTask>();
+    for (const t of tasks) if (!map.has(t.id)) map.set(t.id, t);
+    queueByIdCache.set(tasks, hit = { length: tasks.length, map });
+  }
+  const found = hit.map.get(id);
+  if (found && found.id === id) return found;
+  return tasks.find((t) => t.id === id);
+}
+
 /** A watched result releases work on the opener's branch only after the watcher delivers it there. */
 export function needsParentIntegration(t: QueueTask, tasks: QueueTask[] = []): boolean {
   if (!t.openedBy || !t.branch && !t.integrated || t.workflow || t.integrated?.into === t.openedBy) return false;
-  const holder = t.integrated && tasks.find(card => card.id === t.integrated!.into);
+  const holder = t.integrated && taskById(tasks, t.integrated.into);
   return !(holder?.status === "done" && !holder.cancelled && holder.integrated?.into === t.openedBy);
 }
 
@@ -50,7 +63,7 @@ export const discardedText = (title: string) => `blocked: ${title} discarded`;
 export function waitReason(task: QueueTask, tasks: QueueTask[], maxRunning: number, starting?: (id: string) => boolean): string | undefined {
   if (!task.workflow && task.blocked) return discardedText(task.blocked);
   for (const id of task.workflow ? [] : task.dependsOn ?? []) { // workflow.ts owns workflow dependencies
-    const d = tasks.find((t) => t.id === id);
+    const d = taskById(tasks, id);
     if (!d) continue; // a deleted card holds nothing back (a discarded one that was deleted left `blocked` behind)
     if (d.discarded) return discardedText(d.title);
     if (d.cancelled) return `Blocked: ${d.title} was cancelled`;
@@ -58,8 +71,9 @@ export function waitReason(task: QueueTask, tasks: QueueTask[], maxRunning: numb
     if (!finished(d, tasks)) return d.status === "review" && d.interrupted ? `Waiting: ${d.title} was interrupted` : `Starts after ${d.title}`;
   }
   if (maxRunning <= 0) return undefined;
-  const running = tasks.filter(t => t.id !== task.id && (active(t) || starting?.(t.id))).length;
-  if (maxRunning > 0 && running >= maxRunning) return `Waiting for a session slot (${running} of ${maxRunning} running)`;
+  let running = 0;
+  for (const t of tasks) if (t.id !== task.id && (active(t) || starting?.(t.id))) running++;
+  if (running >= maxRunning) return `Waiting for a session slot (${running} of ${maxRunning} running)`;
   return undefined;
 }
 

@@ -8,6 +8,7 @@ import * as os from "os";
 import * as path from "path";
 import { readJson, saveJson, withLock } from "./jobs";
 import { perPass } from "./sessions";
+import { samePath as sameRoot } from "./workspace";
 
 /** The step's outcome, separate from its card's conversation status: Review, a gone session or Mark done never make it accepted. */
 export type Outcome = "pending" | "accepted" | "held" | "blocked" | "deferred" | "not-applicable" | "failed" | "cancelled" | "unknown";
@@ -76,7 +77,7 @@ export const RESOURCES = ["local", "external-worker", "auth-prompt", "catalog-wr
 export const resourceOk = (r: string) => RESOURCES.includes(r) || /^selection:[^:]+:.+$/.test(r) || /^named:[a-z0-9][a-z0-9-]{0,79}$/.test(r);
 export const capacity = (resource: string, localBudget: number) => resource === "local" ? localBudget : resource === "cloud" || resource === "vm" || !resourceOk(resource) ? 0 : 1;
 const WAIT: Record<string, string> = { "external-worker": "Waiting for external worker", "catalog-writer": "Waiting for writer", "auth-prompt": "Waiting for the authentication slot", repair: "Waiting for the repair slot" };
-export const waitText = (resource: string) => WAIT[resource] ?? (resource.startsWith("selection:") ? `Waiting for selection ${resource.slice(10)}` : `Waiting for ${resource}`);
+const waitText = (resource: string) => WAIT[resource] ?? (resource.startsWith("selection:") ? `Waiting for selection ${resource.slice(10)}` : `Waiting for ${resource}`);
 /** Steps with an owner prompt run in a terminal the owner can answer, never through an unattended first turn. */
 export const interactive = (step: Step | undefined) => !!step && (step.resources.includes("auth-prompt") || !!step.admission?.length);
 export const scopeHash = (s: Scope) => crypto.createHash("sha256").update(JSON.stringify([s.operations, s.sources, s.destinations, s.toolVersion, s.bounds, ...(s.binding ? [s.binding] : [])])).digest("hex").slice(0, s.binding ? 64 : 12);
@@ -259,11 +260,6 @@ export function readiness(task: StepTask, tasks: StepTask[], store: WorkflowStor
   }
   return { state: "ready", text: "Ready" };
 }
-
-const sameRoot = (a: string, b: string) => {
-  const ra = path.resolve(a), rb = path.resolve(b);
-  return process.platform === "win32" ? ra.toLowerCase() === rb.toLowerCase() : ra === rb;
-};
 
 /** Checks a live attempt again at its execution boundary: its claims, approval, admissions and dependencies must still hold. */
 export function validateAttempt(task: StepTask, tasks: StepTask[], store: WorkflowStore, ctx: Context): string | undefined {

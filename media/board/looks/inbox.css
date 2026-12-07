@@ -5,7 +5,8 @@
 .vs[data-look="inbox"] .ib { position: absolute; inset: 0; display: grid; grid-template-columns: 208px 380px minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); }
 .vs[data-look="inbox"] :is(.ib-rail, .ib-list, .ib-insp) { overflow: auto; scrollbar-width: thin; scrollbar-color: var(--hair2) transparent; }
 
-.vs[data-look="inbox"] .ib-rail { display: flex; flex-direction: column; gap: 12px; padding: 12px; border-right: 1px solid var(--hair); background: var(--side); }
+.vs[data-look="inbox"] .ib-rail { display: flex; flex-direction: column; gap: 8px; padding: 8px 10px; border-right: 1px solid var(--hair); background: var(--side); }
+.vs[data-look="inbox"] .ib-rail > .b-pri { align-self: flex-start; }
 .vs[data-look="inbox"] .ib-rail > .b-ghost { justify-content: flex-start; }
 .vs[data-look="inbox"] .ib-rail > .ib-usage { margin-top: auto; }
 /* The filters override board.css's global button look (amendment A15). */
@@ -21,27 +22,25 @@
 /* The rail stays still: Running's icon does not spin here, as in the mock. */
 .vs[data-look="inbox"] .ib-nav .spin { animation: none; }
 
-.vs[data-look="inbox"] .ib-list { border-right: 1px solid var(--hair); padding-bottom: 12px; }
-.vs[data-look="inbox"] .ib-find { display: flex; flex-direction: column; gap: 8px; padding: 12px 12px 4px; }
+.vs[data-look="inbox"] .ib-list { border-right: 1px solid var(--hair); padding-bottom: 8px; }
+.vs[data-look="inbox"] .ib-groups { contain: layout style; }
+.vs[data-look="inbox"] .ib-find { display: flex; flex-direction: column; gap: 6px; padding: 8px 10px 4px; }
 .vs[data-look="inbox"] .find { width: auto; }
-.vs[data-look="inbox"][data-mode="wide"] .ib-groups > .none { padding: 8px 12px; }
-.vs[data-look="inbox"][data-mode="wide"] .ib-groups > .archived { margin: 8px 12px; }
+.vs[data-look="inbox"][data-mode="wide"] .ib-groups > .none { padding: 6px 10px; }
+.vs[data-look="inbox"][data-mode="wide"] .ib-groups > .archived { margin: 6px 10px; }
 
-.vs[data-look="inbox"] .ib-insp { padding: 20px 24px; }
-.vs[data-look="inbox"] .ib-insp > * { max-width: 700px; }
+.vs[data-look="inbox"] .ib-insp { padding: 10px 12px; }
+.vs[data-look="inbox"] .ib-insp > * { max-width: 760px; }
 
 /* 720 to 1039 px: a narrower rail and list leave the open card room. */
 @media (max-width: 1039px) {
   .vs[data-look="inbox"] .ib { grid-template-columns: 168px 280px minmax(0, 1fr); }
-  .vs[data-look="inbox"] .ib-insp { padding: 16px; }
-  /* The 168 px rail leaves an account name about 50 px beside its meter, so the name and window take their own line above it. */
-  .vs[data-look="inbox"] .ib-rail .ur { grid-template-columns: minmax(0, 1fr) 34px; row-gap: 4px; }
-  .vs[data-look="inbox"] .ib-rail .ur > span:first-child { grid-column: 1 / -1; }
+  .vs[data-look="inbox"] .ib-insp { padding: 10px; }
 }
 
 /* Narrow. From 180 px up nothing scrolls sideways, so the top row and the filter chips wrap. */
 .vs[data-look="inbox"] .l-top { flex-wrap: wrap; }
 .vs[data-look="inbox"] .ib-chips .fchips { flex-wrap: wrap; overflow: visible; }
-.vs[data-look="inbox"][data-mode="narrow"] .ib-groups { display: flex; flex-direction: column; gap: 12px; }
+.vs[data-look="inbox"][data-mode="narrow"] .ib-groups { display: flex; flex-direction: column; gap: 8px; }
 /* The pushed composer page already has the Board bar to go back, so the composer's own close button would be a second one. */
 .vs[data-look="inbox"] .ib-page .cmp-h > .b-ico { display: none; }

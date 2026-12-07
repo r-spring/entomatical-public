@@ -3,7 +3,7 @@
 import * as fs from "fs";
 import * as path from "path";
 import { git, gitRaw } from "./git";
-import { MergeConflict, assertTaskCheckout, checkedOut, commitStaged, fallbackMessage, gitOperationUnderWay, integrate, landedIn, overlapWith, planFinish, secretLike, stagedFiles } from "./finish";
+import { MergeConflict, assertTaskCheckout, checkedOut, commitStaged, fallbackMessage, gitOperationUnderWay, integrate, landedIn, overlapWith, planFinish, stagedFiles, submoduleCommitError, unpushedSubmodules, unstagePaths, untrackedSecretFiles } from "./finish";
 
 export type Delivery =
   | { delivered: string; committed: number; files: number; skipped?: string[] }
@@ -35,37 +35,53 @@ const first = (e: unknown) => (e instanceof Error ? e.message : String(e)).split
  */
 export async function deliver(repo: string, worktree: string, branch: string, title: string, turn?: number): Promise<Delivery> {
   if (!checkedOut(worktree)) return { refused: "The card's worktree folder is gone or is not a git checkout, so there is nothing to deliver." };
+  // Both read-only, so at once; the main checkout's operation is still answered first, and a plan's failure is a refusal after it.
+  const planning = planFinish(repo, worktree, branch);
+  planning.catch(() => undefined);
   if (await gitOperationUnderWay(repo, true)) {
     return { refused: "The main checkout has a merge, rebase, cherry-pick or revert under way; finish or abort it there first." };
   }
   let plan;
   try {
-    plan = { ...(await planFinish(repo, worktree, branch)), remote: undefined, remoteBranch: undefined }; // local target only
+    plan = { ...(await planning), remote: undefined, remoteBranch: undefined }; // local target only
     await assertTaskCheckout(worktree, branch, false);
   }
   catch (e) { return { refused: first(e) }; } // the main checkout is not on a branch, or the branch is gone
+  const unpushedSubs = await unpushedSubmodules(worktree, repo);
+  if (unpushedSubs.length) return { refused: submoduleCommitError(unpushedSubs, "Delivery") };
 
   let committed = 0, skipped: string[] = [];
   if (plan.dirty.length) {
     let added = false;
+    const preStaged = new Set(await stagedFiles(worktree));
     try {
       // stageAll refuses secrets outright; Deliver commits the rest and leaves them out.
-      const unmerged = nulList(await gitRaw(worktree, ["diff", "--name-only", "--diff-filter=U", "-z"]));
+      const unmerged = nulList(await gitRaw(worktree, ["diff", "--no-ext-diff", "--no-textconv", "--name-only", "--diff-filter=U", "-z"]));
       if (unmerged.length) throw new Error(`The worktree has unresolved merge conflicts in ${unmerged.join(", ")}.`);
+      // Dec 3 F7: never stage or reset a worktree with a git operation (e.g. MERGE_HEAD) already under way.
+      if (await gitOperationUnderWay(worktree, true)) {
+        throw new Error("A Git operation (merge, rebase, cherry-pick or revert) is in progress in the worktree; finish or abort it first.");
+      }
       added = true;
       await git(worktree, ["add", "-A"]);
-      skipped = secretLike(await stagedFiles(worktree));
-      if (skipped.length) await git(worktree, ["reset", "-q", "--", ...skipped.map((f) => `:(literal)${f}`)]);
-      const staged = await stagedFiles(worktree);
+      const firstStaged = await stagedFiles(worktree);
+      skipped = await untrackedSecretFiles(worktree, firstStaged);
+      if (skipped.length) await unstagePaths(worktree, skipped);
+      // Nothing unstaged: the list just read is still what is staged, so it is not read again.
+      const staged = skipped.length ? await stagedFiles(worktree) : firstStaged;
       // A skipped file still staged would be committed while the board says it was left out.
-      if (secretLike(staged).length) throw new Error(`Could not unstage ${secretLike(staged).join(", ")}, so nothing was delivered.`);
+      const stillSecret = skipped.length ? await untrackedSecretFiles(worktree, staged) : [];
+      if (stillSecret.length) throw new Error(`Could not unstage ${stillSecret.join(", ")}, so nothing was delivered.`);
       committed = staged.length;
       if (committed) {
         await assertTaskCheckout(worktree, branch, false);
         await commitStaged(worktree, fallbackMessage(title) + (turn === undefined ? "" : ` (turn ${turn})`));
       }
     } catch (e) {
-      if (added) await git(worktree, ["reset", "-q"]).catch(() => undefined);
+      if (added) {
+        const nowStaged = await stagedFiles(worktree).catch(() => [] as string[]);
+        await unstagePaths(worktree, nowStaged.filter((f) => !preStaged.has(f))).catch(() => undefined);
+      }
       return { refused: first(e), ...(skipped.length ? { skipped } : {}) };
     }
   }
@@ -89,8 +105,8 @@ export async function deliver(repo: string, worktree: string, branch: string, ti
       await git(repo, ["merge", "--ff-only", "-q", branch]);
     }
     catch (e) { return { refused: `Git would not fast-forward the main checkout: ${first(e)}`, ...also }; }
-    const files = lines(await git(repo, ["diff", "--name-only", before, "HEAD"])).length;
-    return { delivered: await git(repo, ["rev-parse", "--short", "HEAD"]), committed, files, ...also };
+    const [changed, delivered] = await Promise.all([git(repo, ["diff", "--no-ext-diff", "--no-textconv", "--name-only", before, "HEAD"]), git(repo, ["rev-parse", "--short", "HEAD"])]);
+    return { delivered, committed, files: lines(changed).length, ...also };
   } catch (e) {
     return { refused: first(e), ...also };
   }

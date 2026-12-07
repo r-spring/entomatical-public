@@ -1,7 +1,7 @@
 // Git steps of the card's Finish button. No VS Code imports, so test/finish.test.js runs them against throwaway repos.
 //
 // the user, 2 November 2026: Finish closes the session's tab and waits for its process to end, then does the rest itself.
-// Entomatical commits what is left, and the remote (GitHub) is the target: the task is merged with the remote's latest in its
+// Entomatical commits what is left, and the configured remote is the target: the task is merged with the remote's latest in its
 // own worktree and pushed there first; the local branch is brought up to date from the remote afterwards. With no remote, the
 // local branch is the target. A merge conflict is resolved by a headless Claude run in the worktree, with no tab.
 import * as crypto from "crypto";
@@ -11,8 +11,9 @@ import { isDeepStrictEqual, promisify } from "node:util";
 import { createInterface } from "node:readline";
 import { execFile, spawn } from "child_process";
 import { redact } from "./error-log";
-import { git, gitHead, gitRaw, porcelainZ } from "./git";
+import { git, gitHead, gitRaw, gitWorktreeState, porcelainZ } from "./git";
 import { retryMatchingUntracked } from "./finish-untracked";
+import { alive } from "./sessions";
 import { claudeModelId, exactModel } from "./models";
 import { claudeBinary, environment, textJob, type TextVia } from "./worker";
 import { codexTextPath } from "./codex";
@@ -49,12 +50,65 @@ export function plainTail(text: string, max = 300): string {
   if (plain.length <= max) return plain;
   return `…${plain.slice(-max).replace(/^\S*\s/, "")}`;
 }
-/** The path in one "git status --porcelain" line. Preserves leading whitespace on raw 2-char status lines while tolerating legacy trimmed lines. */
-export const statusPath = (line: string) => line.replace(/^(?:[ MTADRCU?!]{2} |[MTADRCU?!] )/, "").replace(/^.* -> /, "").replace(/^"|"$/g, "");
+function unquoteCString(text: string): string {
+  const bytes: number[] = [];
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === "\\" && i + 1 < text.length) {
+      const next = text[i + 1];
+      if (next >= "0" && next <= "7" && i + 3 < text.length && /^[0-7]{3}$/.test(text.slice(i + 1, i + 4))) {
+        bytes.push(parseInt(text.slice(i + 1, i + 4), 8));
+        i += 3;
+        continue;
+      }
+      const esc: Record<string, number> = { a: 7, b: 8, f: 12, n: 10, r: 13, t: 9, v: 11, "\\": 92, '"': 34 };
+      if (next in esc) {
+        bytes.push(esc[next]);
+        i += 1;
+        continue;
+      }
+    }
+    for (const b of Buffer.from(ch, "utf8")) bytes.push(b);
+  }
+  return Buffer.from(bytes).toString("utf8");
+}
+
+function stripPorcelainRename(body: string, isRename: boolean): string {
+  if (!isRename && !body.includes(" -> ")) return body;
+  if (body.startsWith('"')) {
+    for (let i = 1; i < body.length; i++) {
+      if (body[i] === "\\" && i + 1 < body.length) { i++; continue; }
+      if (body[i] === '"') {
+        if (body.slice(i + 1, i + 5) === " -> ") return body.slice(i + 5);
+        break;
+      }
+    }
+  }
+  const arrow = body.indexOf(" -> ");
+  return arrow >= 0 ? body.slice(arrow + 4) : body;
+}
+
+/**
+ * The path in one "git status --porcelain" line. Preserves leading whitespace on raw 2-char status lines while tolerating legacy trimmed lines.
+ * Decodes Git C-quoted escapes (octal UTF-8 bytes, `\"`, `\\`, etc.) and unwraps nested outer quotes so quoted secret-like paths cannot bypass `secretLike` (AUD-04).
+ */
+export function statusPath(line: string): string {
+  const match = /^([ MTADRCU?!]{2}|[MTADRCU?!]) /.exec(line);
+  const code = match ? match[1] : "";
+  const body = match ? line.slice(match[0].length) : line;
+  let result = stripPorcelainRename(body, !match || /[RC]/.test(code));
+  while (result.length >= 2 && result.startsWith('"') && result.endsWith('"')) {
+    result = unquoteCString(result.slice(1, -1));
+  }
+  return result;
+}
 const nulList = (raw: string) => raw.split("\0").filter(Boolean);
 const rawLines = (text: string) => { const trimmed = text.replace(/\r?\n$/, ""); return trimmed ? trimmed.split(/\r?\n/) : []; };
 const same = (a: string) => a.replace(/\\/g, "/").toLowerCase();
 const ok = (p: Promise<unknown>) => p.then(() => true, () => false);
+/** A read run at the same time as others: its failure is taken only where it was taken before, in the old order. */
+const value = <T>(r: PromiseSettledResult<T>): T => { if (r.status === "rejected") throw r.reason; return r.value; };
+const exists = (file: string) => fs.promises.access(file).then(() => true, () => false);
 
 /**
  * The worktree folder is still a git checkout. A folder deleted by hand, or emptied, is not: git run there would walk up to the main
@@ -64,20 +118,38 @@ export const checkedOut = (worktree: string) => fs.existsSync(path.join(worktree
 
 /** Git keeps replay state in each worktree's own Git directory, including between picks in a sequence. */
 export async function gitOperationUnderWay(cwd: string, includeMerge: boolean): Promise<boolean> {
-  const dir = await git(cwd, ["rev-parse", "--absolute-git-dir"]);
-  const markers = ["rebase-merge", "rebase-apply", "CHERRY_PICK_HEAD", "REVERT_HEAD", "sequencer"];
-  if (includeMerge) markers.push("MERGE_HEAD");
-  return markers.some(marker => fs.existsSync(path.join(dir, marker)));
+  return operationIn(await git(cwd, ["rev-parse", "--absolute-git-dir"]), includeMerge);
 }
+const MARKERS = ["rebase-merge", "rebase-apply", "CHERRY_PICK_HEAD", "REVERT_HEAD", "sequencer"];
+const operationIn = async (dir: string, includeMerge: boolean) =>
+  (await Promise.all((includeMerge ? [...MARKERS, "MERGE_HEAD"] : MARKERS).map((marker) => exists(path.join(dir, marker))))).includes(true);
 
 /** Check again after a dialog, model call or other wait before acting on the checkout. */
 export async function assertTaskCheckout(worktree: string, branch: string, allowMerge = true): Promise<void> {
   if (!checkedOut(worktree)) throw new Error(`The card's worktree is no longer a Git checkout at ${worktree}.`);
-  const ref = await git(worktree, ["symbolic-ref", "--quiet", "HEAD"]).catch(() => "");
+  // One spawn for the Git directory and HEAD's ref ("HEAD" when detached); an unborn branch fails it, and the two reads run as before.
+  let ref: string, dir: string | undefined;
+  try {
+    const [d, r = ""] = (await git(worktree, ["rev-parse", "--absolute-git-dir", "--symbolic-full-name", "HEAD"])).split(/\r?\n/);
+    [dir, ref] = [d, r === "HEAD" ? "" : r];
+  } catch { ref = await git(worktree, ["symbolic-ref", "--quiet", "HEAD"]).catch(() => ""); }
   if (ref !== `refs/heads/${branch}`)
     throw new Error(`The worktree is not on ${branch} (${ref || "detached HEAD"}). Return its work to ${branch} before trying again.`);
-  if (await gitOperationUnderWay(worktree, !allowMerge))
+  if (dir ? await operationIn(dir, !allowMerge) : await gitOperationUnderWay(worktree, !allowMerge))
     throw new Error(`A Git operation is in progress in the card's worktree. Finish or abort it before trying again.`);
+}
+
+export interface PlanFinishOptions {
+  vault?: VaultDestination;
+  /** When set, planFinish refuses if the main checkout is currently on a different branch (Dec 4 L1). */
+  expectedTarget?: string;
+}
+
+const URL_REMOTE = /^(?:[a-z][a-z0-9+.-]*:\/\/|[^/\\@:\s]+@[^/\\:\s]+:|[a-zA-Z]:[\\/]|\/|\\|\.{1,2}[\\/]|~[\\/])/i;
+/** True when `remote` is a direct URL or filesystem path rather than a named remote in git config (Dec 4 L7). */
+export async function isUrlRemote(cwd: string, remote: string): Promise<boolean> {
+  if (URL_REMOTE.test(remote)) return true;
+  return !(await ok(git(cwd, ["config", "--get", `remote.${remote}.url`])));
 }
 
 /**
@@ -86,17 +158,24 @@ export async function assertTaskCheckout(worktree: string, branch: string, allow
  * removes its worktree). A stale remote-tracking ref only ever says no, and the ordinary merge-and-push then finds nothing to do.
  */
 export async function landedIn(repo: string, branch: string, plan: FinishPlan): Promise<boolean> {
+  if (plan.remote && await isUrlRemote(repo, plan.remote)) {
+    const tip = await remoteSha(repo, plan.remote, plan.remoteBranch!).catch(() => null);
+    if (!tip) return false;
+    return ok(git(repo, ["merge-base", "--is-ancestor", branch, tip]));
+  }
   const base = plan.remote ? `refs/remotes/${plan.remote}/${plan.remoteBranch}` : plan.target;
   return ok(git(repo, ["merge-base", "--is-ancestor", branch, base]));
 }
 
 /** Uncommitted tracked files in the main checkout, and those of them the task branch or its worktree also changes. */
 export async function overlapWith(repo: string, worktree: string, branch: string, target: string): Promise<{ mainDirty: string[]; overlap: string[] }> {
+  // Tracked files only, deliberately: an untracked file in the main checkout is not someone's work that a merge would refuse to update.
   const mainDirty = porcelainZ(await gitRaw(repo, ["-c", "core.quotePath=false", "status", "--porcelain", "--untracked-files=no", "-z"])).map((e) => e.path);
   if (!mainDirty.length) return { mainDirty, overlap: [] };
-  const base = await git(repo, ["merge-base", target, branch]);
-  const touched = new Set([...nulList(await gitRaw(repo, ["-c", "core.quotePath=false", "diff", "--name-only", "-z", base, branch])),
-    ...(worktree && checkedOut(worktree) ? porcelainZ(await gitRaw(worktree, ["-c", "core.quotePath=false", "status", "--porcelain", "--untracked-files=all", "-z"])).map((e) => e.path) : [])].map(same));
+  // target...branch: the diff from their merge base, in one spawn instead of merge-base then diff; the worktree's status runs alongside.
+  const [changed, local] = await Promise.all([gitRaw(repo, ["-c", "core.quotePath=false", "diff", "--no-ext-diff", "--no-textconv", "--name-only", "-z", `${target}...${branch}`, "--"]),
+    worktree && checkedOut(worktree) ? gitRaw(worktree, ["-c", "core.quotePath=false", "status", "--porcelain", "--untracked-files=all", "-z"]) : ""]);
+  const touched = new Set([...nulList(changed), ...porcelainZ(local).map((e) => e.path)].map(same));
   return { mainDirty, overlap: mainDirty.filter((f) => touched.has(same(f))) };
 }
 
@@ -105,9 +184,16 @@ export async function overlapWith(repo: string, worktree: string, branch: string
  * vault (FR2): the repo's vault, when the user set one. The branch's upstream is then not read at all: a repo's main can still track an
  * origin whose URL was a DISABLED placeholder, and Finish stopped at `git fetch origin main` (card a761a7, 18 November 2026).
  */
-export async function planFinish(repo: string, worktree: string, branch: string, vault?: VaultDestination): Promise<FinishPlan> {
+export async function planFinish(repo: string, worktree: string, branch: string, vaultOrOptions?: VaultDestination | PlanFinishOptions, options?: { expectedTarget?: string } | string): Promise<FinishPlan> {
+  const isVault = (v: unknown): v is VaultDestination => !!v && typeof v === "object" && typeof (v as VaultDestination).command === "string";
+  const vault = isVault(vaultOrOptions) ? vaultOrOptions : vaultOrOptions?.vault;
+  // The fifth argument is either the expected target branch itself (auto-finish's expectedBranch) or an options object.
+  const expectedTarget = (typeof options === "string" ? options : options?.expectedTarget) ?? (!isVault(vaultOrOptions) ? vaultOrOptions?.expectedTarget : undefined);
   const target = await git(repo, ["rev-parse", "--abbrev-ref", "HEAD"]);
   if (target === "HEAD") throw new Error("The main checkout is not on a branch, so there is nothing to merge into. Check out a branch there first.");
+  if (expectedTarget && target !== expectedTarget) {
+    throw new Error(`The main checkout is on ${target}, not the expected target branch ${expectedTarget}. Switch the main checkout back to ${expectedTarget} before finishing.`);
+  }
   // the user, 3 December 2026: the Finish dialog took seconds to come up. These reads run at once (one after another they took about
   // 1 s on Windows); their failures are then taken in the order they ran in before, so Finish stops with the same message.
   const [remote, merge, listed, status, log, overlap] = await Promise.allSettled([
@@ -119,38 +205,80 @@ export async function planFinish(repo: string, worktree: string, branch: string,
     git(repo, ["log", "--oneline", `${target}..${branch}`]),
     overlapWith(repo, worktree, branch, target),
   ]);
-  const value = <T>(r: PromiseSettledResult<T>): T => { if (r.status === "rejected") throw r.reason; return r.value; };
   if (!value(listed)) throw new Error(`The task branch ${branch} no longer exists.`);
   const dirty = rawLines(value(status)), commits = lines(value(log)), { mainDirty, overlap: both } = value(overlap);
   const [r, m] = [value(remote), value(merge)];
-  return { target, ...(vault ? { vault } : r && m ? { remote: r, remoteBranch: m.replace(/^refs\/heads\//, "") } : {}),
+  // Dec 3 L2: branch.<target>.remote = "." tracks another local branch, not a remote server.
+  const hasRemote = !!r && r !== "." && !!m;
+  return { target, ...(vault ? { vault } : hasRemote ? { remote: r, remoteBranch: m.replace(/^refs\/heads\//, "") } : {}),
     dirty, commits, mainDirty, overlap: both };
 }
 
-/** Files that look like secrets: Finish never commits them on its own. */
-const SECRET = /(^|\/)(\.env(\..+)?|.+\.(pem|key|p12|pfx|keystore)|id_(rsa|dsa|ecdsa|ed25519)(\.pub)?|\.?credentials(\.json)?|auth\.json|\.netrc|\.npmrc|\.pypirc)$/i;
-export const secretLike = (files: string[]) => files.filter((f) => SECRET.test(f.replace(/\\/g, "/")));
+/** Files that look like secrets: Finish never commits them on its own. Safe template/example suffixes are exempt (Dec 3 F8). */
+const SECRET = /(^|\/)(\.env(\.(?!(example|sample|template)$).+)?|.+\.(pem|key|p12|pfx|keystore|kdbx)|id_(rsa|dsa|ecdsa|ed25519)(\.pub)?|\.ssh\/config|\.?credentials(\.json)?|\.git-credentials|auth\.json|secrets\.(json|ya?ml)|[^/]*service-account[^/]*\.json|\.netrc|\.npmrc|\.pypirc)$/i;
+const SAFE_SECRET_SUFFIX = /\.(example|sample|template)$/i;
+export const secretLike = (files: string[]) => files.filter((f) => {
+  const norm = f.replace(/\\/g, "/");
+  return SECRET.test(norm) && !SAFE_SECRET_SUFFIX.test(norm);
+});
+
+const pathNorm = (s: string) => { const p = s.replace(/\\/g, "/"); return process.platform === "win32" ? p.toLowerCase() : p; };
+/**
+ * Secret-like files in `files` that are NOT already tracked in HEAD (Dec 3 F8): legitimate already-tracked files like `.npmrc`
+ * can be edited and finished, while untracked or newly-added secrets (`.env`, keys, etc.) remain blocked.
+ */
+export async function untrackedSecretFiles(worktree: string, files: string[]): Promise<string[]> {
+  const candidates = secretLike(files);
+  if (!candidates.length) return [];
+  // Check HEAD tree (never the index, because `git add -A` has already staged everything).
+  const raw = await gitRaw(worktree, ["ls-tree", "-r", "--name-only", "-z", "HEAD", "--", ...candidates]).catch(() => "");
+  const tracked = new Set(nulList(raw).map(pathNorm));
+  return candidates.filter((f) => !tracked.has(pathNorm(f)));
+}
 
 /** Staged paths, raw: without -z git C-quotes unusual names ("caf\303\251.pem"), which hides them from secretLike, and gitRaw preserves leading spaces. */
-export const stagedFiles = async (worktree: string) => nulList(await gitRaw(worktree, ["diff", "--cached", "--name-only", "-z"]));
+export const stagedFiles = async (worktree: string) => nulList(await gitRaw(worktree, ["diff", "--no-ext-diff", "--no-textconv", "--cached", "--name-only", "-z"]));
+
+/** Unstages specific paths without bare `git reset`, preserving MERGE_HEAD and any pre-staged entries (works on unborn HEAD too). */
+export async function unstagePaths(worktree: string, paths: string[]): Promise<void> {
+  if (!paths.length) return;
+  const hasHead = await ok(git(worktree, ["rev-parse", "--verify", "-q", "HEAD"]));
+  const CHUNK = 100;
+  for (let i = 0; i < paths.length; i += CHUNK) {
+    const specs = paths.slice(i, i + CHUNK).map((f) => `:(literal)${f}`);
+    if (hasHead) await git(worktree, ["reset", "-q", "HEAD", "--", ...specs]);
+    else await git(worktree, ["rm", "--cached", "-q", "--", ...specs]);
+  }
+}
 
 /** Everything uncommitted in the worktree, ready to commit: the file list and the staged diff (capped) for the message writer. */
 export async function stageAll(worktree: string): Promise<{ files: string[]; diff: string }> {
   // git add -A would mark conflict markers resolved, and Finish would commit and push them.
-  const unmerged = nulList(await gitRaw(worktree, ["diff", "--name-only", "--diff-filter=U", "-z"]));
+  const unmerged = nulList(await gitRaw(worktree, ["diff", "--no-ext-diff", "--no-textconv", "--name-only", "--diff-filter=U", "-z"]));
   if (unmerged.length) throw new Error(`The worktree has unresolved merge conflicts in ${unmerged.join(", ")}. Resolve them (or abort the merge), then press Finish again.`);
+  // Dec 3 F7: refuse cleanly when a merge/rebase/cherry-pick/revert is already in progress (e.g. resolved MERGE_HEAD),
+  // so a subsequent secret refusal can never run `git reset -q` and destroy merge ancestry.
+  if (await gitOperationUnderWay(worktree, true)) {
+    throw new Error("A Git operation (merge, rebase, cherry-pick or revert) is in progress in the worktree. Finish or abort it before trying again.");
+  }
+  // Snapshot pre-staged paths before `git add -A` so a secret refusal unstages only newly staged entries and never wipes MERGE_HEAD.
+  const preStaged = new Set(await stagedFiles(worktree));
   await git(worktree, ["add", "-A"]);
   const files = await stagedFiles(worktree);
-  const secrets = secretLike(files);
+  const secrets = await untrackedSecretFiles(worktree, files);
   if (secrets.length) {
-    await git(worktree, ["reset", "-q"]).catch(() => undefined);
+    await unstagePaths(worktree, files.filter((f) => !preStaged.has(f))).catch(() => undefined);
     throw new Error(`These look like secrets, so Finish will not commit them: ${secrets.join(", ")}. Move them out of the worktree if you need them (an ignored file is deleted with it), or remove them, then press Finish again.`);
   }
   const MAX_DIFF = 30_000;
-  const stat = await git(worktree, ["diff", "--cached", "--stat"]);
+  // The stat and the diff at once; the diff is read up to the whole cap and cut to what the stat leaves, as reading it to that length would.
+  const whole = gitHead(worktree, ["diff", "--no-ext-diff", "--no-textconv", "--cached"], MAX_DIFF);
+  whole.catch(() => undefined);
+  const stat = await git(worktree, ["diff", "--no-ext-diff", "--no-textconv", "--cached", "--stat"]);
   const prefix = stat + "\n\n";
   if (prefix.length > MAX_DIFF) return { files, diff: `${prefix.slice(0, MAX_DIFF)}\n[truncated]` };
-  const body = await gitHead(worktree, ["diff", "--cached"], MAX_DIFF - prefix.length);
+  const room = MAX_DIFF - prefix.length, read = await whole;
+  const body = read.truncated || read.text.length > room ? { text: read.text.slice(0, room), truncated: true } : read;
   const diff = prefix + (body.truncated ? body.text : body.text.trim());
   return { files, diff: body.truncated || diff.length > MAX_DIFF ? `${diff.slice(0, MAX_DIFF)}\n[truncated]` : diff };
 }
@@ -179,7 +307,7 @@ export class MergeConflict extends Error {
 }
 
 /**
- * The remote (GitHub) did not accept Finish: its fetch or push failed, whatever the reason (a hook, branch protection, a rule,
+ * The remote did not accept Finish: its fetch or push failed, whatever the reason (a hook, branch protection, a rule,
  * no permission, the network), or it kept moving. Since 4 December 2026 Finish's failure dialog offers "Try fixing it" for it, as for
  * every other failure (finishFixPrompt adds git's words); before, the card's own session was asked at once whether to fix it.
  * said: git's own words. step and done: the Finish step it stopped in and what was done before it (set by Board.completeHeld).
@@ -206,7 +334,7 @@ export class ResolverFailed extends Error {
 /**
  * How the card finishes itself once it fixed the cause: retry, `board.js finish self` and the board runs the user's Finish again at its
  * Stop (Board.finishFix); auto, a run's master whose automatic finish stopped, which the board finishes again at its Stop; user, a
- * card that cannot finish itself (a Battle Royale contestant, a governed run's card), so the user presses Finish again.
+ * card that cannot finish itself (a governed run's card), so the user presses Finish again.
  */
 export type FixFinish = "retry" | "auto" | "user";
 /**
@@ -252,6 +380,7 @@ export function finishFixPrompt(o: { title: string; id: string; branch: string; 
  */
 export async function integrate(worktree: string, branch: string, plan: FinishPlan): Promise<string> {
   let base = plan.target;
+  let mergeRef = plan.target;
   if (plan.remote) {
     try { await git(worktree, ["fetch", "-q", plan.remote, plan.remoteBranch!]); }
     catch (e) {
@@ -259,29 +388,90 @@ export async function integrate(worktree: string, branch: string, plan: FinishPl
       throw new RemoteRefused(`Could not fetch ${plan.remote}/${plan.remoteBranch}: ${said.split("\n").slice(0, 4).join(" ")}`, said, `${plan.remote}/${plan.remoteBranch}`);
     }
     base = `${plan.remote}/${plan.remoteBranch}`;
-    // A remote branch that does not exist yet (fresh repo) leaves nothing to merge.
-    if (!(await ok(git(worktree, ["rev-parse", "--verify", "-q", `refs/remotes/${base}`])))) return base;
+    if (await isUrlRemote(worktree, plan.remote)) {
+      // Dec 4 L7: `git fetch <url> <branch>` writes FETCH_HEAD instead of refs/remotes/<remote>/<branch>.
+      if (!(await ok(git(worktree, ["rev-parse", "--verify", "-q", "FETCH_HEAD"])))) return base;
+      mergeRef = "FETCH_HEAD";
+    } else {
+      // A remote branch that does not exist yet (fresh repo) leaves nothing to merge.
+      if (!(await ok(git(worktree, ["rev-parse", "--verify", "-q", `refs/remotes/${base}`])))) return base;
+      mergeRef = base;
+    }
   }
   await assertTaskCheckout(worktree, branch, false);
-  if (await ok(git(worktree, ["merge-base", "--is-ancestor", base, "HEAD"]))) return base;
+  if (await ok(git(worktree, ["merge-base", "--is-ancestor", mergeRef, "HEAD"]))) return base;
   try {
-    await git(worktree, ["merge", "--no-edit", base]);
+    await git(worktree, ["merge", "--no-edit", "--ff", mergeRef]);
   } catch (e) {
+    let err: Error;
     try {
-      const conflicted = nulList(await gitRaw(worktree, ["diff", "--name-only", "--diff-filter=U", "-z"]).catch(() => ""));
+      const conflicted = nulList(await gitRaw(worktree, ["diff", "--no-ext-diff", "--no-textconv", "--name-only", "--diff-filter=U", "-z"]).catch(() => ""));
       if (conflicted.length) {
         // MERGE_HEAD records what Git actually merged, even if another fetch has already moved the tracking ref.
         const [taskTip, baseTip] = (await git(worktree, ["rev-parse", "HEAD", "MERGE_HEAD"])).split(/\r?\n/);
-        throw new MergeConflict(`Merging ${base} into ${branch} conflicts in ${conflicted.join(", ")}.`, conflicted, base, taskTip, baseTip);
+        err = new MergeConflict(`Merging ${base} into ${branch} conflicts in ${conflicted.join(", ")}.`, conflicted, base, taskTip, baseTip);
+      } else {
+        err = new Error(`Merging ${base} into ${branch} failed: ${(e as Error).message.split("\n").slice(0, 6).join("\n")}`);
       }
-      throw new Error(`Merging ${base} into ${branch} failed: ${(e as Error).message.split("\n").slice(0, 6).join("\n")}`);
-    } finally {
-      await git(worktree, ["merge", "--abort"]).catch(() => undefined);
+    } catch (inner) {
+      err = inner instanceof Error ? inner : new Error(String(inner));
     }
+    if (await ok(git(worktree, ["rev-parse", "-q", "--verify", "MERGE_HEAD"]))) {
+      try {
+        await git(worktree, ["merge", "--abort"]);
+      } catch (abortErr) {
+        const abortSaid = (abortErr as Error).message.split("\n").slice(0, 4).join("\n");
+        throw new Error(`${err.message}\nFailed to abort the merge (the worktree may still have a merge in progress): ${abortSaid}`);
+      }
+    }
+    throw err;
   }
   return base;
 }
 
+/**
+ * Submodules inside `worktree` that hold local commits not found on any remote of that submodule (and not already stored
+ * in the main checkout's submodule repository). Deleting the worktree would lose those commits and leave any merged gitlink
+ * pointing at a commit that exists nowhere (audit of 4 December 2026, finding 3 residual).
+ */
+export async function unpushedSubmodules(worktree: string, repo?: string): Promise<string[]> {
+  if (!worktree || !checkedOut(worktree) || !fs.existsSync(path.join(worktree, ".gitmodules"))) return [];
+  const raw = await gitRaw(worktree, ["submodule", "status", "--recursive"]).catch(() => "");
+  const affected: string[] = [];
+  for (const line of rawLines(raw)) {
+    const m = /^([ +U])([0-9a-f]{40,64}) (.+)$/.exec(line);
+    if (!m) continue; // '-' means uninitialized (no local checkout/commits in this worktree)
+    const rest = m[3];
+    // git appends " (<describe>)" after the path when describable; resolve the path robustly even if it contains spaces or parentheses.
+    let subPath = rest;
+    if (!fs.existsSync(path.join(worktree, subPath, ".git"))) {
+      const stripped = rest.replace(/ \([^()]+\)$/, "");
+      if (stripped !== rest && fs.existsSync(path.join(worktree, stripped, ".git"))) subPath = stripped;
+      else continue;
+    }
+    const subDir = path.join(worktree, subPath);
+    const unpushed = await git(subDir, ["rev-list", "--branches", "HEAD", "--not", "--remotes"]).catch(() => "");
+    const commits = lines(unpushed).filter(Boolean);
+    if (!commits.length) continue;
+    if (repo) {
+      const mainSub = path.join(repo, subPath);
+      if (fs.existsSync(path.join(mainSub, ".git"))) {
+        const present = await Promise.all(commits.map((c) => ok(git(mainSub, ["cat-file", "-e", `${c}^{commit}`]))));
+        if (present.every(Boolean)) continue;
+      }
+    }
+    affected.push(subPath);
+  }
+  return affected;
+}
+
+export function submoduleCommitError(subs: string[], action: string): string {
+  const what = subs.length === 1 ? `The submodule ${subs[0]} has` : `The submodules ${subs.join(", ")} have`;
+  return `${what} commits that are only in this worktree (not on any remote), so ${action} stopped to avoid losing them. Push them from inside the submodule first, then try again.`;
+}
+
+const UNPUSHED = /submodule paths contain changes that can\s+not be found on any remote:[ \t]*\r?\n((?:[ \t]+\S[^\n]*\n?)+)/;
+const MOVED_ON = /non-fast-forward|fetch first|\[rejected\]/i;
 /** Pushes the task branch to the remote's branch. Returns false when the remote moved on meanwhile (integrate again, then retry). */
 export async function pushTask(worktree: string, plan: FinishPlan, source = "HEAD"): Promise<boolean> {
   try {
@@ -291,13 +481,13 @@ export async function pushTask(worktree: string, plan: FinishPlan, source = "HEA
     return true;
   } catch (e) {
     const said = (e as Error).message;
-    const unpushed = /submodule paths contain changes that can\s+not be found on any remote:[ \t]*\r?\n((?:[ \t]+\S[^\n]*\n?)+)/.exec(said);
+    const unpushed = UNPUSHED.exec(said);
     if (unpushed) {
       const subs = unpushed[1].split("\n").map((l) => l.trim()).filter(Boolean);
       throw new Error(`The submodule${subs.length === 1 ? ` ${subs[0]} has` : `s ${subs.join(", ")} have`} commits that are on no remote, so Finish pushed nothing. Push them from inside the submodule first, then press Finish again.`);
     }
     // Not "[remote rejected]" (a hook or branch protection): merging again would not help.
-    if (/non-fast-forward|fetch first|\[rejected\]/i.test(said)) return false;
+    if (MOVED_ON.test(said)) return false;
     throw new RemoteRefused(`Push to ${plan.remote}/${plan.remoteBranch} failed: ${said.split("\n").slice(0, 6).join("\n")}`, said, `${plan.remote}/${plan.remoteBranch}`);
   }
 }
@@ -310,19 +500,21 @@ export async function pushTask(worktree: string, plan: FinishPlan, source = "HEA
 export async function updateLocal(repo: string, branch: string, plan: FinishPlan, notes?: string[],
   delivery?: { head: string; checkedTarget?: string }): Promise<string> {
   if ((await git(repo, ["rev-parse", "--abbrev-ref", "HEAD"])) !== plan.target) throw new Error(`The main checkout moved off ${plan.target}.`);
+  const urlRemote = !!plan.remote && await isUrlRemote(repo, plan.remote);
   const from = plan.remote ? `${plan.remote}/${plan.remoteBranch}` : branch;
   if (plan.remote) await git(repo, ["fetch", "-q", plan.remote, plan.remoteBranch!]);
-  const source = delivery?.head ?? from;
+  const source = delivery?.head ?? (urlRemote ? "FETCH_HEAD" : from);
   const [head, tip] = (await git(repo, ["rev-parse", "HEAD", `${source}^{commit}`])).split(/\r?\n/);
   if (await ok(git(repo, ["merge-base", "--is-ancestor", tip, head]))) return `${plan.target} already has it.`;
-  const ff = await ok(git(repo, ["merge-base", "--is-ancestor", head, tip]));
+  // Both read-only, so at once; the merge in progress is still refused after the checked-target test, as before.
+  const [ff, merging] = await Promise.all([ok(git(repo, ["merge-base", "--is-ancestor", head, tip])), ok(git(repo, ["rev-parse", "-q", "--verify", "MERGE_HEAD"]))]);
   const checkedTarget = delivery?.checkedTarget;
   if (checkedTarget && head !== checkedTarget && !ff)
     throw new Error(`${plan.target} advanced independently after acceptance checks. Finish again to integrate and check the new target.`);
-  // With a remote, the local branch follows it (a fast-forward when it can). With none, a merge commit records the task, as before.
-  const how = !plan.remote ? ["--no-ff", "--no-edit"] : ff ? ["--ff-only"] : ["--no-edit"];
+  // With a remote, the local branch follows it (a fast-forward when it can; --ff overrides merge.ff=only, Dec 3 F6). With none, a merge commit records the task, as before.
+  const how = !plan.remote ? ["--no-ff", "--no-edit"] : ff ? ["--ff-only"] : ["--ff", "--no-edit"];
   // The owner's own merge in progress: git would refuse ours, and the abort below would throw away their resolved files.
-  if (await ok(git(repo, ["rev-parse", "-q", "--verify", "MERGE_HEAD"]))) {
+  if (merging) {
     throw new Error(`Could not update ${plan.target} in the main checkout from ${from}: a merge is already in progress there. Finish it (or abort it) yourself, then pull.`);
   }
   // With a checked local delivery, prepare a normal merge for the hooks, then install a commit whose tree is fixed.
@@ -330,8 +522,11 @@ export async function updateLocal(repo: string, branch: string, plan: FinishPlan
   const tree = verifyTree ? await git(repo, ["rev-parse", `${tip}^{tree}`]) : "";
   const sourceName = plan.remote ? `remote-tracking branch '${from}'` : `branch '${from}'`;
   const subject = from === tip ? [] : ["-m", `Merge ${sourceName}${["main", "master"].includes(plan.target) ? "" : ` into ${plan.target}`}`];
-  const sameTarget = async () => await git(repo, ["symbolic-ref", "--quiet", "HEAD"]).catch(() => "") === `refs/heads/${plan.target}`
-    && await git(repo, ["rev-parse", "HEAD"]) === head;
+  // HEAD's commit and its ref in one spawn (the ref reads "HEAD" when detached, which is no branch).
+  const sameTarget = async () => {
+    const [sha, ref] = (await git(repo, ["rev-parse", "HEAD", "--symbolic-full-name", "HEAD"]).catch(() => "")).split(/\r?\n/);
+    return ref === `refs/heads/${plan.target}` && sha === head;
+  };
   const merge = async () => {
     try {
       await git(repo, ["-c", "core.quotePath=false", "merge", "--no-overwrite-ignore", ...how, ...(verifyTree ? ["--no-commit"] : []), ...subject, tip], { LC_ALL: "C" });
@@ -409,19 +604,44 @@ export function resolveRequest(branch: string, base: string, files: string[], ba
 }
 
 /**
- * The tools headlessClaude may use without asking (`-p` has nobody to approve the rest). On Windows sessions run git through the
- * PowerShell tool, so it is on the list there: every one of the 9 merges this helper had refused on 5-6 November 2026 was
- * `git merge --no-edit <base>` through PowerShell (failed tool calls plan, fix 5).
+ * Scoped shell commands Finish's conflict resolver may run without asking (AUD-01): git conflict resolution and local checks only,
+ * never unscoped `Bash` or `PowerShell`. On Windows sessions run git through the PowerShell tool too (failed tool calls plan, fix 5).
  */
-export const helperTools = (platform: NodeJS.Platform = process.platform) =>
-  ["Bash", ...(platform === "win32" ? ["PowerShell"] : []), "Read", "Edit", "Write", "Glob", "Grep"].join(" ");
+const HELPER_SHELL_COMMANDS = [
+  "git merge *", "git status", "git status *", "git diff", "git diff *",
+  "git log *", "git show *", "git rev-parse *", "git ls-files *",
+  "git add *", "git commit *",
+  "git checkout --ours *", "git checkout --theirs *", "git checkout -- *",
+  "git restore *",
+  "node *", "npm *", "npx *", "python *", "python3 *", "pytest *",
+];
+
+export const helperTools = (platform: NodeJS.Platform = process.platform): string[] => [
+  ...HELPER_SHELL_COMMANDS.map((c) => `Bash(${c})`),
+  ...(platform === "win32" ? HELPER_SHELL_COMMANDS.map((c) => `PowerShell(${c})`) : []),
+  "Read", "Edit", "Write", "Glob", "Grep",
+];
 
 /**
- * Denied whatever the permission mode: the resolve prompt's "do not push, do not switch branches" was prose only (security audit
- * 2026-11-22 lead 2). git checkout stays allowed: resolving uses `git checkout --ours/--theirs <file>`.
- * shortcut: Bash rules only, so git run through PowerShell on Windows is not covered; add PowerShell rules once tested there.
+ * Denied whatever the permission mode (including bypassPermissions): covers both Bash and PowerShell on Windows (AUD-01).
+ * Blocks `git push`, `git switch`, cross-repo git flags (`-C`, `--git-dir`, `--work-tree`), and nested shell/eval bypasses.
+ * `git checkout` stays allowed for `--ours`/`--theirs` conflict resolution.
  */
-export const HELPER_DENIED = ["Bash(git push:*)", "Bash(git switch:*)"];
+const HELPER_DENIED_COMMANDS = [
+  "git push:*", "git push", "git push *", "git * push *",
+  "git switch:*", "git switch *", "git * switch *",
+  "git -C *", "git --git-dir*", "git --work-tree*",
+  "sh *", "bash *", "zsh *", "cmd *", "cmd.exe *",
+  "powershell *", "powershell.exe *", "pwsh *", "pwsh.exe *", "wsl *",
+];
+const HELPER_DENIED_POWERSHELL_ONLY = [
+  "Invoke-Expression *", "iex *", "Start-Process *", "saps *",
+];
+export const HELPER_DENIED: string[] = [
+  ...HELPER_DENIED_COMMANDS.map((c) => `Bash(${c})`),
+  ...HELPER_DENIED_COMMANDS.map((c) => `PowerShell(${c})`),
+  ...HELPER_DENIED_POWERSHELL_ONLY.map((c) => `PowerShell(${c})`),
+];
 
 /**
  * Runs Claude without a tab (`claude -p`) in the worktree on the task's account, continuing the task's own conversation when there
@@ -434,7 +654,7 @@ export function headlessClaude(worktree: string, configDir: string, sessionId: s
   const env = environment(configDir);
   // run: Finish's right-click pick (F102, action-picks.ts finishRun); unset keeps the session's own model and effort, and acceptEdits.
   const args = ["-p", ...(sessionId ? ["--resume", sessionId] : newId ? ["--session-id", newId] : []), ...(run.model ? ["--model", exactModel("claude", claudeModelId(run.model))] : []), // the full id (models.ts CLAUDE_MODEL_IDS)
-    ...(run.effort ? ["--effort", run.effort] : []), "--permission-mode", run.permission || "acceptEdits", "--disallowedTools", ...HELPER_DENIED, "--allowedTools", helperTools()];
+    ...(run.effort ? ["--effort", run.effort] : []), "--permission-mode", run.permission || "acceptEdits", "--disallowedTools", ...HELPER_DENIED, "--allowedTools", ...helperTools()];
   return new Promise((resolve, reject) => {
     const detachedPosix = process.platform !== "win32";
     const child = spawn(claudeBinary(), args, { cwd: worktree, env, windowsHide: true, detached: detachedPosix });
@@ -588,17 +808,28 @@ export async function remoteSha(cwd: string, remote: string, branch: string): Pr
   return out.split(/\s+/)[0] || null;
 }
 
+const OID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 /** Git's explicit lease compares the remote ref to the displayed OID. Only submit a proven fast-forward (or a creation). */
 export async function pushConfirmed(repo: string, url: string, branch: string, candidate: string, before: string | null | undefined) {
-  const oid = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
-  if (!oid.test(candidate) || (before !== null && (!before || !oid.test(before)))) throw new Error("Missing or invalid confirmed push revision.");
+  if (!OID.test(candidate) || (before !== null && (!before || !OID.test(before)))) throw new Error("Missing or invalid confirmed push revision.");
   if (before !== null) {
     try { await git(repo, ["--no-replace-objects", "merge-base", "--is-ancestor", before, candidate]); }
     catch { throw new Error(`Cannot fast-forward ${branch} from ${before} to ${candidate}.`); }
   }
   const ref = `refs/heads/${branch}`;
-  const result = await git(repo, ["--no-replace-objects", "push", "--porcelain", "--no-follow-tags", "--recurse-submodules=no",
-    `--force-with-lease=${ref}:${before ?? ""}`, "--", url, `${candidate}:${ref}`]);
+  let result: string;
+  try {
+    result = await git(repo, ["--no-replace-objects", "push", "--porcelain", "--no-follow-tags", "--recurse-submodules=check",
+      `--force-with-lease=${ref}:${before ?? ""}`, "--", url, `${candidate}:${ref}`]);
+  } catch (e) {
+    const said = (e as Error).message;
+    const unpushed = /submodule paths contain changes that can\s+not be found on any remote:[ \t]*\r?\n((?:[ \t]+\S[^\n]*\n?)+)/.exec(said);
+    if (unpushed) {
+      const subs = unpushed[1].split("\n").map((l) => l.trim()).filter(Boolean);
+      throw new Error(submoduleCommitError(subs, "Finish"));
+    }
+    throw e;
+  }
   // Git reports an already-equal tip as success without applying the lease. Someone else installed the candidate.
   if (before !== candidate && /^=\t/m.test(result)) throw new ExpiredConfirmation(`The push confirmation has expired. ${branch} is already at ${candidate}. Review it in Finish again.`);
 }
@@ -658,12 +889,14 @@ async function integrationTree(worktree: string, head: string, sha: string): Pro
 
 export async function mergeExact(worktree: string, sha: string, message: string, destination: { branch: string; head: string },
   repo: string, recordAfter: (after: string) => void | Promise<void>): Promise<{ after: string } | { conflict: string[] }> {
-  const state = await git(worktree, ["status", "--porcelain=v2", "--branch", "--no-ahead-behind", "--untracked-files=no"]);
+  // Read-only, so at once: whether the destination already holds sha is used only once the destination is confirmed.
+  const [state, held] = await Promise.all([git(worktree, ["status", "--porcelain=v2", "--branch", "--no-ahead-behind", "--untracked-files=no"]),
+    isAncestor(worktree, sha, destination.head)]);
   const branch = /^# branch\.head (.+)$/m.exec(state)?.[1], head = /^# branch\.oid (.+)$/m.exec(state)?.[1];
   if (branch !== destination.branch || head !== destination.head)
     throw new ExpiredConfirmation(`The integration confirmation has expired. The destination is now ${branch ?? "unknown"} at ${head ?? "unknown"}. Review it in Integrate again.`);
   let after = destination.head;
-  if (!(await isAncestor(worktree, sha, after))) {
+  if (!held) {
     const merged = await integrationTree(worktree, after, sha);
     if ("conflict" in merged) return merged;
     after = await git(worktree, ["commit-tree", merged.tree, "-p", destination.head, "-p", sha, "-m", message]);
@@ -676,13 +909,15 @@ export async function mergeExact(worktree: string, sha: string, message: string,
 export async function updateConfirmedCheckout(worktree: string, refWorktree: string, destination: { branch: string; head: string }, after: string,
   beforeCheckout: () => void | Promise<void>) {
   const ref = `refs/heads/${destination.branch}`;
-  await git(worktree, ["check-ref-format", ref]);
-  await git(worktree, ["--no-replace-objects", "merge-base", "--is-ancestor", destination.head, after]);
-  const peer = await git(refWorktree, ["rev-parse", "--absolute-git-dir"]);
   const common = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
-  if (path.relative(await git(worktree, common), await git(refWorktree, [`--git-dir=${peer}`, ...common])))
+  // Read-only checks at once; a failure is still taken in the order they ran in before. The common dir and the index path are one spawn.
+  const [format, ancestor, peerDir, paths] = await Promise.allSettled([git(worktree, ["check-ref-format", ref]),
+    git(worktree, ["--no-replace-objects", "merge-base", "--is-ancestor", destination.head, after]),
+    git(refWorktree, ["rev-parse", "--absolute-git-dir"]), git(worktree, [...common, "--git-path", "index"])]);
+  value(format); value(ancestor);
+  const peer = value(peerDir), [commonDir, index] = value(paths).split(/\r?\n/);
+  if (path.relative(commonDir, await git(refWorktree, [`--git-dir=${peer}`, ...common])))
     throw new ExpiredConfirmation("The checkout confirmation has expired. The worktrees no longer share a repository.");
-  const index = await git(worktree, ["rev-parse", "--path-format=absolute", "--git-path", "index"]);
   const lock = index + ".lock", env = { GIT_INDEX_FILE: lock };
   // Exclude normal checkouts and index writers, including a checkout that would change files before trying to write HEAD.
   const handle = await fs.promises.open(lock, "wx").catch(e => {
@@ -726,8 +961,7 @@ export async function updateConfirmedCheckout(worktree: string, refWorktree: str
       throw new CheckoutRecoveryRequired(`Inspect ${ref}, the index and working files in ${worktree} before retrying.${saved} ${(e as Error).message}`);
     }
     if (e instanceof RefPrepareError) {
-      const current = await git(worktree, ["rev-parse", "--abbrev-ref", "HEAD"]);
-      const oid = await git(worktree, ["rev-parse", "HEAD"]);
+      const [oid, current] = (await git(worktree, ["rev-parse", "HEAD", "--abbrev-ref", "HEAD"])).split(/\r?\n/);
       throw new ExpiredConfirmation(`The checkout confirmation has expired. The checkout is ${current} at ${oid}. Git refused the ref transaction: ${e.message}`);
     }
     throw e;
@@ -801,14 +1035,19 @@ export function releaseVerdict(writers: Writer[], card: string, waitedMs?: numbe
  */
 export async function lateWork(repo: string, worktree: string, branch: string | undefined, landed?: (rev: string) => Promise<boolean>, result?: string): Promise<string | undefined> {
   let head = "";
+  const branchTip = landed && branch ? git(repo, ["rev-parse", "-q", "--verify", `refs/heads/${branch}`]).catch(() => "") : Promise.resolve("");
   // A folder that is no checkout: git cannot run there (the caller reads its files itself). Its branch is still looked at below.
   if (checkedOut(worktree)) {
-    const status = lines(await git(worktree, ["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"]));
-    if (status.length) return `its worktree holds files written since${result ? " its work landed" : " it was last checked"}: ${status.slice(0, 10).map(statusPath).join(", ")}${status.length > 10 ? " …" : ""}. Move what you want to keep (or Discard to drop them).`;
-    head = await git(worktree, ["rev-parse", "HEAD"]);
+    // Status and HEAD in one spawn (porcelain v2, untracked files included, paths unquoted).
+    const state = await gitWorktreeState(worktree, { untracked: "all", ignoreSubmodules: "none" });
+    const status = state.entries.map((e) => e.path);
+    if (status.length) return `its worktree holds files written since${result ? " its work landed" : " it was last checked"}: ${status.slice(0, 10).join(", ")}${status.length > 10 ? " …" : ""}. Move what you want to keep (or Discard to drop them).`;
+    const subs = await unpushedSubmodules(worktree, repo);
+    if (subs.length) return `its submodule${subs.length === 1 ? ` ${subs[0]} has` : `s ${subs.join(", ")} have`} commits that are only in this worktree (not on any remote). Push them from inside the submodule first, or Discard to drop them.`;
+    head = state.head;
   }
   if (!landed) return undefined;
-  const tip = branch ? await git(repo, ["rev-parse", "-q", "--verify", `refs/heads/${branch}`]).catch(() => "") : "";
+  const tip = await branchTip;
   for (const rev of [head, tip].filter((r, i, all) => r && all.indexOf(r) === i)) {
     if (await landed(rev)) continue;
     return `${rev === head ? "its worktree" : `its branch ${branch}`} is at ${short(rev)}, which is not in the target${result && rev !== result ? ` (${short(result)} is what landed; this was committed since)` : ""}. Merge it yourself, or Discard to drop it.`;
@@ -821,6 +1060,9 @@ export const landedWhere = (c: Pick<CleanupRecord, "sha" | "into">) => (c.sha ? 
 
 /** A card's cleanup in one line: what landed, what kept the folder, and that Finish again only cleans up. */
 export function cleanupStatus(c: CleanupRecord, worktree: string): string {
+  if (!c.sha && c.into === "helper-cleanup") {
+    return `Helper cleanup is still pending for ${worktree}, because ${c.why}`;
+  }
   return `Its work is ${landedWhere(c)}; only its worktree ${worktree} is left, kept whole because ${c.why} Finish again retries only that cleanup: nothing is merged, pushed or uploaded again.`;
 }
 
@@ -868,7 +1110,7 @@ export interface VaultRecord {
   /** How many times the helper was started to upload. */
   attempts: number;
   /** The helper running now: which board started it, and its process. */
-  running?: { at: string; by: string; kind: "upload" | "verify"; pid?: number };
+  running?: { at: string; by: string; kind: "upload" | "verify"; pid?: number; procStart?: string };
   /** How the last try ended: the outcome and the helper's exit status. None of its output is kept. */
   last?: { at: string; outcome: VaultOutcome; exitCode?: number | null; ms?: number };
   /** How the helper's last check (verifyArgs) ended: its exit status, or that it was stopped at its limit. */
@@ -1020,7 +1262,4 @@ export function vaultSerial<T>(key: string, run: () => Promise<T>): Promise<T> {
 }
 
 /** A process with this id exists (EPERM: it does, as another user). */
-export const processAlive = (pid: number | undefined) => {
-  if (!pid) return false;
-  try { process.kill(pid, 0); return true; } catch (e) { return (e as NodeJS.ErrnoException).code === "EPERM"; }
-};
+export const processAlive = (pid: number | undefined) => !!pid && alive(pid);

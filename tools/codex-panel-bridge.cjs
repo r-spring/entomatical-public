@@ -4,19 +4,39 @@
 // approvals itself.
 "use strict";
 
+const GIT_SHA_RE = /^[0-9a-f]{40,64}$/i;
+const APPROVAL_POLICIES = new Set(["never", "on-request"]);
+const SANDBOXES = new Set(["read-only", "workspace-write", "danger-full-access"]);
+const USER_INPUT_REQUEST_METHODS = new Set([
+  "item/tool/requestUserInput",
+  "item/tool/requestOptionPicker",
+  "item/tool/requestSetupCodexContextPicker",
+  "item/plan/requestImplementation",
+  "mcpServer/elicitation/request",
+]);
+const APPROVAL_REQUEST_METHODS = new Set([
+  "item/commandExecution/requestApproval",
+  "item/fileChange/requestApproval",
+  "item/permissions/requestApproval",
+  "execCommandApproval",
+  "applyPatchApproval",
+]);
+let _asks;
+const getAsks = () => (_asks ??= require("../hook/hook.js").asks);
+
 module.exports = function installPanelBridge(vscode, connection, subscriptions) {
   const provider = "entomatical-panel";
   const pending = new Map();
   const turns = new Map();
   const starts = new Map();
   const stoppingLater = new Map();
+  const pendingServerRequests = new Map(); // threadId -> Map<requestIdKey, "waitingOnUserInput" | "waitingOnApproval">
   let sequence = 0;
   let initialized = !!connection.initialized;
   let initializationError;
   const waiting = new Set();
   class UnknownOutcome extends Error {}
 
-  const { asks } = require("../hook/hook.js");
   // Before acknowledgement any same-thread terminal may belong to another turn. Bound full answers and turn count per launch.
   const maxEarlyReplies = 4;
   const maxEarlyReplyBytes = 128 * 1024; // UTF-8 text and item ID together; at most 512 KiB across four replies
@@ -43,6 +63,7 @@ module.exports = function installPanelBridge(vscode, connection, subscriptions) 
       || (item.turnId !== undefined && item.turnId !== turn.id)
       || (item.threadId !== undefined && item.threadId !== threadId)
       || turn.items.some(other => other !== item && other?.id === item.id)) return success;
+    const asks = getAsks();
     return { ...success, finalAnswer: { itemId: item.id, text: item.text, ...(asks && { asks: asks(item.text) }) } };
   }
 
@@ -100,6 +121,7 @@ module.exports = function installPanelBridge(vscode, connection, subscriptions) 
 
   const fail = (error) => {
     clearAllStoppingLater();
+    pendingServerRequests.clear();
     initializationError = error instanceof Error ? error : new Error(String(error));
     for (const item of waiting) item.reject(initializationError);
     waiting.clear();
@@ -120,6 +142,21 @@ module.exports = function installPanelBridge(vscode, connection, subscriptions) 
       }
     }
   };
+  const forwardNativeActivity = (threadId, method, message) => {
+    // Later turns can start in the native composer. Send only lifecycle metadata; the Board resolves its own cards.
+    const turn = message.params?.turn;
+    const stopping = stoppingLater.get(threadId);
+    if (stopping && turn?.id && (method === "turn/completed" && turn.id === stopping.turnId || method === "turn/started" && turn.id !== stopping.turnId)) {
+      clearStoppingLater(threadId);
+      if (method === "turn/completed" && turn.status === "interrupted") void send("thread/backgroundTerminals/clean", { threadId }).catch(() => {});
+    } else if (stopping && method === "thread/status/changed" && message.params.status?.type === "notLoaded") {
+      clearStoppingLater(threadId);
+    }
+    if (threadId && ((method === "turn/started" || method === "turn/completed") && turn?.id || method === "thread/status/changed")) {
+      void vscode.commands.executeCommand("entomatical.codexPanelActivity", { threadId, method, turnId: turn?.id,
+        status: method === "thread/status/changed" ? message.params.status : turn.status }).then(undefined, () => {});
+    }
+  };
   subscriptions.push(connection.registerProvider(provider, {
     onInitialized() {
       initialized = true;
@@ -138,27 +175,54 @@ module.exports = function installPanelBridge(vscode, connection, subscriptions) 
       if (message.error) item.reject(new Error(message.error.message || "Codex rejected the request"));
       else item.resolve(message.result);
     },
+    onServerRequest(message) {
+      if (disposed || !message || typeof message.method !== "string" || message.id === undefined) return;
+      const flag = USER_INPUT_REQUEST_METHODS.has(message.method) ? "waitingOnUserInput"
+        : APPROVAL_REQUEST_METHODS.has(message.method) ? "waitingOnApproval" : undefined;
+      if (!flag) return;
+      const threadId = typeof message.params?.threadId === "string" ? message.params.threadId
+        : typeof message.params?.conversationId === "string" ? message.params.conversationId : undefined;
+      if (!threadId) return;
+      let byId = pendingServerRequests.get(threadId);
+      if (!byId) pendingServerRequests.set(threadId, byId = new Map());
+      byId.set(JSON.stringify(message.id), flag);
+      const status = { type: "active", activeFlags: [...new Set(byId.values())] };
+      const active = turns.get(threadId);
+      if (active) {
+        active.threadStatus = status;
+        if (!active.cancelled || active.interruptRefused) report(active, "thread/status/changed", status);
+      } else {
+        forwardNativeActivity(threadId, "thread/status/changed", { params: { threadId, status } });
+      }
+    },
     onNotification(message) {
       if (disposed) return;
-      const threadId = message.params?.threadId;
-      let active = turns.get(threadId);
       const { method } = message;
-      const forwardNativeActivity = () => {
-        // Later turns can start in the native composer. Send only lifecycle metadata; the Board resolves its own cards.
-        const turn = message.params?.turn;
-        const stopping = stoppingLater.get(threadId);
-        if (stopping && turn?.id && (method === "turn/completed" && turn.id === stopping.turnId || method === "turn/started" && turn.id !== stopping.turnId)) {
-          clearStoppingLater(threadId);
-          if (method === "turn/completed" && turn.status === "interrupted") void send("thread/backgroundTerminals/clean", { threadId }).catch(() => {});
-        } else if (stopping && method === "thread/status/changed" && message.params.status?.type === "notLoaded") {
-          clearStoppingLater(threadId);
+      if (method === "serverRequest/resolved") {
+        const threadId = typeof message.params?.threadId === "string" ? message.params.threadId : undefined;
+        const reqKey = message.params?.requestId !== undefined ? JSON.stringify(message.params.requestId) : undefined;
+        if (!threadId || reqKey === undefined) return;
+        const byId = pendingServerRequests.get(threadId);
+        if (!byId || !byId.delete(reqKey)) return;
+        const activeFlags = [...new Set(byId.values())];
+        if (!byId.size) pendingServerRequests.delete(threadId);
+        const status = { type: "active", activeFlags };
+        const active = turns.get(threadId);
+        if (active) {
+          active.threadStatus = status;
+          if (!active.cancelled || active.interruptRefused) report(active, "thread/status/changed", status);
+        } else {
+          forwardNativeActivity(threadId, "thread/status/changed", { params: { threadId, status } });
         }
-        if (threadId && ((method === "turn/started" || method === "turn/completed") && turn?.id || method === "thread/status/changed")) {
-          void vscode.commands.executeCommand("entomatical.codexPanelActivity", { threadId, method, turnId: turn?.id,
-            status: method === "thread/status/changed" ? message.params.status : turn.status }).then(undefined, () => {});
-        }
-      };
-      if (!active) return forwardNativeActivity();
+        return;
+      }
+      if (method !== "turn/started" && method !== "turn/completed" && method !== "thread/status/changed") return;
+      const threadId = message.params?.threadId;
+      if (method === "turn/completed" || (method === "thread/status/changed" && (message.params?.status?.type === "idle" || message.params?.status?.type === "notLoaded"))) {
+        if (threadId) pendingServerRequests.delete(threadId);
+      }
+      const active = turns.get(threadId);
+      if (!active) return forwardNativeActivity(threadId, method, message);
       if (method === "thread/status/changed") {
         active.threadStatus = message.params.status;
         if (!active.cancelled || active.interruptRefused || active.threadStatus?.type !== "active") report(active, method, active.threadStatus);
@@ -168,14 +232,13 @@ module.exports = function installPanelBridge(vscode, connection, subscriptions) 
         }
         return;
       }
-      if (method !== "turn/started" && method !== "turn/completed") return;
       const { id, status } = message.params.turn ?? {};
       if (typeof id !== "string" || !id.trim()) return;
       if (!active.early && id !== active.turnId) {
         if (active.disconnected) {
           clearDisconnectedTimer(active);
           turns.delete(threadId);
-          return forwardNativeActivity();
+          return forwardNativeActivity(threadId, method, message);
         }
         return;
       }
@@ -304,7 +367,7 @@ module.exports = function installPanelBridge(vscode, connection, subscriptions) 
     if (!options || typeof options.taskId !== "string" || !options.taskId || typeof options.cwd !== "string" || !options.cwd
       || typeof options.prompt !== "string" || !options.prompt.trim()) throw new Error("A task id, worktree and prompt are required");
     const { sandbox, approvalPolicy } = options;
-    if (!["never", "on-request"].includes(approvalPolicy) || !["read-only", "workspace-write", "danger-full-access"].includes(sandbox)) {
+    if (!APPROVAL_POLICIES.has(approvalPolicy) || !SANDBOXES.has(sandbox)) {
       throw new Error("This Codex panel requires an explicit sandbox and approval policy. Start the card in a Codex terminal.");
     }
     const active = { taskId: options.taskId, launchToken: options.launchToken, cancelled: false, completed: false };
@@ -323,7 +386,7 @@ module.exports = function installPanelBridge(vscode, connection, subscriptions) 
     } else {
       // A brand-new unnamed thread is not resumable until it is materialized. Record the worktree's existing commit without
       // inventing a title or a model turn; this leaves Codex free to name the conversation itself.
-      if (typeof options.gitSha !== "string" || !/^[0-9a-f]{40,64}$/i.test(options.gitSha)) throw new Error("The worktree's commit is required for an unnamed panel task");
+      if (typeof options.gitSha !== "string" || !GIT_SHA_RE.test(options.gitSha)) throw new Error("The worktree's commit is required for an unnamed panel task");
       await request("thread/metadata/update", { threadId, gitInfo: { sha: options.gitSha } });
     }
     if (options.launchToken) {
@@ -389,7 +452,12 @@ module.exports = function installPanelBridge(vscode, connection, subscriptions) 
   subscriptions.push(vscode.commands.registerCommand("entomatical.codexPanelCancelStart", async (launchToken) => {
     if (!launchToken) return;
     // The original RPC can settle before the Board receives its result. Its acknowledged turn still owns the token.
-    const active = starts.get(launchToken) ?? [...turns.values()].find(turn => turn.launchToken === launchToken && turn.turnId);
+    let active = starts.get(launchToken);
+    if (!active) {
+      for (const turn of turns.values()) {
+        if (turn.launchToken === launchToken && turn.turnId) { active = turn; break; }
+      }
+    }
     if (!active) return;
     active.cancelled = true;
     if (active.early) {

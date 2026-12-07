@@ -12,8 +12,15 @@ export interface GitOptions {
 
 const LOCAL_TIMEOUT_MS = 30_000;
 const LONG_TIMEOUT_MS = 120_000;
-const LONG_SUBCOMMANDS = new Set(["fetch", "push", "pull", "ls-remote", "clone", "commit", "merge", "worktree", "hook"]);
+/** Audit of 4 December 2026, finding 14: commit, merge and push run the repo's hooks (a pre-commit test suite), which can pass two minutes. */
+const HOOK_TIMEOUT_MS = 600_000;
+const LONG_SUBCOMMANDS = new Set(["fetch", "pull", "ls-remote", "clone", "worktree"]);
+const HOOK_SUBCOMMANDS = new Set(["commit", "merge", "push", "hook", "rebase", "cherry-pick", "am"]);
 const MAX_CHANGES_DIFF = 4 * 1024 * 1024;
+/** Subcommands that never change refs, HEAD or worktrees, so a cached `worktrees` listing survives them. */
+const READ_ONLY = new Set(["status", "diff", "log", "show", "rev-parse", "rev-list", "merge-base", "cat-file", "ls-files", "ls-tree",
+  "for-each-ref", "show-ref", "describe", "diff-tree", "diff-index", "name-rev", "check-ignore", "check-ref-format", "var", "version",
+  "blame", "grep", "cherry", "shortlog", "count-objects", "ls-remote"]);
 
 function gitSubcommand(args: string[]): string | undefined {
   for (let i = 0; i < args.length; i++) {
@@ -26,7 +33,8 @@ function gitSubcommand(args: string[]): string | undefined {
 }
 
 function defaultTimeout(args: string[]): number {
-  return LONG_SUBCOMMANDS.has(gitSubcommand(args) ?? "") ? LONG_TIMEOUT_MS : LOCAL_TIMEOUT_MS;
+  const sub = gitSubcommand(args) ?? "";
+  return HOOK_SUBCOMMANDS.has(sub) ? HOOK_TIMEOUT_MS : LONG_SUBCOMMANDS.has(sub) ? LONG_TIMEOUT_MS : LOCAL_TIMEOUT_MS;
 }
 
 function killGitChild(child: ChildProcess, detachedPosix: boolean) {
@@ -69,7 +77,13 @@ function runGit(cwd: string, args: string[], trim: boolean, env?: NodeJS.Process
       else resolve(out!);
     };
     const childEnv = gitEnv(env);
+    // A worktree add/remove/prune, a commit, checkout or reset can change what `worktree list` prints (its HEAD and branch lines); the
+    // cached listing must not outlive one. Anything not known to be read-only counts: dropping the cache is only a spawn.
+    const sub = gitSubcommand(args) ?? "";
+    const changesWorktrees = sub === "worktree" ? !args.includes("list") : !READ_ONLY.has(sub);
+    if (changesWorktrees) invalidateWorktrees(cwd);
     const child = execFile(programPath("git", childEnv), args, { cwd, windowsHide: true, maxBuffer: 1 << 26, env: childEnv }, (err, stdout, stderr) => {
+      if (changesWorktrees) invalidateWorktrees(cwd);
       if (settled) return;
       if (err) {
         const said = `${stdout ?? ""}\n${stderr ?? ""}`.trim();
@@ -113,6 +127,50 @@ export function git(cwd: string, args: string[], env?: NodeJS.ProcessEnv, option
  */
 export function gitRaw(cwd: string, args: string[], env?: NodeJS.ProcessEnv, options?: GitOptions): Promise<string> {
   return runGit(cwd, args, false, env, options);
+}
+
+export interface WorktreeState {
+  /** HEAD's commit; "" before the first commit. */
+  head: string;
+  /** The checked-out branch's short name; "" when HEAD is detached. */
+  branch: string;
+  clean: boolean;
+  entries: { status: string; path: string }[];
+}
+
+function nthSpace(s: string, count: number): number {
+  let pos = -1;
+  for (let i = 0; i < count; i++) if ((pos = s.indexOf(" ", pos + 1)) < 0) return -1;
+  return pos;
+}
+
+/** Parses `git status --porcelain=v2 --branch -z`: HEAD, branch, and the changed entries (XY status with "." read as " "), from one spawn. */
+export function parsePorcelainV2Z(raw: string): WorktreeState {
+  let head = "", branch = "";
+  const entries: { status: string; path: string }[] = [];
+  const parts = raw.split("\0");
+  for (let i = 0; i < parts.length; i++) {
+    const e = parts[i];
+    if (!e) continue;
+    const kind = e[0];
+    if (kind === "#") {
+      if (e.startsWith("# branch.oid ")) { const oid = e.slice(13); head = oid === "(initial)" ? "" : oid; }
+      else if (e.startsWith("# branch.head ")) { const name = e.slice(14); branch = name === "(detached)" ? "" : name; }
+    } else if (kind === "?") entries.push({ status: "??", path: e.slice(2) });
+    else if (kind === "1" || kind === "2" || kind === "u") {
+      const sp = nthSpace(e, kind === "1" ? 8 : kind === "2" ? 9 : 10);
+      if (sp >= 0) entries.push({ status: e.slice(2, 4).replace(/\./g, " "), path: e.slice(sp + 1) });
+      if (kind === "2") i++; // the original path follows as its own NUL-separated field
+    }
+  }
+  return { head, branch, clean: entries.length === 0, entries };
+}
+
+/** HEAD, branch, clean flag and changed entries in one `git status --porcelain=v2 --branch -z` spawn (untracked: all, unless told). */
+export async function gitWorktreeState(cwd: string, options?: GitOptions & { untracked?: "normal" | "all" | "no"; ignoreSubmodules?: "none" | "untracked" | "dirty" | "all" }): Promise<WorktreeState> {
+  const args = ["-c", "core.quotePath=false", "status", "--porcelain=v2", "--branch", "-z", `--untracked-files=${options?.untracked ?? "all"}`];
+  if (options?.ignoreSubmodules) args.push(`--ignore-submodules=${options.ignoreSubmodules}`);
+  return parsePorcelainV2Z(await gitRaw(cwd, args, undefined, options));
 }
 
 /** Parses `git status --porcelain -z` output without losing leading/trailing whitespace or C-quoting non-ASCII names. */
@@ -218,17 +276,23 @@ export function gitHead(cwd: string, args: string[], maxChars: number, env?: Nod
 
 /** The task's work so far: everything in the worktree, committed or not, against where the branch left the repo. */
 export async function changes(repo: string, worktree: string, branch: string): Promise<{ diff: string; untracked: string[] }> {
-  const base = await git(repo, ["merge-base", "HEAD", branch]);
-  const { text, truncated } = await gitHead(worktree, ["-c", "core.quotePath=false", "diff", base], MAX_CHANGES_DIFF);
+  // The status does not wait for the merge-base and diff: independent reads, one round trip instead of three.
+  const [{ text, truncated }, status] = await Promise.all([
+    git(repo, ["merge-base", "HEAD", branch]).then((base) => gitHead(worktree, ["-c", "core.quotePath=false", "diff", "--no-ext-diff", "--no-textconv", base], MAX_CHANGES_DIFF)),
+    gitRaw(worktree, ["-c", "core.quotePath=false", "status", "--porcelain", "--untracked-files=all", "-z"]),
+  ]);
   const diff = truncated ? `${text.trimEnd()}\n\n# [diff truncated at ${MAX_CHANGES_DIFF.toLocaleString("en")} characters]\n` : text.trim();
-  const status = await gitRaw(worktree, ["-c", "core.quotePath=false", "status", "--porcelain", "--untracked-files=all", "-z"]);
   const untracked = porcelainZ(status).filter((e) => e.status === "??").map((e) => e.path);
   return { diff, untracked };
 }
 
-/** Nothing uncommitted, untracked files included. */
+/**
+ * Nothing uncommitted, untracked files and submodule changes included. Audit of 4 December 2026, finding 6: the untracked mode is
+ * given, never left to the user's status.showUntrackedFiles ("no" hid them). "normal" answers "is anything untracked" exactly as
+ * "all" would, without listing every file inside an untracked folder.
+ */
 export async function isClean(cwd: string): Promise<boolean> {
-  return (await gitRaw(cwd, ["status", "--porcelain"])) === "";
+  return (await gitRaw(cwd, ["status", "--porcelain", "--untracked-files=normal", "--ignore-submodules=none"])) === "";
 }
 
 /** How many commits merging `branch` would bring into the repo's current branch that `branch` shares with `other` (a subtask's parent branch); 0 when they share none. */
@@ -244,8 +308,24 @@ export async function mergeTask(repo: string, branch: string, beforeMerge?: () =
   try {
     await git(repo, ["merge", "--no-ff", "--no-edit", branch]);
   } catch (e) {
-    await git(repo, ["merge", "--abort"]).catch(() => undefined);
     const said = (e as Error).message.split("\n").slice(0, 6).join("\n");
+    let abortErr: string | undefined;
+    const hasMergeHead = await git(repo, ["rev-parse", "-q", "--verify", "MERGE_HEAD"]).then(() => true, () => false);
+    if (hasMergeHead) {
+      try {
+        await git(repo, ["merge", "--abort"]);
+      } catch (ae) {
+        abortErr = (ae as Error).message.split("\n").slice(0, 4).join("\n");
+      }
+    } else {
+      const leftover = await gitRaw(repo, ["status", "--porcelain", "--untracked-files=no"]).catch(() => null);
+      if (leftover !== "") {
+        abortErr = leftover === null ? "could not verify repository cleanliness" : "merge left uncommitted changes in the repo without MERGE_HEAD";
+      }
+    }
+    if (abortErr) {
+      throw new Error(`Merge failed: ${said}\nCould not abort the merge (${abortErr}); inspect the repo before continuing.`);
+    }
     throw new Error(`Merge failed: ${said}\nThe repo is unchanged; resolve it in a terminal or ask Claude.`);
   }
 }
@@ -281,7 +361,7 @@ export async function addWorktree(repo: string, worktree: string, branch: string
     // matches HEAD (a reset cut short leaves no index).
     const listed = (await worktrees(repo).catch(() => [])).find(here);
     if (listed && listed.lines.includes(`branch refs/heads/${branch}`) && !locked(listed.lines) && fs.existsSync(path.join(worktree, ".git"))
-      && await git(worktree, ["diff", "--quiet", "HEAD"]).then(() => true, () => false)) {
+      && await git(worktree, ["diff", "--no-ext-diff", "--no-textconv", "--quiet", "HEAD"]).then(() => true, () => false)) {
       // The hook's own reason is git's last output; its first lines are the checkout's progress.
       return `The task's worktree was made, but git reported an error after checking it out (a hook, perhaps):\n\n${said.split("\n").filter((l) => l.trim()).slice(-3).join("\n")}`;
     }
@@ -312,7 +392,8 @@ export function linkModules(repo: string, worktree: string): boolean {
     // An empty node_modules (npm never ran there) is no use to link; npm writes .package-lock.json when it installs.
     if (!fs.existsSync(path.join(worktree, "package.json")) || !fs.existsSync(path.join(target, ".package-lock.json")) || fs.existsSync(link)) return false;
     // A repo's "node_modules/" ignores a folder, not a link to one: without this, status and Finish's add -A see the link (Linux, 6 Nov 2026).
-    const exclude = path.resolve(worktree, execFileSync(programPath("git"), ["rev-parse", "--git-path", "info/exclude"], { cwd: worktree, windowsHide: true, encoding: "utf8" }).trim());
+    const exclude = excludeFile(worktree)
+      ?? path.resolve(worktree, execFileSync(programPath("git"), ["rev-parse", "--git-path", "info/exclude"], { cwd: worktree, windowsHide: true, encoding: "utf8" }).trim());
     const listed = fs.existsSync(exclude) ? fs.readFileSync(exclude, "utf8") : "";
     if (!/^\/?node_modules$/m.test(listed)) {
       fs.mkdirSync(path.dirname(exclude), { recursive: true });
@@ -322,6 +403,27 @@ export function linkModules(repo: string, worktree: string): boolean {
     return true;
   } catch {
     return false; // a worktree without it still works; npm ci fills it
+  }
+}
+
+/**
+ * `git rev-parse --git-path info/exclude` read from the files git itself reads, with no git spawned: a linked worktree's .git file
+ * names its private folder, whose `commondir` names the shared one that holds info/exclude. Undefined for any layout it does not know
+ * (GIT_DIR or GIT_COMMON_DIR set, a .git file without gitdir:), so the caller asks git.
+ */
+function excludeFile(worktree: string): string | undefined {
+  if (process.env.GIT_DIR || process.env.GIT_COMMON_DIR) return undefined;
+  try {
+    const dotGit = path.join(worktree, ".git");
+    if (fs.statSync(dotGit).isDirectory()) return path.join(dotGit, "info", "exclude");
+    const m = /^gitdir:\s*(.+?)\s*$/m.exec(fs.readFileSync(dotGit, "utf8"));
+    if (!m) return undefined;
+    const gitDir = path.resolve(worktree, m[1]);
+    let common = gitDir;
+    try { common = path.resolve(gitDir, fs.readFileSync(path.join(gitDir, "commondir"), "utf8").trim()); } catch { /* not linked: its own */ }
+    return path.join(common, "info", "exclude");
+  } catch {
+    return undefined;
   }
 }
 
@@ -335,10 +437,38 @@ export function unlinkModules(worktree: string): void {
   }
 }
 
-/** The repo's worktrees as `git worktree list --porcelain` lists them: each folder (resolved: git prints C:/... on Windows) with its lines. */
-export async function worktrees(repo: string): Promise<{ folder: string; lines: string[] }[]> {
-  return (await git(repo, ["worktree", "list", "--porcelain"])).split(/\r?\n\r?\n/).map((b) => b.split(/\r?\n/))
-    .flatMap((lines) => lines[0].startsWith("worktree ") ? [{ folder: path.resolve(lines[0].slice("worktree ".length)), lines }] : []);
+type WorktreeList = { folder: string; lines: string[] }[];
+/** Short enough that a worktree made outside Entomatical shows within a breath; long enough that one Start or Finish asks git once. */
+const WORKTREES_TTL_MS = 2_000;
+const worktreesCache = new Map<string, { at: number; pending: boolean; list: Promise<WorktreeList> }>();
+
+/**
+ * Forgets the cached `worktrees` listings. Every worktree add/remove/move/prune run through git() calls it; anything that changes
+ * worktrees another way (a folder deleted by hand) should too. All repos at once: a worktree command run in a worktree's folder
+ * changes its main repo's listing, and there are a handful of entries at most.
+ */
+export function invalidateWorktrees(_repo?: string): void {
+  worktreesCache.clear();
+}
+
+/**
+ * The repo's worktrees as `git worktree list --porcelain` lists them: each folder (resolved: git prints C:/... on Windows) with its lines.
+ * Concurrent and back-to-back callers (a batch Start, the board's sweeps) share one spawn: the listing is kept for 2 s, a call made while
+ * one is running waits for it, and a failure is never kept. Callers must not mutate the arrays.
+ */
+export function worktrees(repo: string): Promise<WorktreeList> {
+  const resolved = path.resolve(repo), key = process.platform === "win32" ? resolved.toLowerCase() : resolved;
+  const now = Date.now(), hit = worktreesCache.get(key);
+  if (hit && (hit.pending || now - hit.at < WORKTREES_TTL_MS)) return hit.list;
+  const entry = {
+    at: now,
+    pending: true,
+    list: git(repo, ["worktree", "list", "--porcelain"]).then((out) => out.split(/\r?\n\r?\n/).map((b) => b.split(/\r?\n/))
+      .flatMap((lines) => lines[0].startsWith("worktree ") ? [{ folder: path.resolve(lines[0].slice("worktree ".length)), lines }] : [])),
+  };
+  entry.list.then(() => { entry.pending = false; entry.at = Date.now(); }, () => { if (worktreesCache.get(key) === entry) worktreesCache.delete(key); });
+  worktreesCache.set(key, entry);
+  return entry.list;
 }
 
 /** Locked: git is still checking it out or was cut off partway (`locked initializing`), or the user locked it. Entomatical never locks one. */

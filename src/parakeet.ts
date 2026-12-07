@@ -4,10 +4,41 @@ import { runSpeechFile } from "./speech-process";
 import type { SpeechOptions } from "./voice";
 
 export interface ParakeetControls { threads?: number; useGpu?: boolean; gpuDevice?: number; printSegments?: boolean; quiet?: boolean }
-/** Linux: a local speech program loads its libraries from its own folder, because a moved or renamed install keeps a stale RUNPATH. Windows already looks beside the executable. */
-export function speechEnv(executable: string): NodeJS.ProcessEnv {
-  if (process.platform !== "linux") return process.env;
-  return { ...process.env, LD_LIBRARY_PATH: [path.dirname(executable), process.env.LD_LIBRARY_PATH].filter(Boolean).join(":") };
+
+const SPEECH_ENV_EXACT = new Set([
+  "PATH", "PATHEXT", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "TZ", "TERM",
+  "TMPDIR", "TMP", "TEMP",
+  "XDG_RUNTIME_DIR", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME",
+  "DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS",
+  "PULSE_SERVER", "PULSE_COOKIE", "PULSE_LATENCY_MSEC", "PIPEWIRE_REMOTE", "PIPEWIRE_RUNTIME_DIR",
+  "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "DYLD_FALLBACK_LIBRARY_PATH", "__CF_USER_TEXT_ENCODING",
+  "SYSTEMROOT", "WINDIR", "COMSPEC", "OS", "NUMBER_OF_PROCESSORS",
+  "PROCESSOR_ARCHITECTURE", "PROCESSOR_IDENTIFIER", "PROCESSOR_LEVEL", "PROCESSOR_REVISION",
+  "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA",
+  "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)", "COMMONPROGRAMFILES", "COMMONPROGRAMFILES(X86)",
+  "CUDA_PATH", "CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES",
+]);
+const SPEECH_ENV_PREFIX = /^(?:LC_|ALSA_|GGML_|VK_|VULKAN_|OMP_|OPENBLAS_|PARAKEET_|WHISPER_|CUDA_PATH_)/i;
+const SPEECH_ENV_SECRET = /(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|AUTH|CREDENTIAL|COOKIE)$/i;
+
+/**
+ * Isolated child environment for local speech executables (INT-16): preserves OS/runtime/library/audio/GPU variables
+ * while excluding unrelated provider and board credentials.
+ * Linux: prepends the executable's own folder to LD_LIBRARY_PATH, because a moved or renamed install keeps a stale RUNPATH.
+ */
+export function speechEnv(executable?: string, sourceEnv: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [k, v] of Object.entries(sourceEnv)) {
+    if (v === undefined) continue;
+    const upper = k.toUpperCase();
+    if (SPEECH_ENV_EXACT.has(upper) || (SPEECH_ENV_PREFIX.test(k) && !SPEECH_ENV_SECRET.test(k))) {
+      env[k] = v;
+    }
+  }
+  if (platform === "linux" && executable && path.isAbsolute(executable)) {
+    env.LD_LIBRARY_PATH = [path.dirname(executable), env.LD_LIBRARY_PATH].filter(Boolean).join(":");
+  }
+  return env;
 }
 let lastDetails ="No Parakeet transcription has run in this window yet.";
 let running = false;

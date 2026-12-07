@@ -16,6 +16,7 @@ import { taskCost } from "./usage-history";
 import { codexHarness } from "./codex";
 import { acpHarness } from "./acp";
 import { standingJudgePermission } from "./plan";
+import { samePath } from "./workspace";
 
 export const MANIFEST_VERSION = 1;
 const REDACTED_ = "[redacted]";
@@ -47,11 +48,13 @@ export interface Evidence { kind: EvidenceKind; card?: string; path: string; sha
 /** Copied into the archive: board-owned and small. Transcripts and check folders stay where they are and are referenced (size, or a gap). */
 const COPIED: EvidenceKind[] = ["events", "council-package", "operation", "helper-receipt"];
 const sha256 = (b: Buffer | string) => crypto.createHash("sha256").update(b).digest("hex");
-const samePath = (a: string, b: string) => {
-  const ra = path.resolve(a), rb = path.resolve(b);
-  return process.platform === "win32" ? ra.toLowerCase() === rb.toLowerCase() : ra === rb;
-};
 export const within = (dir: string, p: string) => { const r = path.relative(dir, p); return !!r && !r.startsWith("..") && !path.isAbsolute(r); };
+/** Launch files (.entomatical/launch/*) can hold copied MCP server definitions/tokens and are never included in evidence, archives or exports. */
+export const isLaunchPath = (dir: string, p: string) => {
+  const launchDir = path.join(path.resolve(dir), "launch");
+  const resolved = path.resolve(dir, p);
+  return samePath(launchDir, resolved) || within(launchDir, resolved) || /(^|[\\/])\.entomatical[\\/]launch([\\/]|$)/i.test(resolved);
+};
 
 /**
  * Everything the run's cards refer to, found or not. `required` evidence that is missing is a gap: a council package or operation the run
@@ -61,6 +64,7 @@ export function evidenceOf(dir: string, cards: Task[], ops: Operation[], eventsF
   const out: Evidence[] = [], seen = new Set<string>();
   const add = (kind: EvidenceKind, file: string, card: string | undefined, required: boolean) => {
     const p = path.resolve(dir, file);
+    if (isLaunchPath(dir, p)) return;
     if (seen.has(`${kind}\n${p}`)) return;
     seen.add(`${kind}\n${p}`);
     const st = fs.statSync(p, { throwIfNoEntry: false });
@@ -110,6 +114,7 @@ function hashOf(p: string): string {
 export function retain(evidence: Evidence[], to: string): Evidence[] {
   return evidence.map((e) => {
     if (e.gap || !COPIED.includes(e.kind) || e.size === undefined) return e;
+    if (/(^|[\\/])\.entomatical[\\/]launch([\\/]|$)/i.test(path.resolve(e.path))) return { ...e, gap: `${e.kind} is inside .entomatical/launch and is never archived` };
     try {
       const bytes = fs.readFileSync(e.path), dest = copyPath(e, to);
       fs.mkdirSync(path.dirname(dest), { recursive: true });
@@ -168,7 +173,7 @@ export function keepReferenced(archiveDir: string, folders: string[]): boolean {
       const uncopied = (rec?.manifest?.evidence ?? []).filter((e) => !e.copy && !e.gap);
       if (archiveUncopiedCache.size >= ARCHIVE_CACHE_MAX) archiveUncopiedCache.delete(archiveUncopiedCache.keys().next().value!);
       archiveUncopiedCache.set(file, { stamp, uncopied: uncopied.map((e) => path.resolve(e.path)) });
-      const named = uncopied.filter((e) => matchesFolder(path.resolve(e.path)) && fs.existsSync(e.path));
+      const named = uncopied.filter((e) => !/(^|[\\/])\.entomatical[\\/]launch([\\/]|$)/i.test(path.resolve(e.path)) && matchesFolder(path.resolve(e.path)) && fs.existsSync(e.path));
       if (!named.length) continue;
       try {
         const to = file.slice(0, -5) + ".evidence";
@@ -217,8 +222,17 @@ export function roleOf(t: Task, root: Task, cards: Task[]): Role {
   return "worker";
 }
 
+/** D4: cards in a run that have a pinned strict capability profile, surfaced in export metadata for rollback safety. */
+export function strictPinnedCardsOf(cards: Task[]) {
+  return cards.flatMap((t) => {
+    if (t.profile?.mode !== "strict") return [];
+    const s = t.profile.snapshot;
+    return [{ id: t.id, title: t.title, ref: `${s.id}@${s.revision}`, hash: s.hash, pinnedAt: t.profile.pinnedAt, attested: t.profileAttested ?? null }];
+  });
+}
+
 const profileId = (t: Task) => !t.profile ? { mode: "provider-defaults", recorded: false } : t.profile.mode === "provider-defaults" ? { mode: "provider-defaults", recorded: true }
-  : { mode: "strict", ref: `${t.profile.snapshot.id}@${t.profile.snapshot.revision}`, hash: t.profile.snapshot.hash, pinnedAt: t.profile.pinnedAt };
+  : { mode: "strict", ref: `${t.profile.snapshot.id}@${t.profile.snapshot.revision}`, hash: t.profile.snapshot.hash, pinnedAt: t.profile.pinnedAt, ...(t.profileAttested ? { attested: t.profileAttested } : {}) };
 
 /** The exact identities that reconstruct one card: specification, execution configuration, profile, harness, source revisions and reviews. */
 export function identityOf(t: Task, role: Role, harness: HarnessOf) {
@@ -411,7 +425,7 @@ export function exportRun(dir: string, rec: { master: string; title?: string; ar
   const harness = o.harness ?? (() => undefined);
   return redact({
     v: EXPORT_VERSION, exportedAt: (o.now ?? new Date()).toISOString(), exportedBy: o.extension ?? null,
-    run: { root: root.id, title: rec.title ?? root.title, archivedAt: rec.archivedAt ?? null, plan: rec.plan ?? null, legacy, governed: !!root.governed },
+    run: { root: root.id, title: rec.title ?? root.title, archivedAt: rec.archivedAt ?? null, plan: rec.plan ?? null, legacy, governed: !!root.governed, strictPinnedCards: strictPinnedCardsOf(rec.tasks) },
     identities: rec.tasks.map((t) => identityOf(t, roleOf(t, root, rec.tasks), harness)),
     manifest: rec.manifest ?? null,
     measures: measureRun(root, rec.tasks, { ops, helpers, gaps }),

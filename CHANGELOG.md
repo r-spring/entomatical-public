@@ -2,6 +2,38 @@
 
 Source changes are listed below. Check [GitHub Releases](https://github.com/r-spring/entomatical-public/releases) for published releases and any attached packages.
 
+## 0.10.0
+
+### Added
+
+- **GitHub issues and Pull Requests:** Choose **GitHub** as a context source (`entomatical.contextSource`) to link cards to open issues via the `gh` CLI, refresh with **Entomatical: Refresh GitHub Issues**, and preview and create Pull Requests from Review or Done cards (**Entomatical: Create Pull Request**).
+- **Unified usage-limit lockout and Availability:** Accounts and models that hit a usage limit are locked out and greyed out across the host, workers, board CLI and webview, with an Availability block on the board, Antigravity 5-hour and weekly usage bars from `agy usage`, and per-model Antigravity effort levels in every menu.
+- **Board attention, pinning, templates, review evidence and activity:** Added away digest and unread markers, card pinning and extended filters, keyboard navigation (`j`/`k`, arrows, Enter, Escape) and accessible menus, compact **Review evidence** beside Merge and Finish (changed files, check status, direct **View diff**), reusable task-type prompt templates, long-waiting/stale cues, an observed **Activity** strip with context budget cues, agent todos and touched files, and a daily usage rollup with optional reset-time scheduling.
+- **Theme switcher and agent colour key:** Added a **Theme** button and **Entomatical: Choose Theme** command, plus an agent colour legend and customizable `entomatical.agentColors.*` settings.
+- **Automatic folder trust:** Added `entomatical.terminal.autoTrustFolder` to pre-trust a card's folder in Claude Code, Codex, Grok and Antigravity configs before opening a terminal.
+- **Local-first workspace setup with host choices:** Workspace setup now offers **Local** (default, no GitHub account or remote required), **Private**, or **Public**, with host/network choices (**GitHub**, **GitLab**, **Forgejo**, **Bitbucket**, or **Radicle**) for remote setups.
+- **Strict capability profile verification:** Added post-start transcript attestation, persisted config revision handling, and strict launch recipe wiring.
+
+### Changed
+
+- Simplified the new-task composer UI and mirrored Antigravity and Grok model, effort and permission menus.
+- Moved **Start terminal** into the card context menu, placed **Finish** beside **Focus** on Review cards across all providers (ahead of **Resume** on ended-terminal Review cards), auto-fitted card popups to content, and closed floating pop-ups on click-away without triggering elements behind them.
+- Cards across providers move to **Needs you** when paused on interactive questions.
+- Orchestrator child cards finish automatically upon completion.
+- Decluttered the Command Palette by scoping context-specific commands, and overhauled board, extension, hook, wrapper and webview performance (keyed reconciliation, `statePatch` IPC, CSS containment, PTY/xterm batching, lazy startup, `cardSummaryCache`, O(1) indexing, and coalesced git refreshes and persistence).
+
+### Removed
+
+- Removed Battle Royale and Battle Arena (extracted to a standalone repository).
+- Retired per-card Done when completion rules and automated Review against Done when (settings kept deprecated for backwards compatibility with older cards).
+- Removed Antigravity panel/terminal switching on cards, obsolete `takenOver` state, and legacy cutover scripts.
+
+### Fixed
+
+- Prevented Antigravity language server disconnects on reload and extension restart, recovered editor tabs when Focus/open fails, kept Antigravity swarm and Grok terminal cards in Working, and honoured active-child flags and SQLite `not_fully_idle` when tracking Running state.
+- Protected worktree-only submodule commits across Merge, Finish and delivery, and hardened Finish conflict-resolver scoping, untracked/secret staging guards, merge abort, `--ff` and target-branch safety, Windows launcher resolution, wrapper launch-key checks for resume and strict-profile launches, speech environment isolation, and Linux helper pruning.
+- Fixed a webview load `ReferenceError` in `defaultUsage`, persistent Stale filter chip toggle, filter clearing/scoping, high-contrast CSS, table agent-tag layout, `localTime` formatting, idempotent card-owned helper release on Stop/Cancel/Delete/shutdown, and keeping `codexPanelRuns` across handoffs.
+
 ## 0.9.1
 
 ### Changed

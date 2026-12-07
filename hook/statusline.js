@@ -3,16 +3,32 @@
 // printed for the terminal. Usage data comes from nowhere else. Panel sessions never run this;
 // the wrapper reads the stream's rate_limit_event instead.
 const fs = require("fs");
-const os = require("os");
-const path = require("path");
-const writeAtomic = (file, text) => {
+let _waitBuf;
+const waitMs = (ms) => Atomics.wait((_waitBuf ??= new Int32Array(new SharedArrayBuffer(4))), 0, 0, ms);
+const REFRESH_MS = 60_000;
+const appendWithDir = (file, text, dir) => {
+  try {
+    fs.appendFileSync(file, text);
+  } catch (e) {
+    if (e.code !== "ENOENT") throw e;
+    fs.mkdirSync(dir, { recursive: true });
+    fs.appendFileSync(file, text);
+  }
+};
+const writeAtomic = (file, text, dir) => {
   const tmp = `${file}.${process.pid}.tmp`;
   try {
-    fs.writeFileSync(tmp, text);
+    try {
+      fs.writeFileSync(tmp, text);
+    } catch (e) {
+      if (e.code !== "ENOENT") throw e;
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(tmp, text);
+    }
     for (let attempt = 1; ; attempt++) {
       try { fs.renameSync(tmp, file); return; } catch (e) {
         if (attempt >= 5 || (e.code !== "EPERM" && e.code !== "EBUSY")) throw e;
-        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+        waitMs(25);
       }
     }
   } catch (e) {
@@ -20,43 +36,54 @@ const writeAtomic = (file, text) => {
     throw e;
   }
 };
-let data = "";
-process.stdin.setEncoding("utf8");
-process.stdin.on("error", () => {}).on("data", (c) => (data += c)).on("end", () => {
+function readStdin(cb) {
+  try {
+    cb(fs.readFileSync(0, "utf8"));
+    return;
+  } catch (e) {
+    if (e && e.code !== "EAGAIN") { cb(""); return; }
+  }
+  const chunks = [];
+  process.stdin.setEncoding("utf8");
+  process.stdin.on("error", () => {}).on("data", (c) => chunks.push(c)).on("end", () => cb(chunks.join("")));
+}
+readStdin((data) => {
   let status = {};
-  try { status = JSON.parse(data); } catch { /* print nothing */ }
+  try { status = JSON.parse(data) || {}; } catch { /* print nothing */ }
   const r = status.rate_limits;
-  const pct = (w) => (w && typeof w.used_percentage === "number" ? w.used_percentage : undefined);
-  const five = pct(r && r.five_hour);
-  const week = pct(r && r.seven_day);
+  const five = r && r.five_hour && typeof r.five_hour.used_percentage === "number" ? r.five_hour.used_percentage : undefined;
+  const week = r && r.seven_day && typeof r.seven_day.used_percentage === "number" ? r.seven_day.used_percentage : undefined;
   if (five === undefined && week === undefined) {
-    process.stdout.write((status.model && status.model.display_name) || "");
+    const name = status.model && status.model.display_name;
+    if (name) process.stdout.write(name);
     return;
   }
-  const dir = process.env.ENTOMATICAL_USAGE_DIR || path.join(os.homedir(), ".entomatical", "usage");
+  const path = require("path");
+  const dir = process.env.ENTOMATICAL_USAGE_DIR || path.join(require("os").homedir(), ".entomatical", "usage");
   try {
-    fs.mkdirSync(dir, { recursive: true });
-    const file = path.join(dir, `${process.argv[2] || "main"}.json`);
-    const next = { fiveHour: five, week, fiveHourResets: r.five_hour && r.five_hour.resets_at, weekResets: r.seven_day && r.seven_day.resets_at, at: Date.now(), source: "statusline" };
-    let scoped; // per-model limits (Fable) come only from the board's usage query: keep its last ones
+    const key = process.argv[2] || "main";
+    const file = path.join(dir, `${key}.json`);
+    const now = Date.now();
+    const fiveHourResets = r.five_hour && r.five_hour.resets_at;
+    const weekResets = r.seven_day && r.seven_day.resets_at;
+    const next = { fiveHour: five, week, fiveHourResets, weekResets, at: now, source: "statusline" };
     // Every reading that differs from the last one goes to <key>.readings.jsonl with the session that saw it, so a later study
     // can put each change in the limits beside the API calls made at that time (hook.js writes those).
     let last = {};
-    try { last = JSON.parse(fs.readFileSync(file, "utf8")) || {}; } catch { /* no earlier reading */ }
-    if (Array.isArray(last.scoped)) scoped = last.scoped;
-    if (["fiveHour", "week", "fiveHourResets", "weekResets"].some((k) => last[k] !== next[k])) {
-      fs.appendFileSync(path.join(dir, `${process.argv[2] || "main"}.readings.jsonl`), JSON.stringify({ ...next, sessionId: status.session_id }) + "\n");
-    }
-    // Re-read just before replacing so concurrent updates to scoped or fresher readings are not clobbered.
-    let shouldWrite = true;
     try {
-      const fresh = JSON.parse(fs.readFileSync(file, "utf8"));
-      if (fresh && typeof fresh === "object") {
-        if (Array.isArray(fresh.scoped)) scoped = fresh.scoped;
-        if (typeof fresh.at === "number" && fresh.at > next.at) shouldWrite = false;
-      }
+      const parsed = JSON.parse(fs.readFileSync(file, "utf8"));
+      if (parsed && typeof parsed === "object") last = parsed;
     } catch { /* no earlier reading */ }
-    if (shouldWrite) writeAtomic(file, JSON.stringify({ ...next, scoped }));
+    const scoped = Array.isArray(last.scoped) ? last.scoped : undefined; // per-model limits (Fable) come only from the board's usage query
+    const changed = last.fiveHour !== five || last.week !== week || last.fiveHourResets !== fiveHourResets || last.weekResets !== weekResets;
+    if (changed) {
+      appendWithDir(path.join(dir, `${key}.readings.jsonl`), JSON.stringify({ ...next, sessionId: status.session_id }) + "\n", dir);
+    }
+    const stale = typeof last.at !== "number" || now - last.at >= REFRESH_MS;
+    const newer = typeof last.at === "number" && last.at > now;
+    if (!newer && (changed || stale)) {
+      writeAtomic(file, JSON.stringify({ ...next, scoped }), dir);
+    }
   } catch { /* locked or unwritable: the summary still prints */ }
   process.stdout.write(`5h ${five === undefined ? "?" : five}% · week ${week === undefined ? "?" : week}%`);
 });

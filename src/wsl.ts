@@ -23,6 +23,8 @@ export function toWsl(p: string, distro?: string): string {
   }
   const drive = /^(?:\\\\\?\\)?([a-zA-Z]):[\\/]?(.*)$/.exec(p);
   if (drive) return `/mnt/${drive[1].toLowerCase()}/${drive[2].replace(/\\/g, "/")}`.replace(/\/$/, "") || "/";
+  if (/^\\\\[.?]\\/.test(p)) throw new Error(`Windows device or extended path cannot be mapped into WSL: ${p}`);
+  if (/^\\\\/.test(p)) throw new Error(`Non-WSL UNC path cannot be mapped into WSL: ${p}`);
   return p;
 }
 
@@ -40,17 +42,18 @@ export function fromWsl(p: string, distro: string): string {
  * OOMPolicy=continue: when a command Codex ran is killed for memory, Codex itself keeps running and sees the failed command.
  * Without it the user manager's default (stop) ends the whole session (checked 8 November 2026).
  */
-export const CODEX_SLICE = "entomatical-codex.slice";
-export const CODEX_SESSION_MEMORY = "33%";
-export const CODEX_SLICE_MEMORY = "85%";
-export const CODEX_SESSION_SWAP = "2G";
+const CODEX_SLICE = "entomatical-codex.slice";
+const CODEX_SESSION_MEMORY = "33%";
+const CODEX_SLICE_MEMORY = "85%";
+const CODEX_SESSION_SWAP = "2G";
+const CODEX_SCOPE_ARGS = `--user --scope --quiet --collect --slice=${CODEX_SLICE} -p MemoryMax=${CODEX_SESSION_MEMORY} -p MemorySwapMax=${CODEX_SESSION_SWAP} -p OOMPolicy=continue`;
 
-/** The login-shell script that starts Codex: in a capped scope when the distro's systemd user manager is running, else directly. */
+/** The login-shell script that starts Codex: in a capped scope when the distro's systemd user manager accepts the scope options, else directly. */
 export const WSL_CODEX_SCRIPT = [
-  `if [ -S "\${XDG_RUNTIME_DIR:-/nonexistent}/systemd/private" ] && command -v systemd-run >/dev/null 2>&1; then`,
+  `if [ -S "\${XDG_RUNTIME_DIR:-/nonexistent}/systemd/private" ] && command -v systemd-run >/dev/null 2>&1`,
+  `&& systemd-run ${CODEX_SCOPE_ARGS} -- true >/dev/null 2>&1; then`,
   `systemctl --user set-property --runtime ${CODEX_SLICE} MemoryMax=${CODEX_SLICE_MEMORY} >/dev/null 2>&1;`,
-  `exec systemd-run --user --scope --quiet --collect --slice=${CODEX_SLICE} -p MemoryMax=${CODEX_SESSION_MEMORY}`,
-  `-p MemorySwapMax=${CODEX_SESSION_SWAP} -p OOMPolicy=continue -- codex "$@"; fi; exec codex "$@"`,
+  `exec systemd-run ${CODEX_SCOPE_ARGS} -- codex "$@"; fi; exec codex "$@"`,
 ].join(" ");
 
 /**

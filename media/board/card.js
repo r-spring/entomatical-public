@@ -9,7 +9,7 @@ const fmtPts = (n) => (Math.round(n * 10) / 10).toString(); // whole points, one
 // Times on a card: when it started, and how long since it last changed.
 const clock = (iso) => formatHostDate(iso, state, "toLocaleTimeString", { hour: "2-digit", minute: "2-digit" });
 const ago = (iso) => {
-  const m = Math.round((Date.now() - Date.parse(iso)) / 60000);
+  const m = Math.round((Date.now() - parseTs(iso)) / 60000);
   return m < 1 ? "just now" : m < 60 ? `${m} min ago` : m < 1440 ? `${Math.round(m / 60)} h ago` : `${Math.round(m / 1440)} d ago`;
 };
 // Who last typed in a card terminal (F89): you, or a parent card through board.js type.
@@ -33,10 +33,11 @@ const deliveryLine = (t) => {
     ? `Delivered ${stamp(d.at)}: ${d.files} files, commit ${d.sha}. Entomatical brings this card's work into the main folder every ${n} turns and when it reaches Review.`
     : `Delivered ${stamp(d.at)}: ${d.files} files, commit ${d.sha}. ${DELIVERY_OFF}` });
 };
+const vaultLine = (t) => t.vaultStatus ? el("div", { className: t.vault?.state === "uploaded" ? "muted vault-status" : "waiting vault-status", textContent: t.vaultStatus }) : null;
 // A card's muted line. Its own function so the timer below can redraw just this text.
 const meta = (t, byId = renderTasksById) => {
   const parent = t.parentId ? (byId.get(t.parentId) ?? state.tasks.find((p) => p.id === t.parentId)) : undefined;
-  return [t.id, t.account || "~/.claude", modelText(t), t.effort && `${t.effort} effort`, t.permission && (PERMISSION_CHOICES.find(([p]) => p === t.permission)?.[1] || t.permission), t.adopted && "found running", t.merged && "merged", t.asana && `Asana: ${t.asana.name}`, t.obsidian && `Obsidian: ${t.obsidian.note}`, parent && `↳ ${parent.title}`, `started ${clock(t.createdAt)}`, ago(t.updatedAt)].filter(Boolean).join(" · ");
+  return [t.id, t.account || "~/.claude", modelText(t), t.effort && `${t.effort} effort`, t.permission && permissionLabel(t.provider, t.permission), t.adopted && "found running", t.merged && "merged", t.asana && `Asana: ${t.asana.name}`, t.obsidian && `Obsidian: ${t.obsidian.note}`, parent && `↳ ${parent.title}`, `started ${clock(t.createdAt)}`, ago(t.updatedAt)].filter(Boolean).join(" · ");
 };
 // The Quiet chip each task had when its summary or full card was last drawn (cardChips records it; null: none). The timer below compares
 // against it, because a summary row draws no chips and a card can be off screen, so the page itself cannot say what was shown.
@@ -70,29 +71,36 @@ setInterval(() => {
     render();
   }
 }, 60_000);
+// UI-067: smooth 1-second updates for live-line elapsed seconds without rebuilding the DOM.
+function paintLiveSeconds(root) {
+  if (!root || copyOnSelect?.holding()) return;
+  for (const span of root.querySelectorAll("[data-doing-at]")) {
+    const at = Number(span.dataset.doingAt);
+    if (!Number.isFinite(at)) continue;
+    span.textContent = `doing: ${span.dataset.doingText || ""} · ${secondsAgo(at)}`;
+  }
+}
+setInterval(() => { if (typeof boardRoot !== "undefined") paintLiveSeconds(boardRoot); }, 1000);
 
 // F91 (hook/hook.js refusalStop): a headless Claude run stops itself when the same call is refused twice in one prompt, or 8 in a row.
 const REFUSAL_STOP_TIP = "This headless run needed approval. Open the session to give another instruction, or use Resume with Bypass.";
 const REFUSAL_RESUME_TIP = "Set this card to Bypass permissions and continue the same session: the calls refused before are allowed now.";
 const RUN_PLAN_NOW_TIP = "Run the plan this card wrote. It shows the steps first; nothing starts until you press Run.";
-const HAND_BACK_TIP = "Give this card back to the board. Its open session is closed, and the board sends it what was waiting.";
-const REVIEW_TIP = "Review this card's work against its Done when, on Fable or Astra at medium effort. Uses account usage.";
-const FINISH_TIP = "Close the session, commit, merge with the remote's latest, push, update the local branch, then delete the worktree. Stops the card's own work if it is still running, never another card's. Shows the plan first; stops and keeps the worktree if a step fails, and if the remote (GitHub) does not accept it, asks the task's session whether to fix the cause.";
+const FINISH_TIP = "Close the session, commit, merge into the target branch (pushing to its remote first when one is configured), then delete the worktree. Stops the card's own work if it is still running, never another card's. Shows the plan first; stops and keeps the worktree if a step fails, and if a remote does not accept it, asks the task's session whether to fix the cause.";
 // F131: the card's conversation runs in an extension panel (Task.providerPanel), not in a terminal.
 const inProviderPanel = (t) => isAcpTask(t) && !!t.providerPanel && !t.cardTerminalStarted;
-// F131 (6 December 2026): an Antigravity card has one conversation, and a terminal can open it as well as the panel (src/agyStore.ts),
-// so the card moves between the two without starting over. A Grok conversation cannot be opened that way.
-const CONTINUE_IN_TERMINAL_TIP = "Open this card's conversation in a terminal instead of the panel, with everything in it. Nothing starts over.";
-const OPEN_IN_PANEL_TIP = "Go back to this card's conversation in the Antigravity panel.";
+const cardShowsTerminal = (t) => !!(t && (isAcpTask(t) || t.cardTerminal) && t.worktree && !inProviderPanel(t) && !t.cliEditorTab && !t.vscodeTerminal);
+// Antigravity terminal resume reopens the terminal's own conversation from agy's CLI store (src/agyStore.ts).
 const REOPEN_TERMINAL_TIP = "Open this card's conversation again in a terminal on the same worktree.";
 
 // The keys of the card's native right-click menu (package.json webview/context), read from the nearest data-vscode-context. The More
 // button opens the same menu.
 function cardContext(t) {
-  return JSON.stringify({ webviewSection: "entomaticalTask", taskId: t.id, entomaticalDone: t.status === "done", entomaticalCanSwitch: t.status !== "done", entomaticalAsana: !!state.asana && t.status !== "done", entomaticalObsidian: (!!state.obsidian && state.contextSource === "obsidian" || !!t.obsidian) && t.status !== "done", entomaticalCanMerge: !!t.worktree && !t.adopted && !renderLiveSet.has(t.id), entomaticalCanFinish: !!t.worktree && !t.adopted,
+  const canCreatePr = (columnOf(t) === "review" || columnOf(t) === "done") && !!t.branch && !t.discarded && !t.adopted && (!!state.github?.available || state.contextSource === "github");
+  return JSON.stringify({ webviewSection: "entomaticalTask", taskId: t.id, entomaticalDone: t.status === "done", entomaticalCanSwitch: t.status !== "done", entomaticalAsana: !!state.asana && t.status !== "done", entomaticalObsidian: (!!state.obsidian && state.contextSource === "obsidian" || !!t.obsidian) && t.status !== "done", entomaticalCanMerge: !!t.worktree && !t.adopted && !renderLiveSet.has(t.id), entomaticalCanFinish: !!t.worktree && !t.adopted, entomaticalCanCreatePr: canCreatePr,
     entomaticalMaster: !!t.run, entomaticalPaused: !!t.paused,
     // F117: Make orchestrator, for a card of the user's own that is not one yet (Board.makeOrchestratorRefusal asks the same and decides).
-    entomaticalCanOrchestrate: state.orchestratorEnabled !== false && !t.orchestrator && !t.openedBy && !t.planRun && !t.workflow && !t.battle && !t.role && !t.council && !t.governedBy && t.status !== "done",
+    entomaticalCanOrchestrate: state.orchestratorEnabled !== false && !t.orchestrator && !t.openedBy && !t.planRun && !t.workflow && !t.role && !t.council && !t.governedBy && t.status !== "done",
     // F129: Write handoff, on any card whose session has started and that is not Done (the host refuses a Done card too).
     entomaticalCanAsk: !!t.sessionId && t.status !== "done",
     preventDefaultContextMenuItems: true });
@@ -107,8 +115,7 @@ function statusLine(t) {
   if (t.launchError) return line("err", `Launch failed: ${t.launchError}`);
   if (t.memoryOom) return line("err", `A command was ended at the memory limit (${t.memoryOom.size})`);
   if (t.checks?.status === "error") return line("err", `Check failed: ${firstLine(t.checks.error)}`, `Check failed: ${t.checks.error}`);
-  const finishOrReview = t.selfFinish?.error || t.doneReviewRun?.error;
-  if (finishOrReview) return line("err", firstLine(finishOrReview), finishOrReview);
+  if (t.selfFinish?.error) return line("err", firstLine(t.selfFinish.error), t.selfFinish.error);
   if (t.refusalStop && t.status === "needs-input") return line("warn", `Stopped after ${t.refusalStop.n} refused calls`);
   if (t.plan && !t.approved) return line("warn", "Plan ready to approve");
   if (t.stepHold && t.status !== "done") return line("warn", `Needs you: ${t.stepHold}`);
@@ -116,8 +123,6 @@ function statusLine(t) {
   if (t.takeoverAsk) return line("warn", `takeover asked by ${t.takeoverAsk.by}`);
   if (t.profile?.mode === "strict" && t.profileBlocked) return line("warn", `Profile ${t.profile.snapshot.name} r${t.profile.snapshot.revision} · blocked`);
   if (t.pressureError) return line("warn", "watcher needs attention");
-  if (t.doneReview?.verdict === "not-done") return line("err", "Review: not done");
-  if (t.doneReview?.verdict === "unsure") return line("warn", "Review: unsure");
   if (t.asks && t.status === "review") return line("warn", "Asked you something");
   if (!t.resuming && t.interrupted && t.status === "review") return line("warn", inProviderPanel(t) ? "Interrupted: the last turn ended without finishing. Open the panel to continue." : "Interrupted: the last turn ended without finishing. Resume to continue.");
   if (t.repeating) return line("warn", `Repeating ${t.repeating.tool} ×${t.repeating.n}`);
@@ -127,7 +132,7 @@ function statusLine(t) {
   if (t.resuming) return line("plain", "Resuming: waiting for the session to start its next turn.");
   if (t.queueWait) return line("plain", t.queueWait);
   // The parity check reads a lower-case template only as a UI property's value (F70 owns "doing: {} · {}"), hence the title.
-  if (column === "running" && renderLiveSet.has(t.id) && t.doing) return line("live", { title: `doing: ${t.doing.text} · ${secondsAgo(t.doing.at)}` }.title);
+  if (column === "running" && renderLiveSet.has(t.id) && t.doing) return { ...line("live", { title: `doing: ${t.doing.text} · ${secondsAgo(t.doing.at)}` }.title), doingText: t.doing.text, doingAt: t.doing.at };
   if (waitingOn.get(t.id) === 1) return line("plain", "Waiting on 1 card");
   if (waitingOn.get(t.id) > 1) return line("plain", `Waiting on ${waitingOn.get(t.id)} cards`);
   if (column === "running") return line("plain", "Working");
@@ -137,9 +142,11 @@ function statusLine(t) {
 }
 // The status line as the full card draws it: the alert icon on a warning or an error, the spinner while the session works.
 function cardLine(line) {
+  const span = el("span", { textContent: line.text });
+  if (line.kind === "live" && line.doingAt) { span.dataset.doingText = line.doingText || ""; span.dataset.doingAt = String(line.doingAt); }
   return el("p", { className: `ln ${line.kind}`, title: line.title },
     line.kind === "err" || line.kind === "warn" ? icon("alert") : line.kind === "live" ? statusIcon("running") : null,
-    el("span", { textContent: line.text }));
+    span);
 }
 
 // The card's actions (contract 5.4), fresh elements on each call. main: the one thing to do next, first of a fixed order; stop ends the
@@ -171,36 +178,36 @@ function cardActions(t, full) {
   // O5: a blocked strict card offers the user's explicit switch; the host shows what would be inherited before it records the choice.
   if (t.profile?.mode === "strict" && t.profileBlocked && !live && t.status !== "done") add("profileDefaults", button("Run with Provider defaults instead", () => send("profileDefaults", { id: t.id }), "Drop this card's strict capability profile and inherit the account's own MCP servers, skills and plugins. You see the list first; the choice is recorded on the card."));
   // A card's terminal that ended (Stop, exit, window reload): Resume continues the card in a new terminal, which for Antigravity opens
-  // the same conversation again (t.agyTerminal names it once the board has read it); Start terminal starts over.
+  // the same conversation again (t.agyTerminal names it once the board has read it).
   const terminalResume = isAcpTask(t) && !!t.cardTerminalStarted && !!t.worktree && !live && !t.cancelled;
   const inPanel = inProviderPanel(t);
   // A checks-only plan card runs no session (F72): the board runs its steps and merges them into it; Finish is its one action.
   if (t.status !== "done" && !t.sessionId && !live && t.planRun?.review !== "checks" && !terminalResume && !inPanel) {
-    const choice = !t.headless && !t.orchestrator && !t.openedBy && !t.workflow && !t.battle && !t.cardTerminal && (t.launchIn || hasProviderPanel(t.provider)) ? launchChoice() : null;
+    const choice = !t.headless && !t.orchestrator && !t.openedBy && !t.workflow && !t.cardTerminal && (t.launchIn || hasProviderPanel(t.provider)) ? launchChoice() : null;
     if (choice) {
       choice.value = startIn.get(t.id) ?? t.launchIn ?? "panel";
       choice.onchange = () => startIn.set(t.id, choice.value);
       add("start", Object.assign(button("Start", () => { send("start", { id: t.id, launchIn: choice.value }); startIn.delete(t.id); }), { className: "primary" }), choice);
     } else add("start", act("Start", "start", "primary"));
+    // FR-20: optional explicit "Schedule after reset" on queued cards when the selected account has a known future reset time.
+    if (full && t.status === "queued" && !t.waitsForReset?.scheduled && typeof accountHeadroomFor === "function") {
+      const hr = accountHeadroomFor(t.account || state.activeAccount);
+      if (hr?.nextResetAt) {
+        add("scheduleReset", Object.assign(button("Schedule after reset", () => send("scheduleReset", { id: t.id, at: hr.nextResetAt }),
+          "Wait and start this card automatically after the selected account's next known reset. Ordinary Start stays available."), { className: "secondary" }));
+      }
+    }
   }
   if (terminalResume) add("terminalResume", Object.assign(button("Resume", () => send("resume", { id: t.id }), t.agyTerminal?.conversation ? REOPEN_TERMINAL_TIP
-    : "Continue this card in a new terminal on the same worktree. The provider's earlier terminal conversation is not reopened."), { className: "primary" }));
+    : "Continue this card in a new terminal on the same worktree. The provider's earlier terminal conversation is not reopened."), { className: "secondary" }));
   if ((t.openedBy || t.orchestrator) && !live && !t.cancelled && !t.sessionId) add("cancel", act("Cancel card", "cancel"));
   // codexEditorTurn: a turn only Codex's editor holds (after a crash it never ends); Stop then moves the card to Review, Interrupted.
   const stop = own || (t.codexPanelControls || t.codexEditorTurn) && (t.status === "running" || t.status === "needs-input") ? dress(act("Stop", "stop", "danger"), "b-danger", "stop") : null;
   if (inPanel) {
-    // F131: Focus opens the conversation in its panel. An Antigravity conversation can go on in a terminal instead (the host checks
-    // that agy's store still holds it); for Grok, Start terminal opens a new conversation.
+    // F131: Focus opens the conversation in its panel.
     if (!live && !review) add("focus", act("Focus", "open"));
-    if (!live && t.worktree && t.status !== "done") add("startTerminal", t.provider === "antigravity" && t.providerPanel.conversation
-      ? Object.assign(button("Continue in terminal", () => send("startTerminal", { id: t.id }), CONTINUE_IN_TERMINAL_TIP), { className: "secondary" })
-      : act("Start terminal", "startTerminal"));
   } else if (t.sessionId && t.worktree && isAcpTask(t)) {
-    if (!live) add("startTerminal", act("Start terminal", "startTerminal"));
-  } else if (terminalResume) {
-    // An Antigravity card that left its panel for a terminal goes back to it (the host refuses while the panel holds an older copy).
-    if (t.provider === "antigravity" && t.providerPanel?.conversation && hasProviderPanel("antigravity")) add("openInPanel", Object.assign(button("Open in panel", () => send("openInPanel", { id: t.id }), OPEN_IN_PANEL_TIP), { className: "secondary" }));
-    add("startTerminal", act("Start terminal", "startTerminal"));
+    // Keep this branch so legacy ACP sessionId cards do not fall through to Claude/Codex Resume.
   } else if (t.sessionId && t.worktree && (!live || reviewEditor || t.idleBackground || t.interrupted && t.status === "review" || t.resuming)) {
     // F91: a headless run its own hook stopped after refused calls continues in the same session with Bypass permissions.
     if (t.refusalStop && !live) add("resumeBypass", Object.assign(button("Resume with Bypass", () => send("resumeBypass", { id: t.id }), REFUSAL_RESUME_TIP), { className: "primary" }));
@@ -213,11 +220,6 @@ function cardActions(t, full) {
     resume.disabled = !!t.resuming;
     add("resume", resume, where);
   }
-  // F136: a card the user took over by resuming it goes back to the board, which drives it hidden again (the host decides which cards).
-  if (t.canHandBack) add("handBack", Object.assign(button("Hand Back", () => send("handBack", { id: t.id }), HAND_BACK_TIP), { className: "secondary" }));
-  // F97: a reviewer model checks the work against the Done when. The host decides which cards are reviewable.
-  // F102: right-click picks the reviewer's account, model and effort for every card's Review.
-  if (t.reviewable) add("review", pickable(act("Review", "reviewWork"), "review", () => t.account, REVIEW_TIP));
   // F99: the plan file this card wrote, while it is still in workflows/ (the host checks); the host runs it as Run a plan… does.
   if (t.planReady && t.status !== "running") add("runPlan", Object.assign(button("Run this plan now", () => send("runPlan", { id: t.id }), RUN_PLAN_NOW_TIP), { className: "primary" }));
   // One press: close the session, commit, merge with the remote, push, update the local branch, delete the worktree. The extension confirms the plan first.
@@ -227,32 +229,38 @@ function cardActions(t, full) {
     finish.classList.add("secondary");
     add("finish", finish);
   }
+  const canCreatePr = (columnOf(t) === "review" || columnOf(t) === "done") && !!t.branch && !t.discarded && !t.adopted && (!!state.github?.available || state.contextSource === "github");
+  if (full && canCreatePr) {
+    const pr = button("Create PR", () => send("createPr", { id: t.id }), "Preview and create a GitHub pull request for this branch");
+    pr.classList.add("secondary");
+    add("createPr", pr);
+  }
 
   // Takes an action out of the list for main, its button dressed; null when the card has none.
   const pick = (key, kind = "b-pri") => {
     const i = actions.findIndex((a) => a.key === key);
     return i < 0 ? null : actions.splice(i, 1)[0].els.map((e) => e.tagName === "BUTTON" ? dress(e, kind) : e);
   };
-  // A card drawn in Review: Finish with its arrow (the same menu as a right-click), then Review.
+  // A card drawn in Review: Focus first, then Finish with its arrow (the same menu as a right-click).
   const reviewMain = () => {
-    const finish = pick("finish"), check = pick("review", "b-sec");
-    if (!finish && !check) return null;
+    const focus = pick("focus"), finish = pick("finish", focus ? "b-sec" : "b-pri");
+    if (!focus && !finish) return null;
     const split = finish && withArrow(finish[0], "finish", () => t.account);
-    if (split) dress(split.lastChild, "b-pri");
-    return [split, ...(check || [])].filter(Boolean);
+    return [...(focus || []), split].filter(Boolean);
   };
   // A summary takes the two answers to a failed check from the card's Done when section.
   const rule = full ? null : completionRule(t);
   const checks = rule ? checksButtons(t, rule) : {};
-  const main = (t.refusalStop ? pick("resume") : null)
+  const main = (t.refusalStop && t.status === "needs-input" ? pick("resume") : null)
     || (!full && t.plan && !t.approved ? [dress(button("Open plan", () => openCard(t.id)), "b-pri")] : null)
     || (checks.fix ? [dress(checks.fix, "b-pri"), dress(checks.retry, "b-sec")] : null)
-    // What continues the card's own conversation comes first: Resume on an ended terminal, Focus on a card at rest in its provider's
-    // panel. Start terminal is last: it starts a new conversation, so it is never the one button of a card that has another way on
-    // (in 0.9.0 it came before Focus, and a panel card's summary offered nothing else).
-    || pick("runPlan") || pick("start") || pick("terminalResume") || (inPanel ? pick("focus") : null)
+    // In Review, Focus with Finish beside it comes before resuming an ended terminal; outside Review, Resume continues an ended terminal
+    // and Focus opens a card at rest in its provider's panel.
+    || pick("runPlan") || pick("start")
     || (review ? reviewMain() : null)
-    || pick("focus") || pick("resume") || pick("handBack", "b-sec") || pick("cancel", "b-sec") || pick("startTerminal") || [];
+    || pick("terminalResume")
+    || (inPanel ? pick("focus") : null)
+    || pick("focus") || pick("resume") || pick("cancel", "b-sec") || [];
   const rest = !full ? [] : actions.flatMap(({ key, els }) => els.map((e) => e.tagName !== "BUTTON" ? e
     : key === "resumeBypass" ? dress(e, "b-warn", "shield") : dress(e, "b-sec")));
   return { main, rest, stop };
@@ -267,13 +275,12 @@ function cardChips(t) {
   quietShown.set(t.id, quiet ? quiet.textContent : null);
   const chips = [
     t.controller ? el("span", { className: "chip", textContent: `Controller: external session ${t.controller.sessionId.slice(0, 8)}` })
-      : (t.watchedBy || t.openedBy) && !t.takenOver ? el("span", { className: "chip", textContent: `Controller: ${t.controllerTitle || "card"} (${t.watchedBy || t.openedBy})` })
-      : t.parentId || t.takenOver ? el("span", { className: "chip", textContent: "Controller: you" }) : null,
+      : (t.watchedBy || t.openedBy) ? el("span", { className: "chip", textContent: `Controller: ${t.controllerTitle || "card"} (${t.watchedBy || t.openedBy})` })
+      : t.parentId ? el("span", { className: "chip", textContent: "Controller: you" }) : null,
     // Two plain literals, not one conditional: the parity check reads only a literal textContent (F72).
     t.planRun?.review === "model" ? el("span", { className: "chip", textContent: "plan · a model reviews each step" }) : null,
     t.planRun?.review === "checks" ? el("span", { className: "chip", textContent: "plan · checks decide each step" }) : null,
-    t.headless && !t.takenOver ? el("span", { className: "chip", textContent: "headless" }) : null,
-    t.takenOver ? el("span", { className: "chip", textContent: "taken over" }) : null,
+    t.headless ? el("span", { className: "chip", textContent: "headless" }) : null,
     // F95: the last transfer while the card stays where it put it, and an open takeover request (the user answers on its notification).
     t.transfers?.length && t.transfers.at(-1).to === t.openedBy && t.transfers.at(-1).op === "takeover" ? el("span", { className: "chip", textContent: `taken over by ${t.transfers.at(-1).to}` }) : null,
     // board.js transfer (op "transfer"; "handoff" in records before 27 November 2026).
@@ -287,6 +294,19 @@ function cardChips(t) {
     waitingOn.get(t.id) > 1 ? el("span", { className: "chip", textContent: `Waiting on ${waitingOn.get(t.id)} cards`, title: "This card's own turn ended, but cards under it are still queued or working" }) : null,
     t.switchedTo ? el("span", { className: "chip", textContent: `switched to ${t.switchedTo}` }) : null,
     t.waitsForReset ? el("span", { className: "chip", textContent: `waits for reset ${clock(new Date(t.waitsForReset.at).toISOString())}` }) : null,
+    (() => {
+      if (t.status === "done" || !t.account || typeof accountLimit !== "function") return null;
+      const now = Date.now();
+      const lim = accountLimit(state, t.account, now) || (t.model && typeof modelLimit === "function" ? modelLimit(state, t.account, t.model, t.model, now) : undefined);
+      if (!lim || typeof limitCardChip !== "function") return null;
+      const text = limitCardChip(lim, state, now);
+      return el("span", { className: "chip warn", textContent: text, title: text });
+    })(),
+    // FR-07: long-waiting Review / Needs you age chip (informational only; never stops or completes work).
+    columnOf(t) === "review" && typeof waitingAgeMs === "function" && waitingAgeMs(t) >= STALE_WAIT_MS
+      ? el("span", { className: "chip warn", textContent: `In Review ${shortAge(t.statusAt || t.updatedAt)}`, title: "Staleness is informational only and never stops work or marks it complete." }) : null,
+    columnOf(t) === "needs-input" && typeof waitingAgeMs === "function" && waitingAgeMs(t) >= STALE_WAIT_MS
+      ? el("span", { className: "chip warn", textContent: `Waiting ${shortAge(t.statusAt || t.updatedAt)}`, title: "Staleness is informational only and never stops work or marks it complete." }) : null,
     // F78 to F80: plan mode in force, a reply that asked something, the same tool call over and over, and a long silence. Hints only.
     ...specChips(t),
     // A blocked profile's reason opens from its chip by keyboard too (F110 finding F5: it was only a mouse-over).
@@ -295,17 +315,14 @@ function cardChips(t) {
     ...(t.profile?.mode === "strict" && t.profileBlocked && shows("blockedProfile") ? [el("details", { className: "chip asks profile-chip", open: profileOpen.has(t.id), ontoggle() { this.open ? profileOpen.add(t.id) : profileOpen.delete(t.id); } },
       el("summary", { textContent: `Profile ${t.profile.snapshot.name} r${t.profile.snapshot.revision} · blocked` }), el("span", { textContent: t.profileBlocked }))] : []),
     ...(t.profile?.mode === "strict" && !t.profileBlocked ? [el("span", { className: "chip", textContent: `Profile ${t.profile.snapshot.name} r${t.profile.snapshot.revision}`,
-      title: `Pinned ${t.profile.snapshot.id} r${t.profile.snapshot.revision}; later edits of the profile do not change this card.` })] : []),
+      title: t.profileAttested
+        ? `Pinned ${t.profile.snapshot.id} r${t.profile.snapshot.revision}; attested ${t.profileAttested.at} (hash ${t.profileAttested.hash.slice(0, 12)}, CLI ${t.profileAttested.cliVersion}). Checked after the first turn, so a mismatch is found late, not prevented. A strict session resumed outside the board loads everything.`
+        : `Pinned ${t.profile.snapshot.id} r${t.profile.snapshot.revision}; later edits of the profile do not change this card. Checked after the first turn, so a mismatch is found late, not prevented. A strict session resumed outside the board loads everything.` })] : []),
     t.planFirst && t.status !== "done" ? el("span", { className: "chip", textContent: "Plan", title: t.provider === "codex" ? "Planning on Astra at ultra effort, until the first turn ends" : "Claude's plan mode, until the first turn ends or its plan is approved" }) : null,
     t.asks && t.status === "review" ? el("span", { className: "chip asks", textContent: "Asked you something", title: "The last reply ends with a question or a list of options to choose from" }) : null,
     t.pressureError ? el("span", { className: "chip asks", textContent: "watcher needs attention", title: t.pressureError }) : null,
     t.role ? el("span", { className: "chip", ...(ROLE_CHIPS[t.role] ?? { textContent: t.role }) }) : null,
     t.judged ? el("span", { className: "chip", textContent: `judged: ${t.judged}` }) : null,
-    // F97: the last review's verdict. Three plain literals (the parity check reads only a literal textContent).
-    // A Done the card has worked past is no longer about what is there (workedAfter: a follow-up was sent after it).
-    t.doneReview?.verdict === "done" ? el("span", { className: "chip verdict-done", textContent: t.doneReview.workedAfter ? "Done, worked since" : "Done", title: t.doneReview.workedAfter ? "This review is older than the card's latest work. Press Review to review it again." : "" }) : null,
-    t.doneReview?.verdict === "not-done" ? el("span", { className: "chip verdict-not-done", textContent: "Not done" }) : null,
-    t.doneReview?.verdict === "unsure" ? el("span", { className: "chip verdict-unsure", textContent: "Unsure" }) : null,
     t.repeating ? el("span", { className: "chip repeating", textContent: `Repeating ${t.repeating.tool} ×${t.repeating.n}`, title: "The same tool call with the same input, this many times in a row in this prompt" }) : null,
     t.refusalStop && t.status === "needs-input" ? el("span", { className: "chip asks", textContent: `Stopped after ${t.refusalStop.n} refused calls`, title: REFUSAL_STOP_TIP + (t.refusalStop.desc ? ` Last refused: ${t.refusalStop.desc}` : "") }) : null,
     quiet,
@@ -331,7 +348,8 @@ function summaryOf(t) {
   const { main, stop } = cardActions(t, false);
   const line = statusLine(t);
   return { t, id: t.id, status: columnOf(t), title: t.title, age: t.updatedAt, live: renderLiveSet.has(t.id), line,
-    chips: summaryChips(t, line), kids: foldedKids(t), main, stop, context: cardContext(t), battle: !!t.battle };
+    chips: summaryChips(t, line), kids: foldedKids(t), main, stop, context: cardContext(t),
+    pinned: typeof isPinned === "function" && isPinned(t.id), unread: typeof isUnread === "function" && isUnread(t) };
 }
 
 // Every prompt the session got, newest first, each numbered in the order it was sent.
@@ -396,10 +414,134 @@ function nowBlocks(t) {
   const panelLine = inPanel ? el("div", { className: "muted", textContent: t.provider === "antigravity" && t.providerPanel.drives ? `In ${t.providerPanel.name}.`
     : t.providerPanel.drives ? `In ${t.providerPanel.name}, on the model and mode picked there.`
     : `In ${t.providerPanel.name}. The board cannot see that session: press Stop when its turn has ended.` }) : null;
-  return [waiting, queued, held, interrupted, panelLine,
+  // FR-07: explicit Review / Needs you waiting age line on open cards.
+  const col = columnOf(t);
+  const waitAge = (col === "review" || col === "needs-input") && typeof waitingAgeMs === "function" && waitingAgeMs(t) >= STALE_WAIT_MS
+    ? el("div", { className: "waiting", textContent: `Waiting in ${STATUS_INFO[col].word} for ${shortAge(t.statusAt || t.updatedAt)}`, title: "Staleness is informational only and never stops work or marks it complete." }) : null;
+  // FR-20: non-blocking headroom hint and scheduled-reset status on queued cards.
+  let headroomLine = null, scheduleRow = null;
+  if (t.status === "queued" && !t.sessionId) {
+    if (typeof accountHeadroomFor === "function") {
+      const hr = accountHeadroomFor(t.account || state.activeAccount);
+      if (hr) headroomLine = el("div", { className: hr.high ? "waiting" : "muted", textContent: `Headroom on ${hr.account}: ${hr.text}` });
+    }
+    if (t.waitsForReset?.scheduled) {
+      scheduleRow = el("div", { className: "row" },
+        el("span", { className: "waiting", textContent: `Scheduled to start after reset (${clock(new Date(t.waitsForReset.at).toISOString())})` }),
+        button("Cancel schedule", () => send("cancelScheduleReset", { id: t.id })));
+    }
+  }
+  return [waiting, waitAge, queued, headroomLine, scheduleRow, held, interrupted, panelLine,
     t.launchError ? el("div", { role: "alert", textContent: `Launch failed: ${t.launchError}` }) : null,
     t.memoryOom ? el("div", { role: "alert", textContent: `A command was ended at the memory limit (${t.memoryOom.size})` }) : null,
-    deliveryLine(t), terminalInputLine(t)];
+    deliveryLine(t), vaultLine(t), terminalInputLine(t)];
+}
+
+// FR-05: compact review evidence beside Merge/Finish (changed files, diff action, check status, limitations).
+function reviewEvidenceView(t, live) {
+  if (!t.worktree || t.adopted) return null;
+  const col = columnOf(t);
+  const edited = (t.activity?.touchedFiles || []).filter((f) => f.ops.includes("edit"));
+  if (col !== "review" && !t.checks && !(t.notInMain > 0) && !edited.length) return null;
+  const filesSummary = edited.length === 1 ? "1 file edited" : edited.length > 1 ? `${edited.length} files edited`
+    : t.notInMain === 1 ? "1 unmerged change" : t.notInMain > 1 ? `${t.notInMain} unmerged changes`
+    : "No changed files observed yet";
+  const checkText = t.checks?.status === "complete" ? "Checks: passed"
+    : t.checks?.status === "error" ? "Checks: failed"
+    : t.checks?.status === "running" ? "Checks: running"
+    : t.completion?.commands?.length ? "Checks: not run yet"
+    : "Checks: none configured";
+  const limits = ["Review, Done and delivery stay separate; Finish and Merge confirm before changing git."];
+  const diffBtn = button("View diff", () => send("changes", { id: t.id }), "Open the worktree diff in an editor tab");
+  diffBtn.className = "secondary";
+  const mergeBtn = button("Merge", () => send("merge", { id: t.id }), "Merge this branch into the target branch after confirmation");
+  mergeBtn.className = "secondary";
+  mergeBtn.disabled = live;
+  const shownFiles = edited.slice(0, 5);
+  return el("div", { className: "review-ev" },
+    el("div", { className: "review-ev-h" }, el("strong", { textContent: "Review evidence" }),
+      el("span", { className: "chip", textContent: filesSummary }),
+      el("span", { className: t.checks?.status === "error" ? "chip err" : "chip", textContent: checkText })),
+    shownFiles.length ? el("ul", { className: "review-files" },
+      ...shownFiles.map((f) => el("li", { textContent: f.path })),
+      edited.length > 5 ? el("li", { className: "muted", textContent: `+${edited.length - 5} more` }) : null) : null,
+    el("div", { className: "muted", textContent: limits.join(" ") }),
+    el("div", { className: "row" }, diffBtn, mergeBtn));
+}
+
+// FR-15, FR-16, FR-17: observed activity strip, category counts, context usage, child lanes, todos and touched files.
+function activityView(t) {
+  const a = t.activity;
+  if (!a) return null;
+  const hasAny = a.total > 0 || a.markers?.errors > 0 || a.markers?.prompts > 0 || a.markers?.compactions > 0
+    || (a.context && a.context.source !== "unknown") || a.todos?.length || a.touchedFiles?.length || a.children?.length;
+  if (!hasAny && t.status === "queued") return null;
+  const parts = [];
+  // FR-15: fixed time-slice activity strip.
+  if (Array.isArray(a.slices) && a.slices.length) {
+    const strip = attrs(el("div", { className: "act-strip" },
+      ...a.slices.map((s) => {
+        const cls = `act-sl ${s.state === "active" ? `cat-${s.dominant}` : `st-${s.state}`}${s.errors ? " has-err" : ""}${s.prompts ? " has-prm" : ""}${s.compactions ? " has-cmp" : ""}`;
+        const tip = `${s.state === "unknown" ? "Unknown interval" : s.count ? `${s.count} (${s.dominant})` : "Idle"}${s.errors ? `, ${s.errors} err` : ""}${s.prompts ? `, ${s.prompts} prompt` : ""}${s.compactions ? `, ${s.compactions} compact` : ""}`;
+        return el("span", { className: cls, title: tip });
+      })), { role: "img", "aria-label": "Observed activity strip" });
+    parts.push(strip);
+  }
+  const c = a.counts || {};
+  const countChips = [
+    c.read ? el("span", { className: "chip cat-read", textContent: `${c.read} read` }) : null,
+    c.edit ? el("span", { className: "chip cat-edit", textContent: `${c.edit} edit` }) : null,
+    c.shell ? el("span", { className: "chip cat-shell", textContent: `${c.shell} shell` }) : null,
+    c.test ? el("span", { className: "chip cat-test", textContent: `${c.test} test` }) : null,
+    c.web ? el("span", { className: "chip cat-web", textContent: `${c.web} web` }) : null,
+    c.agent ? el("span", { className: "chip cat-agent", textContent: `${c.agent} agent` }) : null,
+  ].filter(Boolean);
+  const m = a.markers || {};
+  if (m.errors > 0) countChips.push(el("span", { className: "chip err", textContent: m.errors === 1 ? "1 error" : `${m.errors} errors` }));
+  if (m.prompts > 0) countChips.push(el("span", { className: "chip warn", textContent: m.prompts === 1 ? "1 prompt" : `${m.prompts} prompts` }));
+  if (m.compactions > 0) countChips.push(el("span", { className: "chip", textContent: m.compactions === 1 ? "1 compaction" : `${m.compactions} compactions` }));
+  parts.push(countChips.length ? el("div", { className: "chips act-counts" }, ...countChips)
+    : el("div", { className: "muted", textContent: "No tool activity observed" }));
+  if (a.hasUnknownIntervals && a.unknownReason) {
+    parts.push(el("div", { className: "muted act-unknown", textContent: a.unknownReason }));
+  }
+  // FR-16: observed vs estimated vs unknown context usage (with soft warm/hot visual thresholds).
+  if (a.context) {
+    const srcWord = a.context.source === "observed" ? "Observed" : a.context.source === "estimate" ? "Estimate" : "Unknown";
+    const pct = typeof a.context.percent === "number" ? a.context.percent : undefined;
+    const toks = typeof a.context.tokens === "number" ? a.context.tokens : undefined;
+    const ctxTier = a.context.source === "unknown" ? ""
+      : (pct !== undefined ? pct >= 85 : toks !== undefined && toks >= 160_000) ? " ctx-hot"
+      : (pct !== undefined ? pct >= 65 : toks !== undefined && toks >= 100_000) ? " ctx-warm" : "";
+    const ctxRow = el("div", { className: `act-ctx${ctxTier}` },
+      el("span", { className: a.context.source === "observed" ? "chip" : "chip warn", textContent: srcWord }),
+      el("span", { className: "muted", textContent: a.context.label }),
+      pct !== undefined ? meterBar(pct, a.context.label) : null);
+    parts.push(ctxRow);
+  }
+  // FR-16: compact folded child-activity lanes on parent cards.
+  if (a.children?.length) {
+    parts.push(el("details", { className: "act-kids" },
+      el("summary", { textContent: `Child activity (${a.children.length})` }),
+      el("ul", { className: "act-kid-list" }, ...a.children.map((ch) => el("li", { className: "act-kid" },
+        el("button", { type: "button", className: "lnk", textContent: ch.title, onclick: () => openCard(ch.id) }),
+        el("span", { className: "muted", textContent: [ch.status, ch.doing || ch.category, ch.total ? `${ch.total}` : ""].filter(Boolean).join(" · ") }))))));
+  }
+  // FR-17: observed agent todo states.
+  if (a.todos?.length) {
+    parts.push(el("div", { className: "act-todos" },
+      el("div", { className: "muted", textContent: "Agent todos (observed)" }),
+      el("ul", {}, ...a.todos.map((td) => el("li", { className: `td-${td.status}` },
+        el("span", { className: "td-st", textContent: td.status }), " ", el("span", { textContent: td.content }))))));
+  }
+  // FR-17: touched files list from real events.
+  if (a.touchedFiles?.length) {
+    parts.push(el("details", { className: "act-files" },
+      el("summary", { textContent: `Touched files (${a.touchedFiles.length})` }),
+      el("ul", {}, ...a.touchedFiles.map((f) => el("li", {},
+        el("span", { className: "chip", textContent: f.ops.join("/") }), " ", el("span", { className: "act-path", textContent: f.path }))))));
+  }
+  return el("div", { className: "activity" }, ...parts);
 }
 // The plan-approval row of a master card while its plan waits for the user, or nothing (its draft is dropped then).
 function planRowView(t) {
@@ -472,8 +614,8 @@ function planRowView(t) {
     t.plan.preview ? el("div", { className: "muted", textContent: `Follow-ups per card: ${proposed.followUps}. Budget points: ${proposed.points ?? "no cap"}. Points per five-hour window: ${proposed.pointsFiveHour ?? "no cap"}. Coordinator claims: ${proposed.mayClaim === 1 ? "allowed" : "off"}.` }) : null,
     ...capInputs.map(({ title, input }) => el("label", {}, title, input)),
     el("div", { className: "row" }, el("label", { className: "toggle", title: PRESSURE_TIP }, pressure, pressureState), el("span", { className: "muted", textContent: PRESSURE_TIP })),
-    policy ? el("div", { className: "muted", textContent: `Allow: ${policy.allow.join(", ") || "task scope"}. Deny: ${policy.deny.join(", ") || "none specified"}. External sync opt-out: ${policy.noSync ? "on" : "off"}.` }) : null,
-    t.planRun || t.battle ? null : el("label", { className: "toggle", title: "Approve as a governed run: execution leases, delegable profiles, assignments and submissions" }, governedBox, "Governed run"),
+    policy ? el("div", { className: "muted", textContent: formatRunPolicy(policy) }) : null,
+    t.planRun ? null : el("label", { className: "toggle", title: "Approve as a governed run: execution leases, delegable profiles, assignments and submissions" }, governedBox, "Governed run"),
     govSection,
     el("div", { className: "row" }, approve,
       button("Edit plan", () => send("editPlan", { id: t.id }), "Open ORCHESTRATION.md to edit the proposed run")));
@@ -513,12 +655,44 @@ function runBlocks(t) {
   const kids = foldedKids(t);
   return [orchLine, projectLine, councilLine, runLine, kids.length ? el("ul", { className: "srows" }, ...kids.map((c) => summaryRow(summaryOf(c), { narrow: true }))) : null];
 }
+// UI-029: plain-English summary of a card's runPolicy for optional Session details (replaces raw JSON.stringify).
+function formatRunPolicy(policy) {
+  if (!policy || typeof policy !== "object") return "default";
+  const parts = [];
+  if (Array.isArray(policy.allow)) parts.push(`allow ${policy.allow.length ? policy.allow.join(", ") : "task scope"}`);
+  if (Array.isArray(policy.deny)) parts.push(`deny ${policy.deny.length ? policy.deny.join(", ") : "none"}`);
+  if (typeof policy.noSync === "boolean") parts.push(`external sync ${policy.noSync ? "off" : "on"}`);
+  const capLabels = [
+    ["open", "max open"],
+    ["total", "max total"],
+    ["depth", "max depth"],
+    ["followUps", "follow-ups"],
+    ["points", "budget"],
+    ["pointsFiveHour", "5-hour cap"],
+  ];
+  for (const [key, label] of capLabels) {
+    if (typeof policy[key] === "number") parts.push(label + ": " + policy[key]);
+  }
+  if (typeof policy.mayClaim === "number") parts.push(`coordinator claims: ${policy.mayClaim === 1 ? "allowed" : "off"}`);
+  if (!parts.length) {
+    for (const [key, value] of Object.entries(policy)) {
+      if (value === undefined || value === null || value === "") continue;
+      parts.push(key + ": " + (Array.isArray(value) ? value.join(", ") : String(value)));
+    }
+  }
+  return parts.length ? parts.join(" · ") : "default";
+}
 // The Details section: Session details with the meta line, or, with that part off, the Timeline and Run report on their own.
 function detailsBlocks(t, live) {
   const run = t.run;
   const agentOptions = isAcpTask(t) && !t.cardTerminalStarted ? (t.acpOptions || []).filter((o) => ["model", "thought_level"].includes(o.category) && Array.isArray(o.values) && o.values.length).map((o) => {
+    const now = Date.now();
     const select = el("select", { ariaLabel: o.name, disabled: live, title: "Applied on the next board-run turn. Keep agent setting leaves the provider's current setting unchanged." },
-      el("option", { value: "", textContent: "Keep agent setting" }), ...o.values.map((v) => el("option", { value: v.value, textContent: v.name })));
+      el("option", { value: "", textContent: "Keep agent setting" }), ...o.values.map((v) => {
+        const mLim = o.category === "model" && typeof modelLimit === "function" ? modelLimit(state, t.account, v.value, v.name, now) : undefined;
+        const text = mLim && typeof limitModelOptionText === "function" ? limitModelOptionText(v.name, mLim, state, now) : v.name;
+        return el("option", { value: v.value, textContent: text, ...(mLim ? { disabled: true, title: text } : {}) });
+      }));
     select.value = t.acpSelections?.[o.id] || "";
     select.onchange = () => send("setAcpOption", { id: t.id, optionId: o.id, value: select.value });
     return el("label", {}, o.name, select);
@@ -535,7 +709,7 @@ function detailsBlocks(t, live) {
   if (!shows("sessionDetails")) return detailParts;
   return [el("details", { open: detailOpen.has(t.id), ontoggle(e) { this.open ? detailOpen.add(t.id) : detailOpen.delete(t.id); } }, el("summary", { textContent: "Session details" }), el("div", { className: "muted meta", textContent: meta(t) }),
     t.controller ? el("div", { className: "muted", textContent: `Controller: external session ${t.controller.sessionId} (last request ${clock(t.controller.at)})` }) : null,
-    t.runPolicy ? el("div", { className: "muted", textContent: `Run permissions: ${JSON.stringify(t.runPolicy)}` }) : null,
+    t.runPolicy ? el("div", { className: "muted", textContent: `Run permissions: ${formatRunPolicy(t.runPolicy)}` }) : null,
     ...agentOptions, ...detailParts)];
 }
 // A headed section of the full card (h3 null: none), or nothing when none of its blocks is drawn.
@@ -553,10 +727,6 @@ function card(t, opts = {}) {
   const { brief = false, nohead = false, pager = null } = opts;
   const live = renderLiveSet.has(t.id);
   const column = columnOf(t);
-  // A Battle Royale card (F105, the user, 14 November 2026): its provider's name and a Battle Royale tag over the title, in neon (battle.css).
-  const battleHead = t.battle ? el("div", { className: "battle-head" },
-    el("span", { className: "battle-provider", textContent: providerLabel(t) }),
-    el("span", { className: "battle-tag", textContent: "Battle Royale" })) : null;
   const sessionId = (t.sessionId || t.providerPanel?.conversation)?.replace(/[^a-z0-9]/gi, "").slice(-6).toUpperCase();
   const providerName = providerLabel(t), modelName = t.sessionModelLabel || providerName;
   const sessionName = modelName === providerName || modelName.startsWith(`${providerName} `) ? modelName : `${providerName} ${modelName}`;
@@ -565,21 +735,27 @@ function card(t, opts = {}) {
   // Triple-click the title: the same "open" as the Focus button (F67). Single and double clicks keep doing nothing here.
   title?.addEventListener("click", (e) => { if (e.detail === 3) send("open", { id: t.id }); });
   const chips = cardChips(t);
+  const pinned = typeof isPinned === "function" && isPinned(t.id);
+  const pinBtn = attrs(iconButton(pinned ? "Unpin card" : "Pin card", "pin", () => togglePin(t.id)),
+    { "aria-pressed": String(pinned), "data-focus-key": `pin:${t.id}` });
+  if (pinned) pinBtn.classList.add("pinned");
   const head = el("header", { className: "d-head" },
-    nohead ? null : el("div", { className: "d-top" }, statusPill(column), ageSpan(t.updatedAt, live && column === "running" ? "live" : "full"), pager),
-    battleHead, sessionLabel, title,
+    nohead ? el("div", { className: "d-top" }, el("span", { className: "sp" }), pinBtn)
+      : el("div", { className: "d-top" }, statusPill(column), ageSpan(t.updatedAt, live && column === "running" ? "live" : "full"), pinBtn, pager),
+    sessionLabel, title,
     el("div", { className: "d-meta" }, agentTag(t, "full"), chips.length ? el("div", { className: "chips" }, ...chips) : null));
 
   const { main, rest, stop } = cardActions(t, true);
   const acts = actionRow(main, rest, stop);
   for (const b of acts.querySelectorAll("button")) b.dataset.focusKey = `act:${t.id}:${b.getAttribute("aria-label") || b.textContent}`;
 
-  const showTerminal = (isAcpTask(t) || t.cardTerminal) && t.worktree && !inProviderPanel(t) && !t.cliEditorTab && !t.vscodeTerminal;
+  const showTerminal = cardShowsTerminal(t);
   if (showTerminal && activeVisibleCards) activeVisibleCards.add(t.id);
   const prompts = promptsOf(t);
   // A plan step: its readiness or waiting reason, its outcome (kept apart from the column), and its own actions.
   const step = t.workflow ? stepView(t) : null;
   const promptsSec = cardSection("prompts", el("h3", { textContent: "Prompts" }), promptListView(t, prompts));
+  const activitySec = cardSection("activity", el("h3", { textContent: "Activity" }), activityView(t));
   const detailsSec = cardSection("details", el("h3", { textContent: "Details" }), ...detailsBlocks(t, live));
   const body = el("div", { className: "d-body" },
     cardSection("now", el("h3", { textContent: "Now" }), ...nowBlocks(t)),
@@ -587,20 +763,20 @@ function card(t, opts = {}) {
     cardSection("run", el("h3", { textContent: "Cards in this run" }), ...runBlocks(t)),
     cardSection("reply", el("h3", { textContent: "Latest reply" }), replyView(t, prompts)),
     cardSection("terminal", null, showTerminal ? cardTerminals?.view(t) : null),
-    cardSection("completion", el("h3", { textContent: "Done when" }), completionView(t)),
-    cardSection("review", el("h3", { textContent: "Review" }), doneReviewView(t)),
+    cardSection("completion", el("h3", { textContent: "Checks" }), completionView(t)),
+    cardSection("review", el("h3", { textContent: "Review" }), reviewEvidenceView(t, live), selfFinishView(t)),
     cardSection("agents", el("h3", { textContent: "Agents" }), agentsView(t, live)),
     brief ? null : promptsSec,
     cardSection("usage", el("h3", { textContent: "Usage" }), costView(t)),
+    brief ? null : activitySec,
     brief ? null : detailsSec,
-    brief && (promptsSec || detailsSec) ? el("details", { className: "more", open: briefOpen.has(t.id), ontoggle() { this.open ? briefOpen.add(t.id) : briefOpen.delete(t.id); } },
-      el("summary", {}, icon("right"), el("span", { textContent: "Prompt and details" })), el("div", { className: "d-body" }, promptsSec, detailsSec)) : null);
+    brief && (promptsSec || activitySec || detailsSec) ? el("details", { className: "more", open: briefOpen.has(t.id), ontoggle() { this.open ? briefOpen.add(t.id) : briefOpen.delete(t.id); } },
+      el("summary", {}, icon("right"), el("span", { textContent: "Prompt and details" })), el("div", { className: "d-body" }, promptsSec, activitySec, detailsSec)) : null);
 
   const node = el("div", { className: "card d" }, head, cardLine(statusLine(t)), acts, body);
   node.dataset.task = t.id;
   node.dataset.status = column; // the column it is drawn in (columnOf), not always t.status
   node.dataset.provider = t.provider || "claude";
-  if (t.battle) node.dataset.battle = t.battle; // F105: the neon look (battle.css)
   node.setAttribute("data-vscode-context", cardContext(t));
   return node;
 }

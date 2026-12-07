@@ -1,10 +1,10 @@
 # Entomatical user guide
 
-This guide covers Entomatical 0.9.1. Availability and native verification vary by provider, editor and operating system. Start with the [README](https://github.com/r-spring/entomatical-public#readme) for prerequisites and VSIX installation.
+This guide covers Entomatical 0.10.0. Availability and native verification vary by provider, editor and operating system. Start with the [README](https://github.com/r-spring/entomatical-public#readme) for prerequisites and VSIX installation.
 
 ## Set up the workspace
 
-Entomatical needs three things in the window before the board runs: a folder open, that folder a git repository's top folder (`git init`), and the window saved as a workspace (**File → Save Workspace As…**, a `.code-workspace` file). If any is missing, the board shows "Entomatical needs a saved workspace with a git repository folder." followed by the steps to fix it; reload the window afterwards. In a multi-folder workspace the first folder holds the board.
+Entomatical needs three things in the window before the board runs: a folder open, that folder a local git repository's top folder (`git init` with an initial commit), and the window saved as a workspace (**File → Save Workspace As…**, a `.code-workspace` file). No GitHub account, `gh` CLI, or remote repository is required — local Git is enough. If any is missing, the board shows "Entomatical needs a saved workspace with a git repository folder." followed by the steps to fix it, and the **Repository** chooser lets you pick **Local** (the default), **Private**, or **Public**—and when **Private** or **Public** is picked, choose a host or network (**GitHub**, **GitLab**, **Forgejo**, **Bitbucket**, or **Radicle**, with an optional remote URL for remote forges)—before pressing **Set up**; running **Entomatical: Set Up This Workspace** from the Command Palette offers the same choices via Quick Picks, then reloads the window. You decide later whether to stay local-only, connect any Git remote (GitHub, GitLab, Codeberg/Forgejo, Bitbucket, SSH, etc.), or configure an encrypted vault (`entomatical.finish.vaults`). In a multi-folder workspace the first folder holds the board.
 
 All worktrees and temporary folders stay inside that folder, under the git-ignored `.entomatical/`: worktrees in `.entomatical/wt/<card>`, temporary folders in `.entomatical/tmp/`. Each card's sessions and acceptance checks get `.entomatical/tmp/<card>` as `TMP`, `TEMP` and `TMPDIR`, deleted when the card is finished or deleted; helper calls use `.entomatical/tmp/helpers`, dictation `.entomatical/tmp/speech`, and `npm test` in Entomatical's own repository `.entomatical/tmp/t-*`. A marker file, `.entomatical/tmp/ENTOMATICAL-TEMP-ROOT`, makes git (through `GIT_CEILING_DIRECTORIES`), `board.js` and the board's own searches stop there, so nothing made below it is taken for the repository or board above.
 
@@ -18,9 +18,9 @@ Every look sorts cards by status, in this order: **Needs you**, **Review**, **Ru
 
 Until you open it, a card is a short summary: its title, how long ago it changed, one status line (what it is doing, or what it needs from you), the agent, its chips and its main action, such as **Start**, **Focus**, **Resume**, **Finish** or **Open plan**. A run's master shows **Run of N cards** and lists the run's cards.
 
-1. Click a summary, or its title, to open the card. One card is open at a time, so opening another one closes the first.
-2. The open card has everything else, in sections that appear only when they have something to show: **Now**, **Plan**, **Cards in this run**, **Latest reply**, the card terminal, **Done when**, **Review**, **Agents**, **Prompts**, **Usage** and **Details**. The controls described in the rest of this guide are in the open card.
-3. **…** (More actions), or a right-click on a summary or a card, opens the card's menu: Rename, Switch account, Merge, Finish, Mark done, Delete task and the rest.
+1. Click a summary, or its title, to open the card. You can also move across card summaries with **j**/**k** or **↑**/**↓**, press **Enter** to open a card, and press **Escape** to close overlays. One card is open at a time, so opening another one closes the first.
+2. The open card has everything else, in sections that appear only when they have something to show: **Now**, **Plan**, **Cards in this run**, **Latest reply**, **Review evidence** (observed changed files, check status, and direct **View diff** and **Merge** actions beside **Finish**), the card terminal, **Activity** (a 12-slice observed activity strip, read/edit/shell/test/web/agent counts, observed/estimated/unknown context budget cues with soft warm/hot thresholds, folded child-activity lanes, observed agent todos, and touched files), **Agents**, **Prompts**, **Usage** and **Details**. Open cards also offer **Pin card** / **Unpin card** to keep priority cards at the top of their status group. The controls described in the rest of this guide are in the open card.
+3. **…** (More actions), or a right-click on a summary or a card, opens the card's menu: Rename, Switch account, Merge, Finish, Mark done, Delete task and the rest. Custom action menus support arrow keys, Home/End and close automatically on selection.
 4. Close the card with **Close**, with **Board** in the side bar, or with Escape where the card covers the board. In Table, click the open row again.
 
 The settings under Settings › Entomatical › Cards choose which parts the open card shows. They are all on unless you turned one off.
@@ -28,18 +28,21 @@ The settings under Settings › Entomatical › Cards choose which parts the ope
 ### The top of the board
 
 - **New task** opens the composer (see [Create a task](#create-a-task)). In Focus it is the bar docked at the bottom.
-- **Search cards** keeps the cards whose title, session label, id, account, model, provider or status word holds every word you type. Escape in the box clears it. Inbox, Table and the wide Lanes have it; Focus and Lanes in the side bar do not.
-- The usage button shows the accounts closest to a limit and opens **Accounts** (see [Accounts and usage](#accounts-and-usage)).
+- **Search cards** keeps the cards whose title, session label, id, account, model, provider or status word holds every word you type. Escape in the box clears it. Beside Search, **Filters** lets you narrow cards by provider, account, and waiting, stale, unread, or pinned state (alongside the **Stale** filter chip). Inbox, Table and the wide Lanes have search; Focus and Lanes in the side bar do not.
+- The **What changed** away digest banner appears when cards updated since you last viewed them, separating **Needs you** items from ordinary finished work with **Open next** and **Mark all read** controls; individual updated summaries also carry an unread dot.
+- The **Agent colors** legend shows the color for each provider (Claude, Codex, Grok, Antigravity) and opens Settings › Entomatical › Agent Colors to customize them live.
+- The usage button shows the IDE default account's fullest usage window and opens **Accounts** (see [Accounts and usage](#accounts-and-usage)).
+- **Theme** picks the board's look (**Lanes**, **Inbox**, **Focus** or **Table**) without opening Settings, as the layout icon in the view or tab title bar and **Entomatical: Choose Theme** do.
 - **Settings** opens Entomatical's settings, as the gear in the view's title bar does.
 
 An error shows in a notice under the top row, for example when the workspace still needs setting up (with its **Set up** link). **Dismiss** hides it until a different error arrives. A board with no cards shows **No cards yet** with **New task** and **Load handoff**.
 
-The open card, the composer, the Lanes tab, the filter, the search, your place in Focus and Done's fold are kept when the board reloads.
+The open card, the composer, the Lanes tab, filters, search, pinned cards, seen/unread markers, your place in Focus and Done's fold are kept when the board reloads.
 
 ### Choose a look
 
-1. Open VS Code's Settings and go to **Entomatical › Themes**, or search for `entomatical.theme`.
-2. Pick **lanes**, **inbox**, **focus** or **table**. The board redraws in that look. The side bar and the editor tab always use the same one.
+1. Click **Theme** on the board, click the layout icon in the board's title bar, or run **Entomatical: Choose Theme** from the Command Palette (or change `entomatical.theme` under **Entomatical › Themes** in Settings).
+2. Pick **Lanes**, **Inbox**, **Focus** or **Table**. The board redraws in that look. The side bar and the editor tab always use the same one.
 
 | Look | Good for | Layout |
 |---|---|---|
@@ -68,6 +71,9 @@ Click the usage button, or **All accounts**, to open **Accounts** over the board
 - **Default** marks the Claude account that new Claude chats use. **Use in IDE** on another Claude account makes it the default.
 - The up and down arrows set the order in which accounts are tried when a card hits a usage limit.
 - **Refresh usage** (the circular arrow) reads sign-ins and usage again. **Updated … ago** beside it says how old the newest reading is.
+- **Daily usage** inside Accounts aggregates percentage-point readings by day and account with per-task drill-down, keeping concurrent-session overlap, midnight crossings, resets and unknown readings explicit.
+- **Usage-limit lockout:** When an account or a model on it reaches a real usage limit (a 100% reading with a future reset, or a provider limit refusal recorded in `~/.entomatical/usage/limits.json` and shared across folders on that login), it is greyed out across the composer, right-click helper menus, Plan setup, card model menus, and Switch account quick picks with its limit and reset time on hover. Saved picks fall back to the next available choice with a one-line note while keeping your saved pick for after reset, automatic paths skip limited choices, and starting or resuming an existing card on a limited account/model offers **Start anyway** or **Switch account**. Estimates and headroom warnings never lock out a choice.
+- **Reset-time scheduling:** The composer and queued cards show non-blocking headroom hints when usage readings are available. On a queued card whose selected account has a known reset time, **Schedule after reset** waits to start the card automatically after that reset (**Cancel schedule** cancels it; ordinary **Start** remains available).
 - **Add account** adds a Claude, Codex, Grok or Antigravity account. **Sync models** asks the chosen provider which models it lists now.
 - **Close**, Escape or the usage button closes Accounts.
 
@@ -116,8 +122,8 @@ When resuming an older editor conversation, the board reapplies the selected per
 New tasks are written in the composer. It stays closed until you open it, and where it opens depends on the look: over the board in Lanes, in the right-hand pane in Inbox, in the dock at the bottom in Focus, and as a dialog in Table. In the side bar it is a sheet, or a page of its own in Inbox.
 
 1. Open it with **New task** (**New task…** in Lanes, the bar docked at the bottom in Focus). In Focus, **Task settings** beside the bar opens it too.
-2. Write the prompt in the box. **Dictate** (the microphone, called **Mic** in earlier versions) speaks it in; see [Optional speech](#optional-speech). **Attach** adds files. **Start from** under the box offers **Run a plan…** and **Load handoff**.
-3. Choose the **Account**, **Model** and **Effort**. **Default** leaves the provider's choice, and the session's own model picker can still change that session. Choose **Permissions**: while Bypass is picked, "Skips every check" shows under it. **Profile** and **Link to** are optional (see [Optional context links](#optional-context-links)).
+2. Write the prompt in the box. **Dictate** (the microphone) speaks it in; see [Optional speech](#optional-speech). **Attach** adds files or pasted images. **Start from** under the box offers **Run a plan…**, **Load handoff**, and short task-type **Templates** (Bug fix, Code review, Refactor, Test coverage) that prefill the draft without starting anything.
+3. Choose the account, model, effort and permission mode from the compact composer pickers (simplified in 0.9.1 without redundant field labels). **Default** leaves the provider's choice, and the session's own model picker can still change that session. While Bypass is picked, "Skips every check" shows beside it. **Profile** and the **Choose context source** dropdown (Asana, Obsidian, GitHub, or none) are optional; see [Optional context links](#optional-context-links).
 4. Set the switches you want: **Auto title**, **Plan first**, **Card terminal** and **Allow delegation**. **Refine draft** and **Improve prompt** below them are optional; see [Titles and prompt helpers](#titles-and-prompt-helpers).
 5. Select **Add task**, or press Ctrl+Enter. It stays dimmed until the prompt has text. The menus beside it choose where the task opens.
 
@@ -137,35 +143,13 @@ The composer has no title box. With **Auto title** on, a provider-specific helpe
 
 **Rename** and **Generate title with Haiku** use provider-specific naming paths. Claude terminal sessions can use `/rename` while idle; a session in another window must be renamed there. Saved-title readback does not guarantee immediate live-tab synchronization; reopening a Claude tab may be needed.
 
-**Refine draft** turns a rough request into an editable task prompt. It brings the deliverable and permission boundaries forward, groups scattered requirements, and carries corrections and exceptions into the proposal. A clear request can come back unchanged. If the helper needs a decision, it can ask up to three questions. Work already authorized can stay in the proposal with the remaining decision reserved for you. **Apply proposal** puts the wording in the input box and pins its proposed Done when for a new card. You can edit it, keep your draft or restore the original. **Show progress** opens the helper tab and shows the selected model. You can cancel a call, and unfinished calls time out after ten minutes. Drafts and finished proposals survive a webview reload.
+**Refine draft** turns a rough request into an editable task prompt. It brings the deliverable and permission boundaries forward, groups scattered requirements, and carries corrections and exceptions into the proposal. A clear request can come back unchanged. If the helper needs a decision, it can ask up to three questions. Work already authorized can stay in the proposal with the remaining decision reserved for you. **Apply proposal** puts the wording in the input box. You can edit it, keep your draft or restore the original. **Show progress** opens the helper tab and shows the selected model. You can cancel a call, and unfinished calls time out after ten minutes. Drafts and finished proposals survive a webview reload.
 
-**Improve prompt** prepares an execution prompt on the selected account's refinement helper, with a Done when that keeps any conditions already applied. Apply and Restore refuse to overwrite intervening edits; contradictions are reported without applying anything. It uses quota, does not start work, and has no established guarantee of improving results.
+**Improve prompt** prepares an execution prompt on the selected account's refinement helper. Apply and Restore refuse to overwrite intervening edits; contradictions are reported without applying anything. It uses quota, does not start work, and has no established guarantee of improving results.
 
-### Completion rules
+### Acceptance checks
 
-A task's Done when is written with its prompt, by **Refine draft** or **Improve prompt**. The composer has no separate Done When button (removed on 28 November 2026), and **Add task** calls no model for one.
-
-- **Propose.** A Refine or Improve result lists the Done when it proposes under its text: the goal and numbered conditions, each with its evidence and either a suggested check from `workflows/checks.json` or “Evidence still to collect”. When a Done when is already applied to the draft, the proposal keeps its conditions and says which are new.
-- **Apply.** **Apply** (or **Apply Done when** when the draft was already clear) pins the text and its Done when together under the prompt box. The pair survives a reload. **Restore original** brings back the pair applied before; **Remove Done when** drops it and leaves the draft.
-- **Add task.** The card gets the applied Done when as its one completion record, and the session's first prompt ends with the same conditions. If you edit the draft after Apply, Add task and Battle Royale are held (“Not sent.”) until you refine or improve again, or remove the Done when.
-- **Raw Add task.** A prompt no helper shaped is added as written. The card has no Done when until you write one with **Edit** on the card.
-- **On the card.** Each condition shows **Pass**, **Fail**, **Stale** or **Needs evidence** and where that came from: its check's last run (with **Log**), the last Review, or your own **Confirm** or **Attach**. **Edit** changes the conditions; results of a changed condition turn Stale.
-- **Delegated work.** An orchestrator's child whose conditions name checks is integrated only when each of those is Pass on its current clean commit. A card that depends on it starts after that checked commit is merged into the parent's worktree. Your own confirmation does not release this gate.
-
-Cards made before this change keep their Done when, the line naming who wrote it, and their checks; Review reads them as before. An orchestrator can still ask for a written rule for a child (`board.js add --autoRule`, Fable at high effort) or pass one in a rule file.
-
-An orchestrator's checks run in the worktree at Review, with running/passed/failed states, **Retry checks** and logs under `.entomatical/checks/<id>`. Generated commands judged to change files or reach the network are dropped with a warning. This is not a general sandbox for sessions or workflow commands. Passing checks do not prove task acceptance by themselves.
-
-### Review against Done when
-
-**Review** appears on a card that has a Done when and work to look at. A reviewer model (Fable on Claude, the newest Astra on Codex, at medium effort; the agent's default model on Grok and Antigravity) reads the card's diff and untracked files against each Done when condition. It uses account usage and runs only when you press it. While it runs the card shows “Reviewing…”.
-
-- **Done** (green chip), **Not done** or **Unsure** (orange chip) is the verdict; the card lists the findings.
-- On Not done, **Accept prompt** sends the reviewer's prompt to the card's session, or puts it on the clipboard when the session cannot take it.
-- On Unsure, answer the reviewer's questions (each starts with a suggested answer) and press **Send answers** to review again. It is off while the card is not in Review (its session is running again, say); your answers are kept until it is back.
-- **Open findings** opens the review's findings, reasoning and prompt in an editor tab.
-
-An orchestrator that runs `board.js finish self` is reviewed the same way at its Stop, and on Done the board finishes the run by itself (“Finishing: …” on the card, then **Open report**). The verdict is a model's judgement, not proof the work is right.
+An orchestrator's or plan step's acceptance checks run in its worktree at Review, with running/passed/failed states, **Retry checks** and logs under `.entomatical/checks/<id>`. Generated commands judged to change files or reach the network are dropped with a warning. This is not a general sandbox for sessions or workflow commands. Passing checks do not prove task acceptance by themselves. (Per-card Done when completion rules and automated Review against Done when were retired in 0.9.1.)
 
 ## Status, review and integration
 
@@ -181,7 +165,7 @@ For a whole-run review, the board also lists requirements from your original req
 | Asked you something | A heuristic detected a question in the last reply. |
 | Quiet / Repeating | No recent activity or repeated identical tool input. Neither stops work or changes state. |
 
-Prompt/tool hooks generally indicate Running, permission requests Needs you, and turn completion Review. Exits/interrupts have provider-specific handling. A summary's status line says what the card is doing or what it needs; the open card shows prompts and replies, the latest reply, activity times and recorded workers. Quiet starts after ten minutes without activity and becomes orange at twenty; Repeating detects five identical consecutive calls. These hints are not diagnoses. A worker ending a turn does not establish its goal was achieved.
+Prompt/tool hooks generally indicate Running, permission requests Needs you, and turn completion Review. Exits/interrupts have provider-specific handling. A summary's status line says what the card is doing or what it needs (with live-line seconds ticking smoothly in place); summaries and open cards also surface Review age and waiting reason (with a **Stale** filter chip) so long-waiting work stays visible without stopping sessions or marking work complete. The open card shows prompts and replies, the latest reply, observed activity and context budget cues, activity times and recorded workers. Quiet starts after ten minutes without activity and becomes orange at twenty; Repeating detects five identical consecutive calls. These hints are not diagnoses. A worker ending a turn does not establish its goal was achieved.
 
 Notifications open board-created sessions that need input or ended a turn; found sessions do not notify. `entomatical.notifications` controls them. Done starts folded in every look. Secondary actions are in the card's **…** (More actions) menu, which is also its right-click menu; use source control for diffs.
 
@@ -207,6 +191,7 @@ Inspect the worktree's actual diff and untracked files first.
 | Merge | Integrate the committed branch into the repository's current branch, then remove its worktree/branch. Refuses live sessions, running checks, uncommitted task work or tracked destination changes. Does not push. Parent commits may be included with a subtask. |
 | Finish | Confirm a concrete plan that can close the session, commit remaining files, integrate upstream, **push**, update the local branch, notify related sessions and remove the worktree. Without upstream, integration is local. If the card's own work is still running (its session mid-turn, a subagent, a Codex first turn, its acceptance checks), the plan's first step names it, and Finish stops it only after you confirm; its notice afterwards says the work was stopped and that what it had written was committed as it was. It refuses work it cannot stop (a turn in Codex's editor, or a provider panel the board cannot drive): stop it there first. It never stops another card: while other cards of the card's run are still running it refuses, and you stop them or wait. |
 | Discard worktree | Remove worktree/branch and discard unmerged work after confirmation. |
+| Create PR | On Review and Done cards in a GitHub repository (with `gh` installed and signed in), previews the base/head branch, commits, dirty/push state and any existing PR, then creates a Pull Request only after explicit confirmation. |
 | Delete task | Remove the card, optionally discarding the worktree too. |
 
 Finish can invoke Claude for commit messages or conflict resolution, even for another provider's task; those calls require Claude access and use quota. A later failure reports the step and earlier actions, keeping the worktree where applicable. Earlier commits/pushes are not automatically undone. Finish/Merge can also write to linked context below.
@@ -221,11 +206,9 @@ On Linux, Finish does not end these processes. It still refuses while a process 
 
 Cards can exchange high-priority messages across Claude, Codex, Grok and Antigravity. A parent checks its inbox between steps. A direct send can wake a running Codex turn, appear after a Claude tool call, or wake a listening card. The sender gets confirmation when the board queues the message. For confirmation that a person or agent acted on it, ask the recipient to reply.
 
-In **Battle Royale**, each contestant starts from the same Git commit. Their work stays on their branches through turns and Review. Open **Finish** on the contestant you want and confirm the selection. After that result lands, the other contestants cannot deliver into the same contest.
-
 For a dynamic delegation plan, expand **Submitted plan** to read the text you are approving. If you change a limit, choose **Preview limits**, review the updated values, then **Approve**. A changed or missing plan file requires the planning card to submit it again.
 
-Use one card for a bounded job. **Run a plan…** executes known steps in `workflows/<name>.plan.json` or private `.entomatical/workflows/<name>.plan.json`; starter plans live in `workflows/`. Variables and per-item steps are supported. Choose a plan to open its setup. **Setup** contains variables, worker defaults and optional review roles; **Steps** shows each step and its exceptions; **Dependencies** and **Presets** hold the optional editors. The run status and **Review effective run settings** stay available as you switch sections; **Run plan** creates a plan card and its step cards only when validation succeeds. The dependency editor supports drag or move buttons and explicit dependency changes; **Save dependency edits as new plan** saves those edits separately. Personal settings presets contain execution choices, not task text or variables. Cancel returns to your ordinary task draft. A changed source must be selected again. A version 2 plan (governed assignments, typed inputs) does not use the setup: it asks for each input, then shows a preview with dependencies, checks, roles and the effective manifest, and **Run** there is the approval.
+Use one card for a bounded job. **Run a plan…** executes known steps in `workflows/<name>.plan.json` or private `.entomatical/workflows/<name>.plan.json`; starter plans live in `workflows/`. Variables and per-item steps are supported. Choose a plan to open its setup. **Setup** contains variables (including typed `text` and `list` inputs for version 2 governed plans), worker defaults and optional review roles; **Steps** shows each step and its exceptions; **Dependencies** and **Presets** hold the optional editors. The run status and **Review effective run settings** stay available as you switch sections; **Run plan** creates a plan card and its step cards only when validation succeeds (with SHA-256 hash-bound preview approval and stale-preview refusal for version 2 plans, keeping version 1 plans compatible). The dependency editor supports drag or move buttons and explicit dependency changes; **Save dependency edits as new plan** saves those edits separately. Personal settings presets contain execution choices, not task text or variables. Cancel returns to your ordinary task draft. A changed source must be selected again.
 
 Ready steps may wait for capacity. Check-based review can automatically integrate passing steps into the plan branch; model review adds a reviewer. Final Finish remains separate. When a run finishes, its plan file normally moves to `archive/` in its folder (committed on main for `workflows/`), so the list shows only plans not yet run. A plan with variables stays available for reuse, a version 2 plan stays where it is (another run is refused unless it is marked `reusable`), and a changed source file is not archived by that run. A plan chosen outside the workflow folders stays where it is.
 
@@ -239,11 +222,13 @@ Run menus offer Pause, Resume, Stop and Archive run. The installed board supplie
 
 ## Optional context links
 
-Ordinary cards need neither Asana nor Obsidian. Choose the source with **Entomatical: Choose Context Source** or `entomatical.contextSource` (`none`, `asana`, `obsidian`). Changing the selection does not unlink existing cards or stop their completion writebacks. Unlink cards separately.
+Ordinary cards need no external context source. Choose a source from the composer's **Choose context source** dropdown, with **Entomatical: Choose Context Source**, or via `entomatical.contextSource` (`none`, `asana`, `obsidian`, `github`). Changing the selection does not unlink existing cards or stop their completion writebacks. Unlink cards separately.
 
-**Asana:** use **Entomatical: Set Asana Token** and **Entomatical: Choose Asana Project**. `ASANA_PAT` takes precedence over SecretStorage. Link an existing task or create one when requested. Bounded descriptions/recent comments enter session context. **Finish or Merge posts a comment with up to 3,000 characters of the last reply; Mark done does not.** Existing task names/descriptions are not edited/deleted. Lists are bounded and report truncation. Clearing the project stops list refresh but does not unlink cards.
+**Asana:** use **Entomatical: Set Asana Token** and **Entomatical: Choose Asana Project** (shown in the Command Palette while `entomatical.contextSource` is `asana`). `ASANA_PAT` takes precedence over SecretStorage. Link an existing task or create one when requested. Bounded descriptions/recent comments enter session context. **Finish or Merge posts a comment with up to 3,000 characters of the last reply; Mark done does not.** Existing task names/descriptions are not edited/deleted. Lists are bounded and report truncation. Clearing the project stops list refresh but does not unlink cards.
 
-**Obsidian:** choose a vault/folder accessible to the extension host, link a Markdown note or choose **New Obsidian note**. Up to 6,000 characters enter session context. **Finish or Merge appends up to 3,000 characters of the last reply; Mark done does not.** Existing text stays and deleted notes are not recreated. Discovery lists up to 500 notes, excluding hidden folders/symlinks. **Entomatical: Refresh Obsidian Notes** reloads it; the card's **Obsidian note** menu changes/unlinks a note.
+**Obsidian:** choose a vault/folder accessible to the extension host, link a Markdown note or choose **New Obsidian note**. Up to 6,000 characters enter session context. **Finish or Merge appends up to 3,000 characters of the last reply; Mark done does not.** Existing text stays and deleted notes are not recreated. Discovery lists up to 500 notes, excluding hidden folders/symlinks. **Entomatical: Refresh Obsidian Notes** reloads it (shown in the Command Palette while `entomatical.contextSource` is `obsidian`); the card's **Obsidian note** menu changes/unlinks a note.
+
+**GitHub:** requires the standalone `gh` CLI installed on `PATH` and signed in (`gh auth login`) inside a GitHub repository. With `entomatical.contextSource` set to `github`, the composer lists open issues so you can link one and pass its bounded description and recent comments (up to 12,000 characters) into the card's initial context. On Review and Done cards, **Create PR** prepares a Pull Request from the card's branch and shows a preview (base/head branch, commits, dirty/push status, and any existing PR) for explicit confirmation before publishing. Existing Git, Asana and Obsidian workflows remain unchanged.
 
 Linking after a conversation started does not retroactively send its context. A writeback failure warns without undoing integration. Using linked context sends that content to the selected coding provider in the prompt.
 
@@ -277,19 +262,24 @@ Refresh records when Entomatical received the CLI reply. Claude Code 2.1.331 can
 
 Codex reports the usage windows for its plan. For SuperGrok, Accounts shows the percentage used from the shared weekly allowance, the reset time when available, and when the board last read it. Refresh queries the selected Grok profile without starting a model turn. Cards can read the same figures with `board.js accounts`. [Grok usage limits](https://docs.x.ai/grok/faq#how-do-supergroks-weekly-usage-limits-work)
 
-**Session details** shows worker model/effort only when recorded. Cards show no token counts.
+**Session details** shows worker model/effort only when recorded and renders any run policy in plain English (never raw JSON). Cards show no token counts.
+
+**Command Palette.** All user-facing commands are grouped under the **Entomatical** category with concise titles. Context-specific commands appear only when relevant (for example Asana/Obsidian commands when that context source is selected, and **Cancel Dictation** only while recording), while card-context and internal commands stay out of the palette.
+
 | Setting | Purpose |
 |---|---|
 | (all) | The gear in the board's title bar, or **Settings** on the board, opens them in VS Code's Settings. |
 | `entomatical.theme` | The board's look: `lanes` (the default), `inbox`, `focus` or `table`. See [Choose a look](#choose-a-look). |
-| `entomatical.cards.*` | Which parts the open card shows: prompts, session details, timeline, run report, agents, the review panel, the old rule comparison, what failed in a check, and blocked profile reasons. All on by default. |
+| `entomatical.agentColors.*` | Customize provider colors (`claude`, `codex`, `grok`, `antigravity`) live across the board legend, composer, accounts and cards; leave empty to use the theme defaults. |
+| `entomatical.cards.*` | Which parts the open card shows: prompts, session details, timeline, run report, agents, check failures, and blocked profile reasons. All on by default. (`entomatical.cards.review` and `entomatical.cards.ruleComparison` are deprecated.) |
 | `entomatical.autoStart`, `entomatical.maxRunning` | Automatic starts and capacity. |
+| `entomatical.terminal.autoTrustFolder` | On by default (`true`). Pre-records folder trust in each provider's persisted config before opening a card's terminal (or Claude/Codex panel) so new worktrees open without a folder-trust gate. Turn off to restore provider trust prompts. |
 | `entomatical.memory` | Linux only. Set `claude`, `codex`, `grok`, or `antigravity` to a size such as `6G` or to `auto` (available memory minus 2 GiB, rounded down to MiB with a 4 GiB minimum). The default is `{}`, which leaves each CLI wrapper's default in effect. Entomatical does not apply the limit itself: it hands the value, as `CLAUDE_SCOPE_MEM_MAX`, to a process wrapper of your own (the `claudeCode.claudeProcessWrapper` you had before Entomatical's, recorded in `~/.entomatical/inner-wrapper` and chained), which must set the limit, for example in a `systemd-run --user --scope -p MemoryMax=…` scope. Without such a wrapper no limit is set, and Entomatical says so once. Applies to new terminal, card-terminal and headless sessions and to Claude panel launches. Codex panels pick up changes when their app-server next starts, and Grok panels (through the Grok relay) when their next session starts. The Antigravity extension panel manages its own processes. |
 | `entomatical.notifications` | Session notifications. |
-| `entomatical.quietStartup` | Restore board/session focus, close secondary sidebar and turn off Codex open-on-startup; on by default. |
+| `entomatical.quietStartup` | On by default. In windows with an active board, restores board focus, closes the secondary sidebar, and turns off workspace and global `chatgpt.openOnStartup`; windows without a board keep their sidebar, view and workspace settings untouched (only clearing global `chatgpt.openOnStartup` if `true`). |
 | `entomatical.codexPath` | Codex CLI override. |
 | `entomatical.antigravity.terminal.*` | VS Code's default terminal profile opens Antigravity terminal cards. Set `shellPath` and optional `shellArgs` to use another local shell. The shell needs Node.js on `PATH`. Set `preserveFocus` to keep keyboard focus where it was when the terminal opens. |
-| `entomatical.contextSource`, `entomatical.asana.project`, `entomatical.obsidian.folder` | Context selection/locations; existing links remain. |
+| `entomatical.contextSource`, `entomatical.asana.project`, `entomatical.obsidian.folder` | Context selection (`none`, `asana`, `obsidian`, `github`) and locations; existing links remain. |
 | `entomatical.speech.*` | Provider, paths, models, language, silence and Parakeet controls. |
 | `entomatical.orchestrator.enabled`, `entomatical.orchestrator.caps` | Enable coordination and set enforced limits/optional measured budgets. |
 | `entomatical.orchestrator.childNotifications` | Child notifications; off by default. |

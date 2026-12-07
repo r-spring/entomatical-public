@@ -3,6 +3,7 @@
 import * as fs from "fs";
 import * as path from "path";
 import { git, noCommit } from "./plan";
+import { samePath } from "./workspace";
 
 export interface Handoff { name: string; file: string; mtimeMs: number }
 
@@ -89,8 +90,7 @@ const longDay = (d: Date) => d.toLocaleDateString("en-GB", { day: "numeric", mon
  */
 export function archiveHandoffFile(repo: string, file: string, card: { id: string; title: string }, now = new Date()): { from: string; to: string; committed?: string; skipped?: string } | undefined {
   const abs = path.resolve(file), dir = handoffDir(repo);
-  const same = (a: string, b: string) => process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
-  if (!same(path.dirname(abs), path.resolve(dir)) || !/\.md$/i.test(abs) || path.basename(abs).toLowerCase() === "readme.md") return undefined;
+  if (!samePath(path.dirname(abs), dir) || !/\.md$/i.test(abs) || path.basename(abs).toLowerCase() === "readme.md") return undefined;
   try { if (!fs.lstatSync(abs).isFile()) return undefined; } catch { return undefined; }
   const archive = path.join(dir, "archive");
   fs.mkdirSync(archive, { recursive: true });

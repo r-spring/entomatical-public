@@ -75,7 +75,14 @@ export function claudeChoices(): { value: string; id: string; label: string; eff
 /** Whether a name is one a Claude card or helper may run on: one of the four short names, or an exact id the binary lists. */
 export const claudeModelOk = (name: string | undefined): boolean => !!name && (CLAUDE_FAMILIES.includes(name) || claudeListed.some((m) => m.id === name));
 /** "Fable 5.2", "Opus 4.8": a Claude name or id as the menus show it. */
-export const claudeLabel = (name: string) => claudeChoices().find((c) => c.value === name || c.id === name)?.label ?? modelLabel("claude", claudeModelId(name));
+export function claudeLabel(name: string): string {
+  for (const f of CLAUDE_FAMILIES) {
+    const id = CLAUDE_MODEL_IDS[f];
+    if (name === f || name === id) return modelLabel("claude", id);
+  }
+  const listed = claudeListed.find((m) => m.id === name);
+  return listed ? listed.label : modelLabel("claude", claudeModelId(name));
+}
 /**
  * What a Claude card stores for a model name. An exact id the binary lists that is not the one its family's short name runs now stays
  * as it is (claude-opus-4-8: listed, so a pick is that model; a dated or undated spelling of it becomes the listed one). Any other id
@@ -92,8 +99,8 @@ export function readClaudeModels(kept: unknown): ClaudeModel[] {
   return (Array.isArray(kept) ? kept : []).filter((m): m is ClaudeModel => !!m && typeof m.id === "string" && isExactModel("claude", m.id) && typeof m.label === "string"
     && Array.isArray(m.efforts) && m.efforts.every((e: unknown) => typeof e === "string"));
 }
-/** Antigravity's effort is its own choice (--effort); `agy models` lists one id per effort, e.g. claude-opus-5-5-high. */
-const EFFORT_SUFFIX = /-(low|medium|high)$/;
+/** Antigravity's effort is its own choice (--effort); `agy models` lists one id per effort, e.g. claude-opus-5-5-high, gemini-4-neon-xhigh. */
+const EFFORT_SUFFIX = /-(low|medium|high|xhigh|max)$/;
 const nums = (text: string | undefined, sep: string | RegExp = ".") => (text ? text.split(sep).map(Number) : []);
 
 /**
@@ -135,15 +142,17 @@ export function compareVersions(a: number[], b: number[]): number {
   return 0;
 }
 
+const EFFORT_RANK: Record<string, number> = { low: 0, medium: 1, high: 2, xhigh: 3, max: 4 };
+const effortRank = (id: string) => { const m = EFFORT_SUFFIX.exec(id); return m ? EFFORT_RANK[m[1]] : 5; };
+
 /** The newest offered id of a family, or undefined. Among ids of one version (Antigravity's per-effort ids) the plain id wins, then high. */
 export function newestOf(provider: string, family: string, offered: readonly string[]): string | undefined {
-  const rank = (id: string) => (EFFORT_SUFFIX.test(id) ? ["low", "medium", "high"].indexOf(EFFORT_SUFFIX.exec(id)![1]) : 3);
   let best: { id: string; version: number[] } | undefined;
   for (const id of offered) {
     const p = parseModel(provider, id);
     if (!p || p.family !== family || !p.version.length || !isExactModel(provider, id)) continue; // a *-latest or *-preview id is never picked
     const d = best ? compareVersions(p.version, best.version) : 1;
-    if (d > 0 || (d === 0 && rank(id) > rank(best!.id))) best = { id, version: p.version };
+    if (d > 0 || (d === 0 && effortRank(id) > effortRank(best!.id))) best = { id, version: p.version };
   }
   return best?.id;
 }
@@ -151,11 +160,21 @@ export function newestOf(provider: string, family: string, offered: readonly str
 /** The short names a provider offers now, each with the id it runs, in the order the provider lists them. */
 export function shortNames(provider: string, offered: readonly string[]): { name: string; id: string }[] {
   if (provider === "claude") return CLAUDE_FAMILIES.map((name) => ({ name, id: name }));
-  const out: { name: string; id: string }[] = [];
+  const order: string[] = [];
+  const best = new Map<string, { id: string; version: number[] }>();
   for (const id of offered) {
-    const family = parseModel(provider, id)?.family;
-    const newest = family && !out.some((n) => n.name === family) ? newestOf(provider, family, offered) : undefined;
-    if (family && newest) out.push({ name: family, id: newest });
+    const p = parseModel(provider, id);
+    if (!p) continue;
+    if (!best.has(p.family) && !order.includes(p.family)) order.push(p.family);
+    if (!p.version.length || !isExactModel(provider, id)) continue;
+    const prev = best.get(p.family);
+    const d = prev ? compareVersions(p.version, prev.version) : 1;
+    if (d > 0 || (d === 0 && effortRank(id) > effortRank(prev!.id))) best.set(p.family, { id, version: p.version });
+  }
+  const out: { name: string; id: string }[] = [];
+  for (const name of order) {
+    const pick = best.get(name);
+    if (pick) out.push({ name, id: pick.id });
   }
   return out;
 }

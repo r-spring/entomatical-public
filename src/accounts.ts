@@ -10,31 +10,33 @@ import { promisify } from "util";
 import { ACCOUNTS_ROOT, sameFolder, Usage, accountFolders, accountKey, moveAccount, orderAccounts, accountStatuses, authStatus, claudeAccountEnv, discoverAccounts, forgetAuthStatus, freshAuthStatus, meantFor, perPass, readUsage, USAGE_DIR, usageKey, writeFileAtomic } from "./sessions";
 import { queryUsage } from "./usage";
 import { recordUsage } from "./usage-history";
-import { acpBinary, discoverAntigravityModels, queryGrokWeeklyQuota, type GrokWeeklyQuota } from "./acp";
-import { discoverClaudeModels } from "./claude-models";
+import { acpBinary, discoverAntigravityModels, queryAntigravityUsage, queryGrokWeeklyQuota, type GrokWeeklyQuota } from "./acp";
+import { acceptClaudeModelsFromInit, claudeModelsFresh, discoverClaudeModels } from "./claude-models";
 import { claudeListedModels } from "./models";
 import { CODEX_DIR, codexCommand, codexStatus, codexUsage, discoverCodex } from "./codex";
-import { claudeBinary } from "./worker";
-import { antigravitySignIn, grokSignIn } from "./providerUsage";
+import { claudeBinary, claudeCommand } from "./worker";
+import { AGY_DIR, antigravitySignIn, grokSignIn } from "./providerUsage";
+import { formatAccountRefusal, formatQuickPickLimit, limitOf, type LimitAccount, type LimitInfo } from "./limits";
 
 /** Cached per-account usage reading keyed by file identity/mtime/size so board renders do not re-parse or touch history on unchanged files. */
 const usageCache = new Map<string, { stamp: string; usage?: Usage; recordedAt?: number }>();
 
 /** The latest reading, kept in the account's history too (usage-history.ts) so a task's cost can be worked out later. */
-const usageRow = (configDir: string) => {
-  const key = usageKey(configDir);
+const usageRow = (configDir: string, provider?: string) => {
+  const key = usageKey(configDir, provider);
+  const cacheKey = provider ? `${provider}:${configDir}` : configDir;
   const file = path.join(USAGE_DIR, `${key}.json`);
   let stamp: string | undefined;
   try {
     const st = fs.statSync(file);
     stamp = `${st.ino}:${st.mtimeMs}:${st.size}`;
   } catch { /* no usage file yet */ }
-  const hit = usageCache.get(configDir);
+  const hit = usageCache.get(cacheKey);
   if (stamp !== undefined && hit?.stamp === stamp) return hit.usage;
-  const usage = readUsage(configDir);
+  const usage = readUsage(configDir, USAGE_DIR, key, provider ? undefined : { knownDirs: accountFolders() });
   if (usage && hit?.recordedAt !== usage.at) recordUsage(key, usage, USAGE_DIR);
-  if (stamp !== undefined) usageCache.set(configDir, { stamp, usage, recordedAt: usage?.at ?? hit?.recordedAt });
-  else usageCache.delete(configDir);
+  if (stamp !== undefined) usageCache.set(cacheKey, { stamp, usage, recordedAt: usage?.at ?? hit?.recordedAt });
+  else usageCache.delete(cacheKey);
   return usage;
 };
 
@@ -100,43 +102,77 @@ const changed = new vscode.EventEmitter<void>();
 export const onAccountsChanged = changed.event;
 
 let state: vscode.Memento | undefined;
+let initTimer: ReturnType<typeof setTimeout> | undefined;
 export function initAccounts(globalState: vscode.Memento) {
   state = globalState;
-  void rescan();
+  if (initTimer !== undefined) clearTimeout(initTimer);
+  // Defer initial CLI scan briefly so activation & cached board render finish instantaneously.
+  initTimer = setTimeout(() => {
+    initTimer = undefined;
+    void rescan();
+  }, 500);
+  initTimer.unref?.();
 }
 
 let rescanInFlight: Promise<void> | undefined;
 let rescanQueued: { refreshUsage: boolean; oneAtATime: boolean; promise: Promise<void>; resolve: () => void; reject: (e: unknown) => void } | undefined;
 
+function saveCodexUsage(usage: Usage) {
+  fs.mkdirSync(USAGE_DIR, { recursive: true });
+  writeFileAtomic(path.join(USAGE_DIR, `${usageKey(CODEX_DIR)}.json`), JSON.stringify(usage));
+  recordUsage(usageKey(CODEX_DIR), usage, USAGE_DIR);
+  usageCache.delete(CODEX_DIR);
+  usageErrors.delete(CODEX_DIR);
+}
+
 async function doRescan(refreshUsage: boolean, oneAtATime: boolean) {
+  const wantCodexUsage = refreshUsage || !((readUsage(CODEX_DIR)?.at ?? 0) > Date.now() - 15 * 60_000);
   // F88: what the shared Antigravity sign-in has, for the new-task form's model menu, only once Antigravity was connected here; a
   // short name runs the newest id it lists (F92).
-  await Promise.all([discoverAccounts(oneAtATime, expected(), claudeBinary()), discoverCodex(), ...(state?.get<boolean>("antigravityAccount", false) ? [discoverAntigravityModels()] : [])]);
-  // Claude's models are asked of the claude binary too (28 November 2026): the IDE's account folder first, then the others. Nobody
-  // waits for it (a slow binary must not hold up the account list): the board redraws when the list changed. No answer keeps the
-  // last list (the one kept from the last session, or the four short names) and never fails the scan.
-  void (async () => {
-    try {
-      const before = JSON.stringify(claudeListedModels());
-      if (JSON.stringify(await discoverClaudeModels(claudeModelFolders(), state)) !== before) changed.fire();
-    } catch { /* the last list stays */ }
-  })();
-  // A signed-in folder that belongs to no email yet (logged in outside Entomatical) is bound to the email it holds now, so a later
-  // login of another account into it is caught.
-  const unbound = accountStatuses().filter((s) => s.loggedIn && s.email && !meantFor(s.configDir, expected()));
+  // Combine Codex account/read + model/list + account/rateLimits/read into one app-server session when usage is needed.
+  const [, codexCombined] = await Promise.all([
+    discoverAccounts(oneAtATime, expected(), claudeBinary()),
+    discoverCodex({ withUsage: wantCodexUsage }),
+    ...(state?.get<boolean>("antigravityAccount", false) ? [discoverAntigravityModels()] : []),
+  ]);
+  const codexUsageHandled = !!(codexCombined && (codexCombined.usage || codexCombined.usageError));
+  if (codexCombined?.usage) {
+    saveCodexUsage(codexCombined.usage);
+  } else if (codexCombined?.usageError) {
+    usageErrors.set(CODEX_DIR, codexCombined.usageError);
+  }
+  // A named extra folder (~/.claude-accounts/<name>) that belongs to no email yet is bound to the email it holds now, so a later
+  // login of another account into it is caught. The default ~/.claude folder (configDir === "") is exempt (Dec 4 L10) so switching
+  // logins there never locks it out permanently.
+  const unbound = accountStatuses().filter((s) => s.configDir && !sameFolder(s.configDir, "") && s.loggedIn && s.email && !meantFor(s.configDir, expected()));
   if (state && unbound.length) await state.update("expectedEmails", { ...expected(), ...Object.fromEntries(unbound.map((s) => [s.configDir, s.email!])) });
   const currentGrok = grokFolders();
   pruneGrokCaches(currentGrok);
   changed.fire();
-  // No Codex session reports usage to Entomatical, so its reading is asked for when missing or older than 15 minutes.
-  const codex = codexStatus()?.loggedIn && (refreshUsage || !((readUsage(CODEX_DIR)?.at ?? 0) > Date.now() - 15 * 60_000));
-  const dirs = [...(refreshUsage ? accountStatuses().filter((s) => s.loggedIn).map((s) => s.configDir) : []), ...(codex ? [CODEX_DIR] : [])];
+  // No Codex session reports usage to Entomatical, so its reading is asked for when missing or older than 15 minutes
+  // (skipped here when already fetched in the combined discoverCodex session above).
+  const codex = !codexUsageHandled && codexStatus()?.loggedIn && wantCodexUsage;
+  const agyEnabled = !!state?.get<boolean>("antigravityAccount", false);
+  const wantAgyUsage = agyEnabled && (refreshUsage || !((readUsage(AGY_DIR, USAGE_DIR, usageKey(AGY_DIR, "antigravity"))?.at ?? 0) > Date.now() - 15 * 60_000));
+  const claudeDirs = refreshUsage ? accountStatuses().filter((s) => s.loggedIn).map((s) => s.configDir) : [];
+  const dirs = [...claudeDirs, ...(codex ? [CODEX_DIR] : []), ...(wantAgyUsage ? [AGY_DIR] : [])];
   for (const dir of currentGrok) {
     const quota = grokQuotaState(dir);
     if (quota && (refreshUsage || Date.now() - quota.attemptedAt >= 15 * 60_000)) dirs.push(dir);
   }
   if (oneAtATime) for (const dir of dirs) await refreshAccountUsage(dir);
   else await Promise.all(dirs.map(refreshAccountUsage));
+  // Claude's models piggyback onto queryUsage()'s initialize reply above. Only spawn a standalone askClaudeModels
+  // probe if cached models are missing or older than 6h and no usage query populated them.
+  const isFresh = typeof claudeModelsFresh === "function" && claudeModelsFresh();
+  if (!isFresh) {
+    void (async () => {
+      try {
+        const before = JSON.stringify(claudeListedModels());
+        if (JSON.stringify(await discoverClaudeModels(claudeModelFolders(), state)) !== before) changed.fire();
+      } catch { /* the last list stays */ }
+    })();
+  }
 }
 
 async function runRescanLoop(refresh: boolean, serial: boolean): Promise<void> {
@@ -176,6 +212,17 @@ const usageErrors = new Map<string, string>();
 
 /** Coalesce repeated clicks, and discard requests invalidated by login/logout. */
 export function refreshAccountUsage(dir: unknown): Promise<void> {
+  if (dir === AGY_DIR) {
+    return requestUsage(AGY_DIR, async signal => {
+      const usage = await queryAntigravityUsage(signal);
+      if (signal.aborted || !usage) return;
+      const key = usageKey(AGY_DIR, "antigravity");
+      fs.mkdirSync(USAGE_DIR, { recursive: true });
+      writeFileAtomic(path.join(USAGE_DIR, `${key}.json`), JSON.stringify(usage));
+      recordUsage(key, usage, USAGE_DIR);
+      usageCache.delete(`antigravity:${AGY_DIR}`);
+    });
+  }
   if (typeof dir === "string" && grokFolders().includes(dir)) {
     const quota = grokQuotaState(dir);
     if (!quota) return Promise.resolve();
@@ -188,7 +235,11 @@ export function refreshAccountUsage(dir: unknown): Promise<void> {
   const codex = dir === CODEX_DIR;
   const configDir = codex ? CODEX_DIR : known(dir);
   return requestUsage(configDir, async signal => {
-    const usage = await (codex ? codexUsage(signal) : queryUsage(configDir, signal, claudeBinary()));
+    const usage = await (codex
+      ? codexUsage(signal)
+      : queryUsage(configDir, signal, claudeBinary(), (rawModels) => {
+          if (typeof acceptClaudeModelsFromInit === "function" && acceptClaudeModelsFromInit(rawModels, state)) changed.fire();
+        }));
     if (signal.aborted) return;
     fs.mkdirSync(USAGE_DIR, { recursive: true });
     writeFileAtomic(path.join(USAGE_DIR, `${usageKey(configDir)}.json`), JSON.stringify(usage));
@@ -222,6 +273,15 @@ function cancelUsage(configDir: string) {
 }
 
 export function disposeAccounts() {
+  if (initTimer !== undefined) {
+    clearTimeout(initTimer);
+    initTimer = undefined;
+  }
+  if (rescanQueued) {
+    rescanQueued.resolve();
+    rescanQueued = undefined;
+  }
+  rescanInFlight = undefined;
   for (const dir of [...usageRequests.keys()]) cancelUsage(dir);
   for (const cancel of [...loginWaiters]) cancel();
   loginWaiters.clear();
@@ -234,9 +294,13 @@ export function disposeAccounts() {
   if (typeof changed.dispose === "function") changed.dispose();
 }
 
-/** The email each folder is meant for, as typed when logging in through Entomatical. Lower case, like the CLI's. */
+/** The email each named extra folder is meant for, as typed when logging in through Entomatical. Lower case, like the CLI's. Default ~/.claude is exempt. */
 const expected = (): Record<string, string> =>
-  Object.fromEntries(Object.entries(state?.get<Record<string, string>>("expectedEmails", {}) ?? {}).map(([dir, e]) => [dir, e.toLowerCase()]));
+  Object.fromEntries(
+    Object.entries(state?.get<Record<string, string>>("expectedEmails", {}) ?? {})
+      .filter(([dir]) => dir !== "" && !sameFolder(dir, ""))
+      .map(([dir, e]) => [dir, e.toLowerCase()]),
+  );
 /** Match the normalized addresses returned by the CLI. */
 const normal = (email: string | undefined) => email?.trim().toLowerCase();
 const label = (configDir: string) => (configDir ? path.basename(configDir) : "main (~/.claude)");
@@ -274,12 +338,14 @@ export function accountRows(): AccountRow[] {
   }] : [];
   const currentGrok = grokFolders();
   pruneGrokCaches(currentGrok);
+  const activeDir = activeConfigDir();
+  const expectedMap = expected();
   return orderAccounts([...all.map((s) => { // the user's order within each provider (sessions.ts orderAccounts)
-    const want = meantFor(s.configDir, expected());
+    const want = meantFor(s.configDir, expectedMap);
     const twins = all.filter((o) => o !== s && o.loggedIn && s.loggedIn && o.email === s.email).map((o) => label(o.configDir));
     return {
       configDir: s.configDir,
-      active: sameFolder(s.configDir, activeConfigDir()),
+      active: sameFolder(s.configDir, activeDir),
       folder: label(s.configDir),
       loggedIn: s.loggedIn,
       email: s.email,
@@ -297,7 +363,9 @@ export function accountRows(): AccountRow[] {
       usageRefreshing: usageRequests.has(dir), usageError: usageErrors.get(dir) };
   }), ...(state?.get<boolean>("antigravityAccount", false) ? [((): AccountRow => {
     const { email, at } = providerInfo("antigravity", () => antigravitySignIn());
-    return { configDir: "", provider: "antigravity", active: false, folder: "Shared Google sign-in", loggedIn: !!email, email, seenAt: at, usageRefreshing: false };
+    const usage = usageRow(AGY_DIR, "antigravity");
+    return { configDir: "", provider: "antigravity", active: false, folder: "Google sign-in", loggedIn: !!email || !!usage, email, seenAt: at,
+      usage, usageRefreshing: usageRequests.has(AGY_DIR), usageError: usageErrors.get(AGY_DIR) };
   })()] : [])]);
 }
 
@@ -360,6 +428,11 @@ export async function useAccount(dir: unknown): Promise<void> {
   if (!configDir && process.env.CLAUDE_CONFIG_DIR && !sameFolder(process.env.CLAUDE_CONFIG_DIR, "")) {
     throw new Error("VS Code inherited another CLAUDE_CONFIG_DIR. Restart VS Code without that variable to select the main account.");
   }
+  const allAccounts: LimitAccount[] = accountRows().filter((r) => r.loggedIn && !r.expected && !r.provider)
+    .map((r) => ({ name: r.email || r.folder, provider: "claude", configDir: r.configDir, email: r.email, usage: r.usage }));
+  const targetAccount: LimitAccount = { name: current.email || label(configDir), provider: "claude", configDir, email: current.email, usage: usageRow(configDir) };
+  const limit = limitOf(targetAccount, undefined, { accounts: allAccounts });
+  if (limit) throw new Error(formatAccountRefusal(targetAccount.name, limit));
   const config = vscode.workspace.getConfiguration("claudeCode");
   const raw = config.get<unknown>("environmentVariables", []); // the user's other entries are kept as they are, even malformed ones
   const env: unknown[] = (Array.isArray(raw) ? raw : []).filter((e) => !(typeof e?.name === "string" && e.name.toUpperCase() === "CLAUDE_CONFIG_DIR"));
@@ -377,13 +450,43 @@ export async function pickAccount(): Promise<void> {
   let rows = accountRows().filter((r) => r.loggedIn && !r.expected && !r.provider);
   if (!rows.length) { await scan; rows = accountRows().filter((r) => r.loggedIn && !r.expected && !r.provider); }
   if (!rows.length) return addAccount();
-  const pick = await vscode.window.showQuickPick(rows.map((r) => ({
-    label: r.email || r.folder,
-    description: [r.active && "IDE default", r.plan, r.sameAs && r.folder].filter(Boolean).join(" · "),
-    detail: r.usage ? "Usage readings are shown in the Entomatical Accounts section." : "Usage not reported yet.",
-    configDir: r.configDir,
-  })), { title: "Switch Claude account", placeHolder: "Default for new IDE chats and new board tasks (all VS Code windows)" });
-  if (pick) await useAccount(pick.configDir);
+  const allAccounts: LimitAccount[] = rows.map((r) => ({ name: r.email || r.folder, provider: "claude", configDir: r.configDir, email: r.email, usage: r.usage }));
+  type AccountQuickPickItem = vscode.QuickPickItem & { configDir?: string; accountName?: string; limit?: LimitInfo };
+  const available: AccountQuickPickItem[] = [];
+  const limitedItems: AccountQuickPickItem[] = [];
+  for (const r of rows) {
+    const accountName = r.email || r.folder;
+    const limit = limitOf({ name: accountName, provider: "claude", configDir: r.configDir, email: r.email, usage: r.usage }, undefined, { accounts: allAccounts });
+    if (limit) {
+      limitedItems.push({
+        label: `$(circle-slash) ${accountName}`,
+        description: [formatQuickPickLimit(limit), r.active && "IDE default", r.plan, r.sameAs && r.folder].filter(Boolean).join(" · "),
+        detail: r.usage ? "Usage readings are shown in the Entomatical Accounts section." : "Usage not reported yet.",
+        configDir: r.configDir,
+        accountName,
+        limit,
+      });
+    } else {
+      available.push({
+        label: accountName,
+        description: [r.active && "IDE default", r.plan, r.sameAs && r.folder].filter(Boolean).join(" · "),
+        detail: r.usage ? "Usage readings are shown in the Entomatical Accounts section." : "Usage not reported yet.",
+        configDir: r.configDir,
+        accountName,
+      });
+    }
+  }
+  const items: AccountQuickPickItem[] = [
+    ...available,
+    ...(limitedItems.length ? [{ label: "At a usage limit", kind: vscode.QuickPickItemKind?.Separator ?? -1 }, ...limitedItems] : []),
+  ];
+  const pick = await vscode.window.showQuickPick(items, { title: "Switch Claude account", placeHolder: "Default for new IDE chats and new board tasks (all VS Code windows)" });
+  if (!pick || pick.configDir === undefined) return;
+  if (pick.limit) {
+    void vscode.window.showWarningMessage(`Entomatical: ${formatAccountRefusal(pick.accountName || pick.label, pick.limit)}`);
+    return;
+  }
+  await useAccount(pick.configDir);
 }
 
 /** Only folders Entomatical lists may be acted on (the request comes from the webview). */
@@ -440,7 +543,7 @@ export async function logIn(dir: unknown, knownEmail?: string): Promise<void> {
   term.dispose();
   const now = await freshAuthStatus(configDir, claudeBinary());
   if (!now) return void vscode.window.showWarningMessage(`Entomatical: Could not verify the current sign-in for ${label(configDir)}.`);
-  if (email && !meantFor(configDir, expected())) await state?.update("expectedEmails", { ...expected(), [configDir]: email });
+  if (configDir && !sameFolder(configDir, "") && email && !meantFor(configDir, expected())) await state?.update("expectedEmails", { ...expected(), [configDir]: email });
   cancelUsage(configDir);
   fs.rmSync(path.join(USAGE_DIR, `${usageKey(configDir)}.json`), { force: true }); // never show the previous login's quota
   await rescan();
@@ -477,7 +580,8 @@ export async function logOut(dir: unknown): Promise<void> {
     if (value === null) delete env[key];
     else env[key] = value;
   }
-  await promisify(execFile)(claudeBinary(), ["auth", "logout"], { env, timeout: 30_000, windowsHide: true });
+  const run = claudeCommand(claudeBinary(), ["auth", "logout"], env);
+  await promisify(execFile)(run.file, run.args, { env, timeout: 30_000, windowsHide: true, ...(run.verbatim ? { windowsVerbatimArguments: true } : {}) });
   forgetAuthStatus(configDir);
   fs.rmSync(path.join(USAGE_DIR, `${usageKey(configDir)}.json`), { force: true });
   await rescan();
@@ -580,7 +684,10 @@ export function externalProviderAccounts(): { name: string; configDir: string; p
       const weeklyQuota = usageErrors.has(dir) ? undefined : quota?.reading;
       return { name: `Grok · ${dir === GROK_DEFAULT ? "~/.grok" : path.basename(dir)}`, configDir: dir, provider: "grok" as const, ...(weeklyQuota && { weeklyQuota }) };
     }),
-    ...(state?.get<boolean>("antigravityAccount", false) ? [{ name: "Antigravity · Shared", configDir: "", provider: "antigravity" as const }] : []),
+    ...(state?.get<boolean>("antigravityAccount", false) ? [(() => {
+      const { email } = providerInfo("antigravity", () => antigravitySignIn());
+      return { name: email ? `Antigravity · ${email}` : "Antigravity", configDir: "", provider: "antigravity" as const };
+    })()] : []),
   ];
 }
 function knownGrok(dir: unknown): string {
@@ -620,7 +727,13 @@ async function providerLogin(provider: "grok" | "antigravity", dir: string): Pro
     const exit = await waitForTerminalExit(term);
     if (exit?.code === 0) {
       term.dispose();
-      if (provider === "antigravity") await state?.update("antigravityLoginId", randomUUID());
+      if (provider === "antigravity") {
+        await state?.update("antigravityLoginId", randomUUID());
+        cancelUsage(AGY_DIR);
+        fs.rmSync(path.join(USAGE_DIR, `${usageKey(AGY_DIR, "antigravity")}.json`), { force: true });
+        usageCache.delete(`antigravity:${AGY_DIR}`);
+        void refreshAccountUsage(AGY_DIR);
+      }
       if (provider === "grok") void refreshAccountUsage(dir);
       void vscode.window.showInformationMessage("Sign-in finished.");
     } else {
@@ -668,6 +781,7 @@ export async function addAntigravityAccount(): Promise<void> {
   await state?.update("antigravityAccount", true);
   changed.fire();
   void discoverAntigravityModels().then(() => changed.fire()); // F88: the form's models, without waiting for the 15-minute scan
+  void refreshAccountUsage(AGY_DIR);
   // Antigravity has one shared Google sign-in per machine, often already working. A forced `agy acp --login` could replace it with
   // another Google account, so connecting only adds the row and offers sign-in (found in the 5 November 2026 Windows check, F86).
   const pick = await vscode.window.showInformationMessage(
@@ -676,7 +790,7 @@ export async function addAntigravityAccount(): Promise<void> {
 }
 export const antigravityLogIn = () => providerLogin("antigravity", "");
 export function openAntigravity(): void { providerTerminal("antigravity", "", false).show(); }
-export async function hideAntigravityAccount(): Promise<void> { await state?.update("antigravityAccount", false); changed.fire(); }
+export async function hideAntigravityAccount(): Promise<void> { cancelUsage(AGY_DIR); await state?.update("antigravityAccount", false); changed.fire(); }
 
 /** Signs Codex in with its own `codex login` (browser), waits for it, then reads who got signed in. */
 export async function codexLogIn(): Promise<void> {

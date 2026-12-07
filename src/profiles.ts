@@ -10,6 +10,7 @@ import * as path from "path";
 import { CODEX_DIR } from "./codex";
 import { withLock } from "./jobs";
 import { writeFileAtomic } from "./sessions";
+import { samePath } from "./workspace";
 
 export const PROFILE_FILE_VERSION = 1;
 export const PROFILE_FILE = "capability-profiles.json";
@@ -28,8 +29,8 @@ export type Selection = { mode: "provider-defaults" } | { mode: "strict"; snapsh
 
 /**
  * Provider/launch routes on which strict scoping is enabled, keyed "provider:mode". Empty until a route has its launch recipe wired
- * and has passed the user's by-hand check on that operating system (decisions.md, 17 November 2026: Claude and Codex interactive routes,
- * Linux first, never headless). Add a route with exactly what was proven; see docs/plans/2026-11-25-open-plans.md, part 2.
+ * and has passed the user's by-hand check on that operating system (interactive or headless, as proven per OS; see
+ * docs/plans/2026-11-25-open-plans.md, part 2). Add a route with exactly what was proven.
  */
 export const STRICT_ROUTES: Readonly<Record<string, StrictRoute>> = {};
 /**
@@ -91,15 +92,30 @@ function validVariant(v: unknown, where: string): Variant {
   return o as unknown as Variant;
 }
 
+/** Parsed profile files cached by stat stamp; only files >100 ms old are cached so rapid same-tick in-place edits never hit stale data. */
+const PROFILE_CACHE_MAX = 32;
+const profileCache = new Map<string, { stamp: string; profiles: Profile[] }>();
+
 /** Reads one profile file. Missing: no profiles. Unknown version or a malformed profile: throws, so nothing in it is selectable. */
 export function readProfiles(file: string): Profile[] {
+  let stamp: string | undefined;
+  let cacheable = false;
+  try {
+    const st = fs.statSync(file, { bigint: true });
+    stamp = `${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`;
+    cacheable = Math.abs(Date.now() - Number(st.mtimeNs / 1_000_000n)) >= 100;
+    const hit = profileCache.get(file);
+    if (hit && hit.stamp === stamp && cacheable) return structuredClone(hit.profiles);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") { profileCache.delete(file); return []; }
+  }
   let raw: string;
-  try { raw = fs.readFileSync(file, "utf8"); } catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") return []; throw e; } // a locked file is not an empty one
+  try { raw = fs.readFileSync(file, "utf8"); } catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") { profileCache.delete(file); return []; } throw e; } // a locked file is not an empty one
   const doc = only(JSON.parse(raw), ["version", "profiles"], file);
   if (doc.version !== PROFILE_FILE_VERSION) throw new Error(`${file} has version ${JSON.stringify(doc.version)}, which this Entomatical cannot read`);
   if (!Array.isArray(doc.profiles)) throw new Error(`${file}: profiles is not a list`);
   const ids = new Set<string>();
-  return doc.profiles.map((p, i) => {
+  const parsed = doc.profiles.map((p, i) => {
     const o = only(p, ["id", "archived", "revisions"], `profiles[${i}]`);
     if (typeof o.id !== "string" || !UUID.test(o.id)) throw new Error(`profiles[${i}].id must be a lower-case UUID`);
     if (o.archived !== undefined && typeof o.archived !== "boolean") throw new Error(`profile ${o.id}: archived must be true or false`);
@@ -119,6 +135,11 @@ export function readProfiles(file: string): Profile[] {
     }
     return o as unknown as Profile;
   });
+  if (stamp && cacheable) {
+    if (profileCache.size >= PROFILE_CACHE_MAX) profileCache.delete(profileCache.keys().next().value!);
+    profileCache.set(file, { stamp, profiles: structuredClone(parsed) });
+  }
+  return parsed;
 }
 
 /** Writes a new revision (or a new profile when id is absent); earlier revisions are copied unchanged. Returns the scoped id. */
@@ -140,6 +161,7 @@ function appendRevision(file: string, scope: Scope, content: Pick<Revision, "nam
   for (const [k, v] of Object.entries(r.variants)) { if (!PROVIDERS.includes(k as Provider)) throw new Error(`Unknown provider ${k}.`); validVariant(v, `variants.${k}`); }
   p.revisions.push({ ...r, hash: revisionHash(r) });
   writeFileAtomic(file, JSON.stringify({ version: PROFILE_FILE_VERSION, profiles }, null, 2) + "\n");
+  profileCache.delete(file);
   return { ref: `${scope}:${bare}`, revision };
 }
 
@@ -192,12 +214,19 @@ export function snapshotProblem(sel: unknown): string | undefined {
   } catch (e) { return e instanceof Error ? e.message : String(e); }
 }
 
-export interface Found { kind: Kind; id: string; source: string; version?: string; enabled: boolean; via?: string }
+export interface Found { kind: Kind; id: string; source: string; version?: string; enabled: boolean; via?: string; copiesDefinition?: boolean }
 export interface Inventory { items: Found[]; unknown: string[] }
 
 const readJson = (f: string): Record<string, unknown> | undefined => { try { return JSON.parse(fs.readFileSync(f, "utf8")); } catch { return undefined; } };
 const dirs = (d: string) => { try { return fs.readdirSync(d, { withFileTypes: true }).filter((e) => e.isDirectory() || e.isSymbolicLink()).map((e) => e.name).sort(); } catch { return []; } };
 const keys = (o: unknown) => o && typeof o === "object" && !Array.isArray(o) ? Object.keys(o) : [];
+const entriesOf = (o: unknown): [string, unknown][] => o && typeof o === "object" && !Array.isArray(o) ? Object.entries(o as Record<string, unknown>) : [];
+const hasEnvOrHeaders = (def: unknown): boolean => {
+  if (!def || typeof def !== "object" || Array.isArray(def)) return false;
+  const o = def as Record<string, unknown>;
+  const nonEmpty = (v: unknown) => !!v && typeof v === "object" && !Array.isArray(v) && Object.keys(v).length > 0;
+  return nonEmpty(o.env) || nonEmpty(o.headers);
+};
 
 /**
  * What a Claude session in this account folder and worktree would discover without a profile, read from the files Claude reads; nothing
@@ -243,11 +272,11 @@ export function claudeInventory(configDir: string, cwd: string, platform: string
   if (state.claudeInChromeDefaultEnabled === true) add({ kind: "mcp", id: "claude-in-chrome", source: "built-in", enabled: true });
   for (const s of dirs(path.join(dir, "skills"))) add({ kind: "skill", id: s, source: "user", enabled: true });
   for (const s of dirs(path.join(cwd, ".claude", "skills"))) add({ kind: "skill", id: s, source: "project", enabled: true });
-  for (const s of keys(state.mcpServers)) add({ kind: "mcp", id: s, source: "user", enabled: true });
+  for (const [s, def] of entriesOf(state.mcpServers)) add({ kind: "mcp", id: s, source: "user", enabled: true, ...(hasEnvOrHeaders(def) ? { copiesDefinition: true } : {}) });
   // Every key naming this folder, in either Windows form, counts: listing a server too many blocks, one too few would leak.
   for (const [, project] of Object.entries((state.projects as Record<string, { mcpServers?: unknown }> | undefined) ?? {}).filter(([k]) => samePath(k, cwd, platform)))
-    for (const s of keys(project?.mcpServers)) add({ kind: "mcp", id: s, source: "local", enabled: true });
-  for (const s of keys(readJson(path.join(cwd, ".mcp.json"))?.mcpServers)) add({ kind: "mcp", id: s, source: "project", enabled: true });
+    for (const [s, def] of entriesOf(project?.mcpServers)) add({ kind: "mcp", id: s, source: "local", enabled: true, ...(hasEnvOrHeaders(def) ? { copiesDefinition: true } : {}) });
+  for (const [s, def] of entriesOf(readJson(path.join(cwd, ".mcp.json"))?.mcpServers)) add({ kind: "mcp", id: s, source: "project", enabled: true, ...(hasEnvOrHeaders(def) ? { copiesDefinition: true } : {}) });
   return { items, unknown };
 }
 
@@ -255,10 +284,7 @@ export function claudeInventory(configDir: string, cwd: string, platform: string
  * Two paths name the same folder. On Windows the CLI writes .claude.json project keys as path.normalize with "/" (C:/x/y, read from
  * the 2.1.326 binary); older or hand-written keys use "\"; NTFS ignores case. Both forms are tested with fixtures only, not on Windows.
  */
-export function samePath(a: string, b: string, platform: string = process.platform): boolean {
-  const norm = (x: string) => platform === "win32" ? path.win32.resolve(x).toLowerCase() : path.posix.resolve(x);
-  return norm(a) === norm(b);
-}
+export { samePath };
 
 // ---- Codex, Grok and Antigravity: read from the files each CLI writes (locations checked on linux 17 November 2026, see
 // docs/evidence/capability-profiles-gap-closure/d3569a.md). A file that exists but cannot be parsed is listed as unknown with its reason.
@@ -408,7 +434,7 @@ export function inventory(provider: Provider, configDir: string, cwd: string): I
 export interface Reason { code: string; text: string; items?: string[] }
 const NAMED = 3;
 const few = (xs: string[]) => xs.length > NAMED ? `${xs.slice(0, NAMED).join(", ")} and ${xs.length - NAMED} more` : xs.join(", ");
-export interface Resolution { state: "provider-defaults" | "blocked" | "supported"; route: string; reasons: Reason[]; manifest: Found[]; inherited: Found[]; unknown: string[] }
+export interface Resolution { state: "provider-defaults" | "blocked" | "supported"; route: string; reasons: Reason[]; manifest: Found[]; inherited: Found[]; unknown: string[]; notes?: Reason[] }
 
 /**
  * The resolver: Provider defaults (inherit what the provider is set up with, listed), or a strict profile's exact manifest with every
@@ -448,14 +474,22 @@ export function resolve(sel: Selection | undefined, ctx: { provider: Provider; m
     const cannot = (v?.items ?? []).filter((it) => !proven.kinds.includes(it.kind));
     if (cannot.length) why("unenforceable", `${route} can enforce only ${proven.kinds.join(", ")} selections; ${cannot.map((it) => `${it.kind} ${it.id}`).join(", ")} cannot be loaded alone there`);
   } else {
-    why("route-unverified", proven ? `strict scope is not enabled for ${route} on ${platform}: it is proven on ${proven.platforms.join(", ")} only` : `strict scope is not enabled for ${route}: no route has passed the user's by-hand check yet (decisions.md: Claude and Codex interactive routes first, never headless)`);
+    why("route-unverified", proven ? `strict scope is not enabled for ${route} on ${platform}: it is proven on ${proven.platforms.join(", ")} only` : `strict scope is not enabled for ${route}: no route has passed the user's by-hand check yet`);
     const extras = inherited.filter((f) => !manifest.some((m) => m.kind === f.kind && m.id === f.id));
     const names = extras.map((f) => `${f.kind} ${f.id} (${f.source})`), unseen = ctx.inventory.unknown;
     if (names.length) why("inherited-extras", `would also inherit ${names.length} it does not list: ${few(names)}`, names);
     if (unseen.length) why("inventory-unknown", `cannot see ${few(unseen)}`, unseen);
   }
-  return { state: reasons.length ? "blocked" : "supported", route, reasons, manifest, inherited, unknown: ctx.inventory.unknown };
+  const notes: Reason[] = [];
+  const copiedSeen = new Set<string>();
+  for (const m of manifest) {
+    if (m.kind === "mcp" && m.copiesDefinition && !copiedSeen.has(m.id)) {
+      copiedSeen.add(m.id);
+      notes.push({ code: "definition-copied", text: `mcp ${m.id} (definition copied for this launch)` });
+    }
+  }
+  return { state: reasons.length ? "blocked" : "supported", route, reasons, manifest, inherited, unknown: ctx.inventory.unknown, ...(notes.length ? { notes } : {}) };
 }
 
 /** One line for a refusal or a mouse-over. */
-export const blockedText = (s: Snapshot, r: Resolution) => `Capability profile ${s.name} r${s.revision} (${s.id}) is blocked on ${r.route}: ${r.reasons.map((x) => x.text).join("; ")}. Nothing was started; "Run with Provider defaults instead" on the card inherits the provider's configuration.`;
+export const blockedText = (s: Snapshot, r: Resolution) => `Capability profile ${s.name} r${s.revision} (${s.id}) is blocked on ${r.route}: ${r.reasons.map((x) => x.text).join("; ")}${r.notes?.length ? `; ${r.notes.map((n) => n.text).join("; ")}` : ""}. Nothing was started; "Run with Provider defaults instead" on the card inherits the provider's configuration.`;

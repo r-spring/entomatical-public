@@ -8,6 +8,7 @@ import type { Caps, Task } from "./board";
 import { inCatalogue, type Catalogue } from "./checks";
 import type { StatusRecord } from "./status-line";
 import type { Usage } from "./sessions";
+import { limitOf } from "./limits";
 import { snapshotProblem, type Selection as ProfileSelection } from "./profiles";
 import { finished, needsParentIntegration } from "./queue";
 import { claudeName } from "./models";
@@ -87,7 +88,11 @@ export function validateRequest(raw: unknown, nonce: string): { request: Request
   if (typeof r.op !== "string" || !(OPS as readonly string[]).includes(r.op)) return e(`Unknown op ${String(r.op)}`);
   const op = OP_ALIASES[r.op] ?? r.op as Op;
   if (typeof r.by !== "string" || !ID.test(r.by)) return e("Missing by: run this from a task session (ENTOMATICAL_TASK)");
-  if (r.session !== undefined && r.session !== null && typeof r.session !== "string") return e("session must be a string");
+  if (r.session !== undefined && r.session !== null) {
+    if (typeof r.session !== "string") return e("session must be a string");
+    if (r.session.length > 200) return e("session is longer than 200 characters");
+    if (/[\r\n\x00-\x1f\x7f]/.test(r.session)) return e("session contains control characters");
+  }
   for (const k of Object.keys(r)) if (!COMMON.includes(k) && !FIELDS[op].includes(k)) return e(`Unknown field "${k}" for ${op}`);
   const str = (k: string, cap: number, required: boolean): string | undefined => {
     const v = r[k];
@@ -267,47 +272,118 @@ export function validateRequest(raw: unknown, nonce: string): { request: Request
   } catch (err) { return e(err instanceof Error ? err.message : String(err)); }
 }
 
-/** A card's ancestors by parentId: its parent, grandparent and so on (F89). */
-export function ancestorsOf(task: Task, tasks: Task[]): Task[] {
+// ---- The task graph, indexed (performance overhaul, December 2026) ----
+// The rules below walk opener and parent chains and collect runs on every request and every board pass. Each step was a
+// `tasks.find` (O(n)), and a run's membership a fixed-point sweep (O(n x depth)), so a claim-tree or a governed overview on a busy
+// board went quadratic. The index is kept per tasks array. Membership (runs, children) is checked against the array on every use
+// (same length, the same objects, unchanged id, openedBy and parentId: O(n) compares, no allocation), so a card added, removed,
+// replaced or moved to another opener is never answered from a stale index. A lookup by id needs less: each hit is checked in O(1)
+// (the card is still at its place in the array and still has that id; otherwise the index is rebuilt), and a miss is answered by a
+// scan, as before. Lookups return what `tasks.find` would: the first card with that id (a board never holds two).
+
+interface Lookup { get(id: string): Task | undefined; has(id: string): boolean }
+interface TaskGraph {
+  objs: Task[]; ids: string[]; opened: (string | undefined)[]; parents: (string | undefined)[];
+  /** Where each id first appears in objs. */
+  pos: Map<string, number>;
+  byId: Lookup;
+  /** Cards by their openedBy, in board order. */
+  children: Map<string, Task[]>;
+  /** runCards memo: the ids under a root, and the cards in board order. */
+  runs: Map<string, { ids: Set<string>; cards: Task[] }>;
+  /** Two cards shared an id when the index was built (never on a real board). */
+  dup: boolean;
+}
+const graphs = new WeakMap<Task[], TaskGraph>();
+
+function buildGraph(tasks: Task[]): TaskGraph {
+  const n = tasks.length;
+  const get = (id: string): Task | undefined => {
+    const i = g.pos.get(id);
+    if (i === undefined) return tasks.find((t) => t.id === id);
+    const t = tasks[i];
+    return t === g.objs[i] && t.id === id ? t : buildGraph(tasks).byId.get(id);
+  };
+  const g: TaskGraph = { objs: tasks.slice(), ids: new Array(n), opened: new Array(n), parents: new Array(n), pos: new Map(), byId: { get, has: (id) => get(id) !== undefined },
+    children: new Map(), runs: new Map(), dup: false };
+  for (let i = 0; i < n; i++) {
+    const t = tasks[i];
+    g.ids[i] = t.id; g.opened[i] = t.openedBy; g.parents[i] = t.parentId;
+    if (g.pos.has(t.id)) g.dup = true; else g.pos.set(t.id, i);
+    if (t.openedBy) { const kids = g.children.get(t.openedBy); if (kids) kids.push(t); else g.children.set(t.openedBy, [t]); }
+  }
+  graphs.set(tasks, g);
+  return g;
+}
+/** The index for lookups by id only: rebuilt when the array's length changed; each hit checks itself. */
+function taskIndex(tasks: Task[]): TaskGraph {
+  const g = graphs.get(tasks);
+  return g && g.objs.length === tasks.length ? g : buildGraph(tasks);
+}
+/** The index for membership (children, runs): checked against the whole array first. */
+function taskGraph(tasks: Task[]): TaskGraph {
+  const old = graphs.get(tasks), n = tasks.length;
+  if (old && old.objs.length === n) {
+    let i = 0;
+    for (; i < n; i++) { const t = tasks[i]; if (t !== old.objs[i] || t.id !== old.ids[i] || t.openedBy !== old.opened[i] || t.parentId !== old.parents[i]) break; }
+    if (i === n) return old;
+  }
+  return buildGraph(tasks);
+}
+
+/** The cards whose openedBy chain reaches rootId (never rootId itself), as ids and in board order. Memoized while the index holds. */
+function runOf(g: TaskGraph, rootId: string): { ids: Set<string>; cards: Task[] } {
+  const hit = g.runs.get(rootId);
+  if (hit) return hit;
+  const inRun = new Set([rootId]), stack = [rootId];
+  while (stack.length) for (const t of g.children.get(stack.pop()!) ?? []) if (!inRun.has(t.id)) { inRun.add(t.id); stack.push(t.id); }
+  inRun.delete(rootId);
+  const cards = inRun.size ? g.objs.filter((t) => t.id !== rootId && inRun.has(t.id)) : [];
+  const run = { ids: inRun, cards };
+  g.runs.set(rootId, run);
+  return run;
+}
+
+function ancestorsIn(g: TaskGraph, task: Task): Task[] {
   const out: Task[] = [], seen = new Set([task.id]);
   for (let t: Task | undefined = task; t?.parentId && out.length < 20;) {
-    const p = tasks.find((x) => x.id === t!.parentId);
+    const p = g.byId.get(t.parentId);
     if (!p || seen.has(p.id)) break;
     seen.add(p.id); out.push(p); t = p;
   }
   return out;
 }
-
-/** The run's top orchestrator for a card with orchestrator rights (itself, or its root for a --may-open child). */
-export function runRoot(task: Task, tasks: Task[]): Task | undefined {
-  return task.orchestrator ? tasks.find((t) => t.id === (task.orchestrator!.root ?? task.id)) ?? task : undefined;
-}
-/** Every card of the run below the root: the cards whose openedBy chain reaches it. */
-export function runCards(rootId: string, tasks: Task[]): Task[] {
-  const inRun = new Set([rootId]);
-  for (let grew = true; grew;) { grew = false; for (const t of tasks) if (t.openedBy && inRun.has(t.openedBy) && !inRun.has(t.id)) { inRun.add(t.id); grew = true; } }
-  return tasks.filter((t) => t.id !== rootId && inRun.has(t.id));
-}
-/** How far below the master a card sits: 0 for the master, 1 for its children. */
-export function depthOf(task: Task, tasks: Task[]): number {
+const runRootIn = (g: TaskGraph, task: Task): Task | undefined => task.orchestrator ? g.byId.get(task.orchestrator.root ?? task.id) ?? task : undefined;
+function depthIn(g: TaskGraph, task: Task): number {
   let d = 0;
-  for (let t: Task | undefined = task; t?.openedBy && d < 10; d++) t = tasks.find((x) => x.id === t!.openedBy);
+  for (let t: Task | undefined = task; t?.openedBy && d < 10; d++) t = g.byId.get(t.openedBy);
   return d;
 }
-/** The master of the run a card belongs to (its openedBy chain's top, or itself when it is a master). */
-export function masterOf(task: Task, tasks: Task[]): Task | undefined {
+function masterIn(g: TaskGraph, task: Task): Task | undefined {
   let t: Task | undefined = task;
-  for (let i = 0; t?.openedBy && i < 10; i++) t = tasks.find((x) => x.id === t!.openedBy);
-  return t?.orchestrator && !t.orchestrator.root ? t : t;
+  for (let i = 0; t?.openedBy && i < 10; i++) t = g.byId.get(t.openedBy);
+  return t;
 }
+
+/** A card's ancestors by parentId: its parent, grandparent and so on (F89). */
+export const ancestorsOf = (task: Task, tasks: Task[]): Task[] => ancestorsIn(taskIndex(tasks), task);
+/** The run's top orchestrator for a card with orchestrator rights (itself, or its root for a --may-open child). */
+export const runRoot = (task: Task, tasks: Task[]): Task | undefined => runRootIn(taskIndex(tasks), task);
+/** Every card of the run below the root: the cards whose openedBy chain reaches it, in board order. */
+export const runCards = (rootId: string, tasks: Task[]): Task[] => runOf(taskGraph(tasks), rootId).cards.slice();
+/** How far below the master a card sits: 0 for the master, 1 for its children. */
+export const depthOf = (task: Task, tasks: Task[]): number => depthIn(taskIndex(tasks), task);
+/** The master of the run a card belongs to (its openedBy chain's top, or itself when it is a master). */
+export const masterOf = (task: Task, tasks: Task[]): Task | undefined => masterIn(taskIndex(tasks), task);
 
 /** Plan definitions pre-create all assignments. A queued sibling only occupies a slot once its launch begins. */
 export function planCapacityWait(task: Task, tasks: Task[], starting?: (id: string) => boolean): string | undefined {
-  const root = task.openedBy ? masterOf(task, tasks) : undefined;
+  const g = taskGraph(tasks);
+  const root = task.openedBy ? masterIn(g, task) : undefined;
   if (!root?.planRun || !root.orchestrator) return undefined;
   const parents = new Set<string>();
-  for (let id = task.openedBy; id && !parents.has(id); id = tasks.find(t => t.id === id)?.openedBy) parents.add(id);
-  const open = runCards(root.id, tasks).filter(t => t.id !== task.id && !parents.has(t.id) && !t.cancelled && t.status !== "done"
+  for (let id = task.openedBy; id && !parents.has(id); id = g.byId.get(id)?.openedBy) parents.add(id);
+  const open = runOf(g, root.id).cards.filter(t => t.id !== task.id && !parents.has(t.id) && !t.cancelled && t.status !== "done"
     && (!!t.sessionId || t.cardTerminalStarted || t.status === "running" || t.status === "needs-input" || starting?.(t.id))).length;
   const cap = root.orchestrator.caps.open;
   return open >= cap ? `Waiting for run capacity (${open} of ${cap} open)` : undefined;
@@ -332,6 +408,8 @@ export interface RightsContext {
   /** The provider of a signed-in account ("codex"), undefined for Claude or an unknown name. */
   providerOf?: (name: string) => string | undefined;
   accountUsage: (name: string | null) => Usage | undefined;
+  /** FR-26: host refusal text when the chosen account (or model on it) is at a usage limit. */
+  accountLimitRefusal?: (name: string, model?: string) => string | undefined;
   models: string[]; efforts: string[]; permissions: string[];
   /** Real session evidence, not merely an allocated session id. */
   everReady?: (task: Task) => boolean;
@@ -364,10 +442,11 @@ const idleFrom = (t: Task, ctx: RightsContext) => ctx.idleSince?.(t) ?? (Date.pa
 /** A session is running for the card: its column says so, or its process is still alive. */
 export const isLive = (t: Task, ctx: RightsContext) => t.status === "running" || !!(ctx.alive ?? ctx.live)?.(t);
 /** The cards that hold a card: its opener chain up to the master, then its watcher when that is another card. Ids of deleted cards stay. */
-export function holdersOf(task: Task, tasks: Task[]): { id: string; task?: Task }[] {
+export const holdersOf = (task: Task, tasks: Task[]) => holdersIn(taskIndex(tasks), task);
+function holdersIn(g: TaskGraph, task: Task): { id: string; task?: Task }[] {
   const out: { id: string; task?: Task }[] = [], seen = new Set([task.id]);
-  for (let id = task.openedBy; id && !seen.has(id) && out.length < 12;) { seen.add(id); const t = tasks.find((x) => x.id === id); out.push({ id, task: t }); id = t?.openedBy; }
-  if (task.watchedBy && !seen.has(task.watchedBy)) out.push({ id: task.watchedBy, task: tasks.find((x) => x.id === task.watchedBy) });
+  for (let id = task.openedBy; id && !seen.has(id) && out.length < 12;) { seen.add(id); const t = g.byId.get(id); out.push({ id, task: t }); id = t?.openedBy; }
+  if (task.watchedBy && !seen.has(task.watchedBy)) out.push({ id: task.watchedBy, task: g.byId.get(task.watchedBy) });
   return out;
 }
 /** Whether a holder has let go of its cards: gone, Done, cancelled, or idle with no live session for `grace` ms. */
@@ -391,94 +470,103 @@ function heldClaim(t: Task, ctx: RightsContext): Transfer | undefined {
   return last && (last.via === "claim" || last.via === "claim-tree") && wall(ctx) - Date.parse(last.at) < CLAIM_HOLD_MS ? last : undefined;
 }
 /** Whether a card is already the caller's: in its run (openedBy chain) or watched by it. */
-export const isOwn = (by: Task, t: Task, tasks: Task[]) => t.watchedBy === by.id || runCards(by.id, tasks).some((x) => x.id === t.id);
+export const isOwn = (by: Task, t: Task, tasks: Task[]) => isOwnIn(taskGraph(tasks), by, t);
+const isOwnIn = (g: TaskGraph, by: Task, t: Task) => t.watchedBy === by.id || runOf(g, by.id).ids.has(t.id);
 /** The caller's right to claim at all (root, or a coordinator whose run's caps carry mayClaim 1) under an approved, unpaused run. */
-function claimAuthority(by: Task, tasks: Task[], ctx: RightsContext, id: string): string | undefined {
-  const root = runRoot(by, tasks) ?? by;
+function claimAuthority(by: Task, g: TaskGraph, ctx: RightsContext, id: string): string | undefined {
+  const root = runRootIn(g, by) ?? by;
   if (by.orchestrator?.root && !(ctx.capsOf(root).mayClaim ?? 0)) return `claim: only the run's root may claim, or a coordinator whose approved plan has mayClaim 1. ${askHint(id)}.`;
   if (!root.approved || root.paused) return "Run must be approved and unpaused";
   return undefined;
 }
 /** A plan-file run claiming from an earlier run of the same plan file (supersession): no idle wait for the old holders. */
-const samePlanFile = (by: Task, target: Task, tasks: Task[]) => { const mine = (runRoot(by, tasks) ?? by).planRun?.file, theirs = masterOf(target, tasks)?.planRun?.file; return !!mine && mine === theirs; };
+const samePlanFile = (by: Task, target: Task, g: TaskGraph) => { const mine = (runRootIn(g, by) ?? by).planRun?.file, theirs = masterIn(g, target)?.planRun?.file; return !!mine && mine === theirs; };
 
 /** Why `claim` may not move this card to the caller automatically, or undefined when it may (F95 item 1). */
-export function claimRefusal(by: Task, target: Task, tasks: Task[], ctx: RightsContext): string | undefined {
-  const authority = claimAuthority(by, tasks, ctx, target.id);
+export const claimRefusal = (by: Task, target: Task, tasks: Task[], ctx: RightsContext) => claimRefusalIn(taskGraph(tasks), by, target, ctx);
+function claimRefusalIn(g: TaskGraph, by: Task, target: Task, ctx: RightsContext): string | undefined {
+  const authority = claimAuthority(by, g, ctx, target.id);
   if (authority) return authority;
-  if (target.id === by.id || isOwn(by, target, tasks)) return `claim: card ${target.id} is already yours`;
-  if (runCards(target.id, tasks).some((t) => t.id === by.id)) return `claim: card ${target.id} holds your own card; that would create a cycle`;
-  const root = runRoot(by, tasks) ?? by;
+  if (target.id === by.id || isOwnIn(g, by, target)) return `claim: card ${target.id} is already yours`;
+  if (runOf(g, target.id).ids.has(by.id)) return `claim: card ${target.id} holds your own card; that would create a cycle`;
+  const root = runRootIn(g, by) ?? by;
   if (!target.openedBy && target.orchestrator) return `claim: card ${target.id} is a run's root; \`board.js claim-tree ${target.id} --reason "..."\` takes what its run left behind`;
   if (!target.openedBy) return `Card ${target.id} is the user's: no orchestrator opened it. ${root.planRun ? askHint(target.id) : `Adopt it (\`board.js adopt ${target.id}\`), or ${askHint(target.id).replace(/^Ask/, "ask")}`}.`;
   for (let owner = by.openedBy, depth = 0; owner && depth < 10; depth++) {
     if (target.openedBy === owner) return `Card ${target.id} is assigned to ancestor ${owner}; only that coordinator can change this assignment`;
-    owner = tasks.find((t) => t.id === owner)?.openedBy;
+    owner = g.byId.get(owner)?.openedBy;
   }
-  const subtree = [target, ...runCards(target.id, tasks)];
+  const subtree = [target, ...runOf(g, target.id).cards];
   for (const t of subtree) {
     const hold = heldClaim(t, ctx);
     if (hold) return `Card ${t.id}${t === target ? "" : ` under ${target.id}`} was claimed by ${hold.to} at ${hhmm(Date.parse(hold.at))}; it stays with ${hold.to} for an hour so collectors do not pass it back and forth. Message ${hold.to} (\`board.js send ${hold.to} --text "..."\`).`;
   }
-  const taken = subtree.find((t) => t.takenOver);
-  if (taken) return `the user took card ${taken.id}${taken === target ? "" : ` under ${target.id}`} over himself. ${askHint(target.id)}.`;
   if (isLive(target, ctx)) return `Card ${target.id} has a live session (${target.status}); claim never moves a live session. ${askHint(target.id)}.`;
   const below = subtree.slice(1).find((t) => isLive(t, ctx));
   if (below) return `Card ${below.id} under ${target.id} has a live session; claim never moves a live session. ${askHint(target.id)}.`;
-  const grace = samePlanFile(by, target, tasks) ? 0 : ctx.claimGraceMs ?? CLAIM_GRACE_MS;
-  for (const h of holdersOf(target, tasks)) if (!holderIdle(h.task, ctx, grace))
+  const grace = samePlanFile(by, target, g) ? 0 : ctx.claimGraceMs ?? CLAIM_GRACE_MS;
+  for (const h of holdersIn(g, target)) if (!holderIdle(h.task, ctx, grace))
     return `Card ${target.id} is controlled by ${h.id} (${holderState(h.task, ctx)}). ${askHint(target.id)} or message the owner (\`board.js send ${h.id} --text "..."\`).`;
   return undefined;
 }
 
 /** What `claim-tree` takes from a finished or dead root (F95 item 2): the tops it moves, every card that moves, and what stays and why. */
 export interface ClaimTree { tops: Task[]; moved: string[]; live: string[]; waiting: string[] }
-export function claimTree(by: Task, root: Task, tasks: Task[], ctx: RightsContext): ClaimTree | { error: string } {
-  const authority = claimAuthority(by, tasks, ctx, root.id);
+export const claimTree = (by: Task, root: Task, tasks: Task[], ctx: RightsContext) => claimTreeIn(taskGraph(tasks), by, root, ctx);
+function claimTreeIn(g: TaskGraph, by: Task, root: Task, ctx: RightsContext): ClaimTree | { error: string } {
+  const authority = claimAuthority(by, g, ctx, root.id);
   if (authority) return { error: authority };
   if (!root.orchestrator) return { error: `claim-tree: card ${root.id} is not an orchestrator; use claim ${root.id}` };
-  if (root.id === by.id || isOwn(by, root, tasks) || runCards(root.id, tasks).some((t) => t.id === by.id)) return { error: `claim-tree: card ${root.id} is in your own run` };
-  const grace = samePlanFile(by, root, tasks) ? 0 : ctx.claimGraceMs ?? CLAIM_GRACE_MS;
-  for (const h of [{ id: root.id, task: root }, ...holdersOf(root, tasks)]) if (!holderIdle(h.task, ctx, grace))
+  if (root.id === by.id || isOwnIn(g, by, root) || runOf(g, root.id).ids.has(by.id)) return { error: `claim-tree: card ${root.id} is in your own run` };
+  const grace = samePlanFile(by, root, g) ? 0 : ctx.claimGraceMs ?? CLAIM_GRACE_MS;
+  for (const h of [{ id: root.id, task: root }, ...holdersIn(g, root)]) if (!holderIdle(h.task, ctx, grace))
     return { error: `Card ${h.id} is ${holderState(h.task, ctx)}; claim-tree takes only a finished or idle run. ${askHint(root.id)} or message it (\`board.js send ${h.id} --text "..."\`).` };
-  const cards = runCards(root.id, tasks).filter((t) => !isOwn(by, t, tasks));
-  const live = cards.filter((t) => isLive(t, ctx));
-  // A live, taken-over, or claim-held card keeps its holders and everything under it: the cards above it up to the root, and the cards it holds or watches.
+  const cards = runOf(g, root.id).cards.filter((t) => !isOwnIn(g, by, t));
+  const live = cards.filter((t) => isLive(t, ctx)), liveSet = new Set(live);
+  // Watchers among the run's cards, by the card they watch: one pass instead of one per blocked card.
+  const watching = new Map<string, string[]>();
+  for (const w of cards) if (w.watchedBy) { const list = watching.get(w.watchedBy); if (list) list.push(w.id); else watching.set(w.watchedBy, [w.id]); }
+  // A live or claim-held card keeps its holders and everything under it: the cards above it up to the root, and the cards it holds or watches.
   const blocked = new Set<string>();
   const blockWithFamily = (t: Task) => {
     blocked.add(t.id);
-    for (const a of holdersOf(t, tasks)) blocked.add(a.id);
-    for (const d of runCards(t.id, tasks)) blocked.add(d.id);
-    for (const w of cards) if (w.watchedBy === t.id) blocked.add(w.id);
+    for (const a of holdersIn(g, t)) blocked.add(a.id);
+    for (const d of runOf(g, t.id).ids) blocked.add(d);
+    for (const w of watching.get(t.id) ?? []) blocked.add(w);
   };
   for (const l of live) blockWithFamily(l);
-  for (const t of cards) if (t.takenOver || heldClaim(t, ctx)) blockWithFamily(t);
+  for (const t of cards) if (heldClaim(t, ctx)) blockWithFamily(t);
   const movable = cards.filter((t) => !blocked.has(t.id) && t.status !== "done" && !t.cancelled);
   const ids = new Set(movable.map((t) => t.id));
   const tops = movable.filter((t) => !t.openedBy || !ids.has(t.openedBy));
-  const moved = [...new Set([...tops, ...tops.flatMap((t) => runCards(t.id, tasks))].map((t) => t.id))];
-  return { tops, moved, live: live.map((t) => t.id), waiting: cards.filter((t) => blocked.has(t.id) && !live.includes(t)).map((t) => t.id) };
+  const moved = [...new Set([...tops, ...tops.flatMap((t) => runOf(g, t.id).cards)].map((t) => t.id))];
+  return { tops, moved, live: live.map((t) => t.id), waiting: cards.filter((t) => blocked.has(t.id) && !liveSet.has(t)).map((t) => t.id) };
 }
 /** transfer self: every open card the caller opened. */
 export const heldBy = (by: Task, tasks: Task[]) => tasks.filter((t) => t.openedBy === by.id && t.status !== "done" && !t.cancelled);
 
 /** The ownership refusal (F95 item 6): who controls the card, how it stands, and the verb that would work, ids filled in. */
-export function ownershipRefusal(by: Task, target: Task, tasks: Task[], ctx: RightsContext): string {
-  const root = runRoot(by, tasks) ?? by;
+export const ownershipRefusal = (by: Task, target: Task, tasks: Task[], ctx: RightsContext) => ownershipRefusalIn(taskGraph(tasks), by, target, ctx);
+function ownershipRefusalIn(g: TaskGraph, by: Task, target: Task, ctx: RightsContext): string {
+  const root = runRootIn(g, by) ?? by;
   if (!target.openedBy && target.orchestrator) {
-    const tree = by.orchestrator ? claimTree(by, target, tasks, ctx) : { error: "not an orchestrator" };
+    const tree = by.orchestrator ? claimTreeIn(g, by, target, ctx) : { error: "not an orchestrator" };
     return `Card ${target.id} is the root of another run (${holderState(target, ctx)}); a root stays with the user. ${"error" in tree || !tree.moved.length ? askHint(target.id) : `You may \`board.js claim-tree ${target.id} --reason "..."\` to take the ${tree.moved.length} open card${tree.moved.length === 1 ? "" : "s"} it left behind`}.`;
   }
   if (!target.openedBy) return `Card ${target.id} is not yours: no orchestrator opened it (the user's card). ${root.planRun ? askHint(target.id) : `Adopt it (\`board.js adopt ${target.id}\`), or ${askHint(target.id).replace(/^Ask/, "ask")}`}.`;
-  const owner = target.openedBy, state = holderState(tasks.find((t) => t.id === owner), ctx);
-  const claim = by.orchestrator ? claimRefusal(by, target, tasks, ctx) : "not an orchestrator";
-  if (!claim) return `Card ${target.id} is controlled by ${owner} (${state}). You may \`board.js claim ${target.id} --reason "..."\` (owner terminal${samePlanFile(by, target, tasks) ? ", same plan file" : ""}).`;
+  const owner = target.openedBy, state = holderState(g.byId.get(owner), ctx);
+  const claim = by.orchestrator ? claimRefusalIn(g, by, target, ctx) : "not an orchestrator";
+  if (!claim) return `Card ${target.id} is controlled by ${owner} (${state}). You may \`board.js claim ${target.id} --reason "..."\` (owner terminal${samePlanFile(by, target, g) ? ", same plan file" : ""}).`;
   return `Card ${target.id} is controlled by ${owner} (${state}). ${askHint(target.id)} or message the owner (\`board.js send ${owner} --text "..."\`).`;
 }
 
+/** The card's own runtime session (without an external rebind controller). */
+export const ownRuntimeSession = (t: Task) => (t.provider === "grok" || t.provider === "antigravity" ? t.boardSessionId : t.sessionId);
+/** True only when a card was rebound to a session other than its own runtime session. */
+export const externallyRebound = (t: Task) => !!t.controller && t.controller.sessionId !== ownRuntimeSession(t);
 /** The explicit controller, including cards rebound by versions before controller was a separate field. */
 export const boundSession = (t: Task) => t.controller?.sessionId ?? t.orchestrator?.session
-  ?? (t.provider === "grok" || t.provider === "antigravity" ? t.boardSessionId : t.sessionId);
+  ?? ownRuntimeSession(t);
 const short = (s: string) => s.slice(0, 8);
 
 /**
@@ -535,13 +623,14 @@ export const ANY_CARD_OPS: readonly string[] = ["stop", "resume", "cancel"];
 
 /** Section 8, in order: the one-line refusal, or undefined when the request may go ahead. */
 export function refusal(req: Request, tasks: Task[], ctx: RightsContext): string | undefined {
-  const by = tasks.find((t) => t.id === req.by);
+  const g = taskGraph(tasks);
+  const by = g.byId.get(req.by);
   // "Try fixing it" (the user, 4 December 2026): a card whose Finish did not complete, sent the error by the user, finishes itself with
   // `finish self` once it fixed the cause, whether or not it orchestrates, and with the orchestrator off. Its case below has the rest.
   const fixing = req.op === "finish" && !req.id && !!by?.finishFix && !by.finishFix.auto;
   // turn-done is a Grok or Antigravity card terminal's own turn end (F87), not orchestration: it works with the orchestrator off.
   if (!ctx.enabled && req.op !== "turn-done" && !fixing) return "Orchestrator disabled (entomatical.orchestrator.enabled is off)";
-  if ((req.op === "receive" || req.op === "send" || req.op === "rebind") && tasks.some(t => t !== by && t.id === req.by)) return "Ambiguous card id on this board.";
+  if ((req.op === "receive" || req.op === "send" || req.op === "rebind") && g.dup && tasks.some(t => t !== by && t.id === req.by)) return "Ambiguous card id on this board.";
   // A card terminal's ancestors may read and type in it whether or not they orchestrate (F89).
   if (!by || (!by.orchestrator && !fixing && !["send", "receive", "rebind", "screen", "type", "turn-done", "submit", "readiness", ...ANY_CARD_OPS].includes(req.op))) return req.op === "turn-done" ? `No card ${req.by}` : "Not an orchestrator";
   // Knowing a card id is not enough to act for it. Detached sessions bind explicitly; ordinary requests need the current controller.
@@ -557,24 +646,27 @@ export function refusal(req: Request, tasks: Task[], ctx: RightsContext): string
   const last = ctx.lastRequestAt.get(req.by);
   if ((ctx.rateMs ?? 1000) > 0 && last !== undefined && ctx.now - last < (ctx.rateMs ?? 1000)) return "Rate: at most one request per second";
   if (ctx.unprocessed(req.by) > 20) return "Rate: more than 20 requests waiting";
-  const root = runRoot(by, tasks) ?? by;
+  const root = runRootIn(g, by) ?? by;
   const caps = ctx.capsOf(root);
-  const target = req.id ? tasks.find((t) => t.id === req.id) : undefined;
+  const target = req.id ? g.byId.get(req.id) : undefined;
   // F153: a card the caller does not hold. Governed runs keep their own rules, from either side.
-  if (target && ANY_CARD_OPS.includes(req.op) && !isOwn(by, target, tasks)) {
-    const gov = governedRootOf(by, tasks) ?? governedRootOf(target, tasks);
+  if (target && ANY_CARD_OPS.includes(req.op) && !isOwnIn(g, by, target)) {
+    const gov = governedRootIn(g, tasks, by) ?? governedRootIn(g, tasks, target);
     return gov ? `${req.op}: governed run ${gov.id} keeps its own rules; message the card's holder instead (board.js send)` : undefined;
   }
   if (req.id) {
     if (!target) return `No card ${req.id}`;
     // `finish <id>` also takes a card of the user's own (no opener); its own case below decides the rest.
     if (!["send", "adopt", "screen", "type", "claim", "claim-tree", "request-takeover", "readiness"].includes(req.op) && !(req.op === "finish" && !target.openedBy)
-      && !runCards(by.id, tasks).some((t) => t.id === target.id) && target.watchedBy !== req.by)
-      return ownershipRefusal(by, target, tasks, ctx);
+      && !runOf(g, by.id).ids.has(target.id) && target.watchedBy !== req.by)
+      return ownershipRefusalIn(g, by, target, ctx);
   }
-  const gov = req.op === "turn-done" ? undefined : governedRootOf(by, tasks);
+  const gov = req.op === "turn-done" ? undefined : governedRootIn(g, tasks, by);
   if (gov) { const why = governedRefusal(req, by, target, gov, tasks); if (why) return why; }
-  else if (target && ["adopt", "claim", "claim-tree", "transfer", "handoff", "request-takeover"].includes(req.op) && governedRootOf(target, tasks)) return `${req.op}: card ${target.id} belongs to governed run ${governedRootOf(target, tasks)!.id}; moving cards into or out of a governed run is not supported (phase 3)`;
+  else if (target && ["adopt", "claim", "claim-tree", "transfer", "handoff", "request-takeover"].includes(req.op) && (governedRootIn(g, tasks, target) || governedBelow(target, tasks))) {
+    const tGov = governedRootIn(g, tasks, target)?.id ?? governedBelow(target, tasks)!.governedBy ?? governedBelow(target, tasks)!.id;
+    return `${req.op}: card ${target.id} belongs to governed run ${tGov}; moving cards into or out of a governed run is not supported (phase 3)`;
+  }
   else if (req.op === "submit") return "submit: only a card of a governed run makes a submission";
   else if (req.op === "council") return "council: only a governed run has a council";
   else if (req.op === "integrate") {
@@ -582,7 +674,7 @@ export function refusal(req: Request, tasks: Task[], ctx: RightsContext): string
     const blocked = targetEffectRefusal(target, tasks, "Integration") ?? targetEffectRefusal(by, tasks, "Integration");
     if (blocked) return blocked;
     if (!root.approved || root.paused || root.cancelled || root.status === "done" || by.cancelled || by.status === "done") return "Integration needs an approved, active run.";
-    if (target.takenOver || target.controller || target.cancelled || target.discarded) return "Integration needs a child still controlled by this run.";
+    if (externallyRebound(target) || target.cancelled || target.discarded) return "Integration needs a child still controlled by this run.";
     if (target.status === "done" && target.integrated?.into === by.id) return undefined;
     if (target.stepHold) return target.stepHold;
   } else if (req.op === "add" && (req.profile || req.assignment || req.delegate)) return "add: --profile, --assignment-file and --delegate-file need a governed run (the user approves one); nothing was made, so nothing runs on Provider defaults by mistake";
@@ -599,7 +691,7 @@ export function refusal(req: Request, tasks: Task[], ctx: RightsContext): string
       if (root.paused) return root.paused === "budget" ? `Run paused: points budget reached (caps.points ${caps.points ?? "?"}); the user's Resume run continues it` : "Run paused";
       if (!root.approved) return "Plan not approved";
       if (req.parent && req.parent !== req.by) return "add: the parent must be your own card (subtasks only in this version)";
-      const cards = runCards(root.id, tasks);
+      const cards = runOf(g, root.id).cards;
       if ((req.role === "judge" || req.role === "scribe") && cards.some((t) => t.role === req.role && !t.cancelled && t.status !== "done")) return `A ${req.role} already stands in this run`;
       if (req.judge && !cards.some((t) => t.role === "judge" && !t.cancelled && t.status !== "done")) return "Open a standing judge before requesting judgment";
       if (req.judge && !req.autoRule && !req.completion?.commands.length) return "A judged card needs acceptance checks";
@@ -609,17 +701,21 @@ export function refusal(req: Request, tasks: Task[], ctx: RightsContext): string
         if (by.id !== root.id) return "Only the root may assign a watcher";
         if (req.watch.length > caps.perWatcher) return `perWatcher cap (${caps.perWatcher})`;
         if (cards.filter((t) => t.orchestrator && t.status !== "done" && !t.cancelled).length >= caps.watchers) return `watchers cap (${caps.watchers})`;
-        if (req.watch.some((id) => !cards.some((t) => t.id === id && t.openedBy === root.id && (t.watchedBy ?? root.id) === root.id && !t.orchestrator && !t.role && !t.takenOver && !t.controller && t.status !== "done" && !t.cancelled))) return "watch: every card must be an available direct child of this root";
+        if (req.watch.some((id) => !cards.some((t) => t.id === id && t.openedBy === root.id && (t.watchedBy ?? root.id) === root.id && !t.orchestrator && !t.role && !externallyRebound(t) && t.status !== "done" && !t.cancelled))) return "watch: every card must be an available direct child of this root";
       }
       // A plan run makes all its steps before any starts, so its open cap limits started cards (Board.planCapacityWait), not cards made:
       // a card a step opens waits in Queued for a free slot instead of being refused here (F119).
       if (!root.planRun && cards.filter((t) => t.status !== "done" && !t.cancelled).length >= caps.open) return `open cap (${caps.open})`;
       if ((root.orchestrator?.opened ?? 0) >= caps.total) return `total cap (${caps.total})`;
-      const depth = depthOf(by, tasks) + 1;
+      const depth = depthIn(g, by) + 1;
       if (depth > caps.depth) return `depth cap (${caps.depth})`;
       if (req.mayOpen && by.role === "sub") return "A pressure watcher may not open another coordinator";
       if (req.mayOpen && depth >= caps.depth) return `may-open: a card at depth ${depth} may not open cards (depth cap ${caps.depth})`;
       if (req.account && !ctx.accountSignedIn(req.account)) return `Account not signed in: ${req.account}`;
+      if (req.account) {
+        const limited = ctx.accountLimitRefusal?.(req.account, req.model ?? undefined);
+        if (limited) return limited;
+      }
       if (caps.pointsFiveHour !== undefined) {
         const usage = ctx.accountUsage(req.account ?? null);
         if (usage?.fiveHour === undefined) return `pointsFiveHour cap (${caps.pointsFiveHour}): five-hour usage is unknown`;
@@ -628,20 +724,23 @@ export function refusal(req: Request, tasks: Task[], ctx: RightsContext): string
       if (req.model && !ctx.models.includes(normalizeModel(req.model))) return `Unknown model ${req.model}. Valid models: ${ctx.models.join(", ")}`;
       if (req.effort && !ctx.efforts.includes(req.effort)) return `Unknown effort ${req.effort}. Valid efforts: ${ctx.efforts.join(", ")}`;
       if (req.permission && !ctx.permissions.includes(req.permission)) return `Unknown permission ${req.permission}. Valid permissions: ${ctx.permissions.join(", ")}`;
-      for (const id of req.after ?? []) if (!tasks.some((t) => t.id === id)) return `after: no card ${id}`;
-      if (ctx.catalogue && req.completion) for (const c of req.completion.commands) if (!inCatalogue(c, ctx.catalogue)) return `Check not in workflows/checks.json: ${c}`;
+      for (const id of req.after ?? []) if (!g.byId.has(id)) return `after: no card ${id}`;
+      if (req.completion) for (const c of req.completion.commands) if (!ctx.catalogue || !inCatalogue(c, ctx.catalogue)) return `Check not in workflows/checks.json: ${c}`;
       return undefined;
     }
-    case "send": case "receive": return undefined;
+    case "send":
+      return isOwnIn(g, by, target!) && (target!.followUps ?? 0) >= caps.followUps
+        ? `follow-up cap (${caps.followUps})`
+        : undefined;
+    case "receive": return undefined;
     case "resume": {
-      if (target!.takenOver) return "taken over";
       if (target!.status === "running" || ctx.live?.(target!)) return "busy";
       if (root.paused || !root.approved) return "Run must be approved and unpaused";
       if (ctx.starting?.(target!.id)) return "busy";
       if (root.planRun && (!target!.sessionId || target!.cancelled || target!.status === "done")) {
         const wait = planCapacityWait(target!, tasks, ctx.starting);
         if (wait) return wait;
-      } else if (!root.planRun && (target!.cancelled || target!.status === "done") && runCards(root.id, tasks).filter((t) => t.status !== "done" && !t.cancelled).length >= caps.open) return `open cap (${caps.open})`;
+      } else if (!root.planRun && (target!.cancelled || target!.status === "done") && runOf(g, root.id).cards.filter((t) => t.status !== "done" && !t.cancelled).length >= caps.open) return `open cap (${caps.open})`;
       if (!target!.sessionId && !target!.headless && !(target!.openedBy && target!.cardTerminal)) return "not started";
       return undefined;
     }
@@ -661,66 +760,87 @@ export function refusal(req: Request, tasks: Task[], ctx: RightsContext): string
       if (target!.judge && target!.judged !== "pass") return "A passing judge verdict is required";
       if (target!.completion?.commands.length && target!.checks?.status !== "complete") return "Acceptance checks have not passed";
       if (target!.orchestrator && !target!.deliveryReady) return "Orchestrator must declare ready first";
-      if (runCards(target!.id, tasks).some((t) => t.status !== "done" && !t.cancelled)) return "Descendants are not finished";
+      if (runOf(g, target!.id).cards.some((t) => t.status !== "done" && !t.cancelled)) return "Descendants are not finished";
       if (tasks.some((t) => t.watchedBy === target!.id && t.openedBy !== target!.id && t.status !== "done" && !t.cancelled)) return "Watched cards are not finished";
       return undefined;
     }
     case "cancel": return ctx.live?.(target!) || target!.status === "running" || target!.status === "needs-input" ? "Stop the card before cancelling it" : undefined;
-    case "claim": return claimRefusal(by, target!, tasks, ctx);
+    case "claim": return claimRefusalIn(g, by, target!, ctx);
     case "claim-tree": {
-      const plan = claimTree(by, target!, tasks, ctx);
+      const plan = claimTreeIn(g, by, target!, ctx);
       if ("error" in plan) return plan.error;
       return plan.moved.length ? undefined : `claim-tree: nothing to take under ${target!.id}${plan.live.length ? `; live, left alone: ${plan.live.join(", ")}` : ""}${plan.waiting.length ? `; waiting for a live card or held: ${plan.waiting.join(", ")}` : ""}`;
     }
     case "request-takeover": {
-      if (target!.id === by.id || isOwn(by, target!, tasks)) return `request-takeover: card ${target!.id} is already yours`;
-      if (runCards(target!.id, tasks).some((t) => t.id === by.id)) return `request-takeover: card ${target!.id} holds your own card; that would create a cycle`;
+      if (target!.id === by.id || isOwnIn(g, by, target!)) return `request-takeover: card ${target!.id} is already yours`;
+      if (runOf(g, target!.id).ids.has(by.id)) return `request-takeover: card ${target!.id} holds your own card; that would create a cycle`;
       if (target!.status === "done") return `request-takeover: card ${target!.id} is Done; nothing to take over`;
       const asked = target!.takeoverAsk;
       if (asked) return asked.by === by.id ? `request-takeover: you already asked at ${hhmm(Date.parse(asked.at))}; the user's answer comes as a message` : `Card ${target!.id} already has a takeover request from ${asked.by}; wait for the user's answer`;
       return undefined;
     }
     case "transfer": case "handoff": {
-      const to = tasks.find((t) => t.id === req.to);
+      const to = req.to === undefined ? undefined : g.byId.get(req.to);
       if (!to) return `No card ${req.to}`;
       if (to.id === by.id) return "transfer: that card is you";
       if (!to.orchestrator) return `transfer: card ${to.id} is not an orchestrator, so it cannot hold cards`;
       if (to.status === "done" || to.cancelled) return `transfer: card ${to.id} is ${to.cancelled ? "cancelled" : "done"}; give it to a coordinator that still works`;
+      const govOf = (t: Task) => governedRootIn(g, tasks, t)?.id ?? ((b) => b ? b.governedBy ?? b.id : undefined)(governedBelow(t, tasks));
+      const toGov = govOf(to);
+      if (toGov) return `${req.op}: card ${to.id} belongs to or holds governed run ${toGov}; moving cards into or out of a governed run is not supported (phase 3)`;
       const cards = req.self ? heldBy(by, tasks).filter((t) => t.id !== to.id) : [target!];
       if (!cards.length) return "transfer: you hold no open cards";
-      for (const c of cards) if (c.id === to.id || runCards(c.id, tasks).some((t) => t.id === to.id)) return `transfer: card ${to.id} is under ${c.id}; that would create a cycle`;
+      const seen = new Set<string>();
+      const subtree: Task[] = [];
+      let maxHeight = 0;
+      for (const c of cards) {
+        if (c.id === to.id || runOf(g, c.id).ids.has(to.id)) return `transfer: card ${to.id} is under ${c.id}; that would create a cycle`;
+        const base = depthIn(g, c);
+        for (const t of [c, ...runOf(g, c.id).cards]) {
+          const tGov = govOf(t);
+          if (tGov) return `${req.op}: card ${t.id} belongs to or holds governed run ${tGov}; moving cards into or out of a governed run is not supported (phase 3)`;
+          if (!seen.has(t.id)) { seen.add(t.id); subtree.push(t); }
+          maxHeight = Math.max(maxHeight, depthIn(g, t) - base);
+        }
+      }
+      const toRoot = runRootIn(g, to) ?? to;
+      const toCaps = ctx.capsOf(toRoot);
+      const toRun = runOf(g, toRoot.id);
+      const added = subtree.filter((t) => !toRun.ids.has(t.id));
+      const addedOpen = added.filter((t) => t.status !== "done" && !t.cancelled).length;
+      if (!toRoot.planRun && addedOpen > 0 && toRun.cards.filter((t) => t.status !== "done" && !t.cancelled).length + addedOpen > toCaps.open) return `open cap (${toCaps.open})`;
+      if (added.length > 0 && (toRoot.orchestrator?.opened ?? 0) + added.length > toCaps.total) return `total cap (${toCaps.total})`;
+      if (depthIn(g, to) + 1 + maxHeight > toCaps.depth) return `depth cap (${toCaps.depth})`;
       return undefined;
     }
     case "adopt": {
       if (root.planRun) {
-        const tree = !target!.openedBy && target!.orchestrator, why = tree ? (((p) => "error" in p ? p.error : p.moved.length ? undefined : "nothing")(claimTree(by, target!, tasks, ctx))) : claimRefusal(by, target!, tasks, ctx);
+        const tree = !target!.openedBy && target!.orchestrator, why = tree ? (((p) => "error" in p ? p.error : p.moved.length ? undefined : "nothing")(claimTreeIn(g, by, target!, ctx))) : claimRefusalIn(g, by, target!, ctx);
         return `adopt: this run follows a plan file, which lists every step (F72). ${why ? `${askHint(target!.id)}, or message its owner.` : `You may \`board.js ${tree ? "claim-tree" : "claim"} ${target!.id} --reason "..."\` instead.`}`;
       }
-      if (target!.id === by.id || runCards(target!.id, tasks).some((t) => t.id === by.id)) return "Adoption would create a cycle";
-      // Adopt clears takenOver (moveCards continueWork) and moves the cards under it, so the user's takeover must refuse it (CORE-GOV-02).
-      { const taken = [target!, ...runCards(target!.id, tasks)].find((t) => t.takenOver);
-        if (taken) return `adopt: the user took card ${taken.id}${taken === target ? "" : ` under ${target!.id}`} over himself; it stays his. ${askHint(target!.id)}.`; }
+      const below = runOf(g, target!.id);
+      if (target!.id === by.id || below.ids.has(by.id)) return "Adoption would create a cycle";
+      const subtree = [target!, ...below.cards];
       // Audit of 4 December 2026, finding 8: finish self merges and pushes every Done card of the run that still has a branch
       // (src/auto-finish.ts), so a Done card, which the user may have chosen not to merge, is never taken into a run.
-      { const done = [target!, ...runCards(target!.id, tasks)].find((t) => t.status === "done");
+      { const done = subtree.find((t) => t.status === "done");
         if (done) return `adopt: card ${done.id}${done === target ? "" : ` under ${target!.id}`} is Done. This run's finish would merge and push its branch, so a Done card stays as it is; nothing was moved.`; }
       // Grok and Antigravity cards are adopted like any other and then run unattended over ACP (runHeadlessAcp). One open in its
       // provider's own terminal is not: the board cannot steer that terminal, so it is stopped first.
-      { const open = [target!, ...runCards(target!.id, tasks)].find((t) => (t.provider === "grok" || t.provider === "antigravity") && t.cardTerminalStarted && ctx.live?.(t));
+      { const open = subtree.find((t) => (t.provider === "grok" || t.provider === "antigravity") && t.cardTerminalStarted && ctx.live?.(t));
         if (open) return `Card ${open.id} is open in ${open.provider === "grok" ? "Grok" : "Antigravity"}'s own terminal; stop it first, as an adopted card runs unattended over ACP`; }
       if (target!.openedBy === by.id) return undefined;
       for (let owner = by.openedBy, depth = 0; owner && depth < 10; depth++) {
         if (target!.openedBy === owner) return `Card ${target!.id} is assigned to ancestor ${owner}; only that coordinator can change this assignment`;
-        owner = tasks.find((t) => t.id === owner)?.openedBy;
+        owner = g.byId.get(owner)?.openedBy;
       }
       if (!root.approved || root.paused) return "Run must be approved and unpaused";
-      const subtree = [target!, ...runCards(target!.id, tasks)];
-      const existing = new Set(runCards(root.id, tasks).map((t) => t.id));
-      const added = subtree.filter((t) => !existing.has(t.id));
-      if (runCards(root.id, tasks).filter((t) => t.status !== "done" && !t.cancelled).length + added.filter((t) => t.status !== "done" && !t.cancelled).length > caps.open) return `open cap (${caps.open})`;
+      const inRun = runOf(g, root.id);
+      const added = subtree.filter((t) => !inRun.ids.has(t.id));
+      if (inRun.cards.filter((t) => t.status !== "done" && !t.cancelled).length + added.filter((t) => t.status !== "done" && !t.cancelled).length > caps.open) return `open cap (${caps.open})`;
       if ((root.orchestrator?.opened ?? 0) + added.length > caps.total) return `total cap (${caps.total})`;
-      const height = Math.max(...subtree.map((t) => depthOf(t, tasks) - depthOf(target!, tasks)));
-      if (depthOf(by, tasks) + 1 + height > caps.depth) return `depth cap (${caps.depth})`;
+      const base = depthIn(g, target!), height = Math.max(...subtree.map((t) => depthIn(g, t) - base));
+      if (depthIn(g, by) + 1 + height > caps.depth) return `depth cap (${caps.depth})`;
       return undefined;
     }
     case "rebind": return by.status === "done" || by.cancelled ? `rebind: card ${by.id} is closed` : undefined;
@@ -733,31 +853,31 @@ export function refusal(req: Request, tasks: Task[], ctx: RightsContext): string
       return undefined;
     }
     case "screen": case "type":
-      return ancestorsOf(target!, tasks).some((a) => a.id === by.id) ? undefined
+      return ancestorsIn(g, target!).some((a) => a.id === by.id) ? undefined
         : `Only an ancestor of card ${target!.id} (its parent, grandparent and so on) may read or type in its terminal`;
     case "ready": {
       if (!root.approved) return "Plan not approved";
-      if (runCards(by.id, tasks).some((t) => t.status !== "done" && !t.cancelled && !(by.planRun && (t.role === "judge" || t.role === "scribe")))) return "Descendants are not finished";
+      if (runOf(g, by.id).cards.some((t) => t.status !== "done" && !t.cancelled && !(by.planRun && (t.role === "judge" || t.role === "scribe")))) return "Descendants are not finished";
       if (tasks.some((t) => t.watchedBy === by.id && t.openedBy !== by.id && t.status !== "done" && !t.cancelled)) return "Watched cards are not finished";
       return undefined;
     }
     case "note": return undefined;
     case "plan": return by.planRun ? "plan: this card runs a plan file; the user approved it by pressing Run" : by.orchestrator?.root && (req.caps || req.policy) ? "Only the root may propose run caps or permissions"
-      : by.battle && req.caps ? BATTLE_CAPS_REFUSAL : undefined;
+      : undefined;
     // The ancestor check (section 8 item 5) needs git and runs on the board after this; nothing here deletes anything.
     case "discard": {
-      if (target!.takenOver) return "taken over";
       if (target!.status === "running" || target!.status === "needs-input" || ctx.live?.(target!)) return "busy: stop it first";
       if (!target!.worktree || !target!.branch) return "discard: no worktree (already finished or discarded)";
-      if (runCards(target!.id, tasks).some((t) => t.status !== "done" && !t.cancelled)) return "discard: its own cards are still open";
+      if (runOf(g, target!.id).cards.some((t) => t.status !== "done" && !t.cancelled)) return "discard: its own cards are still open";
       return undefined;
     }
     case "switch": {
-      if (target!.takenOver) return "taken over";
       if (target!.status === "running" || target!.status === "needs-input" || ctx.live?.(target!)) return "busy: stop it first";
       if (root.paused || !root.approved) return "Run must be approved and unpaused";
       if (!ctx.accountSignedIn(req.account!)) return `Account not signed in: ${req.account}`;
       if ((target!.account ?? "").toLowerCase() === req.account!.toLowerCase()) return `switch: already on ${req.account}`;
+      const limited = ctx.accountLimitRefusal?.(req.account!, target!.model);
+      if (limited) return limited;
       const usage = ctx.accountUsage(req.account!);
       if (usage?.quotaCoverage === "incomplete") return `switch: ${req.account} has incomplete quota readings`;
       const used = usage?.fiveHour;
@@ -773,31 +893,30 @@ export function refusal(req: Request, tasks: Task[], ctx: RightsContext): string
       if (target) {
         if (target.id === by.id) return "finish: for your own card use `board.js finish self`";
         if (by.status === "done" || by.cancelled || root.status === "done" || root.cancelled) return "finish: the asking card or its run is closed";
-        if (by.orchestrator?.root || root.planRun || by.battle) return "finish: only the root of an ordinary run asks the board to finish a card";
+        if (by.orchestrator?.root || root.planRun) return "finish: only the root of an ordinary run asks the board to finish a card";
         if (root.paused || !root.approved) return "Run must be approved and unpaused";
-        const governed = governedRootOf(target, tasks);
+        const governed = governedRootIn(g, tasks, target);
         if (governed) return `finish: card ${target.id} belongs to governed run ${governed.id}; it reaches the target only through that run's readiness check`;
         if (!target.openedBy && target.orchestrator) return `finish: card ${target.id} is the root of a run; a root stays with the user`;
         if (target.status === "done") return "done";
-        if (target.takenOver) return `finish: the user took card ${target.id} over; it is his to finish`;
         if (target.status !== "review" || ctx.live?.(target)) return `finish: card ${target.id} is not in Review with its session ended`;
         if (!target.worktree) return `finish: card ${target.id} has no worktree, so there is nothing to remove`;
-        if (runCards(target.id, tasks).some((t) => t.status !== "done" && !t.cancelled)) return "Descendants are not finished";
+        if (runOf(g, target.id).cards.some((t) => t.status !== "done" && !t.cancelled)) return "Descendants are not finished";
         return undefined;
       }
-      // A battle's cards race on one task: the user compares their branches and finishes the one he picks, as with a battle card that
-      // does not orchestrate. finish self would merge and push the first one done (a47807).
-      if (by.battle) return BATTLE_FINISH_REFUSAL;
       // "Try fixing it": the user's own Finish runs again at this card's Stop (Board.handleRequest, finishRetry), not the run's self-finish.
       if (by.finishFix && !by.finishFix.auto) return by.status === "done" || by.cancelled ? `finish: card ${by.id} is ${by.cancelled ? "cancelled" : "done"}`
         : !by.worktree ? "finish: nothing to finish (the card has no worktree)"
         : by.finishFix.asked ? "finish: already asked; the board runs the user's Finish again when this turn ends" : undefined;
       if (by.orchestrator?.root) return "finish: only the master asks to finish";
       if (!by.worktree) return "finish: nothing to finish (the card has no worktree)";
-      const open = runCards(by.id, tasks).filter((t) => t.status !== "done" && !t.cancelled).length;
-      if (open) return `finish: ${open} card${open === 1 ? " of the run is" : "s of the run are"} still open`;
-      // finishAsked stands until a round sends work back or Accept prompt sends the prompt; then finish self is accepted again.
-      if (by.finishAsked) return "finish: already asked; the board reviews the run when this turn ends, or the card waits for the user";
+      // Settled children (Review or Done) and cancelled children can be auto-finished with the run; running, queued, or Needs input block.
+      const blocking = runOf(g, by.id).cards.filter((t) => !t.cancelled && t.status !== "done" && t.status !== "review");
+      if (blocking.length) {
+        const list = blocking.map((t) => `${t.id} ("${t.title}", ${t.status})`).join(", ");
+        return `finish: ${blocking.length} card${blocking.length === 1 ? " of the run is" : "s of the run are"} not ready to finish (${list}). Wait for running/queued cards, or resolve or cancel cards in Needs input.`;
+      }
+      if (by.finishAsked) return "finish: already asked; the board finishes the run when this turn ends, or the card waits for the user";
       return undefined;
     }
   }
@@ -896,7 +1015,7 @@ export const watcherFallback = (ids: string[]) =>
 
 /**
  * A pressure watcher's first message (F73): WATCHER.md's body without its YAML frontmatter, then its assignment (card ids, root id,
- * the run policy, the follow-up cap). Inline like masterPrompt, since a headless run may not read outside its worktree. A brief that
+ * the run policy, the advisory follow-up guideline). Inline like masterPrompt, since a headless run may not read outside its worktree. A brief that
  * is missing or empty gives watcherFallback.
  */
 export function watcherPrompt(brief: string | undefined, ids: string[], rootId: string, policy: RunPolicy | undefined, followUps: number): string {
@@ -904,7 +1023,7 @@ export function watcherPrompt(brief: string | undefined, ids: string[], rootId: 
   if (!body) return watcherFallback(ids);
   const list = (xs: string[] | undefined) => (xs?.length ? xs.join(", ") : "none");
   return `${body}\n\n---\n\n## Your assignment\n\n- Cards: ${ids.join(", ")}\n- Root: ${rootId}\n` +
-    `- Run policy allow: ${list(policy?.allow)}\n- Run policy deny: ${list(policy?.deny)}\n- Follow-up cap: ${followUps} per card\n` +
+    `- Run policy allow: ${list(policy?.allow)}\n- Run policy deny: ${list(policy?.deny)}\n- Follow-up guideline (advisory): ${followUps} per card\n` +
     `- Merge: merge every card you accept into your own branch (git merge --no-edit task/<id>), unless the deny list above or the root explicitly forbids you merging; the root merges your branch later\n`;
 }
 
@@ -949,21 +1068,15 @@ export const noticeText = (lines: string[]) => (lines.length === 1 ? `Child sett
 export const INTERRUPTED_NUDGE = "Your previous turn was interrupted by a window reload or a stop. Read the state of your worktree and continue the task from where you left off.";
 export const APPROVED_NOTICE = (time: string) => `Plan approved by the user at ${time}. Open your first cards now (board.js add), then wait for them (board.js wait --mine --timeout 600).`;
 
-// ---- Battle Royale with Orchestrator ticked (a47807, the user, 14 November 2026). ----
-/**
- * What makes a battle card an orchestrator: the board's caps, and its run approved from the start, since nobody approves a plan in a
- * battle (battlePreamble). The policy is approvePlan's default. The card runs in its card terminal, not headless (inCardTerminal).
- */
-export const battleRun = (caps: Caps, at = new Date()) => ({ orchestrator: { caps: { ...caps }, opened: 0 }, approved: { at: at.toISOString(), hash: "battle" },
-  runPolicy: { allow: [] as string[], deny: [] as string[], noSync: true } });
-/** The answer to a battle card's `plan`, and the notice its turn gets: the run is approved already. */
-export const BATTLE_APPROVED_NOTICE = "Plan recorded. A Battle Royale run is approved when it starts, with the board's caps, so nobody approves it: open your first cards now (board.js add), then wait for them (board.js wait --mine --timeout 600).";
-export const BATTLE_CAPS_REFUSAL = "plan: a Battle Royale run keeps the caps it started with; send no caps file";
-export const BATTLE_FINISH_REFUSAL = "finish: a Battle Royale card leaves its branch for the user to compare with the others; he finishes the one he picks";
-
-/** The signed-in Claude account with the most headroom: 5-hour window under 95 % and the lowest weekly use; undefined when none has room. */
-export function bestAccount(accounts: (Pick<Usage, "week" | "fiveHour" | "quotaCoverage"> & { name: string })[], except?: string): string | undefined {
-  const ok = accounts.filter(a => a.name !== except && a.quotaCoverage !== "incomplete" && a.week !== undefined && a.week < 95 &&
+/** The signed-in Claude account with the most headroom: 5-hour window under 95 % and the lowest weekly use, skipping limited accounts; undefined when none has room. */
+export function bestAccount(accounts: (Pick<Usage, "week" | "fiveHour" | "quotaCoverage"> & { name: string; limited?: boolean; configDir?: string; provider?: string; email?: string })[], except?: string): string | undefined {
+  const isLimited = (a: { name: string; limited?: boolean; configDir?: string; provider?: string; email?: string }) => {
+    if (a.limited === true) return true;
+    if (a.limited === false) return false;
+    if (a.configDir !== undefined || a.email !== undefined || /@/.test(a.name)) return !!limitOf(a);
+    return false;
+  };
+  const ok = accounts.filter(a => a.name !== except && !isLimited(a) && a.quotaCoverage !== "incomplete" && a.week !== undefined && a.week < 95 &&
     (a.fiveHour !== undefined ? a.fiveHour < 95 : a.quotaCoverage === "weekly-only"));
   // On a weekly tie prefer a measured five-hour window. Weekly-only accounts keep their input order on a tie.
   ok.sort((a, b) => {
@@ -974,7 +1087,7 @@ export function bestAccount(accounts: (Pick<Usage, "week" | "fiveHour" | "quotaC
   return ok[0]?.name;
 }
 
-export interface HeadlessPlan { claude: string; hooks: string; messaging?: string; sessionId: string; resume: boolean; title?: string; named?: boolean; orchestrator?: boolean; promptFile: string; stream: string; stderr: string; cwd: string; repo?: string }
+export interface HeadlessPlan { claude: string; hooks: string; messaging?: string; strictArgs?: string[]; sessionId: string; resume: boolean; title?: string; named?: boolean; orchestrator?: boolean; promptFile: string; stream: string; stderr: string; cwd: string; repo?: string }
 /**
  * The arguments of a headless run (4.3): print mode, streamed, nobody to answer prompts, the task's settings file, the run's session.
  * repo: the main checkout, added as a working directory so a child in a stricter mode can read and copy what is there and in its
@@ -989,12 +1102,12 @@ export function headlessArgs(p: HeadlessPlan): string[] {
   return ["-p", "--output-format", "stream-json", "--verbose", "--permission-prompts", "none", "--settings", p.hooks,
     ...(p.orchestrator ? ["--autocompact", "150k"] : []),
     ...(p.resume ? ["--resume", p.sessionId] : ["--session-id", p.sessionId, ...(p.named && p.title ? ["--name", p.title] : [])]),
-    ...(p.messaging ? ["--mcp-config", p.messaging] : []),
+    ...(p.strictArgs ? p.strictArgs : p.messaging ? ["--mcp-config", p.messaging] : []),
     ...(p.repo ? ["--add-dir", p.repo] : [])];
 }
 const cmdQuote = (s: string) => {
   if (/["\r\n]/.test(s)) throw new Error("Windows headless script argument cannot contain double quotes or newlines.");
-  return `"${s}"`;
+  return `"${s.replace(/\\+$/, (m) => m + m)}"`;
 };
 /** The script the hidden terminal runs: the prompt on stdin, the stream to a file, as the probes ran it (`run-probe.js`). */
 export function headlessScript(p: HeadlessPlan, platform = process.platform): string {
@@ -1004,10 +1117,11 @@ export function headlessScript(p: HeadlessPlan, platform = process.platform): st
   // A .cmd file expands % even inside quotes, so every % in a path or argument is doubled to %% (audit finding 8, 11 November 2026).
   // The script changes into the worktree itself: cmd.exe starts it by its bare name from its own folder (headlessLaunch), since cmd /c
   // expands %NAME% in a path on its command line (F71 live check, 12 November 2026: a board folder holding %OS% was not found).
+  // chcp 65001 switches cmd.exe to UTF-8 so non-ASCII Windows paths work cleanly (Dec 3 F9).
   if (platform === "win32") {
     const args = headlessArgs({ ...p, title: p.title?.replace(/["%&|<>^\r\n]/g, "") })
       .map((a) => (/[\s"&|<>^()!;=,\r\n]/.test(a) ? cmdQuote(a) : a)).join(" ");
-    return `@echo off\r\nset ENTOMATICAL_NO_PROMPTS=1\r\n${`cd /d ${cmdQuote(p.cwd)} || exit /b 1`.replace(/%/g, "%%")}\r\n${`${cmdQuote(p.claude)} ${args} < ${cmdQuote(p.promptFile)} > ${cmdQuote(p.stream)} 2> ${cmdQuote(p.stderr)}`.replace(/%/g, "%%")}\r\n`;
+    return `@echo off\r\nchcp 65001 >nul\r\nset ENTOMATICAL_NO_PROMPTS=1\r\n${`cd /d ${cmdQuote(p.cwd)} || exit /b 1`.replace(/%/g, "%%")}\r\n${`${cmdQuote(p.claude)} ${args} < ${cmdQuote(p.promptFile)} > ${cmdQuote(p.stream)} 2> ${cmdQuote(p.stderr)}`.replace(/%/g, "%%")}\r\n`;
   }
   const sq = (s: string) => `'${s.replace(/'/g, "'\\''")}'`;
   // No exec: sh keeps the hidden terminal's pty open. An exec'd claude with all three streams redirected left nothing holding it, and
@@ -1064,9 +1178,9 @@ export function streamText(tail: string): { text: string; at?: number } | undefi
 }
 
 /** A run's summary for the master card's run row and report (4.7, 13.2 item 8). */
-export interface RunSummary { running: number; needsYou: number; done: number; open: number; cancelled: number; points: number | null; budget?: Budget; children: { id: string; title: string; status: string; points: number | null; interrupted?: boolean; takenOver?: boolean; cancelled?: boolean; held?: boolean; asked?: boolean }[] }
+export interface RunSummary { running: number; needsYou: number; done: number; open: number; cancelled: number; points: number | null; budget?: Budget; children: { id: string; title: string; status: string; points: number | null; interrupted?: boolean; /** @deprecated No longer populated after 3dcc7009; kept optional for legacy callers. */ takenOver?: boolean; cancelled?: boolean; held?: boolean; asked?: boolean }[] }
 export function runSummary(root: Task, tasks: Task[], pointsOf: (t: Task) => number | null): RunSummary {
-  const children = runCards(root.id, tasks).map((t) => ({ id: t.id, title: t.title, status: t.status, points: pointsOf(t), interrupted: !t.cancelled && t.interrupted && t.status === "review" || undefined, takenOver: t.takenOver || undefined, cancelled: t.cancelled || undefined,
+  const children = runCards(root.id, tasks).map((t) => ({ id: t.id, title: t.title, status: t.status, points: pointsOf(t), interrupted: !t.cancelled && t.interrupted && t.status === "review" || undefined, cancelled: t.cancelled || undefined,
     held: !!t.stepHold && t.status !== "done" || undefined, // a plan step the board left to the user (F72)
     asked: !!t.takeoverAsk || undefined })); // another card asked the user to take it over (F95)
   const needsYou = children.filter((c) => c.status === "needs-input" || c.interrupted || c.held || c.asked).length;
@@ -1086,14 +1200,14 @@ export const GOVERNED_PROTOCOL = 3;
 export const PROVIDER_DEFAULTS = "provider-defaults";
 /** What capabilities.json says about governed runs (Board.publishCapabilities). */
 export const GOVERNED_CAPABILITY = { protocol: GOVERNED_PROTOCOL, ops: ["add --profile --assignment-file --delegate-file", "submit", "overview --since", "integrate <child>", "readiness <id>", "council convene|reconcile|retry|show"],
-  targetEffects: "only the user's Finish on the root, after the readiness check (phase 4); push is a separate choice in that Finish; children integrate into their opener's branch (integrate, or the user's Merge)", unsupported: ["watchers", "adopt", "claim", "claim-tree", "transfer", "request-takeover", "finish self", "battle", "plan-file runs"] };
+  targetEffects: "only the user's Finish on the root, after the readiness check (phase 4); push is a separate choice in that Finish; children integrate into their opener's branch (integrate, or the user's Merge)", unsupported: ["watchers", "adopt", "claim", "claim-tree", "transfer", "request-takeover", "finish self", "plan-file runs"] };
 export interface GovernedLimits { active: number; directChildren: number; depth: number }
 /** What a card may delegate: exact profile refs (`<scoped id>@<revision>` or provider-defaults), the default for an unnamed child, and edges left below it. */
 export interface Delegation { allowed: string[]; defaultChild?: string; depth: number }
 /** One execution slot: reserved before a launch, active once the session is seen, released only when the session is known to have ended. */
 export interface Lease { card: string; op: string; at: string; state: "reserved" | "active"; /** Phase 4: the board instance that reserved it (launch reconciliation after a crash). */ owner?: string }
 export interface Governance {
-  v: 1; revision: 1; at: string; setBy: "user-selection";
+  v: 1; revision: number; at: string; setBy: "user-selection";
   limits: GovernedLimits;
   /** ref → pinned selection, copied when the user approved; children pin from here, never from the live profile files. */
   profiles: Record<string, ProfileSelection>;
@@ -1123,7 +1237,7 @@ const posInt = (v: unknown, min: number, max: number) => Number.isInteger(v) && 
  * the user's governed configuration from the approval row, checked. `pin` reads the current profile files (phase 2's pin) and throws for an
  * unknown, archived or altered profile. A ref may name its revision; a revision other than the newest is unavailable for new pins.
  */
-export function validateGovernance(raw: unknown, pin: (id: string) => ProfileSelection, now = new Date()): { governance: Governance } | { error: string } {
+export function validateGovernance(raw: unknown, pin: (id: string) => ProfileSelection, now = new Date(), revision = 1): { governance: Governance } | { error: string } {
   const r = raw && typeof raw === "object" && !Array.isArray(raw) ? raw as Record<string, unknown> : undefined;
   if (!r) return { error: "Governed run: no configuration" };
   // council is pinned by Board.govern (src/council.ts pinCouncil); here it is only allowed.
@@ -1155,26 +1269,31 @@ export function validateGovernance(raw: unknown, pin: (id: string) => ProfileSel
     defaultChild = allowed.find((a) => a === r.defaultChild || a.split("@")[0] === r.defaultChild);
     if (!defaultChild) return { error: `Governed run: default child profile ${r.defaultChild} is not among the allowed profiles` };
   }
-  return { governance: { v: 1, revision: 1, at: now.toISOString(), setBy: "user-selection", limits: { active: l.active as number, directChildren: l.directChildren as number, depth: l.depth as number },
+  return { governance: { v: 1, revision, at: now.toISOString(), setBy: "user-selection", limits: { active: l.active as number, directChildren: l.directChildren as number, depth: l.depth as number },
     profiles, delegation: { allowed, ...(defaultChild ? { defaultChild } : {}), depth: l.depth as number }, leases: [], seq: 0 } };
 }
 
 /** The governed run a card belongs to: its own root, its `governedBy` marker, or the first governed card up its opener and parent chain. */
-export function governedRootOf(task: Task, tasks: Task[]): { id: string; root?: Task } | undefined {
+export const governedRootOf = (task: Task, tasks: Task[]) => governedRootIn(taskIndex(tasks), tasks, task);
+function governedRootIn(g: TaskGraph, tasks: Task[], task: Task): { id: string; root?: Task } | undefined {
   const seen = new Set<string>();
   for (let t: Task | undefined = task, i = 0; t && i < 25 && !seen.has(t.id); i++) {
     seen.add(t.id);
     if (t.governed) return { id: t.id, root: t };
-    if (t.governedBy) { const id = t.governedBy; return { id, root: tasks.find((x) => x.id === id && !!x.governed) }; }
+    if (t.governedBy) {
+      const id = t.governedBy, first = g.byId.get(id);
+      return { id, root: first?.governed ? first : tasks.find((x) => x.id === id && !!x.governed) };
+    }
     const up: string | undefined = t.openedBy ?? t.parentId;
-    t = up ? tasks.find((x) => x.id === up) : undefined;
+    t = up ? g.byId.get(up) : undefined;
   }
   return undefined;
 }
 /** Edges from the governed root down to the card (opener, else parent). */
 export function governedDepth(task: Task, rootId: string, tasks: Task[]): number {
+  const g = taskIndex(tasks);
   let d = 0;
-  for (let t: Task | undefined = task; t && t.id !== rootId && d < 25; d++) { const up: string | undefined = t.openedBy ?? t.parentId; t = up ? tasks.find((x) => x.id === up) : undefined; }
+  for (let t: Task | undefined = task; t && t.id !== rootId && d < 25; d++) { const up: string | undefined = t.openedBy ?? t.parentId; t = up ? g.byId.get(up) : undefined; }
   return d;
 }
 /** What the card may delegate: the root's allowance, a coordinator's narrowed one, nothing for a worker. */
@@ -1209,7 +1328,8 @@ export function narrowDelegation(parent: Delegation | undefined, req: Partial<De
 
 /** The first governed card in this card's run below it (openedBy chain: the cards its Finish merges), or undefined. A manual subtask is not merged by its parent. */
 export function governedBelow(task: Task, tasks: Task[]): Task | undefined {
-  const under = (t: Task) => { for (let x: Task | undefined = t, i = 0; x && i < 25; i++) { const up: string | undefined = x.openedBy; if (up === task.id) return true; x = up ? tasks.find((y) => y.id === up) : undefined; } return false; };
+  const g = taskIndex(tasks);
+  const under = (t: Task) => { for (let x: Task | undefined = t, i = 0; x && i < 25; i++) { const up: string | undefined = x.openedBy; if (up === task.id) return true; x = up ? g.byId.get(up) : undefined; } return false; };
   return tasks.find((t) => t.id !== task.id && (t.governed || t.governedBy) && under(t));
 }
 /**
@@ -1218,7 +1338,7 @@ export function governedBelow(task: Task, tasks: Task[]): Task | undefined {
  * root after Board.readiness passes; a child reaches its run branch only through integrate (board.js integrate, or the user's Merge).
  */
 export function targetEffectRefusal(task: Task, tasks: Task[], what: string): string | undefined {
-  const g = governedRootOf(task, tasks);
+  const g = governedRootIn(taskIndex(tasks), tasks, task);
   if (!g) {
     // A legacy card that holds governed cards below it (moved there by any route) would carry their work to the target with its own.
     const held = governedBelow(task, tasks);
@@ -1243,8 +1363,9 @@ export function releasable(l: Lease, t: Task | undefined, v: LeaseView): boolean
 export function reconcileLeases(g: Governance, tasks: Task[], v: LeaseView): { leases: Lease[]; released: Lease[]; changed: boolean } {
   const leases: Lease[] = [], released: Lease[] = [];
   let changed = false;
+  const byId = taskIndex(tasks).byId;
   for (const l of g.leases) {
-    const t = tasks.find((x) => x.id === l.card);
+    const t = byId.get(l.card);
     if (releasable(l, t, v)) { released.push(l); changed = true; continue; }
     if (l.state === "reserved" && t && (v.live(t) || t.status === "running")) { leases.push({ ...l, state: "active" }); changed = true; } else leases.push(l);
   }
@@ -1257,9 +1378,15 @@ const KIND_RANK = { continuation: 0, judge: 1, start: 2 } as const;
 const KIND_TEXT = { continuation: "parent continuation", judge: "judge", start: "ready card" } as const;
 const opener = (t: Task, rootId: string) => t.id === rootId ? undefined : t.openedBy ?? t.parentId;
 export const waiterKind = (t: Task): Waiter["kind"] => t.role === "judge" || t.council ? "judge" : (t.governed || t.delegation) && t.sessionId ? "continuation" : "start";
+/** Active leases per opener group (opener of each lease's card; cards no longer on the board count in no group). */
+function leaseGroups(g: Governance, tasks: Task[], rootId: string): Map<string | undefined, number> {
+  const byId = taskIndex(tasks).byId, counts = new Map<string | undefined, number>();
+  for (const l of g.leases) { const x = byId.get(l.card); if (x) { const p = opener(x, rootId); counts.set(p, (counts.get(p) ?? 0) + 1); } }
+  return counts;
+}
 /** Admission order: parent continuations, then judges, then new work; within a class the group with fewest active leases first (round robin), then the oldest wait (aging). */
 export function admissionOrder(waiting: Waiter[], g: Governance, tasks: Task[], rootId: string): Waiter[] {
-  const groupActive = (p: string | undefined) => g.leases.filter((l) => { const x = tasks.find((t) => t.id === l.card); return !!x && opener(x, rootId) === p; }).length;
+  const counts = leaseGroups(g, tasks, rootId), groupActive = (p: string | undefined) => counts.get(p) ?? 0;
   const since = (t: Task) => Date.parse(t.statusAt ?? t.createdAt) || 0;
   return [...waiting].sort((a, b) => KIND_RANK[a.kind] - KIND_RANK[b.kind] || groupActive(opener(a.task, rootId)) - groupActive(opener(b.task, rootId)) || since(a.task) - since(b.task) || a.task.id.localeCompare(b.task.id));
 }
@@ -1269,11 +1396,11 @@ export function admissionOrder(waiting: Waiter[], g: Governance, tasks: Task[], 
  */
 export function admission(card: Task, root: Task, tasks: Task[], waiting: Waiter[]): string | undefined {
   const g = root.governed!;
-  const holds = (id: string) => g.leases.some((l) => l.card === id);
+  const held = new Set(g.leases.map((l) => l.card)), holds = (id: string) => held.has(id);
   if (holds(card.id)) return undefined;
   const limit = g.limits.active, used = g.leases.length;
   if (used >= limit) return `Waiting for an execution lease: ${used} of ${limit} active in governed run ${root.id}`;
-  const groupActive = (p: string) => g.leases.filter((l) => { const x = tasks.find((t) => t.id === l.card); return !!x && opener(x, root.id) === p; }).length;
+  const counts = leaseGroups(g, tasks, root.id), groupActive = (p: string) => counts.get(p) ?? 0;
   const fits = (t: Task) => { const p = opener(t, root.id); return !p || groupActive(p) < g.limits.directChildren; };
   if (!fits(card)) return `Waiting for an execution lease: card ${opener(card, root.id)} already has ${g.limits.directChildren} direct children active`;
   const all = waiting.some((w) => w.task.id === card.id) ? waiting : [...waiting, { task: card, kind: waiterKind(card) }];
@@ -1285,15 +1412,17 @@ export function admission(card: Task, root: Task, tasks: Task[], waiting: Waiter
 export function deadlock(root: Task, tasks: Task[], waiting: Waiter[]): string | undefined {
   const g = root.governed!;
   if (g.leases.length < g.limits.active || !waiting.length) return undefined;
-  const holders = g.leases.map((l) => tasks.find((t) => t.id === l.card));
+  const byId = taskIndex(tasks).byId, holders = g.leases.map((l) => byId.get(l.card));
   if (holders.some((t) => !t || t.status === "running" || (t.status === "queued" && !t.sessionId))) return undefined; // working, or still launching
   return `Capacity deadlock in governed run ${root.id}: all ${g.limits.active} execution leases are held by sessions that are not working (${holders.map((t) => `${t!.id} ${t!.status}`).join(", ")}) while ${waiting.length} ready card${waiting.length === 1 ? "" : "s"} wait (${waiting.map((w) => w.task.id).join(", ")}). A lease is released only when its session has ended: finish that turn or stop one of the holders.`;
 }
 
 /** Governed runs never count a missing or failed dependency as accepted (the legacy queue skips a deleted one). */
 export function dependencyBlock(task: Task, tasks: Task[]): string | undefined {
-  for (const id of task.dependsOn ?? []) {
-    const d = tasks.find((t) => t.id === id);
+  if (!task.dependsOn?.length) return undefined;
+  const byId = taskIndex(tasks).byId;
+  for (const id of task.dependsOn) {
+    const d = byId.get(id);
     if (!d) return `Blocked: dependency ${id} is missing; a governed run never counts a deleted card as accepted. Cancel this card or reassign the work`;
     if (d.discarded || d.cancelled || (d.launchError && d.status !== "done")) return `Blocked: dependency ${d.id} (${d.title}) failed (${d.discarded ? "discarded" : d.cancelled ? "cancelled" : "launch failed"}); reassign it or cancel this card`;
   }
@@ -1351,7 +1480,8 @@ export interface OverviewView { waitOf: (t: Task) => string | undefined; live: (
 /** The project overview from actual state: what runs, waits, is blocked, is ready to integrate, and what needs a decision. Evidence by reference. */
 export function governedOverview(root: Task, tasks: Task[], v: OverviewView): Record<string, unknown> {
   const g = root.governed!;
-  const members = tasks.filter((t) => t.id !== root.id && governedRootOf(t, tasks)?.id === root.id);
+  const graph = taskIndex(tasks);
+  const members = tasks.filter((t) => t.id !== root.id && governedRootIn(graph, tasks, t)?.id === root.id);
   const line = (t: Task, extra: Record<string, unknown> = {}) => ({ id: t.id, title: t.title.slice(0, 80), by: opener(t, root.id) ?? null, ...(t.assignment ? { key: t.assignment.key } : {}), profile: profileRef(t.profile) ?? PROVIDER_DEFAULTS, ...extra });
   const groups: Record<string, unknown[]> = { running: [], queued: [], waiting: [], blocked: [], ready: [], completed: [], cancelled: [] };
   const decisions: { id: string; text: string }[] = [];

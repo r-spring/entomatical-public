@@ -5,24 +5,24 @@
 /* The page region scrolls the lanes; a lane never scrolls by itself, and from 180 px up nothing scrolls sideways. */
 .vs[data-look="lanes"] .l-main { overflow-x: hidden; }
 /* The body fills the rest of the region, so the empty state centres in it. */
-.vs[data-look="lanes"] .l-body { flex: 1 0 auto; display: flex; flex-direction: column; gap: 12px; }
+.vs[data-look="lanes"] .l-body { flex: 1 0 auto; display: flex; flex-direction: column; gap: 8px; }
 
 /* The top bar wraps instead of widening the page: the New task bar keeps 120 px and takes a line of its own when the rest
    does not fit beside it. */
 .vs[data-look="lanes"] .l-top { flex-wrap: wrap; }
-.vs[data-look="lanes"] .newbar { flex: 1 1 120px; }
+.vs[data-look="lanes"] .newbar { flex: 0 0 auto; }
 
 /* Wide: four lanes and Done folded to a rail, or five lanes with Done open, the same at every width from 720 px. */
-.vs[data-look="lanes"] .cols { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)) auto; gap: 16px; align-items: start; }
+.vs[data-look="lanes"] .cols { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)) auto; gap: 10px; align-items: start; }
 .vs[data-look="lanes"] .cols.open { grid-template-columns: repeat(5, minmax(0, 1fr)); }
-.vs[data-look="lanes"] .col { display: flex; flex-direction: column; gap: 8px; }
-.vs[data-look="lanes"] .col-h { display: flex; align-items: center; gap: 8px; height: 28px; font-size: 13px; font-weight: 600; color: var(--strong); }
+.vs[data-look="lanes"] .col { display: flex; flex-direction: column; gap: 6px; contain: layout style; }
+.vs[data-look="lanes"] .col-h { display: flex; align-items: center; gap: 6px; height: 24px; font-size: 13px; font-weight: 600; color: var(--strong); }
 .vs[data-look="lanes"] .col-h > .sti + span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* The spacer before Fold Done adds no second gap, so the open Done lane keeps its word whole from 720 px. */
-.vs[data-look="lanes"] .col-h > .sp { margin-left: -8px; }
+.vs[data-look="lanes"] .col-h > .sp { margin-left: -6px; }
 /* The Needs you heading takes its status colour while the lane holds cards (F52). */
 .vs[data-look="lanes"] .col.s-needs:has(.tile) > .col-h { color: var(--c); }
-.vs[data-look="lanes"] .rail { display: flex; flex-direction: column; align-items: center; gap: 8px; width: 36px; padding: 8px 0;
+.vs[data-look="lanes"] .rail { display: flex; flex-direction: column; align-items: center; gap: 6px; width: 30px; padding: 6px 0;
   border: 1px dashed var(--hair2); border-radius: 6px; background: none; color: var(--fg); font: inherit; }
 .vs[data-look="lanes"] .rail > span:nth-child(2) { writing-mode: vertical-rl; font-weight: 600; }
 
@@ -48,13 +48,15 @@
 .vs[data-look="lanes"] .ctr:is(.s-needs, .s-review, .s-running) b { color: var(--c); }
 .vs[data-look="lanes"] .ctr[aria-selected="true"] { border-color: var(--c); background: color-mix(in srgb, var(--c) 12%, var(--card)); }
 .vs[data-look="lanes"] .ctr[aria-selected="true"] b, .vs[data-look="lanes"] .ctr[aria-selected="true"] span { color: var(--c); }
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs[data-look="lanes"] .ctr[aria-selected="true"] { background: transparent; border-color: var(--vscode-contrastActiveBorder); }
 /* Under 260 px only the numbers fit; each tab's aria-label still names its lane. */
 @media (max-width: 259px) {
   .vs[data-look="lanes"] .ctr span { display: none; }
 }
 
-/* A card opens in a drawer from the right, 440 px wide; in the side bar it covers the board. */
-.vs[data-look="lanes"][data-mode="wide"] .drawer { width: min(440px, 100%); }
-.vs[data-look="lanes"][data-mode="narrow"] .drawer { left: 0; width: auto; border-left: 0; }
+/* A card opens in a drawer from the right, auto-fitting its content up to 440 px wide; in the side bar it spans the board's width and auto-fits vertically. */
+.vs[data-look="lanes"][data-mode="wide"] .drawer { width: fit-content; min-width: min(260px, 100%); max-width: min(440px, 100%); }
+.vs[data-look="lanes"][data-mode="wide"] .drawer:has(.card-terminal) { width: min(440px, 100%); }
+.vs[data-look="lanes"][data-mode="narrow"] .drawer { left: 0; width: auto; min-width: 0; max-width: none; border-left: 0; border-bottom-left-radius: 0; }
 /* New task opens over the board under the top bar, and scrolls inside itself when it is taller than the board. */
-.vs[data-look="lanes"] .cmp-pop { top: 52px; left: var(--pad); width: min(660px, calc(100% - 32px)); max-height: calc(100% - 68px); overflow: auto; padding: 16px; }
+.vs[data-look="lanes"] .cmp-pop { top: 44px; left: var(--pad); width: min(740px, calc(100% - 24px)); max-height: calc(100% - 56px); overflow: auto; padding: 8px 10px; }

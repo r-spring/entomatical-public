@@ -16,7 +16,7 @@ const approvalDrafts = new Map(); // card id -> what the user typed or ticked in
 const openWhy = new Set(); // "<card id> <profile ref>" of the blocked-profile reasons open in a plan-approval row
 // Under a Done run only its Done cards stay folded in the run row; an unfinished one goes back to its own column, where it can be
 // seen and closed (25 November 2026: three Review cards were out of sight under Done plans).
-const hiddenInRun = (c, m) => c.status !== "needs-input" && !c.interrupted && !c.takenOver && !c.held && !c.asked && (m?.status !== "done" || c.status === "done");
+const hiddenInRun = (c, m) => c.status !== "needs-input" && !c.interrupted && !c.held && !c.asked && (m?.status !== "done" || c.status === "done");
 function hiddenChildren() {
   const ids = new Set();
   for (const m of state.tasks) if (m.run) for (const c of m.run.children) if (hiddenInRun(c, m)) ids.add(c.id);
@@ -26,7 +26,7 @@ function hiddenChildren() {
 function foldedKids(t) {
   if (!t.run) return [];
   return t.run.children.filter((c) => hiddenInRun(c, t)).map((c) => renderTasksById.get(c.id)).filter(Boolean)
-    .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
+    .sort((a, b) => parseTs(b.updatedAt) - parseTs(a.updatedAt));
 }
 
 // A card whose own turn ended (status review) while cards under it still work stays in Running (F75): how many are still active
@@ -98,59 +98,22 @@ function stepView(t) {
     actions.length ? el("div", { className: "row" }, ...actions) : null);
 }
 
-// Plan "Redesign Done when", step 3: what each condition has as evidence, and who or what gave it (checks.ts conditionEvidence).
-const EVIDENCE_WORDS = { pass: "Pass", fail: "Fail", stale: "Stale", running: "Running", "needs-evidence": "Needs evidence", confirmed: "Confirmed", met: "Met", "not-met": "Not met" };
-const doneEditing = new Map(); // card id -> the Done when box being edited; survives redraws until Save or Cancel
-// The box's text: one numbered condition per line, its check after it (done-review.ts editableDoneWhen); an older rule as it was written.
-const editableDoneWhen = (c) => c.conditions?.length ? c.conditions.map((x, i) => `${i + 1}. ${x.text}${x.check ? ` [check: ${x.check}]` : ""}`).join("\n") : c.doneWhen || "";
-function doneEditor(t) {
-  const box = el("textarea", { rows: Math.min(12, (doneEditing.get(t.id) || "").split("\n").length + 2), value: doneEditing.get(t.id) || "", ariaLabel: "Done when" });
-  box.oninput = () => doneEditing.set(t.id, box.value);
-  const save = button("Save", () => { send("editDoneWhen", { id: t.id, text: box.value }); doneEditing.delete(t.id); render(); }, "Save this Done when on the card. Earlier results of a changed condition turn Stale; its checks run again when the work comes to Review.");
-  const cancel = button("Cancel", () => { doneEditing.delete(t.id); render(); });
-  cancel.className = "secondary";
-  return el("label", { className: "done-edit" }, "Done when (one condition per line; add [check: name] to prove one with a check)", box, el("div", { className: "row" }, save, cancel));
-}
-function conditionItem(t, x, e) {
-  const text = x.text, open = t.status !== "done";
-  const kids = [el("span", { className: "condition", textContent: text, title: x.evidence ? `Evidence: ${x.evidence}` : "" })];
-  if (e) {
-    kids.push(" ", el("span", { className: `chip evidence ${e.state}`, textContent: EVIDENCE_WORDS[e.state] || e.state, title: e.detail }));
-    kids.push(el("div", { className: "muted evidence-by", textContent: `${e.by ? `By ${e.by}` : "Not confirmed"}${e.at ? ` · ${clock(e.at)}` : ""}: ${e.detail}` }));
-  }
-  const row = [];
-  if (e && Number.isInteger(e.log)) row.push(button("Log", () => send("openCheckLog", { id: t.id, index: e.log }), `The output of ${e.by} from the card's last check run`));
-  if (open && e) {
-    row.push(button("Confirm", () => send("confirmCondition", { id: t.id, text }), "Confirm this condition yourself: say what shows it is met. Saved with your name and the current commit; it turns Stale when the work changes. It never releases an automatic integration."));
-    row.push(button("Attach", () => send("attachEvidence", { id: t.id, text }), "Confirm this condition with a file as its evidence (a screenshot, a log, a report)"));
-    if (t.doneEvidence?.some((d) => d.text === text)) row.push(button("Clear", () => send("clearConfirmation", { id: t.id, text }), "Remove your confirmation of this condition"));
-  }
-  for (const b of row) b.className = "secondary small";
-  if (row.length) kids.push(el("div", { className: "row" }, ...row));
-  const li = el("li", {}, ...kids);
-  li.dataset.evidence = e?.state || "";
-  return li;
-}
-
-// The task's completion rule, or null when its card draws none (a root being configured gets an empty one).
+// The task's acceptance checks rule, or null when its card has none.
 function completionRule(t) {
-  const configuringRoot = t.governedView?.isRoot || t.orchestrator && !t.orchestrator.root && t.plan && !t.approved;
-  const c = t.completion || (configuringRoot ? { commands: [] } : undefined);
-  return !c?.doneWhen && !c?.commands?.length && !(c && t.status !== "done") ? null : c;
+  const c = t.completion;
+  return !c?.commands?.length && !t.checks ? null : (c || { commands: [] });
 }
-// Fix it and Retry checks (or Run checks) for rule c, fresh on each call: the Done when section and a summary's main action use them.
+// Fix it and Retry checks (or Run checks) for rule c, fresh on each call: the Checks section and a summary's main action use them.
 function checksButtons(t, c) {
   const run = t.checks;
   // While running too: a check that never exits (a dev server, an open handle) would otherwise hold Finish, Merge and Discard for good.
-  // Step 3: also when a condition's check result is Stale, missing, or only on uncommitted work (its detail says "Retry checks").
-  const rerun = c?.commands?.length && run?.status !== "running" && (t.evidence || []).some((e) => e.check && (e.objective === "stale" || e.objective === "needs-evidence" || e.unclean));
   const finalChecks = t.governedView?.isRoot && c.commands?.length && t.worktree && !t.paused && !t.cancelled && t.status !== "done";
-  const retry = run?.status === "error" || run?.status === "running" || rerun || finalChecks ? button(!run && finalChecks ? "Run checks" : "Retry checks", () => send("checksRetry", { id: t.id })) : null;
+  const retry = run?.status === "error" || run?.status === "running" || finalChecks ? button(!run && finalChecks ? "Run checks" : "Retry checks", () => send("checksRetry", { id: t.id })) : null;
   if (retry) retry.className = "secondary";
   const fix = run?.status === "error" && run.failure ? button("Fix it", () => send("checksFix", { id: t.id }), "Send this failure to the task's session and ask it to fix the cause. The checks run again when its work comes back to Review.") : null;
   return { fix, retry };
 }
-// The task's completion rule and its latest acceptance-check run.
+// The task's deterministic acceptance checks and latest run result.
 function completionView(t) {
   const c = completionRule(t), run = t.checks;
   if (!c) return null;
@@ -162,99 +125,24 @@ function completionView(t) {
     f.lines.length ? el("pre", { textContent: f.lines.join("\n") }) : null,
     f.tail ? el("div", { className: "muted", textContent: "End of its output" }) : null,
     f.tail ? el("pre", { textContent: f.tail }) : null) : null;
-  // Step 3: each condition with its evidence (t.evidence, from the host); the conditions of an older one-line rule are Review's split.
-  const ev = t.evidence || [];
-  const items = c.conditions?.length ? c.conditions : ev.map((e) => ({ text: e.text, check: e.check || "" }));
-  const editing = doneEditing.has(t.id);
-  const edit = t.status !== "done" && !editing ? button("Edit", () => { doneEditing.set(t.id, editableDoneWhen(c)); render(); }, "Change this card's Done when. Put [check: name] after a condition to prove it with a check from workflows/checks.json. Results for a changed condition turn Stale.") : null;
-  if (edit) edit.className = "secondary small";
   return el("div", { className: "completion" },
-    editing ? doneEditor(t) : items.length ? el("div", { className: "done-when", title: c.goal || "" }, el("div", { className: "row" }, "Done when:", edit),
-      el("ol", {}, ...items.map((x, i) => conditionItem(t, x, ev[i]))))
-      : c.doneWhen ? el("div", { title: c.goal || "" }, `Done when: ${c.doneWhen}`, edit) : edit ? el("div", { className: "row" }, "No Done when.", edit) : null,
-    c.writer ? el("div", { className: "muted", textContent: `Done when written by ${c.writer}${c.effort ? ` · ${c.effort} effort` : ""}.` }) : null,
-    (c.haiku || c.opus) && shows("ruleComparison") ? rulesPanel(t) : null,
     c.commands?.length ? el("div", { className: "muted", textContent: `Checks: ${c.commands.join(" · ")}` }) : null,
     run ? el("div", { className: run.status === "error" ? "error" : "muted", title: run.run ? `Logs: ${run.run}` : "",
       textContent: run.status === "running" ? "Acceptance checks running…" : run.status === "complete" ? "Acceptance checks passed." : run.error }) : null,
     readout, fix || retry ? el("div", { className: "row" }, fix, retry) : null);
 }
 
-// F97: a running review, its error, or the last verdict with the findings, the prompt for the session and the reviewer's questions.
-const reviewOpen = new Map(); // card -> review panel opened or closed by hand; survives redraws. Untouched, a Not done or Unsure opens itself.
-const reviewAnswers = new Map(); // review receipt -> typed answers to its questions: a newer review's questions start from its own suggestions
-const readOnlyBox = (text, label) => el("textarea", { readOnly: true, rows: Math.min(24, text.split("\n").length + 2), value: text, ariaLabel: label });
-// F97 section 9: an orchestrator's self-finish, while its request stands (the step it is on or stopped at), its error, or its report.
-function doneReviewView(t) {
-  const sf = t.selfFinish, panel = reviewPanel(t);
-  if (!sf || !(sf.report || sf.error || t.finishAsked)) return panel;
-  return el("div", {}, el("div", { className: "completion" },
+// F103: an automatic finish that did not complete is in the error log; Show log opens the Entomatical Output channel.
+const showLogButton = (t) => button("Show log", () => send("showErrorLog", { id: t.id }), "Open the Entomatical Output channel, where each Finish that did not complete is logged");
+// An orchestrator's self-finish, while its request stands (the step it is on or stopped at), its error, or its report.
+function selfFinishView(t) {
+  const sf = t.selfFinish;
+  if (!sf || !(sf.report || sf.error || t.finishAsked)) return null;
+  return el("div", { className: "completion" },
     sf.step ? el("div", { className: "muted", role: "status", textContent: `Finishing: ${sf.step}` }) : null,
     sf.error ? el("div", { className: "error", role: "alert", textContent: sf.error }) : null,
     sf.report ? button("Open report", () => send("openReview", { id: t.id, kind: "report" })) : null,
-    sf.error ? showLogButton(t) : null), panel);
-}
-// F103: a review or an automatic finish that did not complete is in the error log; Show log opens the Entomatical Output channel.
-const showLogButton = (t) => button("Show log", () => send("showErrorLog", { id: t.id }), "Open the Entomatical Output channel, where each Review or Finish that did not complete is logged");
-function reviewPanel(t) {
-  const run = t.doneReviewRun, r = t.doneReview;
-  if (run) {
-    if (run.error) return el("div", { className: "completion" }, el("div", { className: "error", role: "alert", textContent: run.error }),
-      button("Dismiss", () => send("dismissReview", { id: t.id })), showLogButton(t));
-    return el("div", { className: "completion" },
-      el("div", { className: "muted", role: "status", textContent: run.model ? `Reviewing… (${run.model} · ${run.effort} effort)` : "Reviewing… (the agent's default model)" }),
-      el("div", { className: "row" }, showProgress(run.requestId), button("Cancel review", () => send("cancelReview", { id: t.id }))));
-  }
-  if (!r) return null;
-  const accept = r.verdict === "not-done" && !r.sent ? button("Accept prompt", () => send("acceptReview", { id: t.id }), "Send this prompt to the card's session") : null;
-  const openFindings = button("Open findings", () => send("openReview", { id: t.id, kind: "findings" }), "Open the review's findings, reasoning and prompt in an editor tab");
-  // With its setting off (F130) the panel is not drawn: the verdict chip and these two buttons stay. An Unsure review's questions are
-  // answered in the panel, so they need it on.
-  if (!shows("review")) return el("div", { className: "completion" }, el("div", { className: "row" }, accept, openFindings));
-  const word = r.verdict === "done" ? "Done" : r.verdict === "not-done" ? "Not done" : "Unsure";
-  const kids = [el("summary", { textContent: `Review: ${word}` })];
-  if (t.reviewFindings) kids.push(el("label", {}, "Review findings", readOnlyBox(t.reviewFindings, "Review findings")));
-  if (r.verdict === "not-done" && r.prompt) kids.push(el("label", {}, "Prompt for the session", readOnlyBox(r.prompt, "Prompt for the session")));
-  const row = [];
-  if (accept) row.push(accept);
-  if (r.sent === "copied") kids.push(el("div", { className: "muted", textContent: "On the clipboard: paste it into the session." }));
-  else if (r.sent) kids.push(el("div", { className: "muted", textContent: "Sent to the session." }));
-  if (r.verdict === "unsure" && r.questions?.length) {
-    const saved = reviewAnswers.get(r.receipt) || [];
-    const boxes = r.questions.map((q, i) => {
-      const box = el("textarea", { rows: 2, value: saved[i] ?? q.suggested ?? "", ariaLabel: q.question });
-      box.dataset.reviewAnswer = JSON.stringify([t.id, r.receipt, i]);
-      box.oninput = () => { saved[i] = box.value; reviewAnswers.set(r.receipt, saved); };
-      kids.push(el("label", {}, q.question, box)); return box;
-    });
-    // The host refuses a review of a card not in Review (canReview): the button waits, and the typed answers stay (reviewAnswers).
-    const sendAnswers = button("Send answers", () => send("reviewWork", { id: t.id, answers: answerText(r, boxes) }), "The reviewer reviews this card again with your answers");
-    sendAnswers.disabled = !!t.reviewBlocked;
-    row.push(sendAnswers);
-    if (t.reviewBlocked) kids.push(el("div", { className: "muted", textContent: `Send answers is off: ${t.reviewBlocked} Your answers are kept.` }));
-  }
-  row.push(openFindings);
-  kids.push(el("div", { className: "row" }, ...row));
-  return el("div", { className: "completion" }, el("details", { className: "rules", open: reviewOpen.get(t.id) ?? r.verdict !== "done", ontoggle(e) { reviewOpen.set(t.id, e.target.open); } }, ...kids));
-}
-
-// Historical comparisons remain readable on cards created before single-model completion rules.
-const rulesOpen = new Set(); // cards whose panel is open; survives redraws
-const yesNo = (b) => (b ? "yes" : "no");
-function rulesText(c) {
-  const rule = (name, r) => !r ? `${name}: no rule.` : r.error ? `${name} could not write a rule: ${r.error}`
-    : [`${name} (${r.model}):`, `Goal: ${r.goal}`, `Done when: ${r.doneWhen}`, `Checks: ${r.commands.length ? r.commands.join(" · ") : "none"}`].join("\n");
-  const j = c.judgment, rv = c.review;
-  const before = !j ? "" : j.error ? `Fable could not compare the rules: ${j.error}` : [`Fable before the start (${j.model}): used ${j.pick === "opus" ? "Opus" : "Haiku"}'s rule. Haiku good enough: ${yesNo(j.haikuGoodEnough)}.`, j.verdict].join("\n");
-  const after = !rv ? "Fable at Review: not yet. It judges once the work reaches Review and its checks have run."
-    : rv.error ? `Fable could not review the rules: ${rv.error}` : [`Fable at Review (${rv.model}): Haiku good enough: ${yesNo(rv.haikuGoodEnough)}.`, rv.checks, rv.verdict].join("\n");
-  return [rule("Haiku", c.haiku), rule("Opus", c.opus), before, after].filter(Boolean).join("\n\n");
-}
-function rulesPanel(t) {
-  const text = rulesText(t.completion);
-  return el("details", { className: "rules", open: rulesOpen.has(t.id), ontoggle(e) { if (e.target.open) rulesOpen.add(t.id); else rulesOpen.delete(t.id); } },
-    el("summary", { textContent: "Previous completion-rule comparison" }),
-    el("textarea", { readOnly: true, rows: Math.min(24, text.split("\n").length + 2), value: text, ariaLabel: "Completion rules and Fable's verdicts" }));
+    sf.error ? showLogButton(t) : null);
 }
 
 const detailOpen = new Set();

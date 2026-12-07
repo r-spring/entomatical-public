@@ -35,14 +35,19 @@ export interface StatusRecord {
   line: string;
 }
 
+const keyStr = (v: string | null | undefined) => (v == null ? "-" : `${v.length}:${v}`);
 /** The status record's fields that are not a change: a new record is written only when the rest differs. */
-export const CHANGE_KEY = (r: StatusRecord) => JSON.stringify({ ...r, at: 0, quiet: 0, line: "" });
+export const CHANGE_KEY = (r: StatusRecord) =>
+  `${keyStr(r.id)}|${r.launchState}|${r.status}|${r.since}|${keyStr(r.title)}|${r.checks ?? "-"}|${r.asks === null ? "-" : r.asks ? "1" : "0"}|${keyStr(r.repeating)}|${r.judged ?? "-"}|${keyStr(r.doing)}|${keyStr(r.last)}|${keyStr(r.watchedBy)}|${keyStr(r.openedBy)}|${r.role ?? "-"}|${r.chips.length}:${r.chips.map(keyStr).join(",")}`;
+
+const NON_LIVE_BOARD_EVENTS = new Set(["FolderFreed", "BattleRoyale", "HandoffArchive"]);
 
 /** The live line from the events file: the latest tool call's description while the turn is still running. */
 export function liveLine(events: HookEvent[]): { text: string; at: number } | undefined {
   for (let i = events.length - 1; i >= 0; i--) {
     const e = events[i];
     if (e.hook_event_name === "Stop" || e.hook_event_name === "StopFailure" || e.hook_event_name === "Interrupt") return undefined; // the turn ended
+    if (e.source === "board" && NON_LIVE_BOARD_EVENTS.has(e.hook_event_name ?? "")) continue;
     if (typeof e.desc === "string" && e.agent_id === undefined) return { text: e.desc, at: e.t };
   }
   return undefined;
@@ -67,7 +72,16 @@ export function eventLabel(e: HookEvent): string {
 const time = localTime;
 
 /** The last `n` events as timeline lines, oldest first. Subagent events are left out. */
-export const timeline = (events: HookEvent[], n = 20) => events.filter((e) => e.agent_id === undefined).slice(-n).map((e) => ({ t: e.t, text: `${time(e.t)} ${eventLabel(e)}` }));
+export function timeline(events: readonly HookEvent[], n = 20): { t: number; text: string }[] {
+  if (n <= 0) return [];
+  const picked: HookEvent[] = [];
+  for (let i = events.length - 1; i >= 0 && picked.length < n; i--) {
+    const e = events[i];
+    if (e.agent_id === undefined) picked.push(e);
+  }
+  picked.reverse();
+  return picked.map((e) => ({ t: e.t, text: `${time(e.t)} ${eventLabel(e)}` }));
+}
 
 /** Minutes since the card's last event, or null before any. */
 export const quietMinutes = (events: HookEvent[], now = Date.now()) => (events.length ? Math.max(0, Math.floor((now - events[events.length - 1].t) / 60_000)) : null);

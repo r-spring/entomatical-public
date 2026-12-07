@@ -5,11 +5,11 @@ import * as vscode from "vscode";
  * Untitled documents opened with that text were editable and asked to be saved on close (item 10 of session 3482f4's second review).
  * A content provider's documents are read-only. The text lives in memory only, newest 50 kept.
  */
-export const READONLY_SCHEME = "entomatical-text";
+const READONLY_SCHEME = "entomatical-text";
 const MAX_DOCS = 50;
 const MAX_BYTES = 32 * 1024 * 1024; // 32 MiB of retained UTF-16 code units
 
-export class ReadonlyDocs implements vscode.Disposable {
+class ReadonlyDocs implements vscode.Disposable {
   private readonly texts = new Map<string, string>();
   private totalBytes = 0;
   private next = 0;
@@ -111,10 +111,6 @@ export function readOnlyUri(name: string, text: string): vscode.Uri {
 
 /** The text behind a read-only URI (what the provider serves). */
 export const readOnlyText = (uri: vscode.Uri) => defaultDocs.text(uri);
-
-export function disposeReadOnlyDocs() {
-  defaultDocs.dispose();
-}
 
 export async function showReadOnly(name: string, text: string) {
   const doc = await vscode.workspace.openTextDocument(readOnlyUri(name, text));

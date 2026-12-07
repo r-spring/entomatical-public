@@ -9,13 +9,18 @@ import * as crypto from "crypto";
 import { spawn } from "child_process";
 import type { Board, Task } from "./board";
 import type { CodexModel } from "./codex";
-import { applyPick, type ActionPick } from "./action-picks";
-import { git } from "./git";
-import { readJson, type Receipt } from "./jobs";
-import { openReceipt } from "./helper-receipt";
-import { runCards } from "./orchestrator";
-import { failureReadout, newestModel, textCall, type HelperOutput, type TextVia } from "./worker";
+import type { ActionPick } from "./action-picks";
+import { git, gitWorktreeState } from "./git";
+import type { Receipt } from "./jobs";
+import type { HelperOutput, TextVia } from "./worker";
 import { programPath } from "./program";
+import { samePath } from "./workspace";
+
+const actionPicks = () => require("./action-picks") as typeof import("./action-picks");
+const helperReceipt = () => require("./helper-receipt") as typeof import("./helper-receipt");
+const jobsMod = () => require("./jobs") as typeof import("./jobs");
+const orchestratorMod = () => require("./orchestrator") as typeof import("./orchestrator");
+const workerMod = () => require("./worker") as typeof import("./worker");
 
 /** Change it in the same commit as any change to reviewPrompt's text. */
 export const REVIEW_PROMPT_VERSION = "review-2026-11-29.2";
@@ -75,7 +80,9 @@ export const REVIEW_WORK_SCHEMA = { type: "object", additionalProperties: false,
 export function validReview(value: unknown, spec: string[] | ReviewInput = []): ReviewResult {
   const input = Array.isArray(spec) ? undefined : spec;
   const run = input?.kind === "orchestrator" ? input : undefined;
-  const conditions = Array.isArray(spec) ? spec : reviewConditions(spec);
+  const declarations = run ? reviewDeclarations(run) : undefined;
+  const conditions = Array.isArray(spec) ? spec : declarations ? declarations.map(declaredText) : doneWhenConditions(spec.doneWhen);
+  const noDoneWhenChildren = run ? new Set(run.children.filter((c) => !doneWhenConditions(c.doneWhen).length).map((c) => c.id)) : undefined;
   const v = (value ?? {}) as Record<string, any>;
   const text = (x: unknown) => (typeof x === "string" ? x : "");
   const norm = (x: unknown) => { const s = text(x).trim().toLowerCase().replace(/[\s_]+/g, "-"); return s.startsWith("left-to-child") ? "left-to-child" : s; };
@@ -103,7 +110,8 @@ export function validReview(value: unknown, spec: string[] | ReviewInput = []): 
     }
     // A child with no Done when is judged on its whole prompt (runDeclarations), which a reviewer shortens rather than copies (card f69592,
     // 27 November 2026: Haiku wrote "[cb6713] Wake test child …" for an eight-line prompt, twice). There the number and the card id decide.
-    const owner = run ? promptOwner(run, index - 1) : undefined;
+    const declOwner = declarations?.[index - 1]?.[0];
+    const owner = declOwner && noDoneWhenChildren?.has(declOwner) ? declOwner : undefined;
     if (owner ? !finding.condition.trim().startsWith(`[${owner}]`) : looseText(finding.condition) !== looseText(conditions[index - 1])) throw new Error(`The reviewer's text does not match condition ${index}.`);
     findings[index - 1] = { ...finding, condition: conditions[index - 1], conditionIndex: index };
   }
@@ -123,7 +131,7 @@ export function validReview(value: unknown, spec: string[] | ReviewInput = []): 
   if (input?.kind === "card" && done) for (const f of findings)
     if (f.status === "left-to-child" && !supportsDelegation(input, f)) throw new Error(`Delegation needs evidence from a completed, accepted child for "${f.condition}".`);
   return { findings, other: text(v.other), explanation: text(v.explanation), verdict, prompt: done ? "" : prompt, questions: done ? [] : questions,
-    ...(run && verdict === "not-done" ? { declarations: reviewDeclarations(run) } : {}),
+    ...(run && verdict === "not-done" ? { declarations } : {}),
     ...(run && done ? { wholeRunEvidence: wholeRunEvidence(run.prompt, run.followUps, conditions, findings, run.approvalLines) } : {}) };
 }
 
@@ -156,8 +164,10 @@ export function repairReview(value: unknown, spec: string[] | ReviewInput, reaso
   const given = (Array.isArray(v.findings) ? v.findings : []).filter((f: any) => f && typeof f === "object");
   const read = (f: any, condition: string, conditionIndex?: number): ReviewFinding => ({ ...(conditionIndex ? { conditionIndex } : {}), condition,
     status: STATUSES.includes(norm(f?.status)) ? norm(f.status) : "cannot-tell", evidence: text(f?.evidence).trim() || "The reviewer gave no evidence for this condition." });
+  const byIndex = new Map<number, any>();
+  for (const x of given) if (Number.isInteger(x.conditionIndex) && !byIndex.has(x.conditionIndex)) byIndex.set(x.conditionIndex, x);
   const findings: ReviewFinding[] = conditions.map((condition, i) => {
-    const f = given.find((x: any) => x.conditionIndex === i + 1);
+    const f = byIndex.get(i + 1);
     return f ? read(f, condition, i + 1) : { conditionIndex: i + 1, condition, status: "cannot-tell", evidence: "The reviewer gave no finding for this condition." };
   });
   // Requirements the reviewer inferred (no Done when, or a run's master without one) have no fixed number: keep those it wrote.
@@ -197,11 +207,6 @@ export function runDeclarations(doneWhen: string | undefined, children: ChildRul
     return (declared.length ? declared : c.prompt?.trim() ? [c.prompt.trim()] : []).map((s): Declaration => [c.id, s]);
   })];
 }
-/** The child whose prompt stands as condition `i` of a run because it has no Done when; undefined for any other condition. */
-function promptOwner(run: ReviewInput, i: number): string | undefined {
-  const owner = reviewDeclarations(run)[i]?.[0];
-  return owner && !doneWhenConditions(run.children.find((c) => c.id === owner)?.doneWhen).length ? owner : undefined;
-}
 export function runConditions(doneWhen: string | undefined, children: ChildRule[]): string[] {
   return runDeclarations(doneWhen, children).map(declaredText);
 }
@@ -214,6 +219,21 @@ const scopeWords = (text: string, files: string[]): string[] => {
   return remainder.toLowerCase().match(/[\p{L}\p{N}_-]+/gu) ?? [];
 };
 
+const WAIVE_PREFIX = /^\s*Waive: [^\r\n]*(?:\r?\n|$)/;
+const TRIVIAL_MSG = /^(?:ship it|do it|do the work|deliver both|continue|resume|keep it required|yes|no)[.!]?$/i;
+const PATH_TOKEN = /^[\p{L}\p{N}_@.+ /-]+$/u;
+const ABBREV_TOKEN = /^(?:e\.g|i\.e)$/i;
+const HAS_EXT = /\.[a-z][\w-]*$/i;
+const SPECIAL_FILE = /^(?:README|LICENSE|Makefile|Dockerfile)$/i;
+const QUOTED_SPAN = /(?<![\p{L}\p{N}_])([`"'])([^\n]*?)\1/gu;
+const BARE_TOKEN = /[\p{L}\p{N}_@.+/\\-]+/gu;
+const FILE_EXISTS_RE = /\bfile\s+[`"']?([\w-]+)[`"']?\s+(?:exists|is present)\b/gi;
+const NOT_EXIST_RE = /^(?:the file )?(?:does|must|should) not exist$/;
+const REMOVAL_WORD_RE = /^(?:remove[ds]?|delete[ds]?|absent)$/;
+const ABSENCE_WORD_RE = /^(?:a|an|the|and|both|all|files?|must|should|be|is|are|does|do|not|exist|absent|remove[ds]?|delete[ds]?)$/;
+const NEGATION_RE = /\b(?:not|never|without)\b|n['’]t\b/i;
+const STOP_WORD_RE = /^(?:the|and|for|are|was|has|have|with|from|must|should|shall|file|output|does|that|this|test|check|pass|passes|exists|contains)$/;
+
 /** Preserve the human wording in a numbered slot unless an equivalent master rule already covers it. */
 export function reviewDeclarations(input: RunScope): Declaration[] {
   const declared = runDeclarations(input.doneWhen, input.children);
@@ -222,9 +242,9 @@ export function reviewDeclarations(input: RunScope): Declaration[] {
     return files.length && scopeWords(s, files).every(w => presenceWords.test(w)) ? JSON.stringify(files.sort()) : looseText(s);
   };
   const seen = new Set(declared.filter(([owner]) => owner === null).map(([, rule]) => key(rule)));
-  const messages = [input.prompt, ...(input.followUps ?? []).map(text => text.replace(/^\s*Waive: [^\r\n]*(?:\r?\n|$)/, ""))];
+  const messages = [input.prompt, ...(input.followUps ?? []).map(text => text.replace(WAIVE_PREFIX, ""))];
   for (const condition of messages.flatMap(doneWhenConditions)) {
-    if (/^(?:ship it|do it|do the work|deliver both|continue|resume|keep it required|yes|no)[.!]?$/i.test(condition)) continue;
+    if (TRIVIAL_MSG.test(condition)) continue;
     const id = key(condition);
     if (!seen.has(id)) { declared.push([null, condition]); seen.add(id); }
   }
@@ -244,15 +264,15 @@ function pathsIn(text: string): string[] {
   const paths = new Set<string>();
   const add = (raw: string) => {
     const token = raw.replace(/[.,;:!?]+$/, "").replace(/\\/g, "/").replace(/^\.\//, "");
-    if (!/^[\p{L}\p{N}_@.+ /-]+$/u.test(token) || /^(?:e\.g|i\.e)$/i.test(token)) return false;
-    if (!/\.[a-z][\w-]*$/i.test(token) && !token.includes("/") && !/^(?:README|LICENSE|Makefile|Dockerfile)$/i.test(token)) return false;
+    if (!PATH_TOKEN.test(token) || ABBREV_TOKEN.test(token)) return false;
+    if (!HAS_EXT.test(token) && !token.includes("/") && !SPECIAL_FILE.test(token)) return false;
     paths.add(token);
     return true;
   };
-  const bare = text.replace(/(?<![\p{L}\p{N}_])([`"'])([^\n]*?)\1/gu, (span, _quote, value: string) => add(value) ? " " : span);
-  for (const token of bare.match(/[\p{L}\p{N}_@.+/\\-]+/gu) ?? []) add(token);
+  const bare = text.replace(QUOTED_SPAN, (span, _quote, value: string) => add(value) ? " " : span);
+  for (const token of bare.match(BARE_TOKEN) ?? []) add(token);
   // A bare extensionless filename can be explicit too, e.g. "the file BUILD exists".
-  for (const m of text.matchAll(/\bfile\s+[`"']?([\w-]+)[`"']?\s+(?:exists|is present)\b/gi)) paths.add(m[1]);
+  for (const m of text.matchAll(FILE_EXISTS_RE)) paths.add(m[1]);
   return [...paths];
 }
 
@@ -264,29 +284,34 @@ function supportsFinding(input: ReviewInput, finding: ReviewFinding): boolean {
 
   const paths = pathsIn(condition);
   const words = scopeWords(condition, paths);
-  if (paths.length && (words.includes("not") ? /^(?:the file )?(?:does|must|should) not exist$/.test(words.join(" ")) : words.some(w => /^(?:remove[ds]?|delete[ds]?|absent)$/.test(w)))
-      && words.every(w => /^(?:a|an|the|and|both|all|files?|must|should|be|is|are|does|do|not|exist|absent|remove[ds]?|delete[ds]?)$/.test(w))) {
-    return paths.every(f => input.work.removed.includes(f) && !input.candidateFiles?.includes(f) && lines.includes("Removed: " + f));
+  const removedSet = input.work?.removed?.length ? new Set(input.work.removed) : undefined;
+  const candidateSet = input.candidateFiles ? new Set(input.candidateFiles) : undefined;
+  const lineSet = new Set(lines);
+  if (paths.length && (words.includes("not") ? NOT_EXIST_RE.test(words.join(" ")) : words.some(w => REMOVAL_WORD_RE.test(w)))
+      && words.every(w => ABSENCE_WORD_RE.test(w))) {
+    return paths.every(f => !!removedSet?.has(f) && !candidateSet?.has(f) && lineSet.has("Removed: " + f));
   }
   const files = lines.filter(s => s.startsWith("File: ")).map(s => s.slice(6));
+  const fileSet = new Set(files);
   // A move or replacement names its historical input as well as its deliverable. Require the observed removal
   // for that role. Every other named path still needs its own presence evidence, including the destination.
-  const retired = paths.filter(file => {
-    if (/\b(?:not|never|without)\b|n['’]t\b/i.test(condition)) return false;
+  const negated = NEGATION_RE.test(condition);
+  const retired = negated ? [] : paths.filter(file => {
     const name = "[`\"']?" + escapeRe(file) + "[`\"']?";
     return new RegExp("\\b(?:rename|move|replace)\\s+(?:the file\\s+)?" + name + "\\s+(?:to|as|with)\\s", "i").test(condition)
       || new RegExp("\\b(?:remove|delete)\\s+(?:the file\\s+)?" + name + "(?=\\s+(?:and|then)\\b|\\s*[,;.!](?:\\s|$)|$)", "i").test(condition)
       || new RegExp("(?:^|\\s)" + name + "\\s+(?:(?:is|was|must be|should be)\\s+)?(?:renamed|moved|replaced)\\s+(?:to|as|with)\\s", "i").test(condition);
   });
-  if (retired.some(f => !input.work.removed.includes(f) || input.candidateFiles?.includes(f) || !lines.includes("Removed: " + f))) return false;
-  const outputs = paths.filter(f => !retired.includes(f));
+  const retiredSet = new Set(retired);
+  if (retired.some(f => !removedSet?.has(f) || candidateSet?.has(f) || !lineSet.has("Removed: " + f))) return false;
+  const outputs = paths.filter(f => !retiredSet.has(f));
   // A diff can describe a deletion. Only the candidate inventory can establish presence, including an unchanged output.
-  if (files.some(f => !input.candidateFiles?.includes(f)) || outputs.some(f => !files.includes(f))) return false;
+  if (files.some(f => !candidateSet?.has(f)) || outputs.some(f => !fileSet.has(f))) return false;
   if (paths.length && words.every(w => presenceWords.test(w))) return true;
 
   // For a behavior or content claim the source name alone proves nothing. Bind a literal observation to its cited source
   // and to language in this condition. The reviewer judges meaning; ambiguous evidence is referred back for clarification.
-  const terms = words.filter(w => w.length > 2 && !/^(?:the|and|for|are|was|has|have|with|from|must|should|shall|file|output|does|that|this|test|check|pass|passes|exists|contains)$/.test(w));
+  const terms = words.filter(w => w.length > 2 && !STOP_WORD_RE.test(w));
   const why = lines.find(s => s.startsWith("Why: "))?.slice(5).trim();
   const supported = new Set<string>();
   for (const [i, source] of lines.entries()) {
@@ -342,14 +367,53 @@ export function canReview(t: Task, tasks: Task[]): string | undefined {
 }
 
 /**
+ * GAP-01: whether an ordinary card with `autoReview` enabled should trigger one automatic Review for its current entry into Review.
+ * Never applies to orchestrator, plan or battle cards, never re-triggers for the same Review entry across reload, and waits for
+ * running acceptance checks so the reviewer sees their result. Never grants Finish permission.
+ */
+export function canAutoReview(t: Task, tasks: Task[]): { ok: true; entryAt: string } | { ok: false; wait?: "checks" } {
+  if (!t.autoReview || t.status !== "review") return { ok: false };
+  if (t.orchestrator || t.planRun || t.battle || t.finishAsked || t.interrupted || t.cancelled || t.discarded) return { ok: false };
+  if (canReview(t, tasks)) return { ok: false };
+  const entryAt = t.statusAt ?? t.updatedAt;
+  if (!entryAt) return { ok: false };
+  if (t.autoReviewedAt === entryAt) return { ok: false };
+  if (t.doneReview?.at && Date.parse(t.doneReview.at) >= Date.parse(entryAt)) return { ok: false };
+  if (t.checks?.status === "running") return { ok: false, wait: "checks" };
+  return { ok: true, entryAt };
+}
+
+/**
+ * GAP-01: triggers one automatic Review when an ordinary card enters Review with `autoReview` enabled.
+ * Records `autoReviewedAt` before calling the reviewer so reload or duplicate events never re-trigger, while a later genuine turn
+ * advances `statusAt` and gets a fresh review. Surfaces the verdict via the card's existing chip + `notify`; never calls Finish.
+ */
+export async function maybeAutoReview(
+  board: Board,
+  task: Task,
+  deps: {
+    review: (task: Task, opts: { auto: true }) => Promise<DoneReview>;
+    notify?: (task: Task, review: DoneReview) => void;
+  },
+): Promise<DoneReview | undefined> {
+  if (!board.isOwner()) return undefined;
+  const check = canAutoReview(task, board.tasks);
+  if (!check.ok) return undefined;
+  board.update(task, { autoReviewedAt: check.entryAt });
+  const review = await deps.review(task, { auto: true });
+  deps.notify?.(board.get(task.id) ?? task, review);
+  return review;
+}
+
+/**
  * Claude: Fable at medium. Codex: the newest Astra at medium, refused when it does not list medium. Grok, Antigravity: the agent's default.
  * pick: the Review button's right-click default (F102, src/action-picks.ts), applied only on the provider it was picked for.
  */
 export function reviewerModel(provider: Task["provider"], codex: CodexModel[], pick?: ActionPick): { model: string; effort: string } {
-  const c = applyPick(provider ?? "claude", pick, () => {
+  const c = actionPicks().applyPick(provider ?? "claude", pick, () => {
     if (!provider) return { model: "fable", effort: "medium" };
     if (provider !== "codex") return { model: "", effort: "" };
-    const model = newestModel(codex, "astra");
+    const model = workerMod().newestModel(codex, "astra");
     if (!codex.find((m) => m.model === model)?.efforts.includes("medium")) throw new Error(`${model} does not list medium effort.`);
     return { model, effort: "medium" };
   }, codex);
@@ -367,14 +431,32 @@ function noise(file: string, tracked: boolean): boolean {
   return tracked ? OUTPUT_DIRS.has(dirs[0]) : dirs.some(dir => OUTPUT_DIRS.has(dir));
 }
 const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-/** The path or base name appears in the hint as a whole name: "a.ts" does not match "data.ts". */
-const named = (hint: string, f: string) => [f, path.posix.basename(f)].some((n) => new RegExp(`(^|[^\\w.-])${escapeRe(n)}(?![\\w-])`).test(hint));
+/** A character that continues a name: what `\w` and "-" match, as the old pattern `(^|[^\w.-])name(?![\w-])` had it ("." counts only before). */
+const wordChar = (c: string | undefined) => !!c && /[\w-]/.test(c);
+/** The path or base name appears in the hint as a whole name: "a.ts" does not match "data.ts". A scan, not a RegExp built per file. */
+const named = (hint: string, f: string) => [f, path.posix.basename(f)].some((n) => {
+  if (!n) return /(^|[^\w.-])(?![\w-])/.test(hint); // what the pattern did with an empty name
+  for (let at = hint.indexOf(n); at >= 0; at = hint.indexOf(n, at + 1)) {
+    const before = hint[at - 1];
+    if ((at === 0 || !(wordChar(before) || before === ".")) && !wordChar(hint[at + n.length])) return true;
+  }
+  return false;
+});
 
 /** A test file: one under a test, tests, spec or __tests__ folder, or named *.test.* or *.spec.* ("latest.ts" is not one). */
 const isTest = (f: string) => /(^|\/)(test|tests|spec|__tests__)\//i.test(f) || /\.(test|spec)\./i.test(path.posix.basename(f));
 
 /** Logs, captured output and data: read last, since a card's evidence files can be ten times the cap (card 20071c, 11 November 2026: 3.0 of its 3.1 million characters). */
 const DATA = /\.(txt|log|json|jsonl|ndjson|csv|tsv|svg)$/i;
+const MARKDOWN = /\.mdx?$/i;
+/** A diff line the new version of a file holds: an added line (not the "+++ " header) or a context line. */
+const KEPT_LINE = /^(?:\+(?!\+\+ )| )/;
+/** Independent reads run at once; a failure is still taken in the order they are listed, as when they ran one after another. */
+async function allInOrder<T extends readonly unknown[]>(reads: T): Promise<{ -readonly [K in keyof T]: Awaited<T[K]> }> {
+  const settled = await Promise.allSettled(reads);
+  for (const r of settled) if (r.status === "rejected") throw r.reason;
+  return settled.map((r) => (r as PromiseFulfilledResult<unknown>).value) as { -readonly [K in keyof T]: Awaited<T[K]> };
+}
 /** A HEAD-log action that made a commit in the worktree (commit, amend, a rebase's pick, cherry-pick, revert), as against moving onto one (merge, pull, reset, checkout). */
 const MADE_HERE = /^(commit|cherry-pick|revert|am)\b|^[^:]*\((pick|reword|edit|squash|fixup|continue)\):/;
 /** A HEAD-log merge and the branch it merged: `git merge task/x` ("merge task/x: Merge made …" or "… Fast-forward"), or one committed by hand after a conflict. */
@@ -406,22 +488,28 @@ export async function workBase(worktree: string, against: string, merged?: strin
   if (!present(worktree)) throw new Error(GONE);
   const sh = (...args: string[]) => git(worktree, args);
   const lines = (text: string) => text.split("\n").filter(Boolean);
-  const base = await sh("merge-base", "HEAD", against), plain = { base };
-  const log = lines(await sh("reflog", "--format=%H %gs").catch(() => "")).map((l) => l.split(" ")).map(([hash, ...action]) => ({ hash, action: action.join(" ") })); // newest first
+  // Three independent reads at once: the merge base (its failure still stops the review), the HEAD log and the branch's own first entry.
+  const [baseRead, logText, born] = await Promise.allSettled([sh("merge-base", "HEAD", against), sh("reflog", "--format=%H %gs").catch(() => ""),
+    sh("symbolic-ref", "--short", "-q", "HEAD").then((branch) => sh("reflog", "show", "--format=%H", branch)).then((text) => lines(text).at(-1), () => undefined)]);
+  if (baseRead.status === "rejected") throw baseRead.reason;
+  const base = baseRead.value, plain = { base };
+  const log = lines(logText.status === "fulfilled" ? logText.value : "").map((l) => l.split(" ")).map(([hash, ...action]) => ({ hash, action: action.join(" ") })); // newest first
   const made = new Set(log.filter((e) => MADE_HERE.test(e.action)).map((e) => e.hash));
-  for (const [i, e] of log.entries()) {
+  // Each merge of a card under this one: the commits it added, all merges read at once.
+  await Promise.all(log.map(async (e, i) => {
     const m = MERGE_OF.exec(e.action), name = m?.[1] ?? m?.[2];
-    if (!name || !merged?.some((b) => name === b || name.endsWith(`/${b}`))) continue; // "origin/task/x" is task/x
+    if (!name || !merged?.some((b) => name === b || name.endsWith(`/${b}`))) return; // "origin/task/x" is task/x
     // HEAD before the merge: a merge commit's first parent; for a fast-forward, the log's entry before it.
     const before = await sh("rev-parse", "--verify", "-q", `${e.hash}^2`).then(() => `${e.hash}^1`, () => log[i + 1]?.hash);
     if (before) for (const c of lines(await sh("rev-list", "--no-merges", `${before}..${e.hash}`).catch(() => ""))) made.add(c);
-  }
+  }));
   const start = log.at(-1)?.hash;
-  const born = await sh("symbolic-ref", "--short", "-q", "HEAD").then((branch) => sh("reflog", "show", "--format=%H", branch)).then((text) => lines(text).at(-1), () => undefined);
-  if (!start || start !== born) return plain;
+  if (!start || start !== (born.status === "fulfilled" ? born.value : undefined)) return plain;
   // An amended or rebased commit's old hash is in the log but no longer in HEAD.
-  const own = lines(await sh("rev-list", "--topo-order", "--no-merges", `${start}..HEAD`).catch(() => "")).filter((c) => made.has(c));
-  const othersSince = !merged && lines(await sh("rev-list", "--no-merges", `${base}..HEAD`)).some((c) => !made.has(c));
+  const [ownText, since] = await Promise.all([sh("rev-list", "--topo-order", "--no-merges", `${start}..HEAD`).catch(() => ""),
+    merged ? undefined : sh("rev-list", "--no-merges", `${base}..HEAD`)]);
+  const own = lines(ownText).filter((c) => made.has(c));
+  const othersSince = since !== undefined && lines(since).some((c) => !made.has(c));
   const oldest = own.at(-1);
   // No commit of its own, on top of commits it moved onto: only what is not committed yet is its work.
   if (!oldest) return othersSince ? { base: await sh("rev-parse", "HEAD"), own: [] } : plain;
@@ -444,21 +532,29 @@ export async function gatherWork(worktree: string, base: string, hint = "", cap:
   own?: string[]): Promise<GatheredWork> {
   if (!present(worktree)) throw new Error(GONE);
   const sh = (...args: string[]) => git(worktree, args);
-  // One record per commit: "\x01<hash> <short hash> <subject>\0", then "\n" and each file it changed with "\0" after it (none for a merge).
-  const all = (await sh("log", "-z", "--name-only", "--no-renames", "--format=%x01%H %h %s", `${base}..HEAD`)).split("\x01").filter(Boolean).map((record) => {
+  // Four independent reads at once (a failure is taken in the order they ran in before): the commits since base with their files, the
+  // files not yet committed (only with `own`), the numstat from base and the untracked files.
+  const [logText, uncommitted, numstat, others] = await allInOrder([
+    // One record per commit: "\x01<hash> <short hash> <subject>\0", then "\n" and each file it changed with "\0" after it (none for a merge).
+    sh("log", "-z", "--name-only", "--no-renames", "--format=%x01%H %h %s", `${base}..HEAD`),
+    own ? sh("diff", "-z", "--name-only", "--no-renames", "HEAD") : "",
+    // -z: raw paths, not C-quoted; --no-renames: each path is one `git diff -- <path>` can take.
+    sh("diff", "-z", "--numstat", "--no-renames", base),
+    sh("ls-files", "-z", "--others", "--exclude-standard")] as const);
+  const all = logText.split("\x01").filter(Boolean).map((record) => {
     const [head, ...names] = record.split("\0"), [hash, ...line] = head.split(" ");
     return { hash, line: line.join(" "), files: names.map((n) => n.replace(/^\n/, "")).filter(Boolean) };
   });
-  const commits = own ? all.filter((c) => own.includes(c.hash)) : all;
-  const mine = own ? new Set([...commits.flatMap((c) => c.files), ...(await sh("diff", "-z", "--name-only", "--no-renames", "HEAD")).split("\0")]) : undefined;
+  const ownSet = own && new Set(own);
+  const commits = ownSet ? all.filter((c) => ownSet.has(c.hash)) : all;
+  const mine = ownSet ? new Set([...commits.flatMap((c) => c.files), ...uncommitted.split("\0")]) : undefined;
   // A file's diff runs from base to the worktree, so one that a commit merged in since also changed shows that change too: named, not hidden.
-  const shared = own && mine ? [...new Set(all.filter((c) => !own.includes(c.hash)).flatMap((c) => c.files))].filter((f) => mine.has(f)) : [];
+  const shared = ownSet && mine ? [...new Set(all.filter((c) => !ownSet.has(c.hash)).flatMap((c) => c.files))].filter((f) => mine.has(f)) : [];
   const cut: string[] = [], skipped: string[] = [], stat: string[] = [];
-  const rank = (f: string) => (named(hint, f) ? 0 : DATA.test(f) ? 4 : /\.mdx?$/i.test(f) ? 3 : isTest(f) ? 2 : 1);
+  const rank = (f: string) => (named(hint, f) ? 0 : DATA.test(f) ? 4 : MARKDOWN.test(f) ? 3 : isTest(f) ? 2 : 1);
   const trackedItems: { file: string; rank: number; minLen: number; order: number }[] = [];
   let orderSeq = 0;
-  // -z: raw paths, not C-quoted; --no-renames: each path is one `git diff -- <path>` can take.
-  for (const entry of (await sh("diff", "-z", "--numstat", "--no-renames", base)).split("\0").filter(Boolean)) {
+  for (const entry of numstat.split("\0").filter(Boolean)) {
     const [added, deleted, ...rest] = entry.split("\t"), file = rest.join("\t");
     if (mine && !mine.has(file)) continue;
     stat.push(added === "-" ? `${file} | binary` : `${file} | +${added} -${deleted}`); // whole paths: `git diff --stat` shortens a long one
@@ -469,17 +565,14 @@ export async function gatherWork(worktree: string, base: string, hint = "", cap:
       trackedItems.push({ file, rank: rank(file), minLen: linesChanged * 2, order: orderSeq++ });
     }
   }
-  const untrackedFiles = (await sh("ls-files", "-z", "--others", "--exclude-standard")).split("\0").filter(Boolean);
+  const untrackedFiles = others.split("\0").filter(Boolean);
   const untrackedItems: { file: string; rank: number; size: number; order: number }[] = [];
-  for (const f of untrackedFiles) {
-    const file = path.join(worktree, f);
-    if (noise(f, false)) { skipped.push(f); continue; }
-    try {
-      // Only regular files are read: a symlink, FIFO or device is left out, and so is a nested repository's folder.
-      const st = fs.lstatSync(file);
-      if (!st.isFile()) { skipped.push(f); continue; }
-      untrackedItems.push({ file: f, rank: rank(f), size: st.size, order: orderSeq++ });
-    } catch { skipped.push(f); continue; } // gone since the listing
+  // Only regular files are read: a symlink, FIFO or device is left out, and so is a nested repository's folder. Stat them all at once.
+  const stats = await Promise.all(untrackedFiles.map((f) => noise(f, false) ? "noise" as const : fs.promises.lstat(path.join(worktree, f)).catch(() => undefined)));
+  for (const [i, f] of untrackedFiles.entries()) {
+    const st = stats[i];
+    if (st === "noise" || !st?.isFile()) { skipped.push(f); continue; } // left out by rule, gone since the listing, or no regular file
+    untrackedItems.push({ file: f, rank: rank(f), size: st.size, order: orderSeq++ });
   }
   const diffs: string[] = [], texts: string[] = [], removed: string[] = [], fileLines = new Map<string, string[]>();
   let used = 0;
@@ -535,7 +628,7 @@ export async function gatherWork(worktree: string, base: string, hint = "", cap:
       let text: string | undefined;
       try {
         // A file of more than 4 bytes per allowed character cannot fit, so it is not read.
-        if (item.size <= cap.untracked * 4) text = fs.readFileSync(path.join(worktree, item.file), "utf8");
+        if (item.size <= cap.untracked * 4) text = await fs.promises.readFile(path.join(worktree, item.file), "utf8");
       } catch { skipped.push(item.file); continue; } // gone since the listing
       if (text?.includes("\0")) { skipped.push(item.file); continue; }
       const full = text !== undefined && text.length <= cap.untracked ? `=== ${item.file} ===\n${text}` : undefined;
@@ -548,7 +641,7 @@ export async function gatherWork(worktree: string, base: string, hint = "", cap:
       if (p.text === undefined || used + p.text.length > cap.diff) { cut.push(p.file); continue; }
       const lines = p.text.split(/\r?\n/);
       if (!p.untracked && lines[1]?.startsWith("deleted file mode ")) removed.push(p.file);
-      fileLines.set(p.file, (p.untracked ? lines.slice(1) : lines.filter(l => /^(?:\+(?!\+\+ )| )/.test(l)).map(l => l.slice(1))).map(l => l.trim()).filter(Boolean));
+      fileLines.set(p.file, (p.untracked ? lines.slice(1) : lines.filter(l => KEPT_LINE.test(l)).map(l => l.slice(1))).map(l => l.trim()).filter(Boolean));
       (p.untracked ? texts : diffs).push(p.text); used += p.text.length + (p.untracked ? 2 : 1);
     }
   }
@@ -569,14 +662,37 @@ async function checkResults(task: Task, worktree: string, rule: Task["completion
   if (k?.status !== "complete") return {};
   const passedChecks = new Map<string, string[]>();
   const saved = <T>(name: string) => {
-    try { return k.run ? readJson<T>(path.join(k.run, name)) : undefined; } catch { return undefined; }
+    try { return k.run ? jobsMod().readJson<T>(path.join(k.run, name)) : undefined; } catch { return undefined; }
   };
+  const required = (rule?.commands ?? []).filter((c): c is string => typeof c === "string" && !!c.trim());
+  const requiredLines = required.length
+    ? ["Current rule still requires checking:", ...required.map((c, i) => `${i + 1}. ${c}`)]
+    : ["Current rule requires no check commands."];
   const job = saved<Pick<Receipt, "revision" | "at" | "phase" | "ruleId"> & { commands: string[]; clean?: boolean; cwd?: string }>("job.json");
-  if (!job || !Array.isArray(job.commands) || !job.commands.length || !job.commands.every(c => typeof c === "string" && c.trim()))
-    return { checks: "Current coverage unknown. The saved job has no verifiable command list. Retry checks to verify the current rule.", passedChecks };
+  if (!job || !Array.isArray(job.commands) || !job.commands.length || !job.commands.every(c => typeof c === "string" && c.trim())) {
+    return {
+      checks: [
+        "Current coverage unknown. The saved job has no verifiable command list. Retry checks to verify the current rule.",
+        "Commands that ran: unknown (the saved job record is missing or invalid).",
+        ...requiredLines,
+      ].join("\n"),
+      passedChecks,
+    };
+  }
   const receipt = saved<Receipt>("receipt.json");
-  if (receipt?.commands !== undefined && JSON.stringify(receipt.commands) !== JSON.stringify(job.commands))
-    return { checks: "Current coverage unknown. The saved job and receipt disagree on command order or identity. Retry checks to verify the current rule.", passedChecks };
+  if (receipt?.commands !== undefined && JSON.stringify(receipt.commands) !== JSON.stringify(job.commands)) {
+    return {
+      checks: [
+        "Current coverage unknown. The saved job and receipt disagree on command order or identity. Retry checks to verify the current rule.",
+        "Saved job commands:",
+        ...job.commands.map((c, i) => `${i + 1}. ${c}`),
+        "Saved receipt commands:",
+        ...(Array.isArray(receipt.commands) && receipt.commands.length ? receipt.commands.map((c, i) => `${i + 1}. ${c}`) : ["(none)"]),
+        ...requiredLines,
+      ].join("\n"),
+      passedChecks,
+    };
+  }
   const passed = receipt?.status === "complete" && receipt.checksPassed === true
     && receipt.revision === job.revision && receipt.at === job.at && receipt.phase === job.phase && receipt.ruleId === job.ruleId;
   const recorded = passed && Array.isArray(receipt.commands) && !!job.ruleId && !!job.revision && !!job.cwd && !!job.at && !!job.phase
@@ -585,23 +701,27 @@ async function checkResults(task: Task, worktree: string, rule: Task["completion
   const reasons: string[] = [];
   if (JSON.stringify(job.commands) !== JSON.stringify(rule?.commands)) reasons.push("The commands or their order changed.");
   if (job.ruleId && job.ruleId !== checkRuleId(task.prompt, rule, children)) reasons.push("The completion rule changed.");
-  const sameDir = (a: string, b: string) => {
-    const ra = path.resolve(a), rb = path.resolve(b);
-    return process.platform === "win32" ? ra.toLowerCase() === rb.toLowerCase() : ra === rb;
-  };
-  if (job.cwd && !sameDir(job.cwd, worktree)) reasons.push("The job ran in a different worktree.");
+  if (job.cwd && !samePath(job.cwd, worktree)) reasons.push("The job ran in a different worktree.");
   if (job.phase && job.phase !== (task.orchestrator ? "delivery" : "task")) reasons.push("The check phase changed.");
-  const head = await git(worktree, ["rev-parse", "HEAD"]);
-  if (job.revision && job.revision !== head) reasons.push(`The job ran on an older revision than the worktree's HEAD (${head}).`);
+  // HEAD and whether anything is uncommitted (untracked files and submodules included), from one status spawn.
+  const { head, clean } = await gitWorktreeState(worktree, { untracked: "all", ignoreSubmodules: "none" });
+  if (job.revision && job.revision !== head) {
+    const merged = await git(worktree, ["rev-list", "--merges", "--max-count=1", `${job.revision}..${head}`]).catch(() => "");
+    reasons.push(merged
+      ? `The job ran on an older revision (${job.revision.slice(0, 7)}) before a merge moved HEAD to ${head}.`
+      : `The job ran on an older revision than the worktree's HEAD (${head}).`);
+  }
   if (job.clean === false || k.clean === false) reasons.push("The run did not verify a clean worktree.");
-  if (await git(worktree, ["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"])) reasons.push("The current worktree has uncommitted changes.");
+  if (!clean) reasons.push("The current worktree has uncommitted changes.");
   const current = recorded && !reasons.length;
   const coverage = current ? "This run matches the current commands, completion rule and clean revision. Use its output only for conditions it demonstrates."
     : [recorded ? "Current coverage stale." : "Current coverage unknown. The saved run metadata is missing or inconsistent.", ...reasons,
       "Use this run as history only. Retry checks to verify the current rule."].join(" ");
   const checks = [coverage, `Saved job on revision ${job.revision ?? "(not recorded)"} at ${job.at ?? "(time not recorded)"}.`,
     passed ? "Its commands all exited 0:" : "Its commands (a matching passing receipt is unavailable):",
-    ...job.commands.map((c, i) => `${i + 1}. ${c}`)];
+    ...job.commands.map((c, i) => `${i + 1}. ${c}`),
+    ...(current ? [] : requiredLines)];
+  const { failureReadout } = workerMod();
   for (const [i, command] of job.commands.entries()) {
     const lines = failureReadout(path.join(k.run, `check-${i}.log`)).tail.split("\n").slice(-20);
     checks.push(`\nLast 20 lines of check ${i + 1} (${command}):\n${lines.join("\n") || "(no output)"}`);
@@ -623,7 +743,7 @@ const REPLY_KEPT = 20_000;
 export async function cardWork(board: Board, task: Task): Promise<{ base: string; own?: string[] }> {
   if (!task.worktree || !present(task.worktree)) throw new Error(GONE);
   const against = (task.parentId ? board.get(task.parentId)?.branch : undefined) ?? await git(board.repo, ["rev-parse", "HEAD"]);
-  const under = isTop(task) ? runCards(task.id, board.tasks) : board.tasks.filter((t) => t.parentId === task.id || t.openedBy === task.id);
+  const under = isTop(task) ? orchestratorMod().runCards(task.id, board.tasks) : board.tasks.filter((t) => t.parentId === task.id || t.openedBy === task.id);
   return workBase(task.worktree, against, isTop(task) || under.length ? under.flatMap((t) => (t.branch ? [t.branch] : [])) : undefined);
 }
 
@@ -649,12 +769,14 @@ function developerAnswers(questions: ReviewQuestion[], answers = ""): string[] {
 const waiverText = (condition: string, index: number) => `Waive: ${index + 1}. ${condition.replace(/\s+/g, " ").trim()}`;
 
 function applyWaivers(input: ReviewInput, findings: ReviewFinding[]): boolean {
+  if (!input.approvalLines?.length) return false;
+  const approvals = new Set(input.approvalLines);
   let clearedBlocker = false;
   for (const [i, finding] of findings.entries()) {
     const evidence = finding.conditionIndex === undefined
       ? `Waive: ${finding.condition.replace(/\s+/g, " ").trim()}`
       : waiverText(finding.condition, finding.conditionIndex - 1);
-    if (!input.approvalLines?.includes(evidence)) continue;
+    if (!approvals.has(evidence)) continue;
     clearedBlocker ||= finding.status === "not-met" || finding.status === "cannot-tell";
     findings[i] = { ...finding, status: "met", evidence };
   }
@@ -680,10 +802,13 @@ export function runReviewScope(board: Board, task: Task, children: ChildRule[]) 
   const input = { prompt: originalPrompt(task), doneWhen: task.completion?.doneWhen, followUps, children };
   const declarations = reviewDeclarations(input);
   const conditions = declarations.map(declaredText);
-  const approvalLines = conditions.flatMap((condition, i) => {
-    const occurrence = conditions.slice(0, i).filter(s => s === condition).length;
-    return task.reviewScope?.waivers.some(w => w.condition === condition && w.occurrence === occurrence) ? [waiverText(condition, i)] : [];
-  });
+  const waiverSet = task.reviewScope?.waivers.length ? new Set(task.reviewScope.waivers.map(w => `${w.occurrence}\0${w.condition}`)) : undefined;
+  const seen = new Map<string, number>();
+  const approvalLines = waiverSet ? conditions.flatMap((condition, i) => {
+    const occurrence = seen.get(condition) ?? 0;
+    seen.set(condition, occurrence + 1);
+    return waiverSet.has(`${occurrence}\0${condition}`) ? [waiverText(condition, i)] : [];
+  }) : [];
   return { ...input, declarations, conditions, approvalLines };
 }
 
@@ -723,23 +848,25 @@ export async function reviewInput(board: Board, task: Task, answers?: string): P
   let followUps = top ? board.reviewFollowUps(task) : board.prompts(task, Infinity).slice(1).map((e) => e.text);
   // A file the developer's answers name, or the last review could not see ("cannot tell": it was cut), goes first this time.
   const unseen = (task.doneReview?.findings ?? []).filter((f) => f.status === "cannot-tell").map((f) => f.evidence);
-  const work = await gatherWork(task.worktree, base, [top ? originalPrompt(task) : task.prompt, ...followUps, ...(task.reviewScope?.additions ?? []), c?.doneWhen ?? "", answers ?? "", ...unseen].join("\n"), undefined, own);
-  const children: ReviewChild[] = [];
-  if (top) for (const t of runCards(task.id, board.tasks))
-    children.push({ id: t.id, title: t.title, column: column(t), doneWhen: t.completion?.doneWhen, prompt: t.prompt, unmerged: await board.unmergedWork(t, task.branch ?? "HEAD") });
-  else for (const t of board.tasks) if (t.parentId === task.id) {
-    const receipt = t.integrated?.into === task.id ? t.integrated : undefined;
-    const candidate = task.branch && `refs/heads/${task.branch}`;
-    const contains = (head: string) => git(board.repo, ["merge-base", "--is-ancestor", head, candidate!]).then(() => true, () => false);
-    const accepted = !!candidate && t.status === "done" && !t.cancelled && !t.discarded && (t.branch
-      ? await contains(`refs/heads/${t.branch}`) && !await board.unmergedWork(t, task.branch!)
-      : !!receipt && await contains(receipt.head) && await contains(receipt.after));
-    children.push({ id: t.id, title: t.title, column: column(t), ...(accepted ? { accepted, doneWhen: t.completion?.doneWhen } : {}) });
-  }
+  const worktree = task.worktree;
+  // The work and the child cards are read at the same time (both read-only); a failure is taken in that order, as before.
+  const reading = gatherWork(worktree, base, [top ? originalPrompt(task) : task.prompt, ...followUps, ...(task.reviewScope?.additions ?? []), c?.doneWhen ?? "", answers ?? "", ...unseen].join("\n"), undefined, own);
+  const childCards = top
+    ? Promise.all(orchestratorMod().runCards(task.id, board.tasks).map(async (t): Promise<ReviewChild> => ({ id: t.id, title: t.title, column: column(t), doneWhen: t.completion?.doneWhen, prompt: t.prompt, unmerged: await board.unmergedWork(t, task.branch ?? "HEAD") })))
+    : Promise.all(board.tasks.filter((t) => t.parentId === task.id).map(async (t): Promise<ReviewChild> => {
+      const receipt = t.integrated?.into === task.id ? t.integrated : undefined;
+      const candidate = task.branch && `refs/heads/${task.branch}`;
+      const contains = (head: string) => git(board.repo, ["merge-base", "--is-ancestor", head, candidate!]).then(() => true, () => false);
+      const accepted = !!candidate && t.status === "done" && !t.cancelled && !t.discarded && (t.branch
+        ? await contains(`refs/heads/${t.branch}`) && !await board.unmergedWork(t, task.branch!)
+        : !!receipt && (await Promise.all([contains(receipt.head), contains(receipt.after)])).every(Boolean));
+      return { id: t.id, title: t.title, column: column(t), ...(accepted ? { accepted, doneWhen: t.completion?.doneWhen } : {}) };
+    }));
+  const [work, children] = await allInOrder([reading, childCards] as const);
   const reply = board.finalReply(task);
   const lastReply = reply && reply.length > REPLY_KEPT ? `(earlier part of the reply cut)\n${reply.slice(-REPLY_KEPT)}` : reply;
   if (!top) return { kind: "card", title: task.title, prompt: task.prompt, followUps, doneWhen: c?.doneWhen, goal: c?.goal,
-    lastReply, work, ...await checkResults(task, task.worktree, c, []), children, answers };
+    lastReply, work, ...await checkResults(task, worktree, c, []), children, answers };
   recordScopeAnswers(board, task, children, answers);
   const scope = runReviewScope(board, task, children);
   followUps = scope.followUps;
@@ -747,15 +874,20 @@ export async function reviewInput(board: Board, task: Task, answers?: string): P
   // Select from Git's own names; a requirement cannot supply an arbitrary filesystem path. Changed files include deletions,
   // while a required file already in the base may have no diff. Check the actual candidate for both.
   const relevant = new Set([...work.fileLines.keys(), ...[scope.prompt, ...followUps, ...conditions].flatMap(pathsIn)]);
-  const listed = (await git(task.worktree, ["ls-files", "-z", "--cached", "--others", "--exclude-standard"])).split("\0");
-  const root = fs.realpathSync(task.worktree);
+  // The candidate's file list and the saved check results at once; the list is still taken first.
+  const [listing, checked] = await Promise.allSettled([git(worktree, ["ls-files", "-z", "--cached", "--others", "--exclude-standard"]),
+    checkResults(task, worktree, c, children)]);
+  if (listing.status === "rejected") throw listing.reason;
+  const listed = listing.value.split("\0");
+  const root = fs.realpathSync(worktree);
   const candidateFiles = listed.filter(f => {
     if (!relevant.has(f)) return false;
     const candidate = path.join(root, f);
     try { return fs.lstatSync(candidate).isFile() && path.relative(candidate, fs.realpathSync(candidate)) === ""; } catch { return false; }
   });
+  if (checked.status === "rejected") throw checked.reason;
   return { kind: "orchestrator", title: task.title, prompt: scope.prompt, followUps, doneWhen: c?.doneWhen, goal: c?.goal,
-    lastReply, work, ...await checkResults(task, task.worktree, c, children), children, answers, candidateFiles, approvalLines };
+    lastReply, work, ...checked.value, children, answers, candidateFiles, approvalLines };
 }
 
 const NO_DONE_WHEN = "None: this card has no Done when, so take each requirement of the task prompt as a condition.";
@@ -904,12 +1036,13 @@ export function findingsText(r: Pick<ReviewResult, "findings" | "other">): strin
 export async function reviewWork(dir: string, prompt: string, route: ReviewRoute, signal: AbortSignal, meta: { input: ReviewInput; provider: Task["provider"] },
   onOutput?: HelperOutput): Promise<{ result: ReviewResult; model: string; receipt: string; note?: string; configDir?: string }> {
   const w = meta.input.work;
-  const receipt = openReceipt(path.join(dir, "review-receipt.json"), { kind: "review", promptVersion: REVIEW_PROMPT_VERSION, input: prompt,
+  const receipt = helperReceipt().openReceipt(path.join(dir, "review-receipt.json"), { kind: "review", promptVersion: REVIEW_PROMPT_VERSION, input: prompt,
     schemaFile: "text.schema.json", provider: meta.provider ?? "claude", requestedModel: route.model, requestedEffort: route.effort,
     inputChars: { prompt: prompt.length, diff: w.diff.length, untracked: w.untracked.length }, cut: w.cut.length, skipped: w.skipped.length });
   let earlier: unknown[] = [];
   let refused: string | undefined;
   try {
+    const { textCall } = workerMod();
     // An invalid answer is asked once more, in a folder of its own (textCall would reuse the answer it saved in dir), told why it was
     // refused (retryNote). A second invalid answer is kept as an Unsure review (repairReview), never Done. A cancel, a timeout or a
     // runner error throws from textCall and is not retried.
@@ -960,9 +1093,22 @@ export function reviewMarkdown(task: Pick<Task, "id" | "title" | "completion">, 
  * changed, so the diff counts too. Untracked files are not read: a large one would block the window.
  */
 export async function worktreeSnapshot(worktree: string): Promise<string> {
-  const h = crypto.createHash("sha256"), status = await git(worktree, ["status", "--porcelain", "-z", "--untracked-files=all"]);
-  h.update(await git(worktree, ["rev-parse", "HEAD"])).update("\0");
+  const h = crypto.createHash("sha256");
+  // Status and HEAD at once (a failure is taken in that order); the hash still takes HEAD, then the status.
+  const [status, head] = await allInOrder([git(worktree, ["status", "--porcelain", "-z", "--untracked-files=all"]), git(worktree, ["rev-parse", "HEAD"])] as const);
+  h.update(head).update("\0");
   h.update(status).update("\0");
+  const untracked: string[] = [];
+  const entries = status.split("\0");
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    if (!entry) continue;
+    // git status --porcelain -z emits two NUL-separated paths for rename/copy records (`R  new\0old\0`).
+    if (entry.length >= 2 && (entry[0] === "R" || entry[0] === "C" || entry[1] === "R" || entry[1] === "C")) { i++; continue; }
+    if (entry.startsWith("?? ")) untracked.push(entry.slice(3));
+  }
+  // The untracked files' sizes and times are read while git produces the diff; they go into the hash after it, in status order.
+  const stats = Promise.all(untracked.map((f) => fs.promises.lstat(path.join(worktree, f)).catch(() => undefined)));
   // Stream the binary diff directly into the hash so large modified binaries never spike memory or exceed git()'s maxBuffer.
   await new Promise<void>((resolve, reject) => {
     const child = spawn(programPath("git"), ["diff", "HEAD", "--binary", "--no-ext-diff", "--no-textconv"], {
@@ -978,17 +1124,10 @@ export async function worktreeSnapshot(worktree: string): Promise<string> {
     });
   });
   h.update("\0");
-  const entries = status.split("\0");
-  for (let i = 0; i < entries.length; i++) {
-    const entry = entries[i];
-    if (!entry) continue;
-    // git status --porcelain -z emits two NUL-separated paths for rename/copy records (`R  new\0old\0`).
-    if (entry.length >= 2 && (entry[0] === "R" || entry[0] === "C" || entry[1] === "R" || entry[1] === "C")) { i++; continue; }
-    if (entry.startsWith("?? ")) {
-      const f = entry.slice(3);
-      try { const st = fs.lstatSync(path.join(worktree, f)); h.update(`${f}\0${st.size}\0${st.mtimeMs}`); } catch { h.update(`${f}\0(gone)`); }
-      h.update("\0");
-    }
+  for (const [i, st] of (await stats).entries()) {
+    const f = untracked[i];
+    h.update(st ? `${f}\0${st.size}\0${st.mtimeMs}` : `${f}\0(gone)`);
+    h.update("\0");
   }
   return h.digest("hex");
 }
@@ -999,4 +1138,59 @@ export function writeReview(boardDir: string, taskId: string, at: string, markdo
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, markdown);
   return file;
+}
+
+/** GAP-04 (E6): elapsed time and provider-reported cost read from one individual review receipt (no token counts). */
+export interface ReviewReceiptMeta { elapsedMs: number | null; costUsd: number | null }
+const nonNeg = (n: unknown): n is number => typeof n === "number" && Number.isFinite(n) && n >= 0;
+export function parseReviewReceiptMeta(raw: unknown): ReviewReceiptMeta | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const r = raw as Record<string, unknown>;
+  const attempts = Array.isArray(r.attempts) ? r.attempts.filter((a): a is Record<string, unknown> => !!a && typeof a === "object") : [];
+  let elapsedMs: number | null = null;
+  if (nonNeg(r.durationMs)) elapsedMs = r.durationMs;
+  else if (nonNeg(r.callDurationMs)) elapsedMs = r.callDurationMs;
+  else if (nonNeg(r.elapsedMs)) elapsedMs = r.elapsedMs;
+  else if (attempts.some((a) => nonNeg(a.elapsedMs)))
+    elapsedMs = attempts.reduce((sum, a) => sum + (nonNeg(a.elapsedMs) ? a.elapsedMs : 0), 0);
+
+  let costUsd: number | null = null;
+  const usageCost = r.usage && typeof r.usage === "object" ? (r.usage as Record<string, unknown>).totalCostUsd : undefined;
+  if (attempts.length) {
+    const answered = attempts.filter((a) => a.outcome === "answered");
+    if (answered.length > 0 && answered.every((a) => nonNeg(a.costUsd)))
+      costUsd = attempts.reduce((sum, a) => sum + (nonNeg(a.costUsd) ? a.costUsd : 0), 0);
+    else if (answered.length <= 1 && nonNeg(usageCost)) costUsd = usageCost;
+  } else if (nonNeg(usageCost)) {
+    costUsd = usageCost;
+  }
+  return { elapsedMs, costUsd };
+}
+
+const REVIEW_META_CACHE_MAX = 200;
+const reviewMetaCache = new Map<string, ReviewReceiptMeta>();
+/** Reads per-review elapsed time and available cost from a finished receipt (LRU-cached; missing or unreadable returns unknown). */
+export function reviewReceiptMeta(receiptFile?: string): ReviewReceiptMeta {
+  if (!receiptFile) return { elapsedMs: null, costUsd: null };
+  const hit = reviewMetaCache.get(receiptFile);
+  if (hit) {
+    reviewMetaCache.delete(receiptFile);
+    reviewMetaCache.set(receiptFile, hit);
+    return hit;
+  }
+  try {
+    const raw = jobsMod().readJson<Record<string, unknown>>(receiptFile);
+    const meta = parseReviewReceiptMeta(raw) ?? { elapsedMs: null, costUsd: null };
+    if (raw?.receiptStatus === "done") {
+      while (reviewMetaCache.size >= REVIEW_META_CACHE_MAX) {
+        const oldest = reviewMetaCache.keys().next().value;
+        if (oldest === undefined) break;
+        reviewMetaCache.delete(oldest);
+      }
+      reviewMetaCache.set(receiptFile, meta);
+    }
+    return meta;
+  } catch {
+    return { elapsedMs: null, costUsd: null };
+  }
 }

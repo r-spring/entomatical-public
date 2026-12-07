@@ -19,13 +19,24 @@ const SHIMS = [".com", ".exe", ".bat", ".cmd"];
 /** A variable of `env`. Windows names them in any case (Path, PATH): of several the first in sort order, the one Node hands a child. */
 function variable(env: Env, name: string, platform: NodeJS.Platform): string | undefined {
   if (platform !== "win32") return env[name];
-  const key = Object.keys(env).filter((k) => k.toUpperCase() === name.toUpperCase()).sort()[0];
-  return key === undefined ? undefined : env[key];
+  const upper = name.toUpperCase(), len = upper.length;
+  let best: string | undefined;
+  for (const k in env) {
+    if (k.length === len && Object.prototype.hasOwnProperty.call(env, k) && k.toUpperCase() === upper && (best === undefined || k < best)) best = k;
+  }
+  return best === undefined ? undefined : env[best];
 }
 
 /** Only a full path counts as a PATH folder: a relative one (".", "bin", "C:tools", "\tools") would be read against the working folder. */
+const WIN_DRIVE_DIR = /^[A-Za-z]:[\\/]/;
+const HAS_SLASH = /[\\/]/;
+const QUOTED_DIR = /^"(.*)"$/;
+const BAT_CMD_EXT = /\.(bat|cmd)$/i;
+const CMD_BAD_CHAR = /["%\r\n]/;
+const CMD_QUOTE_CHAR = /[\s&|<>^()!;=,]/;
+
 function fullFolder(dir: string, platform: NodeJS.Platform): boolean {
-  return platform === "win32" ? /^[A-Za-z]:[\\/]/.test(dir) || dir.startsWith("\\\\") : dir.startsWith("/");
+  return platform === "win32" ? WIN_DRIVE_DIR.test(dir) || dir.startsWith("\\\\") : dir.startsWith("/");
 }
 
 function isProgram(file: string, platform: NodeJS.Platform): boolean {
@@ -42,8 +53,29 @@ function isProgram(file: string, platform: NodeJS.Platform): boolean {
   }
 }
 
-/** The lookups that found a program, kept until PATH changes. A miss is looked for again: the program may have been installed since. */
-let found: { key: string; files: Map<string, string> } | undefined;
+/** The lookups that found a program, kept per distinct PATH (bounded LRU) so child envs do not thrash the cache. Misses retry. */
+const PATH_CACHE_MAX = 16;
+const pathCache = new Map<string, { dirs: string[]; files: Map<string, string> }>();
+
+function cacheFor(platform: NodeJS.Platform, all: string) {
+  const key = `${platform}\n${all}`;
+  let entry = pathCache.get(key);
+  if (entry) {
+    pathCache.delete(key);
+    pathCache.set(key, entry);
+    return entry;
+  }
+  const win = platform === "win32";
+  const dirs: string[] = [];
+  for (const raw of all.split(win ? ";" : ":")) {
+    const dir = win ? raw.trim().replace(QUOTED_DIR, "$1") : raw;
+    if (fullFolder(dir, platform)) dirs.push(dir);
+  }
+  entry = { dirs, files: new Map() };
+  if (pathCache.size >= PATH_CACHE_MAX) pathCache.delete(pathCache.keys().next().value!);
+  pathCache.set(key, entry);
+  return entry;
+}
 
 /**
  * The full path of the program `name` in the folders of PATH, never in the working folder; undefined when PATH holds none.
@@ -51,22 +83,19 @@ let found: { key: string; files: Map<string, string> } | undefined;
  */
 export function findProgram(name: string, env: Env = process.env, platform: NodeJS.Platform = process.platform, shims = false): string | undefined {
   if (!name) return undefined;
-  if (/[\\/]/.test(name) || (platform === "win32" && name.includes(":"))) return name;
+  if (HAS_SLASH.test(name) || (platform === "win32" && name.includes(":"))) return name;
   const all = variable(env, "PATH", platform) ?? "";
-  const key = `${platform}\n${all}`;
-  if (found?.key !== key) found = { key, files: new Map() };
-  const memo = `${shims ? "shim" : "direct"}\n${name}`;
-  const known = found.files.get(memo);
+  const entry = cacheFor(platform, all);
+  const memo = `${shims ? "s" : "d"}\n${name}`;
+  const known = entry.files.get(memo);
   if (known !== undefined) return known;
   const join = platform === "win32" ? path.win32.join : path.posix.join;
   // As Node does: a name with an extension is tried as it stands first, then with each extension added.
   const names = platform === "win32" ? [...(path.win32.extname(name) ? [name] : []), ...(shims ? SHIMS : DIRECT).map((ext) => name + ext)] : [name];
-  for (const entry of all.split(platform === "win32" ? ";" : ":")) {
-    const dir = platform === "win32" ? entry.trim().replace(/^"(.*)"$/, "$1") : entry;
-    if (!fullFolder(dir, platform)) continue;
+  for (const dir of entry.dirs) {
     for (const candidate of names) {
       const file = join(dir, candidate);
-      if (isProgram(file, platform)) { found.files.set(memo, file); return file; }
+      if (isProgram(file, platform)) { entry.files.set(memo, file); return file; }
     }
   }
   return undefined;
@@ -92,8 +121,8 @@ export function programPath(name: string, env: Env = process.env, platform: Node
 
 /** One word of a cmd.exe command line. cmd acts on " and % even inside quotes, so an argument that holds one is refused. */
 function cmdWord(arg: string): string {
-  if (/["%\r\n]/.test(arg)) throw new Error(`This argument cannot be passed to a .cmd program: ${arg}`);
-  return /[\s&|<>^()!;=,]/.test(arg) || !arg ? `"${arg}"` : arg;
+  if (CMD_BAD_CHAR.test(arg)) throw new Error(`This argument cannot be passed to a .cmd program: ${arg}`);
+  return CMD_QUOTE_CHAR.test(arg) || !arg ? `"${arg}"` : arg;
 }
 
 /**
@@ -105,7 +134,7 @@ function cmdWord(arg: string): string {
 export function programCommand(name: string, args: string[], env: Env = process.env, platform: NodeJS.Platform = process.platform): { file: string; args: string[]; verbatim?: true } {
   if (platform !== "win32") return { file: name, args };
   const file = findProgram(name, env, platform, true);
-  if (!file || !/\.(bat|cmd)$/i.test(file)) return { file: file ?? notOnPath(name, env), args };
+  if (!file || !BAT_CMD_EXT.test(file)) return { file: file ?? notOnPath(name, env), args };
   return { file: programPath("cmd.exe", env, platform), args: ["/d", "/s", "/c", `"${[`"${file}"`, ...args.map(cmdWord)].join(" ")}"`], verbatim: true };
 }
 

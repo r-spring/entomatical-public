@@ -18,8 +18,40 @@ export type ActionKey = (typeof PICK_ACTIONS)[number];
  */
 export interface ActionPick { account?: string; provider?: ModelProvider; model?: string; effort?: string; permission?: string }
 export type ActionPicks = Partial<Record<ActionKey, ActionPick>>;
-/** The globalState key the picks are kept under. */
+/** The legacy globalState key; individual actions are stored under pickKey(action) so concurrent windows never overwrite each other (UI-H11). */
 export const PICKS_KEY = "entomatical.actionPicks";
+export const pickKey = (action: ActionKey) => `${PICKS_KEY}.${action}`;
+export interface PickStore { get<T>(key: string): T | undefined; update?(key: string, value: unknown): PromiseLike<void> }
+
+export function hasStoredPicks(store: PickStore | undefined): boolean {
+  if (!store) return false;
+  if (store.get(PICKS_KEY) !== undefined) return true;
+  return PICK_ACTIONS.some((action) => store.get(pickKey(action)) !== undefined);
+}
+
+/** Reads per-action keys over the legacy shared map so concurrent windows merge cleanly and per-action resets stay cleared. */
+export function loadActionPicks(store: PickStore | undefined): ActionPicks {
+  if (!store) return {};
+  const out = readPicks(store.get(PICKS_KEY));
+  for (const action of PICK_ACTIONS) {
+    const stored = store.get<unknown>(pickKey(action));
+    if (stored === undefined) continue;
+    if (stored === null) { delete out[action]; continue; }
+    try {
+      const cleaned = cleanPick(action, stored);
+      if (cleaned.pick) out[action] = cleaned.pick;
+      else delete out[action];
+    } catch { delete out[action]; }
+  }
+  return out;
+}
+
+/** Validates and persists a single action's pick to its own key before returning the updated merged map. */
+export async function saveActionPick(store: PickStore | undefined, action: unknown, raw: unknown): Promise<ActionPicks> {
+  const { action: key, pick } = cleanPick(action, raw);
+  if (store?.update) await store.update(pickKey(key), pick ?? null);
+  return loadActionPicks(store);
+}
 /** Ordered low to high, for "the highest effort a Codex model lists". */
 export const HELPER_EFFORT_ORDER = ["low", "medium", "high", "xhigh", "max", "ultra"];
 const CLAUDE_EFFORTS = ["low", "medium", "high", "xhigh", "max"];

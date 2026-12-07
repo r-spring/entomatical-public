@@ -75,9 +75,13 @@ async function matchesBlob(repo: string, file: string, oid: string): Promise<boo
   }
 }
 
+const UNTRACKED_REFUSAL = /^error: The following untracked working tree files would be overwritten by merge:\r?\n((?:\t[^\r\n]+\r?\n)+)Please move or remove them before you merge\./m;
+const BAD_NAME = /[\\:\x00-\x1f]/;
+const TREE_BLOB = /^(100644|100755) blob ([0-9a-f]+)\t/;
+
 /** Handle only the untracked regular files named in Git's refusal. An unfamiliar diagnostic stays a refusal. */
 export async function retryMatchingUntracked(repo: string, tip: string, failure: Error, retry: () => Promise<void>): Promise<string> {
-  const block = /^error: The following untracked working tree files would be overwritten by merge:\r?\n((?:\t[^\r\n]+\r?\n)+)Please move or remove them before you merge\./m.exec(failure.message);
+  const block = UNTRACKED_REFUSAL.exec(failure.message);
   if (!block) throw failure;
   const names = block[1].replace(/\r?\n$/, "").split(/\r?\n/).map(line => line.slice(1));
   if (new Set(names.map(n => process.platform === "win32" ? n.toLowerCase() : n)).size !== names.length) throw failure;
@@ -88,18 +92,20 @@ export async function retryMatchingUntracked(repo: string, tip: string, failure:
   };
   const untracked = async (name: string) =>
     await gitRaw(repo, ["--literal-pathspecs", "ls-files", "--others", "--exclude-standard", "-z", "--", name]) === name + "\0";
-  const files: { name: string; source: string; oid: string }[] = [];
-  for (const name of names) {
+  const files = await Promise.all(names.map(async (name) => {
     const parts = name.split("/");
-    if (path.isAbsolute(name) || /[\\:\x00-\x1f]/.test(name) || parts.some(p => !p || p === "." || p === ".." || p.toLowerCase() === ".git")) throw failure;
+    if (path.isAbsolute(name) || BAD_NAME.test(name) || parts.some(p => !p || p === "." || p === ".." || p.toLowerCase() === ".git")) throw failure;
     const source = path.join(root, name);
-    if (!await directParent(name)) throw failure;
-    const entry = await gitRaw(repo, ["--literal-pathspecs", "ls-tree", "-z", tip, "--", name]);
-    const mode = /^(100644|100755) blob ([0-9a-f]+)\t/.exec(entry);
-    if (!mode || entry.slice(mode[0].length) !== name + "\0" || !await untracked(name) ||
+    const [parentOk, entry, isUntracked] = await Promise.all([
+      directParent(name),
+      gitRaw(repo, ["--literal-pathspecs", "ls-tree", "-z", tip, "--", name]),
+      untracked(name),
+    ]);
+    const mode = TREE_BLOB.exec(entry);
+    if (!parentOk || !mode || entry.slice(mode[0].length) !== name + "\0" || !isUntracked ||
         !await matchesBlob(repo, source, mode[2])) throw failure;
-    files.push({ name, source, oid: mode[2] });
-  }
+    return { name, source, oid: mode[2] };
+  }));
 
   const gitDir = await git(repo, ["rev-parse", "--absolute-git-dir"]);
   const backup = await fs.mkdtemp(path.join(gitDir, "entomatical-finish-"));
@@ -108,7 +114,8 @@ export async function retryMatchingUntracked(repo: string, tip: string, failure:
     for (const { name, source, oid } of files) {
       const saved = path.join(backup, name);
       await fs.mkdir(path.dirname(saved), { recursive: true });
-      if (!await untracked(name) || !await directParent(name)) throw new Error(`The untracked file ${name} changed during Finish.`);
+      const [isUntracked, parentOk] = await Promise.all([untracked(name), directParent(name)]);
+      if (!isUntracked || !parentOk) throw new Error(`The untracked file ${name} changed during Finish.`);
       await fs.rename(source, saved);
       moved.push({ name, source, saved });
       if (!await matchesBlob(repo, saved, oid)) throw new Error(`The untracked file ${name} changed during Finish.`);

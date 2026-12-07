@@ -89,7 +89,7 @@ export interface PlanRules { catalogue?: Catalogue; models: string[]; efforts: s
  * when no runtime is given; else the runtime (given, a "Codex ·"/"Grok ·"/"Antigravity ·" label's, or the model's) filters the list, then
  * the exact label, the label in any case (two such throw), Codex's short label or "codex", "grok" or "antigravity" (the first account).
  */
-export function pickAccount<A extends { name: string; provider?: string }>(accounts: A[], name?: string | null, runtime?: string, modelRuntime: () => string | undefined = () => undefined): A | undefined {
+export function pickAccount<A extends { name: string; provider?: string }>(accounts: A[], name?: string | null, runtime?: string, modelRuntime: () => string | undefined = () => undefined, isLimited?: (account: A) => boolean): A | undefined {
   // An explicit provider label (Codex, Grok, Antigravity) identifies the runtime even when the model is invalid.
   // Filtering it out first would silently turn that card into a Claude card.
   // An Antigravity account named exactly is that account, whatever its model: claude-opus-5-5 would otherwise ask for a Claude one.
@@ -98,14 +98,15 @@ export function pickAccount<A extends { name: string; provider?: string }>(accou
   const explicit = name ? /^(codex|grok|antigravity)(?:\s*[·:]|$)/i.exec(name.trim())?.[1].toLowerCase() : undefined;
   const wanted = runtime ?? explicit ?? modelRuntime();
   const list = accounts.filter((a) => !wanted || (a.provider ?? "claude") === wanted);
-  if (!name) return list[0];
+  if (!name) return (isLimited ? list.find((a) => !isLimited(a)) : undefined) ?? list[0];
   const text = name.trim(), key = text.toLowerCase();
   const exact = list.find((a) => a.name === text);
   if (exact) return exact;
   const matches = list.filter((a) => a.name.toLowerCase() === key);
   if (matches.length > 1) throw new Error(`Account ${text} is ambiguous. Choose its exact profile label.`);
   return matches[0] ?? list.find((a) => a.provider === "codex" && (key === "codex" || a.name.replace(/^Codex\s*[·:]\s*/i, "").toLowerCase() === key))
-    ?? (key === "grok" || key === "antigravity" ? list.find((a) => a.provider === key) : undefined);
+    ?? list.find((a) => a.provider === "antigravity" && (key === "antigravity" || key === "antigravity · shared" || a.name.replace(/^Antigravity\s*[·:]\s*/i, "").toLowerCase() === key))
+    ?? (key === "grok" ? list.find((a) => a.provider === key) : undefined);
 }
 
 const TOP = ["v", "name", "about", "review", "reviewer", "account", "model", "effort", "permission", "judge", "scribe", "vars", "steps", "inputs", "execution", "reusable", "mayOpen", "deliveryChecks"];
@@ -479,16 +480,19 @@ const NOT_PLANS = new Set(["checks.json"]);
  * plan says so in its row. In each folder the dated names (YYYY-MM-DD-, which hook/plan-folder.js gives every new plan; the user,
  * 14 November 2026) come first, newest first, then the undated ones by name.
  */
+const DATED = /^\d{4}-\d{2}-\d{2}-/;
 export function findPlanFiles(repo: string): FoundPlan[] {
   const out: FoundPlan[] = [];
-  const dated = (n: string) => /^\d{4}-\d{2}-\d{2}-/.test(n);
+  const dated = (n: string) => DATED.test(n);
   const order = (a: string, b: string) => (dated(a) !== dated(b) ? (dated(a) ? -1 : 1) : dated(a) && a.slice(0, 10) !== b.slice(0, 10) ? (a.slice(0, 10) < b.slice(0, 10) ? 1 : -1) : a < b ? -1 : a > b ? 1 : 0);
   for (const [dir, shared] of [[path.join(repo, "workflows"), true], [path.join(repo, ".entomatical", "workflows"), false]] as const) {
-    let names: string[] = [];
-    try { names = fs.readdirSync(dir).filter((n) => n.toLowerCase().endsWith(".json") && !NOT_PLANS.has(n.toLowerCase())).sort(order); } catch { continue; }
-    for (const n of names) {
-      try { if (!fs.statSync(path.join(dir, n)).isFile()) continue; } catch { continue; }
-      out.push(describePlanFile(repo, path.join(dir, n), shared));
+    let entries: fs.Dirent[];
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }).filter((e) => e.name.toLowerCase().endsWith(".json") && !NOT_PLANS.has(e.name.toLowerCase())).sort((a, b) => order(a.name, b.name)); } catch { continue; }
+    for (const e of entries) {
+      const file = path.join(dir, e.name);
+      // The directory listing already knows a plain file; only a link (or an unknown type) needs its target's stat.
+      if (!e.isFile()) try { if (e.isDirectory() || !fs.statSync(file).isFile()) continue; } catch { continue; }
+      out.push(describePlanFile(repo, file, shared));
     }
   }
   return out;
@@ -539,13 +543,17 @@ export function git(dir: string, args: string[]): { ok: boolean; out: string } {
   const r = spawnSync(programPath("git"), ["-C", dir, ...args], { encoding: "utf8", windowsHide: true, timeout: 20000 });
   return { ok: r.status === 0, out: String((r.status === 0 ? r.stdout : r.stderr || r.stdout) || r.error || "").trim() };
 }
-/** Why the main checkout cannot take a commit now (the guards of hook/plan-folder.js commitPlan), or undefined. */
+const IN_PROGRESS = ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply"];
+/** Why the main checkout cannot take a commit now (the guards of hook/plan-folder.js commitPlan), or undefined. One git call: the branch, then each marker's path. */
 export function noCommit(repo: string): string | undefined {
-  const head = git(repo, ["rev-parse", "--abbrev-ref", "HEAD"]);
-  if (!head.ok) return `git could not read the main checkout: ${head.out}`;
-  if (head.out !== "main") return `the main checkout is on ${head.out}, not main`;
-  for (const ref of ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"]) if (git(repo, ["rev-parse", "-q", "--verify", ref]).ok) return `a ${ref.split("_")[0].toLowerCase()} is under way in the main checkout`;
-  for (const d of ["rebase-merge", "rebase-apply"]) { const p = git(repo, ["rev-parse", "--git-path", d]); if (p.ok && fs.existsSync(path.resolve(repo, p.out))) return "a rebase is under way in the main checkout"; }
+  const r = git(repo, ["rev-parse", "--abbrev-ref", "HEAD", ...IN_PROGRESS.flatMap((p) => ["--git-path", p])]);
+  const [head, ...markers] = r.out.split(/\r?\n/);
+  if (!r.ok) return `git could not read the main checkout: ${r.out}`;
+  if (head !== "main") return `the main checkout is on ${head}, not main`;
+  for (let i = 0; i < IN_PROGRESS.length; i++) {
+    if (!markers[i] || !fs.existsSync(path.resolve(repo, markers[i]))) continue;
+    return i < 3 ? `a ${IN_PROGRESS[i].split("_")[0].toLowerCase()} is under way in the main checkout` : "a rebase is under way in the main checkout";
+  }
   return undefined;
 }
 const stampOf = (d: Date) => d.toISOString().replace(/[-:]/g, "").replace("T", "-").slice(0, 15);

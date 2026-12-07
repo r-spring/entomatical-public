@@ -15,6 +15,7 @@ const ICON_MARKUP = {
   plus: '<path d="M8 3v10M3 8h10"/>',
   search: '<circle cx="7" cy="7" r="4.3"/><path d="m10.3 10.3 3.3 3.3"/>',
   gear: '<circle cx="8" cy="8" r="2.1"/><path d="M8 1.6v2.1M8 12.3v2.1M1.6 8h2.1M12.3 8h2.1M3.5 3.5 5 5M11 11l1.5 1.5M12.5 3.5 11 5M5 11l-1.5 1.5"/>',
+  layout: '<rect x="2" y="2.5" width="12" height="11" rx="1.6"/><path d="M6.5 2.5v11"/>',
   mic: '<rect x="6" y="1.8" width="4" height="7.6" rx="2"/><path d="M3.6 7.6a4.4 4.4 0 0 0 8.8 0M8 12v2.2"/>',
   clip: '<path d="m12.2 7.4-4.5 4.5a2.3 2.3 0 0 1-3.3-3.3l4.9-4.9a1.5 1.5 0 0 1 2.2 2.2l-4.6 4.6"/>',
   more: '<circle cx="3.5" cy="8" r="1.1" fill="currentColor" stroke="none"/><circle cx="8" cy="8" r="1.1" fill="currentColor" stroke="none"/><circle cx="12.5" cy="8" r="1.1" fill="currentColor" stroke="none"/>',
@@ -31,23 +32,29 @@ const ICON_MARKUP = {
   filter: '<path d="M2.5 4h11M4.5 8h7M6.5 12h3"/>',
   sort: '<path d="M8 3v10M4.5 9.5 8 13l3.5-3.5"/>',
   send: '<path d="M2.5 8 13.5 3l-3 10-2.5-4.2L2.5 8Z"/>',
+  pin: '<path d="M5.5 2.5h5l-.8 3.6 2 2v1.2H4.3V8.1l2-2-.8-3.6ZM8 9.3v4.4"/>',
 };
 const ICONS = Object.fromEntries(Object.entries(ICON_MARKUP).map(([name, markup]) => [name,
   [...markup.matchAll(/<(\w+)([^>]*)\/>/g)].map(([, tag, list]) => [tag, Object.fromEntries([...list.matchAll(/([\w-]+)="([^"]*)"/g)].map(([, k, v]) => [k, v]))])]));
 const ICON_NS = "http://www.w3.org/2000/svg";
 
+const ICON_TEMPLATES = Object.create(null);
 /** A 16 px stroke icon (ui.css .ic); "spin" also turns. Hidden from screen readers: a word or an aria-label always goes beside it. */
 function icon(name) {
-  const svg = document.createElementNS(ICON_NS, "svg");
-  svg.setAttribute("class", name === "spin" ? "ic spin" : "ic");
-  svg.setAttribute("viewBox", "0 0 16 16");
-  svg.setAttribute("aria-hidden", "true");
-  for (const [tag, attributes] of ICONS[name] || []) {
-    const part = document.createElementNS(ICON_NS, tag);
-    for (const [k, v] of Object.entries(attributes)) part.setAttribute(k, v);
-    svg.append(part);
+  let tpl = ICON_TEMPLATES[name];
+  if (!tpl) {
+    tpl = document.createElementNS(ICON_NS, "svg");
+    tpl.setAttribute("class", name === "spin" ? "ic spin" : "ic");
+    tpl.setAttribute("viewBox", "0 0 16 16");
+    tpl.setAttribute("aria-hidden", "true");
+    for (const [tag, attributes] of ICONS[name] || []) {
+      const part = document.createElementNS(ICON_NS, tag);
+      for (const [k, v] of Object.entries(attributes)) part.setAttribute(k, v);
+      tpl.append(part);
+    }
+    ICON_TEMPLATES[name] = tpl;
   }
-  return svg;
+  return tpl.cloneNode(true);
 }
 
 // The five statuses in the order every look shows them. The keys are the stored statuses; the colour comes from cls (ui.css sets --c).
@@ -66,6 +73,29 @@ function statusIcon(key) {
 function statusPill(key) {
   const { icon: name, cls, word } = STATUS_INFO[key];
   return el("span", { className: `pill ${cls}` }, icon(name), word);
+}
+
+const AGENT_PROVIDERS = [["claude", "Claude"], ["codex", "Codex"], ["grok", "Grok"], ["antigravity", "Antigravity"]];
+function applyAgentColors(colors) {
+  for (const [key] of AGENT_PROVIDERS) {
+    const value = typeof colors?.[key] === "string" ? colors[key].trim() : "";
+    if (value && (!window.CSS?.supports || CSS.supports("color", value))) document.body.style.setProperty(`--${key}-color`, value);
+    else document.body.style.removeProperty(`--${key}-color`);
+  }
+}
+/** Compact legend showing each agent's colour coding; clicking opens entomatical.agentColors in Settings. */
+function agentLegend() {
+  return el("button", {
+    type: "button",
+    className: "agent-key",
+    title: "Agent colors (click to customize in Settings)",
+    ariaLabel: "Agent colors: Claude, Codex, Grok, Antigravity. Open Settings to customize.",
+    onclick: () => send("openSettings", { topic: "agentColors" }),
+  }, ...AGENT_PROVIDERS.map(([key, name]) => {
+    const item = el("span", { className: "ak-item" }, el("span", { className: "ak-dot" }), el("span", { className: "ak-name", textContent: name }));
+    item.dataset.provider = key;
+    return item;
+  }));
 }
 
 const providerLabel = (t) => t.provider === "codex" ? "Codex" : ACP_NAMES[t.provider] || "Claude";
@@ -103,22 +133,36 @@ function chipEl(text, kind, title) {
 const titledChips = (chips) => chips.map((c) => { if (!c.title) c.title = c.textContent; return c; });
 const countBadge = (n) => el("span", { className: "count", textContent: String(n) });
 
-const usageLevel = (pct) => pct >= 90 ? "lv-hot" : pct >= 75 ? "lv-warm" : "lv-ok";
+let usageWarnThreshold = 75, usageCritThreshold = 85;
+function applyUsageMeterSettings(cfg) {
+  const warn = Number(cfg?.warningThreshold);
+  const crit = Number(cfg?.criticalThreshold);
+  usageWarnThreshold = Number.isFinite(warn) && warn >= 1 && warn <= 99 ? Math.round(warn) : 75;
+  usageCritThreshold = Number.isFinite(crit) && crit >= 1 && crit <= 100 ? Math.max(usageWarnThreshold, Math.round(crit)) : Math.max(usageWarnThreshold, 85);
+  for (const [key, prop] of [["okColor", "--meter-ok"], ["warningColor", "--meter-warn"], ["criticalColor", "--meter-hot"]]) {
+    const value = typeof cfg?.[key] === "string" ? cfg[key].trim() : "";
+    if (value && (!window.CSS?.supports || CSS.supports("color", value))) document.body.style.setProperty(prop, value);
+    else document.body.style.removeProperty(prop);
+  }
+}
+const usageLevel = (pct) => pct >= usageCritThreshold ? "lv-hot" : pct >= usageWarnThreshold ? "lv-warm" : "lv-ok";
 /** A 0 to 100 bar in its parent's level colour (lv-*). label names what it measures, for screen readers. */
 function meterBar(pct, label) {
+  const clamped = Math.min(100, Math.max(0, pct));
   const fill = el("i");
-  fill.style.width = `${Math.min(100, Math.max(0, pct))}%`;
+  fill.style.width = `${clamped}%`;
+  if (clamped === 0) fill.dataset.zero = "1";
   const bar = el("span", { className: "meter", ariaLabel: label }, fill);
   bar.setAttribute("role", "meter");
   bar.setAttribute("aria-valuemin", "0");
   bar.setAttribute("aria-valuemax", "100");
-  bar.setAttribute("aria-valuenow", String(Math.round(pct)));
+  bar.setAttribute("aria-valuenow", String(Math.round(clamped)));
   return bar;
 }
 
 // Ages. The span keeps its time and form in data-age and data-age-form, so the minute timer can rewrite them in place (paintAges).
 function shortAge(iso) {
-  const m = Math.round((Date.now() - Date.parse(iso)) / 60000);
+  const m = Math.round((Date.now() - parseTs(iso)) / 60000);
   if (!Number.isFinite(m)) return "";
   return m < 1 ? "now" : m < 60 ? `${m} min` : m < 1440 ? `${Math.round(m / 60)} h` : `${Math.round(m / 1440)} d`;
 }
@@ -161,7 +205,7 @@ const actionRow = (main, rest, stop) => el("div", { className: "acts" }, ...main
   el("span", { className: "acts-end" }, stop, moreButton()));
 
 function emptyState() {
-  const add = dress(button("New task", () => openComposer()), "b-pri", "plus");
+  const add = dress(button("New task", () => openComposer()), "b-pri");
   add.dataset.focusKey = "new";
   const handoff = dress(button("Load handoff", () => send("loadHandoff"), "Pick a handoff doc from docs/handoffs/ and put its text in the prompt box. Nothing starts."), "b-sec");
   return el("div", { className: "empty" }, el("h3", { textContent: "No cards yet" }),
@@ -186,12 +230,75 @@ function filterChips(model, filter, onPick) {
     if (key !== "all") b.classList.add(STATUS_INFO[key].cls);
     b.setAttribute("aria-pressed", String(key === filter));
     b.dataset.focusKey = `filter:${key}`;
+    b.dataset.filter = key;
     return b;
   };
+  const staleOn = boardUi.stateFilter === "stale";
+  const staleCount = model.counts.stale || 0;
+  const staleChip = staleCount > 0 || staleOn ? (() => {
+    const b = el("button", {
+      className: staleOn ? "fc fc-stale on" : "fc fc-stale",
+      title: "Filter stale or long-waiting cards",
+      onclick: () => setUi({ stateFilter: boardUi.stateFilter === "stale" ? "" : "stale" }),
+    }, "Stale", el("b", { textContent: String(staleCount) }));
+    b.setAttribute("aria-pressed", String(staleOn));
+    b.dataset.filterStale = "";
+    b.dataset.focusKey = "filter:stale";
+    return b;
+  })() : null;
   const chips = el("div", { className: "fchips", ariaLabel: "Filter by status" },
-    chip("all", "All", model.counts.all), ...STATUS_ORDER.map((key) => chip(key, STATUS_INFO[key].word, model.counts[key])));
+    chip("all", "All", model.counts.all), ...STATUS_ORDER.map((key) => chip(key, STATUS_INFO[key].word, model.counts[key])), staleChip);
   chips.setAttribute("role", "group");
   return chips;
+}
+/** Updates persistent filter chips in place so counts and active state change with zero element recreation. */
+function syncFilterChips(container, model, filter, onPick) {
+  let chips = container._fchips;
+  if (!chips || chips.parentNode !== container) {
+    chips = filterChips(model, filter, onPick);
+    container._fchips = chips;
+    container._fcBtns = new Map([...chips.children].filter((b) => b.dataset.filter).map((b) => [b.dataset.filter, [b, b.querySelector("b")]]));
+    container._staleBtn = chips.querySelector("[data-filter-stale]") || null;
+    container.replaceChildren(chips);
+    return;
+  }
+  for (const [key, [b, countEl]] of container._fcBtns) {
+    const on = key === filter;
+    const statusCls = key === "all" ? "" : ` ${STATUS_INFO[key].cls}`;
+    const nextClass = `${on ? "fc on" : "fc"}${statusCls}`;
+    if (b.className !== nextClass) b.className = nextClass;
+    const pressed = String(on);
+    if (b.getAttribute("aria-pressed") !== pressed) b.setAttribute("aria-pressed", pressed);
+    const nextCount = String(model.counts[key]);
+    if (countEl.textContent !== nextCount) countEl.textContent = nextCount;
+  }
+  const staleOn = boardUi.stateFilter === "stale";
+  const staleCount = model.counts.stale || 0;
+  if (staleCount > 0 || staleOn) {
+    if (!container._staleBtn || container._staleBtn.parentNode !== chips) {
+      const b = el("button", {
+        className: staleOn ? "fc fc-stale on" : "fc fc-stale",
+        title: "Filter stale or long-waiting cards",
+        onclick: () => setUi({ stateFilter: boardUi.stateFilter === "stale" ? "" : "stale" }),
+      }, "Stale", el("b", { textContent: String(staleCount) }));
+      b.setAttribute("aria-pressed", String(staleOn));
+      b.dataset.filterStale = "";
+      b.dataset.focusKey = "filter:stale";
+      chips.append(b);
+      container._staleBtn = b;
+    } else {
+      const b = container._staleBtn;
+      const nextClass = staleOn ? "fc fc-stale on" : "fc fc-stale";
+      if (b.className !== nextClass) b.className = nextClass;
+      const pressed = String(staleOn);
+      if (b.getAttribute("aria-pressed") !== pressed) b.setAttribute("aria-pressed", pressed);
+      const countEl = b.querySelector("b");
+      if (countEl && countEl.textContent !== String(staleCount)) countEl.textContent = String(staleCount);
+    }
+  } else if (container._staleBtn && container._staleBtn.parentNode === chips) {
+    container._staleBtn.remove();
+    container._staleBtn = null;
+  }
 }
 
 // Summaries: a card's short forms. Each takes a SummaryModel (card-parts.js summaryOf) and attaches no click handler: the shell
@@ -200,11 +307,19 @@ function filterChips(model, filter, onPick) {
 // What every summary root carries: the shell's click delegation reads data-id, VS Code's card menu reads data-vscode-context.
 function summaryRoot(tag, className, m, ...kids) {
   const on = boardUi.sel === m.id;
-  const root = el(tag, { className: `${className} ${STATUS_INFO[m.status].cls}${on ? " on" : ""}` }, ...kids);
+  const extra = `${on ? " on" : ""}${m.pinned ? " pinned" : ""}${m.unread ? " unread" : ""}`;
+  const root = el(tag, { className: `${className} ${STATUS_INFO[m.status].cls}${extra}` }, ...kids);
   Object.assign(root.dataset, { id: m.id, status: m.status, provider: providerKey(m.t), vscodeContext: m.context });
-  if (m.battle) root.dataset.battle = m.t.battle;
+  if (m.pinned) root.dataset.pinned = "true";
+  if (m.unread) root.dataset.unread = "true";
   if (on) root.setAttribute("aria-current", "true");
   return root;
+}
+function summaryBadges(m) {
+  const parts = [];
+  if (m.unread) parts.push(el("span", { className: "unread-dot", ariaLabel: "Unread update", title: "Updated since you last viewed this card" }));
+  if (m.pinned) parts.push(el("span", { className: "pin-mark", ariaLabel: "Pinned", title: "Pinned" }, icon("pin")));
+  return parts;
 }
 function summaryTitle(m) {
   const title = el("button", { className: "tt", textContent: m.title });
@@ -214,10 +329,12 @@ function summaryTitle(m) {
 // The one status line. Rows and table rows leave out what their status icon already says: the alert on a needs-input card's
 // warning, and the spinner on a live line.
 function summaryLine(m, inRow) {
-  const { text, kind, title } = m.line;
+  const { text, kind, title, doingText, doingAt } = m.line;
   const mark = kind === "err" || (kind === "warn" && !(inRow && m.status === "needs-input")) ? icon("alert")
     : kind === "live" && !inRow ? statusIcon("running") : null;
-  const line = el("p", { className: `ln ${kind}` }, mark, el("span", { textContent: text }));
+  const span = el("span", { textContent: text });
+  if (kind === "live" && doingAt) { span.dataset.doingText = doingText || ""; span.dataset.doingAt = String(doingAt); }
+  const line = el("p", { className: `ln ${kind}` }, mark, span);
   if (title) line.title = title;
   return line;
 }
@@ -235,7 +352,7 @@ function summaryKids(kids) {
 
 function summaryTile(m) {
   return summaryRoot("article", "tile", m,
-    el("div", { className: "t-h" }, el("h3", {}, summaryTitle(m)), ageSpan(m.age, "short")),
+    el("div", { className: "t-h" }, ...summaryBadges(m), el("h3", {}, summaryTitle(m)), ageSpan(m.age, "short")),
     summaryLine(m, false),
     m.kids.length ? summaryKids(m.kids) : null,
     el("div", { className: "t-m" }, agentTag(m.t, "short"), ...titledChips(m.chips)),
@@ -245,15 +362,15 @@ function summaryRow(m, { narrow = false, kid = false } = {}) {
   // A row has no status word of its own, so a screen reader gets it here, hidden beside the icon.
   return summaryRoot("li", kid ? "srow kid" : "srow", m, statusIcon(m.status), el("span", { className: "vh", textContent: STATUS_INFO[m.status].word }),
     el("div", { className: "row-m" },
-      el("div", { className: "row-t" }, summaryTitle(m), ageSpan(m.age, "short")),
+      el("div", { className: "row-t" }, ...summaryBadges(m), summaryTitle(m), ageSpan(m.age, "short")),
       el("div", { className: "row-s" }, summaryLine(m, true), kid ? null : agentTag(m.t, narrow ? "mini" : "short"))));
 }
 function summaryCells(m, { kid = false } = {}) {
   return summaryRoot("tr", kid ? "r kid" : "r", m,
     el("td", { className: "c-st" }, statusPill(m.status)),
-    el("td", { className: "c-task" }, el("div", {}, summaryTitle(m), ...(kid ? [] : titledChips(m.chips)))),
+    el("td", { className: "c-task" }, el("div", {}, ...summaryBadges(m), summaryTitle(m), ...(kid ? [] : titledChips(m.chips)))),
     el("td", { className: "c-agent" }, kid ? null : agentTag(m.t, "short")),
     el("td", { className: "c-now" }, summaryLine(m, true)),
     el("td", { className: "c-age" }, ageSpan(m.age, "short")),
-    el("td", { className: "c-act" }, kid ? null : actionRow(m.main.slice(0, 1), [], m.stop)));
+    el("td", { className: "c-act" }, kid ? null : actionRow(m.main.slice(0, m.main[1]?.classList?.contains("split") ? 2 : 1), [], m.stop)));
 }

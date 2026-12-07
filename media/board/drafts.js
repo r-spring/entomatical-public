@@ -35,7 +35,6 @@ function draftSnapshot() {
     planFirst: selectedPlan ? selectedPlan.planFirst : planFirst.box.checked,
     cardTerminal: selectedPlan ? selectedPlan.cardTerminal : cardTerminal.box.disabled ? cardTerminal.box.dataset.was === "true" : cardTerminal.box.checked,
     latestCreate: pendingCreates.size ? latestCreate : undefined,
-    donePin,
   };
 }
 function draftFieldsEqual(a, b) {
@@ -44,7 +43,7 @@ function draftFieldsEqual(a, b) {
     && (a.profile === b.profile || (a.profile != null && b.profile != null && a.profile.ref === b.profile.ref && a.profile.revision === b.profile.revision))
     && a.planSetupOpen === b.planSetupOpen && a.model === b.model && a.effort === b.effort && a.permission === b.permission
     && a.accountsOpen === b.accountsOpen && a.autoTitle === b.autoTitle && a.planFirst === b.planFirst
-    && a.cardTerminal === b.cardTerminal && a.latestCreate === b.latestCreate && a.donePin === b.donePin;
+    && a.cardTerminal === b.cardTerminal && a.latestCreate === b.latestCreate;
 }
 function saveDrafts(onlyIfFieldsChanged = false) {
   clearTimeout(saveDraftsTimer); saveDraftsTimer = undefined;

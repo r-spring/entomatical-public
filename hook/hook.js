@@ -17,12 +17,26 @@
 // 2.1.332): each one's id and type, never its command or description; with them scratchpad_dir, beside which the CLI writes each task's
 // output file. The board keeps the card in Running while one of them still works (card a9f62a: its tests ran for 8 minutes after the Stop).
 const fs = require("fs");
-const crypto = require("crypto");
 const path = require("path");
+let _crypto, _os, _waitBuf;
+const getCrypto = () => (_crypto ??= require("crypto"));
+const getOs = () => (_os ??= require("os"));
+const waitMs = (ms) => Atomics.wait((_waitBuf ??= new Int32Array(new SharedArrayBuffer(4))), 0, 0, ms);
 const KEEP = ["hook_event_name", "session_id", "cwd", "transcript_path", "prompt", "source", "notification_type", "tool_name", "last_assistant_message", "agent_id", "agent_type", "agent_transcript_path", "model", "effort", "effort_level", "error", "stop_hook_active"];
 const MAX_PROMPT = 32 * 1024;
 const MAX_NOTIFICATION_PROMPT = 512;
 const MAX_REPLY = 32 * 1024;
+const BACKSLASH_RE = /\\/g;
+const TRAILING_SLASH_RE = /\/$/;
+const BG_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+const TASK_ID_RE = /<task-id>([A-Za-z0-9_-]{1,64})<\/task-id>/;
+const STATUS_RE = /<status>([a-z_]{1,32})<\/status>/;
+const CGROUP_RE = /^0::(\/[^\n]*)$/m;
+const OOM_KILL_RE = /^oom_kill[ \t]+(\d+)$/m;
+const DIGITS_RE = /^\d+$/;
+const SESSION_ID_RE = /^[a-zA-Z0-9-]{1,80}$/;
+const TURN_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
+const CARD_ID_RE = /^[a-f0-9]{6}$/i;
 const clipText = (text, max, keepTail = false) => {
   if (typeof text !== "string" || text.length <= max) return text;
   if (!keepTail) return `${text.slice(0, max)}…`;
@@ -30,21 +44,32 @@ const clipText = (text, max, keepTail = false) => {
   return `${text.slice(0, half)}\n…[truncated]\n${text.slice(-half)}`;
 };
 const CODEX_TURN_HOOKS = new Set(["UserPromptSubmit", "PermissionRequest", "PostToolUse", "Stop", "Interrupt", "SubagentStart", "SubagentStop"]);
-const out = process.argv[2] || process.env.ENTOMATICAL_EVENTS;
 const describe = (event) => {
   const input = event.tool_input;
   if (typeof event.tool_name !== "string" || !input || typeof input !== "object") return undefined;
-  const cwd = typeof event.cwd === "string" ? event.cwd.replace(/\\/g, "/").replace(/\/$/, "") : "";
-  const rel = (p) => { const q = String(p).replace(/\\/g, "/"); return cwd && q.toLowerCase().startsWith(cwd.toLowerCase() + "/") ? q.slice(cwd.length + 1) : String(p); };
-  const arg = input.file_path ?? input.notebook_path ?? input.command ?? input.pattern ?? input.url ?? input.query ?? input.description ?? input.skill ?? input.prompt ?? "";
-  const text = `${event.tool_name} ${rel(arg).split("\n")[0]}`.trim();
+  const rawArg = input.file_path ?? input.notebook_path ?? input.command ?? input.pattern ?? input.url ?? input.query ?? input.description ?? input.skill ?? input.question ?? input.questions?.[0]?.question ?? input.prompt ?? "";
+  let arg = String(rawArg);
+  const nl = arg.indexOf("\n");
+  if (nl >= 0) arg = arg.slice(0, nl);
+  if (typeof event.cwd === "string" && event.cwd) {
+    const cwd = event.cwd.replace(BACKSLASH_RE, "/").replace(TRAILING_SLASH_RE, "");
+    const q = arg.replace(BACKSLASH_RE, "/");
+    if (cwd && q.length > cwd.length && q.charCodeAt(cwd.length) === 47 && q.slice(0, cwd.length).toLowerCase() === cwd.toLowerCase()) {
+      arg = q.slice(cwd.length + 1);
+    }
+  }
+  const text = `${event.tool_name} ${arg}`.trim();
   return text.length > 80 ? `${text.slice(0, 79)}…` : text;
 };
 /** fields without its undefined ones, or undefined when none is left. */
 const present = (fields) => {
   const kept = {};
-  for (const [k, v] of Object.entries(fields)) if (v !== undefined) kept[k] = v;
-  return Object.keys(kept).length ? kept : undefined;
+  let any = false;
+  for (const k in fields) {
+    const v = fields[k];
+    if (v !== undefined) { kept[k] = v; any = true; }
+  }
+  return any ? kept : undefined;
 };
 /** An Agent result's figures (F96): each field only when its source is there and of the expected type, so no prompt or reply text gets in. */
 const agentSummary = (event) => {
@@ -58,9 +83,14 @@ const agentSummary = (event) => {
 };
 /** The background tasks a Stop lists as left running: id and type of each (at most 50), or undefined when it lists none. */
 const background = (event) => {
-  const left = (Array.isArray(event.background_tasks) ? event.background_tasks : [])
-    .filter((b) => b && typeof b === "object" && typeof b.id === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(b.id))
-    .slice(0, 50).map((b) => present({ id: b.id, type: typeof b.type === "string" ? b.type.slice(0, 32) : undefined }));
+  if (!Array.isArray(event.background_tasks) || !event.background_tasks.length) return undefined;
+  const left = [];
+  for (const b of event.background_tasks) {
+    if (left.length >= 50) break;
+    if (b && typeof b === "object" && typeof b.id === "string" && BG_ID_RE.test(b.id)) {
+      left.push(present({ id: b.id, type: typeof b.type === "string" ? b.type.slice(0, 32) : undefined }));
+    }
+  }
   return left.length ? left : undefined;
 };
 // How a completed sub-agent's notification ends (Claude Code 2.1.319; the only two endings among 166 seen on linux by 9 November 2026,
@@ -80,10 +110,10 @@ const notifiedAgent = (prompt) => {
   const at = prompt.indexOf("<summary>");
   if (at < 0 || at > 2000 || !prompt.startsWith('<summary>Agent "', at)) return undefined;
   const head = prompt.slice(0, at);
-  const id = /<task-id>([A-Za-z0-9_-]{1,64})<\/task-id>/.exec(head)?.[1];
+  const id = TASK_ID_RE.exec(head)?.[1];
   if (!id) return undefined;
   const usage = USAGE_END.exec(prompt.slice(-2600));
-  return present({ id, status: /<status>([a-z_]{1,32})<\/status>/.exec(head)?.[1],
+  return present({ id, status: STATUS_RE.exec(head)?.[1],
     tokens: usage ? Number(usage[1]) : undefined, calls: usage ? Number(usage[2]) : undefined, ms: usage ? Number(usage[3]) : undefined });
 };
 /**
@@ -109,7 +139,7 @@ function asks(text) {
   const options = tail.split("\n").filter((l) => OPTION.test(l)).length;
   return options >= 2 && QUESTION.test(tail);
 }
-const hash = (event) => crypto.createHash("sha1").update(`${event.tool_name}\u0000${JSON.stringify(event.tool_input ?? null)}`).digest("hex").slice(0, 8);
+const hash = (event) => getCrypto().createHash("sha1").update(`${event.tool_name}\u0000${JSON.stringify(event.tool_input ?? null)}`).digest("hex").slice(0, 8);
 
 // F91 (fix 10 of the failed tool calls plan, 6 November 2026): a headless run nobody can answer (ENTOMATICAL_NO_PROMPTS=1, set by the
 // board's headless launch script) stops itself when its calls keep getting refused, instead of trying call after call. In such a run
@@ -122,7 +152,7 @@ const REFUSAL_STREAK = 8;
 const callId = (event) => {
   const input = event.tool_input && typeof event.tool_input === "object" ? { ...event.tool_input } : event.tool_input ?? null;
   if (input && typeof input === "object") { delete input.description; delete input.timeout; }
-  return crypto.createHash("sha1").update(`${event.tool_name}\u0000${JSON.stringify(input)}`).digest("hex").slice(0, 8);
+  return getCrypto().createHash("sha1").update(`${event.tool_name}\u0000${JSON.stringify(input)}`).digest("hex").slice(0, 8);
 };
 /**
  * Whether this refusal stops the run. lines: this session's event lines in order, the new one (line) among them, as each hook appends
@@ -169,22 +199,22 @@ function sessionLines(file, session) {
 function scopeMemory(env) {
   if (process.platform !== "linux") return undefined;
   try {
-    const cgroup = /^0::(\/[^\n]*)$/m.exec(fs.readFileSync(env.ENTOMATICAL_CGROUP_FILE || "/proc/self/cgroup", "utf8"))?.[1];
+    const cgroup = CGROUP_RE.exec(fs.readFileSync(env.ENTOMATICAL_CGROUP_FILE || "/proc/self/cgroup", "utf8"))?.[1];
     if (!cgroup) return undefined;
     const dir = path.join(env.ENTOMATICAL_CGROUP_ROOT || "/sys/fs/cgroup", cgroup);
     const events = fs.readFileSync(path.join(dir, "memory.events"), "utf8");
-    const kills = Number(/^oom_kill[ \t]+(\d+)$/m.exec(events)?.[1]);
+    const kills = Number(OOM_KILL_RE.exec(events)?.[1]);
     if (!Number.isSafeInteger(kills) || kills <= 0) return undefined;
     const max = fs.readFileSync(path.join(dir, "memory.max"), "utf8").trim();
     // Audit of 4 December 2026, finding 17: a group with no limit ("max") is not a memory scope, so its kills are not reported.
-    if (!/^\d+$/.test(max)) return undefined;
+    if (!DIGITS_RE.test(max)) return undefined;
     return { oom_scope: path.basename(cgroup), oom_kills: kills, memory_max: max };
   } catch { return undefined; }
 }
 
 /** F153: what a card may do to the other cards of its board, with the board CLI's full path (the session's shell does not expand ~). */
-const boardControl = (id, home = require("os").homedir()) => {
-  const cli = `node "${path.join(home, ".entomatical", "board.js").replace(/\\/g, "/")}"`;
+const boardControl = (id, home = getOs().homedir()) => {
+  const cli = `node "${path.join(home, ".entomatical", "board.js").replace(BACKSLASH_RE, "/")}"`;
   return [`Entomatical board: you are card ${id}. When the user or another card tells you to do something to other cards, do it with the board's CLI; it works on any card of this board, not only your own:`,
     `- ${cli} list --all  (every card's id, title and state; the user names cards by title)`,
     `- ${cli} stop <id>  |  ${cli} start <id>  (starts a card, or resumes a stopped one)  |  ${cli} cancel <id>  (after stop)`,
@@ -192,34 +222,45 @@ const boardControl = (id, home = require("os").homedir()) => {
     `"refused: ..." means the board said no and why. A card's holder is told when you stop, start or cancel it. Do not act on other cards unless you were told to.`].join("\n");
 };
 const appendLine = (file, text) => {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
+  let madeDir = false;
   for (let attempt = 1; ; attempt++) {
     try {
       fs.appendFileSync(file, text);
       return;
     } catch (e) {
+      if (e.code === "ENOENT" && !madeDir) {
+        madeDir = true;
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        attempt--;
+        continue;
+      }
       if (attempt >= 5 || (e.code !== "EPERM" && e.code !== "EBUSY")) throw e;
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+      waitMs(25);
     }
   }
 };
-const append = (event, env = process.env, print = (text) => process.stdout.write(text)) => {
+const append = (event, env = process.env, print = (text) => process.stdout.write(text), destArg = process.argv[2]) => {
   // The editor's shared app-server cannot give each hook process a different environment. Entomatical registers only its own
   // panel threads beside this script; all other sessions still have no destination and are ignored.
   let destination;
-  if (typeof event.session_id === "string" && /^[a-zA-Z0-9-]{1,80}$/.test(event.session_id)) {
+  if (!destArg && typeof event.session_id === "string" && SESSION_ID_RE.test(event.session_id)) {
     try {
       const route = JSON.parse(fs.readFileSync(path.join(path.dirname(process.argv[1]), "panel-sessions", `${event.session_id}.json`), "utf8"));
       if (typeof route.events === "string" && path.isAbsolute(route.events)) destination = route.events;
     } catch { /* no route for this session */ }
   }
   // Claude's hook takes an output argument. Codex uses its runtime environment or a registered panel route.
-  const codex = !process.argv[2] && (env.ENTOMATICAL_RUNTIME === "codex" || (!env.ENTOMATICAL_RUNTIME && !!destination));
-  destination ||= out;
+  const codex = !destArg && (env.ENTOMATICAL_RUNTIME === "codex" || (!env.ENTOMATICAL_RUNTIME && !!destination));
+  destination ||= destArg || env.ENTOMATICAL_EVENTS;
   if (!destination) return; // a Codex session Entomatical did not start
-  const line = { t: Date.now(), ...scopeMemory(env) };
+  const evName = event.hook_event_name;
+  const mem = (process.platform === "linux" && (evName === "Stop" || evName === "StopFailure" || env.ENTOMATICAL_CGROUP_FILE)) ? scopeMemory(env) : undefined;
+  const line = mem ? { t: Date.now(), ...mem } : { t: Date.now() };
   if (env.ENTOMATICAL_TERMINAL_LAUNCH) line.terminal_launch_id = env.ENTOMATICAL_TERMINAL_LAUNCH;
-  for (const k of KEEP) if (event[k] !== undefined) line[k] = event[k];
+  for (let i = 0; i < KEEP.length; i++) {
+    const k = KEEP[i];
+    if (event[k] !== undefined) line[k] = event[k];
+  }
   if (typeof line.prompt === "string") {
     const cap = line.prompt.startsWith("<task-notification>") ? MAX_NOTIFICATION_PROMPT : MAX_PROMPT;
     line.prompt = clipText(line.prompt, cap);
@@ -227,37 +268,53 @@ const append = (event, env = process.env, print = (text) => process.stdout.write
   if (typeof line.last_assistant_message === "string") {
     line.last_assistant_message = clipText(line.last_assistant_message, MAX_REPLY, true);
   }
-  if (codex && CODEX_TURN_HOOKS.has(event.hook_event_name)
-    && typeof event.turn_id === "string" && /^[A-Za-z0-9._:-]{1,128}$/.test(event.turn_id)) line.turn_id = event.turn_id;
+  if (codex && CODEX_TURN_HOOKS.has(evName)
+    && typeof event.turn_id === "string" && TURN_ID_RE.test(event.turn_id)) line.turn_id = event.turn_id;
   const desc = describe(event);
   if (desc) line.desc = desc;
-  if (event.hook_event_name === "Stop" && typeof event.last_assistant_message === "string") line.asks = asks(event.last_assistant_message);
-  const left = event.hook_event_name === "Stop" ? background(event) : undefined;
-  if (left) { line.background = left; const dir = event.scratchpad_dir; if (typeof dir === "string" && dir.length < 1024 && path.isAbsolute(dir)) line.scratchpad_dir = dir; }
-  if (event.hook_event_name === "PostToolUse" && typeof event.tool_name === "string") line.hash = hash(event);
-  if (event.hook_event_name === "PostToolUse" && event.tool_name === "Agent") { const a = agentSummary(event); if (a) line.agent = a; }
-  if (event.hook_event_name === "UserPromptSubmit") { const a = notifiedAgent(event.prompt); if (a) line.agent = a; }
-  if (event.hook_event_name === "PermissionRequest" && typeof event.tool_name === "string") line.call = callId(event);
+  if (evName === "Stop") {
+    if (typeof event.last_assistant_message === "string") line.asks = asks(event.last_assistant_message);
+    const left = background(event);
+    if (left) { line.background = left; const dir = event.scratchpad_dir; if (typeof dir === "string" && dir.length < 1024 && path.isAbsolute(dir)) line.scratchpad_dir = dir; }
+  } else if (evName === "PostToolUse") {
+    if (typeof event.tool_name === "string") {
+      line.hash = hash(event);
+      if (event.tool_name === "TodoWrite" && Array.isArray(event.tool_input?.todos)) {
+        const todos = event.tool_input.todos.slice(0, 20)
+          .filter((item) => item && typeof item === "object" && typeof item.content === "string" && item.content.trim())
+          .map((item) => ({ content: clipText(item.content.trim(), 120), status: typeof item.status === "string" ? item.status.slice(0, 24) : "unknown" }));
+        if (todos.length) line.todos = todos;
+      } else if (event.tool_name === "Agent") {
+        const a = agentSummary(event);
+        if (a) line.agent = a;
+      }
+    }
+  } else if (evName === "UserPromptSubmit") {
+    const a = notifiedAgent(event.prompt);
+    if (a) line.agent = a;
+  } else if (evName === "PermissionRequest" && typeof event.tool_name === "string") {
+    line.call = callId(event);
+  }
   appendLine(destination, JSON.stringify(line) + "\n");
   // F153 (the user, 4 December 2026): every card's session hears at its start (and after a compaction) that it may act on any card.
-  if (line.hook_event_name === "SessionStart" && !line.agent_id) {
+  if (evName === "SessionStart" && !line.agent_id) {
     const id = path.basename(destination, ".jsonl");
-    if (/^[a-f0-9]{6}$/i.test(id) && path.basename(path.dirname(destination)) === "events")
+    if (CARD_ID_RE.test(id) && path.basename(path.dirname(destination)) === "events")
       print(JSON.stringify({ hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: boardControl(id) } }));
-  }
-  if (line.hook_event_name === "PostToolUse" && !line.agent_id && line.session_id) {
+  } else if (evName === "PostToolUse" && !line.agent_id && line.session_id) {
     // A separate hook process can wake the working agent at a tool boundary. Only receive consumes the message.
     const id = path.basename(destination, ".jsonl");
-    if (/^[a-f0-9]{6}$/i.test(id) && path.basename(path.dirname(destination)) === "events") {
+    const eventsDir = path.dirname(destination);
+    if (CARD_ID_RE.test(id) && path.basename(eventsDir) === "events") {
       try {
-        const mail = JSON.parse(fs.readFileSync(path.join(path.dirname(destination), "..", "notices", id, "priority.json"), "utf8"));
+        const mail = JSON.parse(fs.readFileSync(path.join(eventsDir, "..", "notices", id, "priority.json"), "utf8"));
         if (mail.session === line.session_id && typeof mail.hint === "string")
           print(JSON.stringify({ hookSpecificOutput: { hookEventName: "PostToolUse", additionalContext: mail.hint } }));
       } catch { /* the inbox has no priority signal */ }
     }
   }
   // F91: only a run with nobody to answer is stopped; elsewhere a person answers the prompt and nothing is printed.
-  if (env.ENTOMATICAL_NO_PROMPTS !== "1" || line.hook_event_name !== "PermissionRequest" || line.agent_id !== undefined) return;
+  if (env.ENTOMATICAL_NO_PROMPTS !== "1" || evName !== "PermissionRequest" || line.agent_id !== undefined) return;
   const stop = refusalStop(sessionLines(destination, line.session_id), line);
   if (!stop) return; // Claude Code's own refusal applies
   // A line of its own after the refusal, which the board reads (Needs input with the reason); it is not counted as a refusal.
@@ -266,10 +323,19 @@ const append = (event, env = process.env, print = (text) => process.stdout.write
   print(JSON.stringify(stopDecision(stop)));
 };
 const parse = (text) => { try { return JSON.parse(text) ?? {}; } catch { return {}; } };
-if (require.main === module) {
-  let data = "";
+function readStdin(cb) {
+  try {
+    cb(fs.readFileSync(0, "utf8"));
+    return;
+  } catch (e) {
+    if (e && e.code !== "EAGAIN") { cb(""); return; }
+  }
+  const chunks = [];
   process.stdin.setEncoding("utf8");
-  process.stdin.on("error", () => {}).on("data", (c) => (data += c)).on("end", () => {
+  process.stdin.on("error", () => {}).on("data", (c) => chunks.push(c)).on("end", () => cb(chunks.join("")));
+}
+if (require.main === module) {
+  readStdin((data) => {
     try { append(parse(data)); } catch { /* fail open: never interrupt the working session */ }
   });
 }

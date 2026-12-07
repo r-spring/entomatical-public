@@ -18,17 +18,26 @@
 // A plan file is a name ending in .plan.json, or JSON content that is an object with "v": 1 and a "steps" list.
 // Prints nothing when it has no decision; on any error it prints nothing and exits 0, so the tool runs as asked.
 const fs = require("fs");
-const path = require("path");
-const { spawnSync } = require("child_process");
+let _path, _spawnSync, _waitBuf;
+const getPath = () => (_path ??= require("path"));
+const waitMs = (ms) => Atomics.wait((_waitBuf ??= new Int32Array(new SharedArrayBuffer(4))), 0, 0, ms);
 
 const WIN = process.platform === "win32";
 const same = (a, b) => (WIN ? a.toLowerCase() === b.toLowerCase() : a === b);
 const BRANCH = "main";
+const PLAN_EXT_RE = /\.plan\.json$/i;
+const JSON_EXT_RE = /\.json$/i;
+const JSON_SUB_RE = /\.json/i;
+const WT_REPO_RE = /^(.*?)[\\/]\.entomatical[\\/]wt[\\/][^\\/]+/;
+const DATED_RE = /^\d{4}-\d{2}-\d{2}-/;
+const INDEX_LOCK_RE = /index\.lock|Unable to create .*\.lock/i;
+const NL_RE = /\r?\n/;
+const EDIT_TOOLS = new Set(["Write", "Edit", "MultiEdit"]);
 
 /** True when this file is a workflow plan file: by its name, or by content that parses as one. */
 function isPlan(file, content) {
-  if (/\.plan\.json$/i.test(file)) return true;
-  if (typeof content !== "string" || !/\.json$/i.test(file)) return false;
+  if (PLAN_EXT_RE.test(file)) return true;
+  if (typeof content !== "string" || !JSON_EXT_RE.test(file)) return false;
   try {
     const v = JSON.parse(content);
     return !!v && typeof v === "object" && !Array.isArray(v) && v.v === 1 && Array.isArray(v.steps);
@@ -39,9 +48,9 @@ function isPlan(file, content) {
 
 /** The board's repository: ENTOMATICAL_REPO from the card's settings, else the folder holding .entomatical/wt/<id> in cwd, else undefined. */
 function repoOf(env, cwd) {
-  if (env && typeof env.ENTOMATICAL_REPO === "string" && env.ENTOMATICAL_REPO) return path.resolve(env.ENTOMATICAL_REPO);
-  const m = /^(.*?)[\\/]\.entomatical[\\/]wt[\\/][^\\/]+/.exec(cwd || "");
-  return m ? path.resolve(m[1]) : undefined;
+  if (env && typeof env.ENTOMATICAL_REPO === "string" && env.ENTOMATICAL_REPO) return getPath().resolve(env.ENTOMATICAL_REPO);
+  const m = WT_REPO_RE.exec(cwd || "");
+  return m ? getPath().resolve(m[1]) : undefined;
 }
 
 /** Today's date on this machine as YYYY-MM-DD, the prefix a new plan file's name gets. */
@@ -50,12 +59,13 @@ function today(now = new Date()) {
   return `${now.getFullYear()}-${two(now.getMonth() + 1)}-${two(now.getDate())}`;
 }
 /** A plan file's name with the day it was written in front (the user, 14 November 2026); a name that already starts with a date is kept. */
-const dated = (name, day) => (/^\d{4}-\d{2}-\d{2}-/.test(name) ? name : `${day}-${name}`);
+const dated = (name, day) => (DATED_RE.test(name) ? name : `${day}-${name}`);
 
 /** The PreToolUse output for a Write event, or undefined to let it run as asked. exists is fs.existsSync and day today(), passed in for tests. */
 function place(event, env = process.env, exists = fs.existsSync, day = today()) {
   const input = event?.tool_input;
-  if (event?.tool_name !== "Write" || !input || typeof input.file_path !== "string") return undefined;
+  if (event?.tool_name !== "Write" || !input || typeof input.file_path !== "string" || !JSON_EXT_RE.test(input.file_path)) return undefined;
+  const path = getPath();
   const cwd = event.cwd || process.cwd();
   const file = path.resolve(cwd, input.file_path);
   if (!isPlan(file, input.content)) return undefined;
@@ -65,7 +75,7 @@ function place(event, env = process.env, exists = fs.existsSync, day = today()) 
   const dir = path.dirname(file);
   // A new plan written straight into a folder the picker reads stays in that folder; it only gets its date.
   const listed = [path.join(repo, "workflows"), path.join(repo, ".entomatical", "workflows")].find((d) => same(d, dir));
-  const name = dated(/\.json$/i.test(file) ? path.basename(file) : `${path.basename(file)}.plan.json`, day);
+  const name = dated(JSON_EXT_RE.test(file) ? path.basename(file) : `${path.basename(file)}.plan.json`, day);
   const target = path.join(listed ?? path.join(repo, "workflows"), name);
   if (same(target, file)) return undefined; // already where it belongs, under a dated name
   if (exists(target)) {
@@ -93,31 +103,34 @@ function place(event, env = process.env, exists = fs.existsSync, day = today()) 
 
 /** Runs git in dir; returns { ok, out } with trimmed stdout, or stderr when it failed. */
 function git(dir, args) {
-  const r = spawnSync("git", ["-C", dir, ...args], { encoding: "utf8", windowsHide: true, timeout: 20000 });
+  _spawnSync ??= require("child_process").spawnSync;
+  const r = _spawnSync("git", ["-C", dir, ...args], { encoding: "utf8", windowsHide: true, timeout: 20000 });
   return { ok: r.status === 0, out: ((r.status === 0 ? r.stdout : r.stderr || r.stdout) || String(r.error || "")).trim() };
 }
 
-const isIndexLock = (out) => /index\.lock|Unable to create .*\.lock/i.test(out);
+const isIndexLock = (out) => INDEX_LOCK_RE.test(out);
 function gitRetryLock(dir, args) {
   for (let attempt = 1; ; attempt++) {
     const r = git(dir, args);
     if (r.ok || attempt >= 5 || !isIndexLock(r.out)) return r;
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
+    waitMs(100);
   }
 }
 
 /** Commits one plan file in the main checkout. Returns { committed: sha } or { skipped: why }; nothing to commit returns undefined. */
 function commitPlan(repo, file, task) {
+  const path = getPath();
   const rel = path.relative(repo, file).split(path.sep).join("/");
-  const head = git(repo, ["rev-parse", "--abbrev-ref", "HEAD"]);
+  const head = git(repo, ["rev-parse", "--abbrev-ref", "HEAD", "--git-dir"]);
   if (!head.ok) return { skipped: `git could not read the main checkout: ${head.out}` };
-  if (head.out !== BRANCH) return { skipped: `the main checkout is on ${head.out}, not ${BRANCH}` };
+  const [branch, rawGitDir] = head.out.split(NL_RE);
+  if (branch !== BRANCH) return { skipped: `the main checkout is on ${branch}, not ${BRANCH}` };
+  const gitDir = path.resolve(repo, rawGitDir);
   for (const ref of ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"]) {
-    if (git(repo, ["rev-parse", "-q", "--verify", ref]).ok) return { skipped: `a ${ref.split("_")[0].toLowerCase()} is under way in the main checkout` };
+    if (fs.existsSync(path.join(gitDir, ref))) return { skipped: `a ${ref.split("_")[0].toLowerCase()} is under way in the main checkout` };
   }
   for (const d of ["rebase-merge", "rebase-apply"]) {
-    const p = git(repo, ["rev-parse", "--git-path", d]);
-    if (p.ok && fs.existsSync(path.resolve(repo, p.out))) return { skipped: "a rebase is under way in the main checkout" };
+    if (fs.existsSync(path.join(gitDir, d))) return { skipped: "a rebase is under way in the main checkout" };
   }
   const add = gitRetryLock(repo, ["add", "--", rel]);
   if (!add.ok) return { skipped: `git add failed: ${add.out}`, ...(isIndexLock(add.out) ? { locked: true } : {}) };
@@ -139,7 +152,8 @@ function commitPlan(repo, file, task) {
  */
 function settle(event, env = process.env, commit = commitPlan, pending = undefined) {
   const input = event?.tool_input;
-  if (!["Write", "Edit", "MultiEdit"].includes(event?.tool_name) || !input || typeof input.file_path !== "string") return undefined;
+  if (!EDIT_TOOLS.has(event?.tool_name) || !input || typeof input.file_path !== "string" || !JSON_EXT_RE.test(input.file_path)) return undefined;
+  const path = getPath();
   const cwd = event.cwd || process.cwd();
   const file = path.resolve(cwd, input.file_path);
   const repo = repoOf(env, cwd);
@@ -164,6 +178,7 @@ function settle(event, env = process.env, commit = commitPlan, pending = undefin
 
 /** The Stop output: commits each pending plan file once and clears the list, or undefined when nothing was pending. Never blocks. */
 function finish(event, env = process.env, pending, commit = commitPlan) {
+  if (!pending) return undefined;
   const repo = repoOf(env, event?.cwd || process.cwd());
   if (!repo) return undefined;
   // Atomically claim the pending list so concurrent PostToolUse appends create a fresh list instead of being lost.
@@ -175,7 +190,7 @@ function finish(event, env = process.env, pending, commit = commitPlan) {
   const lines = [];
   const retryLater = [];
   try {
-    for (const file of new Set(list.split(/\r?\n/).filter(Boolean))) {
+    for (const file of new Set(list.split(NL_RE).filter(Boolean))) {
       if (!fs.existsSync(file)) continue; // archived or deleted since
       const r = commit(repo, file, env.ENTOMATICAL_TASK);
       if (r?.committed) lines.push(`[plan folder] ${file} committed on ${BRANCH} (${r.committed}); not pushed`);
@@ -193,16 +208,31 @@ function finish(event, env = process.env, pending, commit = commitPlan) {
   return lines.length ? { systemMessage: lines.join("\n") } : undefined;
 }
 
+function readStdin(cb) {
+  try {
+    cb(fs.readFileSync(0, "utf8"));
+    return;
+  } catch (e) {
+    if (e && e.code !== "EAGAIN") { cb(""); return; }
+  }
+  const chunks = [];
+  process.stdin.setEncoding("utf8");
+  process.stdin.on("error", () => {}).on("data", (c) => chunks.push(c)).on("end", () => cb(chunks.join("")));
+}
+
 if (require.main === module) {
   // Windows: Node looks for "git" in the working folder first, here the card's folder, so a git.exe left there would run.
   // With this variable in the starting process it looks in PATH only (src/program.ts).
   process.env.NoDefaultCurrentDirectoryInExePath = "1";
-  let data = "";
-  process.stdin.setEncoding("utf8");
-  process.stdin.on("error", () => {}).on("data", (c) => (data += c)).on("end", () => {
+  const pending = process.argv[2];
+  readStdin((data) => {
     try {
+      if (!data) return;
+      const hasJson = JSON_SUB_RE.test(data);
+      if (!hasJson) {
+        if (!pending || !data.includes('"Stop"') || !fs.existsSync(pending)) return;
+      }
       const event = JSON.parse(data) ?? {};
-      const pending = process.argv[2];
       const out = event.hook_event_name === "PostToolUse" ? settle(event, process.env, commitPlan, pending)
         : event.hook_event_name === "Stop" ? (pending ? finish(event, process.env, pending) : undefined) : place(event);
       if (out) process.stdout.write(JSON.stringify(out));

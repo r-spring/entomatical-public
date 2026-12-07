@@ -5,8 +5,11 @@
 // and adds its own requests to the same server; answers to those (ids "ento-...") never reach the Codex extension.
 // Node built-ins only: it runs before Entomatical's own code is loaded.
 "use strict";
-const fs = require("fs"), net = require("net"), os = require("os"), path = require("path"), { spawn } = require("child_process");
-const { createHash, randomBytes } = require("crypto");
+const fs = require("fs"), os = require("os"), path = require("path"), { spawn } = require("child_process");
+const NL_RE = /\r?\n/;
+const MEM_LIMIT_RE = /^mem=([1-9][0-9]*[MG])$/;
+let _waitBuf;
+const waitMs = (ms) => Atomics.wait((_waitBuf ??= new Int32Array(new SharedArrayBuffer(4))), 0, 0, ms);
 const win = process.platform === "win32";
 const hostPid = win ? Number(process.env.ENTOMATICAL_CODEX_HOST_PID) : process.ppid;
 delete process.env.ENTOMATICAL_CODEX_HOST_PID;
@@ -23,7 +26,7 @@ const runnable = (f) => {
   } catch { return false; }
 };
 function readInner() {
-  try { return fs.readFileSync(path.join(os.homedir(), ".entomatical", "codex-inner"), "utf8").split(/\r?\n/, 2); } catch { return []; }
+  try { return fs.readFileSync(path.join(os.homedir(), ".entomatical", "codex-inner"), "utf8").split(NL_RE, 2); } catch { return []; }
 }
 /** ~/.entomatical/codex-inner's first line, else the first runnable codex on PATH that is not this relay. */
 function realCodex(inner) {
@@ -112,7 +115,7 @@ if (!codex) {
   process.stderr.write("entomatical-codex: no codex found (~/.entomatical/codex-inner names none, and none is on PATH)\n");
   process.exit(127);
 }
-const limit = process.platform === "linux" ? /^mem=([1-9][0-9]*[MG])$/.exec(memory)?.[1] : undefined;
+const limit = process.platform === "linux" ? MEM_LIMIT_RE.exec(memory)?.[1] : undefined;
 const env = limit ? { ...process.env, CLAUDE_SCOPE_MEM_MAX: limit } : undefined;
 
 if (!args.includes("app-server")) { // --version, login and the like: straight through
@@ -121,6 +124,7 @@ if (!args.includes("app-server")) { // --version, login and the like: straight t
   child.on("exit", (code, signal) => process.exit(code ?? (signal ? 128 + (os.constants.signals[signal] ?? 0) : 1)));
   for (const s of win ? ["SIGTERM", "SIGINT"] : ["SIGTERM", "SIGINT", "SIGHUP"]) process.on(s, () => child.kill(s));
 } else {
+  const net = require("net");
   const child = spawn(codex, args, { env, stdio: ["pipe", "pipe", "inherit"], detached: !win });
   child.on("error", (e) => { process.stderr.write(`entomatical-codex: ${e.message}\n`); process.exit(127); });
   child.stdin.on("error", () => { /* the server ended; its exit ends us */ });
@@ -147,13 +151,32 @@ if (!args.includes("app-server")) { // --version, login and the like: straight t
       const m = parse(line);
       if (m.method === "initialize" && m.id !== undefined) initId = m.id;
     }
-    tell({ dir: "ext>", line });
+    // Pre-filter ext> traffic: src/codexRelay.ts only observes threadId/conversationId for panel-open readiness.
+    if (clients.size && (line.includes('"threadId"') || line.includes('"conversationId"'))) {
+      tell({ dir: "ext>", line });
+    }
     toChild(line + "\n");
   }, { maxLen: MAX_STDIO_LINE, onOverflow: toChild });
   process.stdin.on("end", () => child.stdin.end());
   lines(child.stdout, (line) => {
-    tell({ dir: "srv>", line });
     const maybeEnto = line.includes('"ento-');
+    // Pre-filter srv> traffic: codexRelay/codex-panel-bridge consume ento-* replies, lifecycle notifications,
+    // and server-initiated user-input / approval requests (plus serverRequest/resolved) for instant Needs you detection.
+    const maybeNote = clients.size > 0 && (
+      line.includes('"turn/started"') ||
+      line.includes('"turn/completed"') ||
+      line.includes('"thread/status/changed"') ||
+      line.includes('"serverRequest/resolved"') ||
+      line.includes('"item/tool/requestUserInput"') ||
+      line.includes('"item/tool/requestOptionPicker"') ||
+      line.includes('"item/tool/requestSetupCodexContextPicker"') ||
+      line.includes('"item/plan/requestImplementation"') ||
+      line.includes('"mcpServer/elicitation/request"') ||
+      line.includes('"requestApproval"') ||
+      line.includes('"execCommandApproval"') ||
+      line.includes('"applyPatchApproval"')
+    );
+    if (maybeEnto || maybeNote) tell({ dir: "srv>", line });
     const maybeInit = !ready && initId !== undefined && line.includes('"result"');
     if (maybeEnto || maybeInit) {
       const m = parse(line);
@@ -171,8 +194,12 @@ if (!args.includes("app-server")) { // --version, login and the like: straight t
   const dir = path.join(os.homedir(), ".entomatical", "codex-relay");
   const endpoint = path.join(dir, `${hostPid}.${win ? "endpoint" : "sock"}`);
   // Windows pipes are discoverable outside the user's profile. Require proof from the per-user file before exposing any traffic.
-  const proof = win ? randomBytes(32).toString("hex") : undefined;
-  const sock = proof ? `\\\\.\\pipe\\entomatical-codex-${createHash("sha256").update(proof).digest("hex")}` : endpoint;
+  let proof, sock = endpoint;
+  if (win) {
+    const { createHash, randomBytes } = require("crypto");
+    proof = randomBytes(32).toString("hex");
+    sock = `\\\\.\\pipe\\entomatical-codex-${createHash("sha256").update(proof).digest("hex")}`;
+  }
   let ino, server;
   try {
     if (!Number.isSafeInteger(hostPid) || hostPid <= 0) throw new Error("the Windows launcher did not supply its parent PID");
@@ -205,7 +232,7 @@ if (!args.includes("app-server")) { // --version, login and the like: straight t
             for (let attempt = 1; ; attempt++) {
               try { fs.renameSync(tmp, endpoint); break; } catch (e) {
                 if (attempt >= 5 || (e.code !== "EPERM" && e.code !== "EBUSY")) throw e;
-                Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+                waitMs(20);
               }
             }
           } catch (e) {

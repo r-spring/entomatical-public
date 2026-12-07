@@ -7,7 +7,7 @@ import { spawn } from "child_process";
 import { createInterface } from "readline";
 import * as os from "os";
 import { claudeBinary } from "./worker";
-import { parseClaudeModels, readClaudeModels, setClaudeListed, type ClaudeModel } from "./models";
+import { claudeListedModels, parseClaudeModels, readClaudeModels, setClaudeListed, type ClaudeModel } from "./models";
 
 /** One account folder's answer ("" is ~/.claude). Rejects when Claude Code does not start, does not answer in time or lists nothing. */
 export function askClaudeModels(configDir: string, timeoutMs = 30_000): Promise<ClaudeModel[]> {
@@ -64,11 +64,36 @@ export const claudeModelSource = { ask: askClaudeModels };
 
 /** Where the last list is kept across restarts (VS Code's globalState): a card on an exact id must be known before the binary answers again. */
 export const CLAUDE_LIST_KEY = "claudeListedModels";
+export const CLAUDE_LIST_AT_KEY = "claudeListedModelsAt";
+export const CLAUDE_MODELS_TTL_MS = 6 * 60 * 60 * 1000;
 export interface KeptState { get<T>(key: string): T | undefined; update(key: string, value: unknown): PromiseLike<void> }
+let lastDiscoveredAt = 0;
+
 /** Applies the list a past answer kept, so the menus and every check have it from activation on. */
 export function restoreClaudeListed(state: KeptState) {
   const kept = readClaudeModels(state.get(CLAUDE_LIST_KEY));
   if (kept.length) setClaudeListed(kept);
+  const at = state.get<number>(CLAUDE_LIST_AT_KEY);
+  if (typeof at === "number" && Number.isFinite(at) && at > 0) lastDiscoveredAt = at;
+}
+
+/** True when a non-empty Claude model list was discovered within the 6h TTL. */
+export function claudeModelsFresh(now = Date.now()): boolean {
+  return claudeListedModels().length > 0 && lastDiscoveredAt > 0 && now - lastDiscoveredAt < CLAUDE_MODELS_TTL_MS;
+}
+
+/** Records models piggybacked on a `queryUsage()` initialize response. Returns true if the listed models changed. */
+export function acceptClaudeModelsFromInit(rawModels: unknown, state?: KeptState): boolean {
+  const models = parseClaudeModels(rawModels);
+  if (!models.length) return false;
+  const before = JSON.stringify(claudeListedModels());
+  setClaudeListed(models);
+  lastDiscoveredAt = Date.now();
+  if (state) {
+    void Promise.resolve(state.update(CLAUDE_LIST_KEY, models)).catch(() => undefined);
+    void Promise.resolve(state.update(CLAUDE_LIST_AT_KEY, lastDiscoveredAt)).catch(() => undefined);
+  }
+  return JSON.stringify(models) !== before;
 }
 
 let asking: Promise<ClaudeModel[]> | undefined;
@@ -84,7 +109,9 @@ export function discoverClaudeModels(configDirs: readonly string[], state?: Kept
       try {
         const models = await claudeModelSource.ask(dir);
         setClaudeListed(models);
+        lastDiscoveredAt = Date.now();
         await state?.update(CLAUDE_LIST_KEY, models);
+        await state?.update(CLAUDE_LIST_AT_KEY, lastDiscoveredAt);
         return models;
       } catch (e) { last = e; }
     }

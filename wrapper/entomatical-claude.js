@@ -26,32 +26,102 @@
 // shortcut: a child that starts its own process group outlives a SIGKILLed wrapper; kill the group or cgroup by hand if
 // that ever matters.
 "use strict";
-const crypto = require("crypto");
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const { spawn } = require("child_process");
-const { StringDecoder } = require("string_decoder");
+let _crypto, _StringDecoder, _waitBuf;
+const getCrypto = () => (_crypto ??= require("crypto"));
+const waitMs = (ms) => Atomics.wait((_waitBuf ??= new Int32Array(new SharedArrayBuffer(4))), 0, 0, ms);
 
 const WIN = process.platform === "win32";
 const LINE_CAP = 1 << 20; // longest stdout line scanned for usage readings
+const SESSION_ID = /^[0-9a-fA-F-]{8,64}$/;
+const LAUNCH_KEY_RE = /^[A-Za-z0-9_-]{1,64}$/;
+const NL_RE = /\r?\n/;
+const MEM_LIMIT_RE = /^[1-9][0-9]*[MG]$/;
+const JSON_EXT_RE = /\.json$/;
+const TRAILING_SEP_RE = /[\\/]+$/;
+const SAFE_KEY_RE = /[^A-Za-z0-9_.@-]/g;
+const ACCOUNT_CRED_KEYS = new Set(["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"]);
+const OPERATOR_CRED_KEY = "ENTOMATICAL_OPERATOR_TOKEN";
+const SENSITIVE_ARG_FLAG = /^--?(?:.*(?:token|secret|key|passw(?:or)?d|auth|credential|cookie).*)$/i;
+const SENSITIVE_ARG_KV = /^(--?[A-Za-z0-9_.-]*(?:token|secret|key|passw(?:or)?d|auth|credential|cookie)[A-Za-z0-9_.-]*=)(.*)$/i;
+const SENSITIVE_ARG_VALUE = /\b(?:Bearer|Basic|Token)\s+[A-Za-z0-9._~+/=-]{8,}|\b(?:sk-[A-Za-z0-9_-]{8,}|xai-[A-Za-z0-9_-]{8,}|gsk_[A-Za-z0-9]{8,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|xox[abprs]-[A-Za-z0-9-]{8,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})\b|(?<![A-Za-z0-9_/:])(?:[12]\/\d{6,}(?:\/\d{6,})?:[A-Za-z0-9_-]{16,}|0\/[0-9a-f]{32})\b/gi;
+// Non-chat CLI subcommands/flags that never carry stream-json traffic: pass straight through with stdio: "inherit".
+const PASSTHROUGH_ARGS = new Set(["--version", "-v", "--help", "-h", "auth", "login", "logout", "doctor", "mcp", "config", "update", "install", "setup-token", "plugin"]);
+
+function isSymlink(p) {
+  try {
+    return fs.lstatSync(p).isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
+function redactArgs(args) {
+  const out = [];
+  for (let i = 0; i < args.length; i++) {
+    const a = String(args[i]);
+    const kv = SENSITIVE_ARG_KV.exec(a);
+    if (kv) {
+      out.push(`${kv[1]}[redacted]`);
+    } else if (SENSITIVE_ARG_FLAG.test(a) && i + 1 < args.length && !String(args[i + 1]).startsWith("-")) {
+      out.push(a, "[redacted]");
+      i++;
+    } else {
+      out.push(a
+        .replace(/\b(https?:\/\/)([^\s/@:]+:[^\s/@]+)@/gi, "$1[redacted]@")
+        .replace(SENSITIVE_ARG_VALUE, "[redacted]"));
+    }
+  }
+  return out;
+}
+
+function stripOperatorToken(env) {
+  for (const k of Object.keys(env)) if (k.toUpperCase() === OPERATOR_CRED_KEY) delete env[k];
+}
+
+function safePromptFile(dir, candidate) {
+  if (!candidate) return undefined;
+  let realDir, resolved, st, realFile;
+  try {
+    realDir = fs.realpathSync(dir);
+    resolved = path.resolve(dir, candidate);
+    st = retry(() => fs.lstatSync(resolved));
+  } catch {
+    return undefined;
+  }
+  if (!st.isFile() || st.isSymbolicLink()) return undefined;
+  try {
+    realFile = fs.realpathSync(resolved);
+  } catch {
+    return undefined;
+  }
+  const rel = path.relative(WIN ? realDir.toLowerCase() : realDir, WIN ? realFile.toLowerCase() : realFile);
+  if (!rel || rel === ".." || rel.startsWith(`..${path.sep}`) || rel.startsWith("../") || path.isAbsolute(rel)) return undefined;
+  return resolved;
+}
 
 // <tmp>/entomatical-wrapper.log: one line per decision, to diagnose launches. Past 1 MB it becomes .log.1 and a new one starts.
 function log(line) {
   const file = path.join(os.tmpdir(), "entomatical-wrapper.log");
+  const rotated = `${file}.1`;
+  if (isSymlink(file) || isSymlink(rotated)) return;
   try {
-    if (fs.statSync(file).size > 1 << 20) fs.renameSync(file, `${file}.1`);
+    const st = fs.lstatSync(file);
+    if (st.isSymbolicLink()) return;
+    if (st.size > 1 << 20) fs.renameSync(file, rotated);
   } catch {
     // no log yet
   }
   try {
+    if (isSymlink(file)) return;
     fs.appendFileSync(file, `${new Date().toISOString()} [${process.pid}] ${line}\n`, { mode: 0o600 }); // it names folders and args
   } catch {
     // unwritable: launches still go ahead
   }
 }
-
-const SESSION_ID = /^[0-9a-fA-F-]{8,64}$/;
 
 /** fn(), retried for up to half a second while Windows antivirus holds a just-written file (EPERM, EBUSY). */
 function retry(fn) {
@@ -60,7 +130,7 @@ function retry(fn) {
       return fn();
     } catch (e) {
       if (attempt >= 10 || (e.code !== "EPERM" && e.code !== "EBUSY")) throw e;
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+      waitMs(50);
     }
   }
 }
@@ -87,17 +157,25 @@ function findLaunchDir(from) {
 }
 
 /**
- * Audit of 4 December 2026, finding 2: a repository can commit .entomatical/launch/pending.txt, and a clone, a pull or a checkout
- * makes it a second old, so it was taken for the next new chat: its settings file, account folder and first message. The board now
- * makes an empty file with a random name in ~/.entomatical/launch-keys, outside every repository, and names it on the seventh line.
- * Returns that key file when the line is a plain file name (no path parts) of a file there; undefined for any other pending.txt.
+ * Audit of 4 December 2026, finding 2 (plus residual): a repository can commit .entomatical/launch/pending.txt, a resume file
+ * (<session>.txt), or a strict-profile file (<card>.strict.json). The board makes a key file in ~/.entomatical/launch-keys, outside
+ * every repository, and names it in the launch file (line 7 for .txt, `key` for .strict.json).
+ * Returns that key file when `name` is a plain file name of a regular file there and its recorded kind/digest (when present) matches.
  */
-function launchKey(lines) {
-  const name = lines[6];
-  if (typeof name !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(name)) return undefined;
+function launchKey(name, kind, payload) {
+  if (typeof name !== "string" || !LAUNCH_KEY_RE.test(name)) return undefined;
   const file = path.join(os.homedir(), ".entomatical", "launch-keys", name);
   try {
-    return fs.lstatSync(file).isFile() ? file : undefined;
+    if (!fs.lstatSync(file).isFile()) return undefined;
+    const raw = fs.readFileSync(file, "utf8").trim();
+    if (!raw) return file; // legacy/test empty key file (still outside every repository)
+    if (kind === "pending") return raw === "pending" ? file : undefined;
+    if (kind === "resume" || kind === "strict") {
+      if (typeof payload !== "string") return undefined;
+      const expected = `${kind}:${getCrypto().createHash("sha256").update(payload, "utf8").digest("hex")}`;
+      return raw === expected ? file : undefined;
+    }
+    return undefined;
   } catch {
     return undefined;
   }
@@ -119,7 +197,16 @@ function apply(args, run) {
   const resume = resumeId(args);
   if (resume !== undefined) {
     const file = path.join(dir, `${resume}.txt`);
-    if (SESSION_ID.test(resume) && fs.existsSync(file)) launch = file;
+    if (SESSION_ID.test(resume) && fs.existsSync(file)) {
+      let text;
+      try {
+        text = retry(() => fs.readFileSync(file, "utf8"));
+      } catch {
+        text = undefined;
+      }
+      if (text !== undefined && launchKey(text.split(NL_RE)[6], "resume", text)) launch = file;
+      else if (text !== undefined) log(`${resume}.txt names no launch key of this machine's board on its line 7: left alone`);
+    }
   } else {
     // A new chat or test run started inside a task worktree (<repo>/.entomatical/wt/<id>) walks up to the main repo's launch
     // folder; that pending.txt is another card's start (reproduced 4 November 2026: it took that card's prompt and name).
@@ -140,7 +227,7 @@ function apply(args, run) {
       } catch {
         fresh = false; // another process claimed it just now
       }
-      if (fresh && !launchKey(text.split(/\r?\n/))) {
+      if (fresh && !launchKey(text.split(NL_RE)[6], "pending", text)) {
         fresh = false;
         log("pending.txt names no launch key of this machine's board on its line 7: left alone");
       }
@@ -162,12 +249,17 @@ function apply(args, run) {
 
   // Lines: worktree, account config folder, hooks settings file, optional prompt file, session name and Linux memory limit.
   // Both files are read before anything changes, so a failed read leaves the session as the panel started it, not half set up.
-  const lines = retry(() => fs.readFileSync(launch, "utf8")).split(/\r?\n/);
+  const launchText = retry(() => fs.readFileSync(launch, "utf8"));
+  const lines = launchText.split(NL_RE);
+  const promptFile = safePromptFile(dir, lines[3]);
+  if (lines[3] && !promptFile && (isSymlink(lines[3]) || fs.existsSync(lines[3]))) {
+    log("prompt file outside launch folder or symlink: ignored");
+  }
   let prompt;
   try {
     // A resume's launch file names a prompt file only when the board resumed it with a message (Resume); used up below, so a later
     // resume of the same session from the panel's history sends nothing.
-    prompt = lines[3] && fs.existsSync(lines[3]) ? retry(() => fs.readFileSync(lines[3], "utf8")) : undefined;
+    prompt = promptFile ? retry(() => fs.readFileSync(promptFile, "utf8")) : undefined;
   } catch (e) {
     if (!claimed) log(`resume prompt not read: ${e.code ?? e.message}`); // the resume still runs in its worktree and account
     else {
@@ -176,10 +268,12 @@ function apply(args, run) {
     }
   }
   if (claimed) {
-    const key = launchKey(lines); // of the file as claimed: it was checked before the rename, and may have been replaced since
+    const key = launchKey(lines[6], "pending", launchText); // of the file as claimed: it was checked before the rename, and may have been replaced since
     rmQuiet(launch);
     if (!key) return void log("the claimed pending.txt names no launch key: not used");
     rmQuiet(key); // one start for each key
+  } else if (!launchKey(lines[6], "resume", launchText)) {
+    return void log("the resume launch file no longer matches its launch key: not used");
   }
   if (lines.length < 3 || !fs.existsSync(lines[0]) || !fs.statSync(lines[0]).isDirectory()) return undefined;
   run.cwd = lines[0];
@@ -188,17 +282,32 @@ function apply(args, run) {
   // Audit of 4 December 2026, finding 4: line 8 says "account" when the card has one. Such a session runs on that account's sign-in,
   // so the names the CLI would take a credential from in its place are removed, in any case Windows spells them. Without the line
   // (a card with no account, or an older launch file) they are passed on. Only the names are read, never a value.
+  stripOperatorToken(run.env);
   if (lines[7] === "account") {
-    for (const k of Object.keys(run.env)) if (["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"].includes(k.toUpperCase())) delete run.env[k];
+    for (const k of Object.keys(run.env)) if (ACCOUNT_CRED_KEYS.has(k.toUpperCase())) delete run.env[k];
   }
-  if (process.platform === "linux" && /^[1-9][0-9]*[MG]$/.test(lines[5])) run.env.CLAUDE_SCOPE_MEM_MAX = lines[5];
+  if (process.platform === "linux" && MEM_LIMIT_RE.test(lines[5])) run.env.CLAUDE_SCOPE_MEM_MAX = lines[5];
   if (lines[2] && fs.existsSync(lines[2])) {
     args.push("--settings", lines[2]);
     // The extension's own --permission-mode=<mode> outranks the file's permissions.defaultMode (seen on the Linux machine, 4 November 2026),
     // so the task's pick replaces it. Bypass only when the extension allows it, as in its own menu.
     let mode;
     try {
-      mode = JSON.parse(fs.readFileSync(lines[2], "utf8")).permissions?.defaultMode;
+      const parsedSettings = JSON.parse(fs.readFileSync(lines[2], "utf8"));
+      mode = parsedSettings.permissions?.defaultMode;
+      // Record the card's events file so panel control_request dialogs (e.g. request_user_dialog, elicitation, can_use_tool)
+      // surface immediately in Needs you even if a hook did not fire for that dialog subtype.
+      const stopHook = parsedSettings.hooks?.Stop?.[0]?.hooks?.[0];
+      if (Array.isArray(stopHook?.args) && typeof stopHook.args[1] === "string" && path.isAbsolute(stopHook.args[1])) {
+        run.eventsFile = stopHook.args[1];
+      } else if (typeof stopHook?.command === "string") {
+        const quoted = stopHook.command.match(/"([^"]+\.jsonl)"/);
+        if (quoted && path.isAbsolute(quoted[1])) run.eventsFile = quoted[1];
+      }
+      if (!run.eventsFile) {
+        const derived = path.join(path.dirname(path.dirname(lines[2])), "events", `${path.basename(lines[2], ".json")}.jsonl`);
+        if (fs.existsSync(path.dirname(derived))) run.eventsFile = derived;
+      }
     } catch {
       // unreadable: the extension's mode stands
     }
@@ -210,12 +319,12 @@ function apply(args, run) {
   }
   if (lines[2]) {
     strictArgs(lines[2], args, run);
-    const messaging = lines[2].replace(/\.json$/, ".board-mcp.json");
+    const messaging = lines[2].replace(JSON_EXT_RE, ".board-mcp.json");
     if (!run.strictMcp && messaging !== lines[2] && fs.existsSync(messaging)) args.push("--mcp-config", messaging);
   }
   if (claimed && lines[4]) args.push("--name", lines[4]); // the panel tab follows the session_title_changed this makes
-  if (prompt === undefined) return undefined;
-  rmQuiet(lines[3]);
+  if (prompt === undefined || !promptFile) return undefined;
+  if (safePromptFile(dir, promptFile)) rmQuiet(promptFile);
   return prompt || undefined;
 }
 
@@ -236,6 +345,10 @@ function strictArgs(hooks, args, run) {
     refuse(`strict profile: ${file} is unreadable (${e.message})`);
   }
   const extra = Array.isArray(spec?.args) && spec.args.every((a) => typeof a === "string") ? spec.args : refuse(`strict profile: ${file} has no args list`);
+  if (!launchKey(spec?.key, "strict", JSON.stringify(extra))) {
+    log(`strict profile ${file} names no launch key of this machine's board: left alone`);
+    return;
+  }
   const mcp = extra[extra.indexOf("--mcp-config") + 1];
   if (!extra.includes("--mcp-config") || !mcp || !fs.existsSync(mcp))
     refuse(`strict profile: its MCP file ${mcp ?? "(none)"} is gone (it is deleted when its session ends); resume the card from the Entomatical board`);
@@ -302,11 +415,15 @@ function innerWrapper() {
   return undefined;
 }
 
-// Same rule as usageKey in src/sessions.ts: "main" for ~/.claude, else the folder name made file-safe.
+// Same rule as usageKey in src/sessions.ts (RT-11): namespaced by provider and canonical full folder path.
 const norm = (p) => (WIN ? path.resolve(p).toLowerCase() : path.resolve(p));
 const usageKey = (configDir) => {
-  const dir = (configDir || "").replace(/[\\/]+$/, "");
-  return dir && norm(dir) !== norm(path.join(os.homedir(), ".claude")) ? path.basename(dir).replace(/[^A-Za-z0-9_.@-]/g, "_") : "main";
+  const dir = (configDir || "").replace(TRAILING_SEP_RE, "");
+  const defaultDir = path.join(os.homedir(), ".claude");
+  const resolved = norm(dir || defaultDir);
+  const label = !dir || resolved === norm(defaultDir) ? "main" : (path.basename(resolved).replace(SAFE_KEY_RE, "_") || "account");
+  const hash = getCrypto().createHash("sha256").update(`claude:${resolved}`).digest("hex").slice(0, 12);
+  return `claude-${label}-${hash}`;
 };
 
 // The event's shape, from the zod schema in the Claude CLI 2.1.312 bundle (rate_limit_info):
@@ -317,6 +434,7 @@ const usageKey = (configDir) => {
 // rateLimitType names the window the status is about. Only five_hour and seven_day are the account's own windows; the
 // others are per-model buckets (a Fable limit says "Switch to another model") or extra-usage credit, so they leave the row alone.
 const WINDOWS = { five_hour: ["fiveHour", "fiveHourResets"], seven_day: ["week", "weekResets"] };
+const SCOPED_WINDOWS = { seven_day_opus: "Opus", seven_day_sonnet: "Sonnet" };
 const pct = (fraction) => Math.min(100, Math.max(0, Math.round(fraction * 100)));
 const isFraction = (v) => typeof v === "number" && Number.isFinite(v);
 const isTime = (v) => Number.isInteger(v) && v > 0;
@@ -340,7 +458,44 @@ function usageFromEvent(info) {
     else if (out[field] === undefined && isFraction(info.utilization)) out[field] = pct(info.utilization);
     if (out[field] !== undefined && out[resetField] === undefined && isTime(info.resetsAt)) out[resetField] = info.resetsAt;
   }
+  // Rejected seven_day_opus / seven_day_sonnet become scoped per-model entries; seven_day_overage_included names no model and leaves the row alone.
+  const scopedName = info.status === "rejected" ? SCOPED_WINDOWS[info.rateLimitType] : undefined;
+  if (scopedName) {
+    out.scopedEntry = { name: scopedName, pct: 100, ...(isTime(info.resetsAt) ? { resets: info.resetsAt } : {}) };
+  }
   return Object.keys(out).length ? out : undefined;
+}
+
+function recordAllowedRateLimit(dir, key, info, now) {
+  if (!info || (info.status !== "allowed" && info.status !== "allowed_warning")) return;
+  try {
+    const limitsPath = path.join(dir, "limits.json");
+    if (!fs.existsSync(limitsPath)) return; // only write newer-evidence clears when limits.json already exists
+    let login = key;
+    try {
+      const configDir = process.env.CLAUDE_CONFIG_DIR || "";
+      const normDir = (p) => process.platform === "win32" ? path.resolve(p || path.join(os.homedir(), ".claude")).toLowerCase() : path.resolve(p || path.join(os.homedir(), ".claude"));
+      const want = normDir(configDir);
+      const statuses = JSON.parse(fs.readFileSync(path.join(dir, "auth-status.json"), "utf8"));
+      const hit = Array.isArray(statuses) ? statuses.find((s) => s && s.loggedIn && typeof s.email === "string" && normDir(s.configDir || "") === want) : undefined;
+      if (hit && hit.email) login = hit.email.trim().toLowerCase();
+    } catch { /* fall back to key */ }
+    const model = SCOPED_WINDOWS[info.rateLimitType] ? SCOPED_WINDOWS[info.rateLimitType].toLowerCase() : undefined;
+    let store = { v: 1, refusals: [], successes: [] };
+    try {
+      const parsed = JSON.parse(fs.readFileSync(limitsPath, "utf8"));
+      if (parsed && typeof parsed === "object") store = { v: 1, refusals: Array.isArray(parsed.refusals) ? parsed.refusals : [], successes: Array.isArray(parsed.successes) ? parsed.successes : [] };
+    } catch { /* start fresh */ }
+    const sKey = (s) => `${s.provider}\0${s.login}\0${s.model || ""}`;
+    const entry = { provider: "claude", login, ...(model ? { model } : {}), at: now, kind: "rate_limit_allowed" };
+    const target = sKey(entry);
+    store.refusals = store.refusals.filter((r) => typeof r.until === "number" && r.until > now);
+    store.successes = store.successes.filter((s) => sKey(s) !== target && now - s.at < 8 * 86_400_000);
+    store.successes.push(entry);
+    const tmp = `${limitsPath}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(store, null, 2));
+    retry(() => fs.renameSync(tmp, limitsPath));
+  } catch { /* best effort */ }
 }
 
 // The CLI prints one of these after each reply in stream mode; the status line never runs there.
@@ -348,19 +503,21 @@ function usageFromEvent(info) {
 // event that names one window keeps the other window's reading.
 function noteRateLimit(line, key, m) {
   if (!line.startsWith('{"type":"rate_limit_event"')) return;
-  let usage, session;
+  let usage, session, info;
   try {
     const obj = JSON.parse(line);
-    usage = usageFromEvent(obj.rate_limit_info);
+    info = obj.rate_limit_info;
+    usage = usageFromEvent(info);
     session = typeof obj.session_id === "string" ? obj.session_id : m && m.last;
   } catch {
     return; // not a whole JSON line
   }
+  const now = Date.now();
+  const dir = process.env.ENTOMATICAL_USAGE_DIR || path.join(os.homedir(), ".entomatical", "usage");
+  recordAllowedRateLimit(dir, key, info, now);
   if (!usage) return;
   // Best effort: a failure here is logged, because the session must go on.
   try {
-    const dir = process.env.ENTOMATICAL_USAGE_DIR || path.join(os.homedir(), ".entomatical", "usage");
-    fs.mkdirSync(dir, { recursive: true });
     const file = path.join(dir, `${key}.json`);
     let last = {};
     try {
@@ -370,17 +527,38 @@ function noteRateLimit(line, key, m) {
       // no earlier reading
     }
     // A window whose reset has passed is not carried forward: its usage restarted, and the CLI may name no new window for hours.
-    const expired = (resets) => typeof last[resets] === "number" && last[resets] * 1000 <= Date.now();
+    const expired = (resets) => typeof last[resets] === "number" && last[resets] * 1000 <= now;
     const keep = (field, resets) => (last[field] === undefined || expired(resets) ? null : last[field]);
-    const { fiveHourExact, weekExact, ...shown } = usage;
-    const next = { fiveHour: keep("fiveHour", "fiveHourResets"), week: keep("week", "weekResets"), fiveHourResets: keep("fiveHourResets", "fiveHourResets"), weekResets: keep("weekResets", "weekResets"), ...shown, at: Date.now(), source: "stream" };
+    const { fiveHourExact, weekExact, scopedEntry, ...shown } = usage;
+    const next = { fiveHour: keep("fiveHour", "fiveHourResets"), week: keep("week", "weekResets"), fiveHourResets: keep("fiveHourResets", "fiveHourResets"), weekResets: keep("weekResets", "weekResets"), ...shown, at: now, source: "stream" };
+    let scoped = Array.isArray(last.scoped) ? last.scoped.slice() : undefined;
+    if (scopedEntry) {
+      const row = { ...scopedEntry, at: now };
+      scoped = (scoped || []).filter((s) => !(s && typeof s.name === "string" && s.name.toLowerCase() === scopedEntry.name.toLowerCase()));
+      scoped.push(row);
+    }
     // As in statusline.js, the reading goes to <key>.readings.jsonl with its session; here every event (one per reply), with the
     // unrounded percentages, which move even when the rounded ones do not.
-    fs.appendFileSync(path.join(dir, `${key}.readings.jsonl`), JSON.stringify({ ...next, fiveHourExact, weekExact, sessionId: session }) + "\n");
+    const readingsFile = path.join(dir, `${key}.readings.jsonl`);
+    const readingLine = JSON.stringify({ ...next, fiveHourExact, weekExact, sessionId: session }) + "\n";
+    try {
+      fs.appendFileSync(readingsFile, readingLine);
+    } catch (e) {
+      if (e.code !== "ENOENT") throw e;
+      fs.mkdirSync(dir, { recursive: true });
+      fs.appendFileSync(readingsFile, readingLine);
+    }
     const tmp = `${file}.${process.pid}.tmp`;
     try {
-      // Per-model limits (Fable) come only from the board's usage query: keep its last ones.
-      fs.writeFileSync(tmp, JSON.stringify({ ...next, ...(Array.isArray(last.scoped) && { scoped: last.scoped }) }));
+      // Per-model limits (Fable, Opus, Sonnet): preserve earlier scoped rows and include any newly rejected model bucket.
+      const payload = JSON.stringify({ ...next, ...(scoped && scoped.length ? { scoped } : {}) });
+      try {
+        fs.writeFileSync(tmp, payload);
+      } catch (e) {
+        if (e.code !== "ENOENT") throw e;
+        fs.mkdirSync(dir, { recursive: true });
+        fs.writeFileSync(tmp, payload);
+      }
       retry(() => fs.renameSync(tmp, file));
     } catch (e) {
       try { fs.rmSync(tmp, { force: true }); } catch { /* gone */ }
@@ -400,7 +578,7 @@ function modeStatus(line) {
   try {
     const o = JSON.parse(line);
     if (o.type !== "system" || o.subtype !== "init" || typeof o.permissionMode !== "string" || typeof o.session_id !== "string") return undefined;
-    return JSON.stringify({ type: "system", subtype: "status", status: null, permissionMode: o.permissionMode, uuid: crypto.randomUUID(), session_id: o.session_id }) + "\n";
+    return JSON.stringify({ type: "system", subtype: "status", status: null, permissionMode: o.permissionMode, uuid: getCrypto().randomUUID(), session_id: o.session_id }) + "\n";
   } catch {
     return undefined;
   }
@@ -409,8 +587,59 @@ function modeStatus(line) {
 // The session the stream named last, for a rate_limit_event that names none (noteRateLimit).
 const SESSION_FIELD = /"session_id":"([0-9a-fA-F-]{8,64})"/;
 function noteSession(line, m) {
+  if (!line.includes('"session_id"')) return;
   const hit = SESSION_FIELD.exec(line.slice(0, 256)) || SESSION_FIELD.exec(line.slice(-256));
   if (hit) m.last = hit[1];
+}
+
+const PANEL_CONTROL_SUBTYPES = new Set(["can_use_tool", "request_user_dialog", "elicitation"]);
+function appendPanelEvent(eventsFile, event) {
+  if (!eventsFile) return;
+  try {
+    fs.appendFileSync(eventsFile, JSON.stringify({ t: Date.now(), source: "panel-wrapper", ...event }) + "\n");
+  } catch {
+    // best effort: never interrupt the panel session
+  }
+}
+function notePanelControlOut(line, eventsFile, seen, pendingControls) {
+  if (!eventsFile) return;
+  if (pendingControls.size && line.startsWith('{"type":"result"')) {
+    pendingControls.clear();
+    return;
+  }
+  if (!line.includes('"control_request"') && !line.includes('"control_cancel_request"')) return;
+  let o;
+  try { o = JSON.parse(line); } catch { return; }
+  if (o.type === "control_request" && typeof o.request_id === "string" && PANEL_CONTROL_SUBTYPES.has(o.request?.subtype)) {
+    pendingControls.add(o.request_id);
+    const toolName = typeof o.request.tool_name === "string" ? o.request.tool_name : undefined;
+    appendPanelEvent(eventsFile, {
+      hook_event_name: "Notification",
+      notification_type: o.request.subtype === "can_use_tool" ? "permission_prompt" : "elicitation_dialog",
+      ...(seen.last ? { session_id: seen.last } : {}),
+      ...(toolName ? { tool_name: toolName } : {}),
+    });
+  } else if (o.type === "control_cancel_request" && typeof o.request_id === "string" && pendingControls.delete(o.request_id) && pendingControls.size === 0) {
+    appendPanelEvent(eventsFile, {
+      hook_event_name: "PostToolUse",
+      ...(seen.last ? { session_id: seen.last } : {}),
+      tool_name: "Panel prompt cancelled",
+    });
+  }
+}
+function notePanelControlIn(line, eventsFile, seen, pendingControls) {
+  if (!eventsFile || !pendingControls.size || (!line.includes('"control_response"') && !line.includes('"control_cancel_request"'))) return;
+  let o;
+  try { o = JSON.parse(line); } catch { return; }
+  const rid = o.type === "control_response" ? o.response?.request_id : o.type === "control_cancel_request" ? o.request_id : undefined;
+  if (typeof rid === "string" && pendingControls.delete(rid) && pendingControls.size === 0) {
+    if (o.type === "control_response" && o.response?.response?.interrupt === true) return;
+    appendPanelEvent(eventsFile, {
+      hook_event_name: "PostToolUse",
+      ...(seen.last ? { session_id: seen.last } : {}),
+      tool_name: "Panel prompt answered",
+    });
+  }
 }
 
 function main() {
@@ -421,10 +650,33 @@ function main() {
   }
   const args = argv.slice(1);
   const run = { cwd: process.cwd(), env: { ...process.env } };
+  stripOperatorToken(run.env);
   // Owner 2026-11-04: VSCodium always reports telemetry off, so the Claude extension sets DISABLE_TELEMETRY=1.
   // That turns off the CLI's feature flags, so trusted-device enrollment never runs and Remote Control gets
   // HTTP 403 "elevated session requires a trusted device". Drop it so Remote Control works.
   delete run.env.DISABLE_TELEMETRY;
+  const isStreamJson = args.some((a) => a === "stream-json" || a.startsWith("--input-format"));
+  if (!isStreamJson && args.length > 0 && PASSTHROUGH_ARGS.has(args[0])) {
+    const depth = Number(run.env.ENTOMATICAL_WRAPPED) || 0;
+    const inner = depth < 2 ? innerWrapper() : undefined;
+    if (inner) run.env.ENTOMATICAL_WRAPPED = String(depth + 1);
+    else delete run.env.ENTOMATICAL_WRAPPED;
+    const command = inner ? [inner, argv[0], ...args] : [argv[0], ...args];
+    const failed = (e) => {
+      process.stderr.write(`entomatical-claude: could not start ${command[0]}: ${e.message}\n`);
+      process.exit(127);
+    };
+    let child;
+    try {
+      child = spawn(command[0], command.slice(1), { cwd: run.cwd, env: run.env, stdio: "inherit", windowsHide: true });
+    } catch (e) {
+      failed(e);
+    }
+    child.on("error", failed);
+    child.on("exit", (code, signal) => process.exit(code ?? (signal ? 128 + (os.constants.signals[signal] ?? 0) : 1)));
+    for (const sig of WIN ? ["SIGTERM", "SIGINT"] : ["SIGTERM", "SIGINT", "SIGHUP"]) process.on(sig, () => { try { child.kill(sig); } catch { /* gone */ } });
+    return;
+  }
   let firstPrompt;
   try {
     firstPrompt = apply(args, run);
@@ -443,9 +695,10 @@ function main() {
   if (inner) run.env.ENTOMATICAL_WRAPPED = String(depth + 1);
   else delete run.env.ENTOMATICAL_WRAPPED;
   const command = inner ? [inner, argv[0], ...args] : [argv[0], ...args];
-  log(`cwd=${run.cwd} config=${run.env.CLAUDE_CONFIG_DIR ?? ""} prompt=${firstPrompt !== undefined} inner=${inner ?? ""} args=${JSON.stringify(args)}`);
+  log(`cwd=${run.cwd} config=${run.env.CLAUDE_CONFIG_DIR ?? ""} prompt=${firstPrompt !== undefined} inner=${inner ?? ""} args=${JSON.stringify(redactArgs(args))}`);
   const key = usageKey(run.env.CLAUDE_CONFIG_DIR);
   const seen = {}; // seen.last: the stream's last session id
+  const pendingControls = new Set(); // active control_request ids waiting on the user in the panel
 
   const cleanStrictMcp = () => {
     if (run.strictMcp) { const f = run.strictMcp; run.strictMcp = undefined; rmQuiet(f); }
@@ -485,6 +738,7 @@ function main() {
       });
     }
   };
+  let inPending = "";
   process.stdin.on("data", (b) => {
     const nl = inject ? b.indexOf(10) : -1;
     if (nl >= 0) {
@@ -494,6 +748,19 @@ function main() {
       inject = undefined;
     }
     writeChild(b);
+    if (run.eventsFile && pendingControls.size) {
+      inPending += b.toString("utf8");
+      if (inPending.length > LINE_CAP) inPending = "";
+      else {
+        let from = 0;
+        for (let idx; (idx = inPending.indexOf("\n", from)) >= 0; from = idx + 1) {
+          notePanelControlIn(inPending.slice(from, idx), run.eventsFile, seen, pendingControls);
+        }
+        inPending = from > 0 ? inPending.slice(from) : inPending;
+      }
+    } else if (inPending) {
+      inPending = "";
+    }
   });
   process.stdin.on("end", () => child.stdin.end());
 
@@ -513,44 +780,62 @@ function main() {
       child.stdout.resume();
     });
   };
-  child.stdout.on("data", (b) => {
-    for (let from = 0, nl; announce && (nl = b.indexOf(10, from)) >= 0; from = nl + 1) {
-      const line = headSize + nl - from > LINE_CAP ? "" : Buffer.concat([...head, b.subarray(from, nl)]).toString("utf8");
-      head = [];
-      headSize = 0;
-      const status = modeStatus(line);
-      if (!status) continue;
-      announce = false;
-      out(b.subarray(0, nl + 1));
-      out(Buffer.from(status));
-      b = b.subarray(nl + 1);
-      log(`panel told the session's mode: ${status.trim()}`);
-    }
-    if (announce) {
-      const rest = b.subarray(b.lastIndexOf(10) + 1);
-      if (headSize + rest.length <= LINE_CAP) head.push(rest); // a longer line is not init: its bytes are not kept
-      headSize += rest.length;
-    }
-    out(b);
-  });
-  const decoder = new StringDecoder("utf8");
-  let pending = "";
+  _StringDecoder ??= require("string_decoder").StringDecoder;
+  const decoder = new _StringDecoder("utf8");
+  const parts = [];
+  let pendingLen = 0;
   let skipping = false;
-  child.stdout.on("data", (b) => {
-    const text = decoder.write(b);
+  child.stdout.on("data", (raw) => {
+    if (announce) {
+      let chunk = raw;
+      for (let from = 0, nl; announce && (nl = chunk.indexOf(10, from)) >= 0; from = nl + 1) {
+        const line = headSize + nl - from > LINE_CAP ? "" : Buffer.concat([...head, chunk.subarray(from, nl)]).toString("utf8");
+        head = [];
+        headSize = 0;
+        const status = modeStatus(line);
+        if (!status) continue;
+        announce = false;
+        out(chunk.subarray(0, nl + 1));
+        out(Buffer.from(status));
+        chunk = chunk.subarray(nl + 1);
+        log(`panel told the session's mode: ${status.trim()}`);
+      }
+      if (announce) {
+        const rest = chunk.subarray(chunk.lastIndexOf(10) + 1);
+        if (headSize + rest.length <= LINE_CAP) head.push(rest); // a longer line is not init: its bytes are not kept
+        headSize += rest.length;
+      }
+      out(chunk);
+    } else {
+      out(raw);
+    }
+    const text = decoder.write(raw);
     let from = 0;
     for (let nl; (nl = text.indexOf("\n", from)) >= 0; from = nl + 1) { // only the new text is searched
       if (!skipping) {
-        const line = pending + text.slice(from, nl);
-        noteSession(line, seen);
-        noteRateLimit(line, key, seen);
+        const tail = text.slice(from, nl);
+        if (pendingLen + tail.length <= LINE_CAP) {
+          const line = parts.length ? (parts.push(tail), parts.join("")) : tail;
+          noteSession(line, seen);
+          noteRateLimit(line, key, seen);
+          notePanelControlOut(line, run.eventsFile, seen, pendingControls);
+        }
       }
-      pending = "";
+      parts.length = 0;
+      pendingLen = 0;
       skipping = false;
     }
-    if (skipping) return;
-    pending += text.slice(from);
-    if (pending.length > LINE_CAP) [pending, skipping] = ["", true];
+    if (!skipping && from < text.length) {
+      const rest = from === 0 ? text : text.slice(from);
+      pendingLen += rest.length;
+      if (pendingLen > LINE_CAP) {
+        parts.length = 0;
+        pendingLen = 0;
+        skipping = true;
+      } else {
+        parts.push(rest);
+      }
+    }
   });
 
   // Ends claude's group with sig, then SIGKILL after 3 s: the Claude extension SIGKILLs this wrapper 5 s after its SIGTERM.

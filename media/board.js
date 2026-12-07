@@ -1,6 +1,9 @@
 // Entomatical board, drawing: render(), mountLook(), the host message listener, forgetDeleted and the ready message. Loaded last, after the looks.
 let mounted = null; // the frame in boardRoot: { look, mode, slots }
 let drawnKey = ""; // columnsKey(state) the look last drew its cards from; "" after a new frame
+let lastVisibleCards = null; // last visible card-terminal set, for retryPending on unchanged snapshots
+let stateRev = 0; // monotonic host state revision for incremental statePatch messages
+let lastErrorKey = "\0", lastSubtaskKey = "\0", lastAccountRefs = null, lastMicKey = "\0";
 
 // Builds the current look's frame when the look or the mode changed. Returns the frame, or null when no look file loaded.
 function mountLook() {
@@ -11,10 +14,14 @@ function mountLook() {
       boardRoot.replaceChildren();
       boardRoot.dataset.look = look;
       boardRoot.dataset.mode = mode;
-      mounted = { look, mode, slots: impl.mount(boardRoot, mode) };
-      boardRoot.append(accountsPop);
+      const slots = impl.mount(boardRoot, mode);
+      const scrollRegions = [...boardRoot.querySelectorAll("[data-scroll]")];
+      trackScrollRegions(scrollRegions);
+      mounted = { look, mode, slots, scrollRegions };
+      boardRoot.append(accountsPop, filterPop);
     });
     drawnKey = "";
+    lastVisibleCards = null;
   }
   return mounted;
 }
@@ -22,67 +29,127 @@ function mountLook() {
 // fromHost: a state message. It leaves the look's cards alone when their part of the state is unchanged (the 15-second usage re-post).
 function render(fromHost = false) {
   if (fromHost && copyOnSelect?.holding()) { renderHeld = true; return; } // F142: drawn when the selection is let go
-  renderTasksById = new Map(state.tasks.map((t) => [t.id, t]));
+  applyAgentColors(state.agentColors);
+  applyUsageMeterSettings(state.usageMeter);
+  const tasks = state.tasks || [];
+  renderTasksById = new Map();
+  for (let i = 0; i < tasks.length; i++) renderTasksById.set(tasks[i].id, tasks[i]);
   renderLiveSet = new Set(state.live || []);
   renderOwnSet = new Set(state.own || []);
   renderFirstTurnSet = new Set(state.firstTurn || []);
   renderPanelFirstTurnSet = new Set(state.panelFirstTurn || []);
   renderAccounts();
   paintUsage();
-  // F126. Set up keeps the class lnk; shell.css draws it as a 28 px button, at the right of a one-line sentence or under a longer one.
-  const setUp = state.setup ? button("Set up", () => send("setUpWorkspace"), "Make the workspace file, a git repository and a private GitHub repository, then reopen the window") : null;
-  if (setUp) setUp.className = "lnk";
-  errorBox.replaceChildren(state.error || "", ...(setUp ? [" ", setUp] : []));
+  // F126. Setup chooser sits in setupBox inside .note-body while state.setup is true.
+  const errorKey = `${state.error || ""}\0${state.setup ? 1 : 0}`;
+  if (errorKey !== lastErrorKey) {
+    lastErrorKey = errorKey;
+    errorBox.textContent = state.error || "";
+    syncSetupBox(!!state.setup);
+  }
   syncNotice();
   const parent = parentId ? renderTasksById.get(parentId) : undefined;
   if (snapshotReady && parentId && !parent) parentId = null;
-  const clearParent = () => { parentId = ""; render(); saveDrafts(); };
-  subtaskOf.replaceChildren(...(parent ? [`Subtask of ${parent.title} `, button("×", clearParent, "Not a subtask"), el("span", { textContent: "This subtask is grouped under another card. You control its lifecycle." })]
-    : parentId === null ? [button("Use no parent", clearParent)] : []));
-  // Rebuilt only when the list changes, so an open dropdown is not closed by a status update.
+  const subtaskKey = parent ? `p:${parent.id}:${parent.title}` : parentId === null ? "null" : "";
+  if (subtaskKey !== lastSubtaskKey) {
+    lastSubtaskKey = subtaskKey;
+    const clearParent = () => { parentId = ""; render(); saveDrafts(); };
+    subtaskOf.replaceChildren(...(parent ? [`Subtask of ${parent.title} `, button("×", clearParent, "Not a subtask"), el("span", { textContent: "This subtask is grouped under another card. You control its lifecycle." })]
+      : parentId === null ? [button("Use no parent", clearParent)] : []));
+  }
+  // Rebuilt only when the list or active limits change, so an open dropdown is not closed by a status update.
   if (snapshotReady && draftAccount && !state.accounts.includes(draftAccount)) draftAccount = null;
-  const names = JSON.stringify([state.accounts, state.activeAccount, state.externalProviders, draftAccount === null]);
-  if (accountBox.dataset.names !== names) {
-    const chosen = accountBox.value;
-    const options = (names) => names.map((a) => el("option", { value: a, textContent: a }));
-    const groups = [["Claude", state.accounts.filter((a) => !isCodex(a) && !externalProvider(a))],
-      ["Codex", state.accounts.filter(isCodex)], ["Grok", state.accounts.filter((a) => externalProvider(a) === "grok")],
-      ["Antigravity", state.accounts.filter((a) => externalProvider(a) === "antigravity")]].filter(([, names]) => names.length);
-    const placeholder = !groups.length || draftAccount === null ? el("option", { value: "", textContent: "Select account" }) : null;
-    const choices = groups.length === 1 ? options(groups[0][1]) : groups.map(([label, names]) => el("optgroup", { label }, ...options(names)));
-    accountBox.replaceChildren(...(placeholder ? [placeholder, ...choices] : choices));
-    const changedDefault = accountBox.dataset.active !== (state.activeAccount || "");
-    const used = state.lastUsed?.account; // F140
-    accountBox.value = draftAccount !== undefined ? draftAccount || "" : state.accounts.includes(used) ? used
-      : changedDefault && state.accounts.includes(state.activeAccount) ? state.activeAccount
-      : state.accounts.includes(chosen) ? chosen : state.activeAccount || state.accounts[0] || "";
-    accountBox.dataset.active = state.activeAccount || "";
-    accountBox.dataset.names = names;
+  const now = Date.now();
+  const limitsSig = activeLimitsKey(now);
+  const acctRefs = [state.accounts, state.activeAccount, state.externalProviders, draftAccount === null, accountBox.dataset.names, limitsSig, state.hostTimezone, state.hostTimeOffsets];
+  if (!sameRefs(acctRefs, lastAccountRefs)) {
+    const names = JSON.stringify([state.accounts, state.activeAccount, state.externalProviders, draftAccount === null, limitsSig, state.hostTimezone || "", state.hostTimeOffsets || null]);
+    if (accountBox.dataset.names !== names) {
+      const chosen = accountBox.dataset.limitSavedWant && state.accounts.includes(accountBox.dataset.limitSavedWant) ? accountBox.dataset.limitSavedWant : accountBox.value;
+      const options = (list) => list.map((a) => {
+        const lim = typeof accountLimit === "function" ? accountLimit(state, a, now) : undefined;
+        if (lim && typeof limitOptionText === "function") {
+          const text = limitOptionText(a, lim, state, now);
+          return el("option", { value: a, textContent: text, title: text, disabled: true });
+        }
+        return el("option", { value: a, textContent: a });
+      });
+      const groups = [["Claude", state.accounts.filter((a) => !isCodex(a) && !externalProvider(a))],
+        ["Codex", state.accounts.filter(isCodex)], ["Grok", state.accounts.filter((a) => externalProvider(a) === "grok")],
+        ["Antigravity", state.accounts.filter((a) => externalProvider(a) === "antigravity")]].filter(([, list]) => list.length);
+      const placeholder = !groups.length || draftAccount === null ? el("option", { value: "", textContent: "Select account" }) : null;
+      const choices = groups.length === 1 ? options(groups[0][1]) : groups.map(([label, list]) => el("optgroup", { label }, ...options(list)));
+      accountBox.replaceChildren(...(placeholder ? [placeholder, ...choices] : choices));
+      const changedDefault = accountBox.dataset.active !== (state.activeAccount || "");
+      const used = state.lastUsed?.account; // F140
+      const wanted = draftAccount !== undefined ? draftAccount || "" : state.accounts.includes(used) ? used
+        : changedDefault && state.accounts.includes(state.activeAccount) ? state.activeAccount
+        : state.accounts.includes(chosen) ? chosen : state.activeAccount || state.accounts[0] || "";
+      const wantLim = wanted && typeof accountLimit === "function" ? accountLimit(state, wanted, now) : undefined;
+      if (wantLim) {
+        const p = providerOf(wanted);
+        const sameFree = state.accounts.find((a) => providerOf(a) === p && !accountLimit(state, a, now));
+        accountBox.dataset.limitSavedWant = wanted;
+        if (sameFree) {
+          accountBox.value = sameFree;
+          accountBox.dataset.limitFallback = sameFree;
+          accountLimitNote.textContent = typeof limitFallbackNote === "function" ? limitFallbackNote(wanted, wantLim, sameFree, state, now) : "";
+          accountLimitNote.hidden = !accountLimitNote.textContent;
+        } else {
+          accountBox.value = wanted;
+          delete accountBox.dataset.limitFallback;
+          const untils = state.accounts.filter((a) => providerOf(a) === p).map((a) => accountLimit(state, a, now)).filter((l) => l && l.untilKnown).map((l) => l.until);
+          const firstUntil = untils.length ? Math.min(...untils) : undefined;
+          const providerLabel = p === "codex" ? "Codex" : p === "grok" ? "Grok" : p === "antigravity" ? "Antigravity" : "Claude";
+          accountLimitNote.textContent = typeof limitAllProviderNote === "function" ? limitAllProviderNote(providerLabel, firstUntil, state, now) : "";
+          accountLimitNote.hidden = !accountLimitNote.textContent;
+        }
+      } else {
+        accountBox.value = wanted;
+        delete accountBox.dataset.limitSavedWant;
+        delete accountBox.dataset.limitFallback;
+        accountLimitNote.textContent = "";
+        accountLimitNote.hidden = true;
+      }
+      accountBox.dataset.active = state.activeAccount || "";
+      accountBox.dataset.names = names;
+    }
+    lastAccountRefs = [state.accounts, state.activeAccount, state.externalProviders, draftAccount === null, accountBox.dataset.names, limitsSig, state.hostTimezone, state.hostTimeOffsets];
   }
   if (state.orchestratorEnabled === false) orchestrator.box.checked = false;
   syncChoices();
   syncAsana();
   syncProfiles();
   syncObsidian();
+  syncGithub();
   syncDraftBlock();
   orchestrator.label.hidden = !!selectedPlan || state.orchestratorEnabled === false;
-  battleButton.hidden = !state.battleRoyale; // entomatical.battleRoyale.enabled
-  battleButton.title = BATTLE_TIPS[battleRound % BATTLE_TIPS.length](battleSize());
-  if (!state.battleRoyale) closeBattle(battleStep === 2); // switched off while the popup is open
-  paintAsanaButton();
+  paintContextSource();
   updateRefinementControls();
   drawHelperToggles();
   syncComposerText();
+  if (typeof syncAccountHeadroom === "function") syncAccountHeadroom();
+  syncSeenFromSnapshot();
+  syncDigest();
+  syncFiltersUi();
 
   // A review card waits in Running while cards under it still work (columnOf reads waitingOn).
   const childrenByParent = new Map();
-  for (const t of state.tasks) {
+  for (let i = 0; i < tasks.length; i++) {
+    const t = tasks[i];
     if (!t.parentId) continue;
     let list = childrenByParent.get(t.parentId);
     if (!list) { list = []; childrenByParent.set(t.parentId, list); }
     list.push(t);
   }
-  waitingOn = new Map(state.tasks.map((t) => [t.id, waitingOnCards(t, childrenByParent)]));
+  waitingOn = new Map();
+  for (let i = 0; i < tasks.length; i++) {
+    const t = tasks[i];
+    if (t.status === "review") {
+      const n = waitingOnCards(t, childrenByParent);
+      if (n) waitingOn.set(t.id, n);
+    }
+  }
   if (snapshotReady && boardUi.sel && !renderTasksById.has(boardUi.sel)) { boardUi.sel = null; saveBoardUi(); } // its card was deleted
 
   const frame = mountLook();
@@ -90,15 +157,18 @@ function render(fromHost = false) {
   const impl = LOOK_IMPLS[frame.look];
   impl.sync?.(frame.mode, frame.slots);
   showLayer(accountsPop, boardUi.accounts);
-  const key = columnsKey(state);
-  if (fromHost && key === drawnKey) { placeAccounts(); return; }
+  const key = columnsKey(state, taskSig);
+  if (fromHost && key === drawnKey) { cardTerminals?.retryPending?.(lastVisibleCards); placeAccounts(); return; }
+  prepareRenderSigs();
   activeVisibleCards = new Set();
   const model = boardModel(frame.look, frame.mode);
   keepFocus(() => keepScroll(() => impl.update(model, frame.mode, frame.slots)));
   // card() adds each card whose terminal it drew; the terminals of all others are disposed.
   const visible = activeVisibleCards;
   activeVisibleCards = null;
-  cardTerminals?.prune(state.tasks || [], visible);
+  lastVisibleCards = visible;
+  cardTerminals?.prune(tasks, visible);
+  cardTerminals?.retryPending?.(visible);
   drawnKey = key;
   placeAccounts();
 }
@@ -163,31 +233,18 @@ window.addEventListener("message", (e) => {
       const pending = pendingCreates.get(m.createId);
       if (!pending) return;
       pendingCreates.delete(m.createId);
-      const entry = { message: pending.message, issue: e.data.createContextIssue, compilation: pending.compilation, refinement: pending.refinement, pin: pending.pin };
+      const entry = { message: pending.message, issue: e.data.createContextIssue, compilation: pending.compilation, refinement: pending.refinement };
       if (m.createId === latestCreate && !selectedPlan && pending.emptyForm === createFormKey()) restoreCreate(entry);
       else { refusedCreates.set(m.createId, entry); capMap(refusedCreates); saveDrafts(); }
-    } else if (m.type === "create" || m.type === "battle") {
+    } else if (m.type === "create") {
       pendingTitle = typeof m.title === "string" ? m.title : ""; promptBox.value = m.prompt || ""; parentId = m.parentId || ""; grow(promptBox);
-      if (m.type === "battle") {
-        if (battleSubmitted?.compilation && !compilations.has("new")) compilations.set("new", battleSubmitted.compilation);
-        if (battleSubmitted?.refinement && !refinements.has("new")) refinements.set("new", battleSubmitted.refinement);
-        if (battleSubmitted?.pin && !donePin) donePin = battleSubmitted.pin;
-        battleSubmitted = undefined;
-      }
       saveDrafts(); render(); refreshRefinement("new");
     } else return;
-    syncComposerText(); openComposer(); // the refused draft is back in the composer, or listed there to restore
-    return;
-  }
-  // Battle Royale's popup (F105): the host's answer to battlePrepare or battleWarn. A refusal closes the popup and says why under the form.
-  if (e.data.battleReady) {
-    const r = e.data.battleReady;
-    if (battleStep && state.battleRoyale?.clearArena !== false) { battleCount.textContent = `Cards to shut down: ${r.cards} · runs: ${r.runs}`; battleCount.hidden = false; }
-    return;
-  }
-  if ("battleRefused" in e.data) {
-    closeBattle(false);
-    battleNote.textContent = String(e.data.battleRefused || ""); battleNote.hidden = !battleNote.textContent;
+    syncComposerText();
+  if (typeof syncAccountHeadroom === "function") syncAccountHeadroom();
+  syncSeenFromSnapshot();
+  syncDigest();
+  syncFiltersUi(); openComposer(); // the refused draft is back in the composer, or listed there to restore
     return;
   }
   if (typeof e.data.insertPrompt === "string") {
@@ -196,6 +253,10 @@ window.addEventListener("message", (e) => {
     if (selectedPlan) { send("cancelPlan"); leavePlan(); }
     promptBox.value = e.data.insertPrompt; grow(promptBox); promptBox.focus(); saveDrafts();
     syncComposerText();
+  if (typeof syncAccountHeadroom === "function") syncAccountHeadroom();
+  syncSeenFromSnapshot();
+  syncDigest();
+  syncFiltersUi();
     return;
   }
   if (e.data.attached) { openComposer(); insertAttached(String(e.data.attached.text || "")); return; } // F127
@@ -219,16 +280,37 @@ window.addEventListener("message", (e) => {
     box.focus();
     return;
   }
-  state = e.data;
-  if (battleSubmitted && (Date.now() - battleSubmitted.at >= 120_000
-      || (state.tasks || []).some((t) => t.battle && !battleSubmitted.knownBattles.has(t.battle)))) {
-    battleSubmitted = undefined;
+  if (e.data.type === "statePatch") {
+    const p = e.data;
+    if (p.baseRev !== stateRev) {
+      send("requestFullState");
+      return;
+    }
+    const prevTasks = state.tasks || [];
+    const removed = p.remove?.length ? new Set(p.remove) : null;
+    const nextTasks = removed ? prevTasks.filter((t) => !removed.has(t.id)) : prevTasks.slice();
+    if (p.upsert?.length) {
+      const idxById = new Map();
+      for (let i = 0; i < nextTasks.length; i++) idxById.set(nextTasks[i].id, i);
+      for (let i = 0; i < p.upsert.length; i++) {
+        const task = p.upsert[i];
+        const idx = idxById.get(task.id);
+        if (idx !== undefined) nextTasks[idx] = task;
+        else { idxById.set(task.id, nextTasks.length); nextTasks.push(task); }
+      }
+    }
+    const { type, rev, baseRev, upsert, remove, ...rest } = p;
+    state = { ...state, ...rest, tasks: nextTasks };
+    stateRev = typeof rev === "number" ? rev : stateRev + 1;
+  } else {
+    state = e.data;
+    stateRev = typeof e.data.rev === "number" ? e.data.rev : 0;
   }
   snapshotReady = !state.error;
   if (snapshotReady) carryDraftPicks(); // F53: once, after the host has said which picks it holds
   if (snapshotReady) startOnLastUsed();
   if (selectedPlan && planSetup) {
-    const choices = JSON.stringify([state.accounts, state.codex, state.externalProviders, state.acpCatalogs, state.grokModels, state.grokEfforts, (state.tasks || []).map((t) => [t.id, t.title])]);
+    const choices = JSON.stringify([state.accounts, state.codex, state.externalProviders, state.acpCatalogs, state.grokModels, state.grokEfforts, state.antigravityModels, state.antigravityEfforts, state.antigravityListed, state.limits, (state.tasks || []).map((t) => [t.id, t.title])]);
     if (choices !== planSetup.element.dataset.choices) { planSetup.element.dataset.choices = choices; planSetup.updateState(state); }
   }
   cardTerminals?.prune(state.tasks || []);
@@ -236,39 +318,65 @@ window.addEventListener("message", (e) => {
   document.body.classList.toggle("no-dictation", !state.dictation);
   render(true);
   let prunedCreates = false;
-  const cutoff = Date.now() - PENDING_CREATE_TTL_MS;
-  for (const [id, entry] of pendingCreates) {
-    if (entry?.at && entry.at < cutoff) { pendingCreates.delete(id); prunedCreates = true; }
+  if (pendingCreates.size) {
+    const cutoff = Date.now() - PENDING_CREATE_TTL_MS;
+    for (const [id, entry] of pendingCreates) {
+      if (entry?.at && entry.at < cutoff) { pendingCreates.delete(id); prunedCreates = true; }
+    }
+    if (prunedCreates && latestCreate && !pendingCreates.has(latestCreate)) latestCreate = undefined;
   }
-  if (prunedCreates && latestCreate && !pendingCreates.has(latestCreate)) latestCreate = undefined;
   saveDrafts(!prunedCreates);
-  paintMics();
+  const micKey = `${recording}\0${state.dictation || ""}`;
+  if (micKey !== lastMicKey) { lastMicKey = micKey; paintMics(); }
 });
 // Drop saved section state for cards and accounts that were deleted.
 function forgetDeleted() {
   if (state.error) return; // no board: nothing was deleted
-  const kept = new Set(state.tasks.map((t) => t.id));
-  const gone = (id) => !kept.has(id);
-  for (const map of [agentToggle, startIn, resumeIn, approvalDrafts, doneEditing, reviewOpen]) {
-    for (const id of [...map.keys()].filter(gone)) map.delete(id);
+  const hasCardState = agentToggle.size || startIn.size || resumeIn.size || approvalDrafts.size
+    || openPrompts.size || showAll.size || detailOpen.size || runOpen.size || profileOpen.size || briefOpen.size || openWhy.size;
+  const hasSeen = Object.keys(boardUi.seen).length > 0;
+  const kept = (hasCardState || boardUi.pinned.length || hasSeen) ? new Set() : null;
+  if (kept) for (let i = 0; i < state.tasks.length; i++) kept.add(state.tasks[i].id);
+  if (hasCardState) {
+    for (const map of [agentToggle, startIn, resumeIn, approvalDrafts]) {
+      if (!map.size) continue;
+      for (const id of map.keys()) if (!kept.has(id)) map.delete(id);
+    }
+    for (const set of [openPrompts, showAll, detailOpen, runOpen, profileOpen, briefOpen]) {
+      if (!set.size) continue;
+      for (const id of set) if (!kept.has(id)) set.delete(id);
+    }
+    if (openWhy.size) {
+      for (const key of openWhy) {
+        const space = key.indexOf(" ");
+        if (space > 0 && !kept.has(key.slice(0, space))) openWhy.delete(key);
+      }
+    }
   }
-  for (const set of [openPrompts, showAll, detailOpen, runOpen, rulesOpen, profileOpen, briefOpen]) {
-    for (const id of [...set].filter(gone)) set.delete(id);
-  }
-  for (const key of [...openWhy]) {
-    const space = key.indexOf(" ");
-    if (space > 0 && gone(key.slice(0, space))) openWhy.delete(key);
-  }
-  const activeReceipts = new Set(state.tasks.map((t) => t.doneReview?.receipt).filter(Boolean));
-  for (const receipt of [...reviewAnswers.keys()]) {
-    if (!activeReceipts.has(receipt)) reviewAnswers.delete(receipt);
-  }
-  if (Array.isArray(state.accountRows)) {
-    const activeAccounts = new Set(state.accountRows.map((r) => `${r.provider || "claude"}:${r.configDir}`));
-    for (const id of [...loginOpen]) {
+  if (loginOpen.size && Array.isArray(state.accountRows)) {
+    const activeAccounts = new Set();
+    for (let i = 0; i < state.accountRows.length; i++) {
+      const r = state.accountRows[i];
+      activeAccounts.add(`${r.provider || "claude"}:${r.configDir}`);
+    }
+    for (const id of loginOpen) {
       if (!activeAccounts.has(id)) loginOpen.delete(id);
     }
   }
+  if (kept) {
+    const prevPinned = boardUi.pinned.length;
+    if (prevPinned) boardUi.pinned = boardUi.pinned.filter((id) => kept.has(id));
+    let prunedSeen = false;
+    for (const id of Object.keys(boardUi.seen)) {
+      if (!kept.has(id)) { delete boardUi.seen[id]; prunedSeen = true; }
+    }
+    if (prunedSeen || boardUi.pinned.length !== prevPinned) saveBoardUi();
+  }
+}
+// Mount the GitHub issue selector into the composer's context field without touching compose.js.
+if (typeof linkField !== "undefined" && typeof githubControls !== "undefined" && !githubControls.parentElement) {
+  linkField.insertBefore(githubControls, contextSourceBox);
+  linkField.insertBefore(githubHint, contextSourceBox);
 }
 // The frame and its persistent nodes (composer, accounts, search, notice) are in the page from the start; the first state fills them.
 mountLook();

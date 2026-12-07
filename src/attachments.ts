@@ -8,10 +8,10 @@ export const ATTACH_MAX_BYTES = 20 * 1024 * 1024;
 const KEEP_MS = 30 * 24 * 3600_000;
 
 /** Where pasted files are saved: in the board folder of the main checkout, which git ignores and every card's session may read. */
-export const attachmentDir = (boardDir: string) => path.join(boardDir, "attachments");
+const attachmentDir = (boardDir: string) => path.join(boardDir, "attachments");
 
 /** A name that is safe to write: the last path part only, without the characters Windows refuses, at most 80 characters with its extension kept. */
-export function safeName(name: unknown): string {
+function safeName(name: unknown): string {
   const base = (typeof name === "string" ? name : "").split(/[\\/]/).pop()!.replace(/[<>:"|?*\u0000-\u001f]/g, "_").replace(/^[. ]+|[. ]+$/g, "");
   if (!base) return "file";
   const ext = path.extname(base).slice(0, 16);

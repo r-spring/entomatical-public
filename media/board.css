@@ -20,15 +20,9 @@ body {
   --status-review: var(--vscode-charts-green, #89d185);
   --status-done: var(--vscode-disabledForeground, var(--vscode-descriptionForeground));
   --claude-color: #d97757; --codex-color: #4fa8ff; --grok-color: #3fa95a; --antigravity-color: #b392f0;
-  /* Battle Royale cards (F105, the user, 14 November 2026: "brightly coloured versions of the default colours … more neon"). Codex's neon
-     is blue, as the user said, and so is its ordinary colour (25 November 2026). The face is a system font, condensed and heavy: no font file, no network. */
-  --claude-neon: #ff6a00; --codex-neon: #00b3ff; --grok-neon: #39ff14; --antigravity-neon: #ff2bd6;
-  --battle-font: Impact, Haettenschweiler, "Arial Narrow Bold", "DejaVu Sans Condensed", sans-serif;
 }
 /* Provider colours (25 November 2026): Claude orange, Codex blue, Grok dark green, Antigravity purple; darker on light themes so each stays readable (about 5:1 or better). */
 body.vscode-light { --claude-color: #b5512a; --codex-color: #0069a8; --grok-color: #1a7f37; --antigravity-color: #7e4fc9; }
-/* The neons on light themes: darker shades, each 4.9:1 or better on #f3f3f3 and on white. */
-body.vscode-light { --claude-neon: #b34700; --codex-neon: #0069a8; --grok-neon: #1f7a00; --antigravity-neon: #b0008f; }
 
 /* overflow-wrap is inherited: a path or an identifier with no spaces breaks where it must, in every card line, chip, button and summary,
    instead of being cut at the card's edge or widening the panel (13 November 2026, measured from 180 px to 1400 px). */

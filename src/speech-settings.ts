@@ -5,10 +5,11 @@ import { makeTemp } from "./workspace";
 import { programPath } from "./program";
 import { PROVIDERS, Provider, SpeechOptions, validateSpeech } from "./voice";
 import { parakeetDetails, runParakeet, speechEnv } from "./parakeet";
+import { BATCH_SPEECH_TIMEOUT_MS, setSpeechSignalTimeout } from "./speech-process";
 import { hasWhisperHeader, hasParakeetHeader } from "./whisper-model";
 const PREFIX = "entomatical.speech";
-export type SpeechProvider = Provider;
-export type SpeechSelection = Omit<SpeechOptions, "provider"> & { provider: SpeechProvider };
+type SpeechProvider = Provider;
+type SpeechSelection = Omit<SpeechOptions, "provider"> & { provider: SpeechProvider };
 export const SPEECH_PROVIDERS = [
   { id: "local", label: "Local Whisper" }, { id: "parakeet", label: "Local Parakeet" },
   { id: "openai", label: "OpenAI" }, { id: "groq", label: "Groq" }, { id: "deepgram", label: "Deepgram" },
@@ -64,7 +65,7 @@ export function discoverWhisper(folder: string, engine: "local" | "parakeet" = "
   return cloneDiscover(result);
 }
 
-export function commonWhisperFolder(executable: string, model: string): string {
+function commonWhisperFolder(executable: string, model: string): string {
   if (!path.isAbsolute(executable) || !path.isAbsolute(model)) return "";
   let folder = path.dirname(executable);
   while (folder !== path.dirname(folder)) {
@@ -90,6 +91,27 @@ export async function migrateSpeechSettings() {
   }
 }
 
+const CLOUD_MODEL_OWNERS: ReadonlyArray<[keyof typeof PROVIDERS, RegExp]> = [
+  ["openai", /^(?:gpt-(?:4o-)?(?:mini-)?transcribe|gpt-4o-transcribe-diarize|whisper-1)(?:$|-)/i],
+  ["groq", /^(?:whisper-large-v3(?:-turbo)?|distil-whisper-large-v3-en)$/i],
+  ["deepgram", /^(?:nova(?:-[123])?(?:-|$)|flux(?:-|$)|enhanced(?:-|$)|base(?:-|$)|whisper-cloud$)/i],
+];
+
+/**
+ * Guard cloud `speech.model` against stale model names left over from another cloud provider:
+ * if `configured` clearly belongs to a different cloud provider's model family, return `""` so the
+ * selected provider uses its own default instead of failing with HTTP 400/404, while preserving the
+ * user's stored setting on disk (CLAUDE.md rule 8).
+ */
+export function cloudSpeechModel(provider: SpeechProvider, configured: string): string {
+  const model = configured.trim();
+  if (!model || !Object.hasOwn(PROVIDERS, provider)) return model;
+  for (const [owner, pattern] of CLOUD_MODEL_OWNERS) {
+    if (owner !== provider && pattern.test(model)) return "";
+  }
+  return model;
+}
+
 function localSelection(config: vscode.WorkspaceConfiguration, provider: string) {
   const parakeet = provider === "parakeet";
   const folder = config.get<string>(parakeet ? "parakeetFolder" : "whisperFolder", "")
@@ -98,7 +120,9 @@ function localSelection(config: vscode.WorkspaceConfiguration, provider: string)
   const selected = config.get<string>(parakeet ? "parakeetModelPath" : "modelPath", "");
   // First Parakeet use can reuse the installation folder, never the Whisper model or executable.
   const modelPath = selected || (parakeet ? local.models[0]?.path ?? "" : "");
-  const executable = local.executable || config.get<string>(parakeet ? "parakeetPath" : "whisperPath", "");
+  // Explicit advanced executable override (whisperPath / parakeetPath) wins over auto-discovered local.executable.
+  const configuredExecutable = config.get<string>(parakeet ? "parakeetPath" : "whisperPath", "").trim();
+  const executable = configuredExecutable || local.executable;
   return { ...local, executable, folder, modelPath };
 }
 
@@ -108,13 +132,34 @@ export function speechSnapshot() {
   return { provider, providers: SPEECH_PROVIDERS, ...local, ready: !!local.executable && local.models.length > 0 };
 }
 
+const CLOUD_MODEL_PATTERNS: Record<keyof typeof PROVIDERS, RegExp> = {
+  openai: /^(?:gpt-(?:[0-9a-z.-]+-)?transcribe|whisper-1)$/i,
+  groq: /^(?:whisper-large-v3(?:-turbo)?|distil-whisper-large-v3-en)$/i,
+  deepgram: /^(?:nova(?:-\d[a-z0-9.-]*)?|enhanced|base|flux(?:-[a-z0-9.-]+)?)$/i,
+};
+
+/**
+ * Resolves the cloud `speech.model` for `provider`: avoids passing a model name that belongs to another cloud provider
+ * when the user switches providers without clearing the shared `entomatical.speech.model` setting.
+ */
+export function cloudModelFor(provider: SpeechProvider, configured: string): string {
+  if (provider === "local" || provider === "parakeet") return "";
+  const trimmed = configured.trim();
+  if (!trimmed) return "";
+  if (CLOUD_MODEL_PATTERNS[provider].test(trimmed)) return trimmed;
+  for (const [other, pattern] of Object.entries(CLOUD_MODEL_PATTERNS) as Array<[keyof typeof PROVIDERS, RegExp]>) {
+    if (other !== provider && pattern.test(trimmed)) return PROVIDERS[provider].model;
+  }
+  return trimmed;
+}
+
 async function buildSpeechOptions(config: vscode.WorkspaceConfiguration, secrets: vscode.SecretStorage, provider: SpeechProvider, prefound?: ReturnType<typeof localSelection>): Promise<SpeechSelection> {
   if (!valid(provider)) throw new Error("Choose a speech provider in Speech Settings.");
   const isLocal = provider === "local" || provider === "parakeet";
   const local = isLocal ? (prefound ?? localSelection(config, provider)) : { executable: "", folder: "", modelPath: "", models: [] };
   if (isLocal && local.folder && !local.models.some(m => m.path === local.modelPath)) throw new Error(`Choose a ${provider === "parakeet" ? "Parakeet" : "Whisper"} model in Speech settings.`);
   return { provider, executable: local.executable, modelPath: local.modelPath,
-    language: config.get<string>("language", "en"), model: config.get<string>("model", ""),
+    language: config.get<string>("language", "en"), model: isLocal ? config.get<string>("model", "") : cloudSpeechModel(provider, config.get<string>("model", "")),
     silenceSeconds: config.get<number>("silenceSeconds", 4),
     parakeet: provider === "parakeet" ? {
       threads: config.get<number>("parakeetThreads", 4), useGpu: config.get<boolean>("parakeetUseGpu", true),
@@ -197,9 +242,11 @@ export function registerSpeechSettings(context: vscode.ExtensionContext) {
         const controller = new AbortController(), subscription = token.onCancellationRequested(() => controller.abort());
         try {
           if (!target) {
+            setSpeechSignalTimeout(controller.signal, Math.min(30 * 60_000, Math.max(BATCH_SPEECH_TIMEOUT_MS, files.length * 180_000)));
             const result = await runParakeet(options, files.map(f => f.fsPath), controller.signal);
             await showText(result.stdout);
           } else {
+            setSpeechSignalTimeout(controller.signal, BATCH_SPEECH_TIMEOUT_MS);
             for (let i = 0; i < files.length; i++) {
               controller.signal.throwIfAborted();
               progress.report({ message: `${i + 1} of ${files.length}` });

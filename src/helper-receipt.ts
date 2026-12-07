@@ -9,9 +9,9 @@ import type { HelperAttempt } from "./worker";
  * replayed and judged later. Atomic and fsynced (jobs.ts saveJson). A "pending" receipt with no live process is interrupted work: it is
  * shown, never re-run automatically. Never holds environment variables or credentials.
  */
-export type ReceiptStatus = "pending" | "done" | "failed" | "cancelled";
+type ReceiptStatus = "pending" | "done" | "failed" | "cancelled";
 /** A Review's receipt (F97) gets accept, auto (sent by an automatic round), superseded (a newer review) and worked-after-done. */
-export interface ReceiptDecision { action: "apply" | "keep" | "restore" | "accept" | "auto" | "superseded" | "worked-after-done"; at: string }
+interface ReceiptDecision { action: "apply" | "keep" | "restore" | "accept" | "auto" | "superseded" | "worked-after-done"; at: string }
 
 export function openReceipt(file: string, base: Record<string, unknown>) {
   const startedAt = Date.now();

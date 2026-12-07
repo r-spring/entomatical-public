@@ -8,7 +8,7 @@ schemas mirror it and `test/agent-schemas.test.js` fails when they drift.
   (`src/orchestrator.ts` `validateRequest`), the caps file, the policy file and `.entomatical/capabilities.json`.
 - [HANDOFF-FORMAT.md](HANDOFF-FORMAT.md): how to write a handoff doc a fresh session can take as its prompt.
 - Background: `docs/orchestrator/BRIEF.md` (the delegation brief), `workflows/README.md` (check catalogue),
-  `src/plan.ts` (plan loading and validation).
+  `src/plan.ts` (plan file contract; the original 5 November design note is in git history at `b278ef7f^:docs/plans/plan-files-2026-11-05.md`).
 
 `board.js` is `node ~/.entomatical/board.js` (source `tools/board.js`). It needs a VS Code window open on the repo that owns the board.
 
@@ -20,7 +20,7 @@ schemas mirror it and `test/agent-schemas.test.js` fails when they drift.
 | Steps known in advance, same shape each time (per feature, per question, fix then verify) | **A workflow plan file** in `workflows/*.plan.json` | No model plans at run time: the board checks the file, writes each prompt from one template, makes the cards, and (with `"review": "checks"`) merges each step when its checks pass. the user approves by pressing Run. |
 | Work you must plan, split, review and re-plan as results come in | **Allow delegation** on a new or existing card (`ORCHESTRATION.md` and `board.js plan`, then `add`, `wait`, `integrate`) | A model decides the cards. the user approves one plan and caps for the whole tree. |
 
-A saved plan supplies the initial assignments. Its reviewer may `add` extra work only when that v1 model-reviewed plan explicitly enables delegation. To bring work from an earlier run under review, use `claim`, `claim-tree` or `request-takeover` (see “When another card holds the card you need”).
+A saved plan supplies the initial assignments. Two explicit v1 opt-ins allow `board.js add` inside a plan run: top-level `"mayOpen": true` on a v1 model-reviewed plan lets its reviewer open extra workers, and step-level `"mayOpen": true` on a v1 step (F119) lets that step open its own child cards within the run's limits (it accepts its children before `board.js ready`). In v2, neither is supported: every governed assignment is listed as its own step. To bring work from an earlier run under review, use `claim`, `claim-tree` or `request-takeover` (see “When another card holds the card you need”).
 
 ## Writing a workflow plan file
 
@@ -179,7 +179,7 @@ default to Bypass; a Grok or Antigravity child given a mode it lacks gets `ask`,
 `board.js plan` proposes your plan; the user approves it once for the whole tree. Only the root sends caps or policy.
 
 - **Caps file** (`capsFile` in the schema): `{ "open": 4, "total": 600, "depth": 4 }`. Keys `open`, `total`, `depth` (≤ 8),
-  `followUps`, `pending`, `watchers`, `perWatcher`, `pointsFiveHour`, `points`; whole numbers ≥ 0. Omitted keys keep their value.
+  `followUps`, `pending`, `watchers`, `perWatcher`, `pointsFiveHour`, `points`, `mayClaim` (0 or 1); whole numbers ≥ 0. Omitted keys keep their value.
 - **Policy file** (`policyFile`): `{ "allow": ["…"], "deny": ["…"], "noSync": true }`, all three required, up to 30 items of 200
   characters each. It is copied into every child's first prompt as "Run instructions"; it states scope, it does not change tool rights.
 
@@ -267,7 +267,7 @@ in `.entomatical/transfers.jsonl` (`events <id>` prints the card's records after
 | `Unknown model …` / `Unknown effort …` / `Unknown permission …` | Pick from the list in the message (from `models`). |
 | `Check not in workflows/checks.json: …` | Add the catalogue entry first, or name an existing one. |
 | `after: no card …` | Use ids from `list`. |
-| `add: this run follows a plan file…` | The plan file lists every step; edit the file instead. |
+| `add: this run follows a plan file…` | The plan file lists every step (unless the v1 plan enables top-level or step-level `"mayOpen": true`, F119); edit the file instead. |
 | `Card … is controlled by … (…). You may board.js claim …` | Run the `claim` it names; the card is yours afterwards. |
 | `Card … is controlled by … (…). Ask with board.js request-takeover …` | Run it, keep working, and wait for the answer as a message; or `send` the owner a message. |
 | `Card … is the root of another run …` | Run the `claim-tree` it names, or `request-takeover`. |
@@ -306,8 +306,8 @@ definitions, source hashes and pinned governance. The first Run refuses changes 
 the same approval returns the same assignments, without dispatching again.
 Set `deliveryChecks` to a nonempty list of catalogue check names, or select checks on the steps. In the second case the board runs the distinct step checks again on the integrated commit. The preview lists the final commands. Checks-reviewed plans run them after the last accepted integration. Model-reviewed plans can request them with `board.js ready`. Finish needs the passing receipt for the current, clean plan branch.
 `inputs` replaces v1 `vars`: each definition has `type: "text" | "list"`, a
-`required` boolean and an optional `default`. List defaults and answers are JSON
-arrays; `each` preserves spaces and commas within their items. The `reusable`
+`required` boolean and an optional `default`. List defaults in JSON are string
+arrays, and Run a plan setup edits list inputs one item per line; `each` preserves spaces and commas within their items. The `reusable`
 flag is independent of whether the plan has inputs. V1 splitting stays unchanged.
 
 An optional `contract.gate` names `action`, stable `target`, exact `candidate`

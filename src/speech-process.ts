@@ -24,6 +24,7 @@ export function trackSpeechChild(child: ChildProcess) {
         child.stderr?.destroy();
         finish();
       }, 1500);
+      exitGrace.unref?.();
     };
     child.once("close", finish);
     child.once("exit", onExit);
@@ -38,6 +39,7 @@ export function trackSpeechChild(child: ChildProcess) {
     const signal = () => {
       if (!running()) return;
       escalation = setTimeout(() => { if (running()) child.kill("SIGKILL"); }, 2000);
+      escalation.unref?.();
       child.kill("SIGTERM");
     };
     if (child.pid) signal();
@@ -46,21 +48,37 @@ export function trackSpeechChild(child: ChildProcess) {
   return { closed, terminate };
 }
 
+export const DEFAULT_SPEECH_TIMEOUT_MS = 120_000;
+export const BATCH_SPEECH_TIMEOUT_MS = 10 * 60_000;
+const signalTimeouts = new WeakMap<AbortSignal, number>();
+
+/** Overrides the default speech-process timeout for calls bound to `signal` (e.g. batch file transcription). */
+export function setSpeechSignalTimeout(signal: AbortSignal, timeoutMs: number): void {
+  if (Number.isFinite(timeoutMs) && timeoutMs > 0) signalTimeouts.set(signal, timeoutMs);
+}
+
 /** Keep execFile's bounded stdout/stderr and wait for its process before releasing local audio files. */
-export async function runSpeechFile(exe: string, args: string[], env: NodeJS.ProcessEnv, signal: AbortSignal, cwd?: string) {
+export async function runSpeechFile(exe: string, args: string[], env: NodeJS.ProcessEnv, signal: AbortSignal, cwd?: string, timeoutMs?: number) {
   signal.throwIfAborted();
+  const requested = timeoutMs ?? signalTimeouts.get(signal) ?? DEFAULT_SPEECH_TIMEOUT_MS;
+  const limitMs = Number.isFinite(requested) && requested > 0 ? requested : DEFAULT_SPEECH_TIMEOUT_MS;
   const result = promisify(execFile)(programPath(exe, env), args, { env, cwd, windowsHide: true, encoding: "utf8", maxBuffer: 1024 * 1024 });
   const child = trackSpeechChild(result.child);
   let timedOut = false;
-  const timeout = setTimeout(() => { timedOut = true; child.terminate(); }, 120_000);
+  const timeout = setTimeout(() => { timedOut = true; child.terminate(); }, limitMs);
+  timeout.unref?.();
   signal.addEventListener("abort", child.terminate, { once: true });
+  const timeoutError = () => new Error(`Local transcription timed out after ${limitMs >= 1000 ? `${Math.round(limitMs / 1000)} s` : `${limitMs} ms`}.`);
   try {
     const output = await result;
     signal.throwIfAborted();
-    if (timedOut) throw new Error("Local transcription timed out.");
+    if (timedOut) throw timeoutError();
     return output;
+  } catch (e) {
+    if (timedOut && !signal.aborted) throw timeoutError();
+    throw e;
   } finally {
-    clearTimeout(timeout);
+    if (timeout) clearTimeout(timeout);
     signal.removeEventListener("abort", child.terminate);
     await child.closed;
   }

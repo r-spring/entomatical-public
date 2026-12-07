@@ -24,15 +24,20 @@ export function speechHistory(repo: string, current: Task[], remembered = speech
   if (!Array.isArray(source)) return [];
   source = source.filter(t => t && typeof t.id === "string" && /^[a-zA-Z0-9-]{1,80}$/.test(t.id) && typeof t.prompt === "string" && typeof t.title === "string");
   source = source.filter(t => !remembered.has(t.id));
-  const imported = new Map(current.filter(t => t.legacySpeechId).map(t => [t.legacySpeechId!, t.id]));
-  const ids = new Set(current.map(t => t.id));
+  const imported = new Map<string, string>();
+  const existingLegacy = new Set<string>();
+  const ids = new Set<string>();
+  for (const t of current) {
+    ids.add(t.id);
+    if (t.legacySpeechId) { imported.set(t.legacySpeechId, t.id); existingLegacy.add(t.legacySpeechId); }
+  }
   for (const task of source) {
     if (imported.has(task.id)) continue;
     let id = task.id;
     while (ids.has(id)) id = `speech-${id}`;
     ids.add(id); imported.set(task.id, id);
   }
-  return source.filter(t => !current.some(c => c.legacySpeechId === t.id)).map(t => ({ ...history(repo, t),
+  return source.filter(t => !existingLegacy.has(t.id)).map(t => ({ ...history(repo, t),
     id: imported.get(t.id)!, parentId: typeof t.parentId === "string" && t.parentId ? imported.get(t.parentId) || t.parentId : undefined, legacySpeechId: t.id }));
 }
 

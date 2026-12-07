@@ -27,10 +27,68 @@ export interface WorkspaceCheck {
 }
 
 /**
+ * Whether HEAD in a real git repository on disk resolves to a commit (fast FS check for loose/packed refs; falls back to git for reftable).
+ * Returns true when `.git` is absent (synthetic unit-test fixtures that mock `toplevel`).
+ */
+export function repoHasCommit(folder: string): boolean {
+  const dotGit = path.join(folder, ".git");
+  let st: fs.Stats;
+  try { st = fs.lstatSync(dotGit); } catch { return true; }
+  let gitDir: string;
+  if (st.isDirectory()) {
+    gitDir = dotGit;
+  } else if (st.isFile()) {
+    try {
+      const m = /^gitdir:\s*(.+)$/mi.exec(fs.readFileSync(dotGit, "utf8"));
+      if (!m) return true;
+      gitDir = path.resolve(folder, m[1].trim());
+    } catch { return true; }
+  } else {
+    return true;
+  }
+  let commonDir = gitDir;
+  try {
+    const common = fs.readFileSync(path.join(gitDir, "commondir"), "utf8").trim();
+    if (common) commonDir = path.resolve(gitDir, common);
+  } catch { /* normal repo */ }
+  let head: string;
+  try { head = fs.readFileSync(path.join(gitDir, "HEAD"), "utf8").trim(); } catch { return true; }
+  if (/^[0-9a-f]{40,64}$/i.test(head)) return true; // detached HEAD commit
+  if (!head.startsWith("ref:")) return true;
+  const ref = head.slice(4).trim();
+  if (!ref) return false;
+  if (fs.existsSync(path.join(gitDir, ...ref.split("/"))) || fs.existsSync(path.join(commonDir, ...ref.split("/")))) return true;
+  try {
+    const packed = fs.readFileSync(path.join(commonDir, "packed-refs"), "utf8");
+    for (const line of packed.split(/\r?\n/)) {
+      if (!line || line.startsWith("#") || line.startsWith("^")) continue;
+      const space = line.indexOf(" ");
+      if (space > 0 && line.slice(space + 1).trim() === ref) return true;
+    }
+  } catch { /* no packed-refs */ }
+  if (fs.existsSync(path.join(commonDir, "reftable"))) {
+    try {
+      const { execFileSync } = require("child_process") as typeof import("child_process");
+      let gitBin = "git";
+      try { gitBin = (require("./program") as typeof import("./program")).programPath("git"); } catch { /* standalone workspace.js copy */ }
+      execFileSync(gitBin, ["rev-parse", "--verify", "HEAD^{commit}"], { cwd: folder, stdio: "ignore", windowsHide: true, timeout: 5_000 });
+      return true;
+    } catch { return false; }
+  }
+  return false;
+}
+
+/**
  * workspaceFile: the window's workspace file (vscode.workspace.workspaceFile), scheme "untitled" before it is saved.
  * folders: the workspace's folders. toplevel: git's top folder for a folder, undefined outside git.
+ * hasCommit: whether the repository has at least one commit (Dec 3 L4; defaults to `git rev-parse --verify HEAD`).
  */
-export function checkWorkspace(workspaceFile: { scheme: string; fsPath: string } | undefined, folders: string[], toplevel: (dir: string) => string | undefined): WorkspaceCheck {
+export function checkWorkspace(
+  workspaceFile: { scheme: string; fsPath: string } | undefined,
+  folders: string[],
+  toplevel: (dir: string) => string | undefined,
+  hasCommit: (dir: string) => boolean = repoHasCommit,
+): WorkspaceCheck {
   const missing: string[] = [];
   if (workspaceFile?.scheme !== "file") missing.push("Save this window as a workspace: File → Save Workspace As… (a .code-workspace file).");
   const folder = folders[0];
@@ -38,16 +96,30 @@ export function checkWorkspace(workspaceFile: { scheme: string; fsPath: string }
   else {
     const top = toplevel(folder);
     if (!top) missing.push(`Make ${folder} a git repository: run git init in it.`);
-    else if (!samePath(top, folder)) missing.push(`Open the repository's top folder (${top}), not ${folder}: worktrees and temporary folders go inside the open folder.`);
+    else if (!samePath(top, folder, process.platform, true)) missing.push(`Open the repository's top folder (${top}), not ${folder}: worktrees and temporary folders go inside the open folder.`);
+    else if (!hasCommit(folder)) missing.push("Make an initial commit before starting a task.");
   }
   return missing.length ? { missing } : { repo: path.resolve(folder!), missing };
 }
 
-const samePath = (a: string, b: string) => {
-  const real = (p: string) => { try { return fs.realpathSync.native(p); } catch { return path.resolve(p); } };
-  const norm = (p: string) => (process.platform === "linux" ? real(p) : real(p).toLowerCase());
+/**
+ * Two paths name the same folder: resolved, a trailing separator ignored, and on Windows either slash and any case (NTFS ignores case;
+ * the Claude CLI writes C:/x/y keys, older ones C:\x\y). `platform` other than this machine's compares as that OS would (fixtures).
+ * `real`: links followed first (realpath), and case ignored on macOS too, whose default file system ignores it. The one copy of this
+ * rule (audit of 4 December 2026, finding 19: five had drifted apart).
+ */
+export function samePath(a: string, b: string, platform: string = process.platform, real = false): boolean {
+  const win = platform === "win32";
+  const norm = (p: string) => {
+    let r: string;
+    if (real && platform === process.platform) { try { r = fs.realpathSync.native(p); } catch { r = path.resolve(p); } }
+    else r = win ? path.win32.resolve(p) : path.posix.resolve(p);
+    if (win) return r.replace(/\//g, "\\").replace(/(?<=[^:\\])\\+$/, "").toLowerCase();
+    r = r.replace(/(?<=.)\/+$/, "");
+    return real && platform !== "linux" ? r.toLowerCase() : r;
+  };
   return norm(a) === norm(b);
-};
+}
 
 /** <repo>/.entomatical/tmp, made with its marker when missing. */
 export function tempRoot(repo: string): string {
@@ -63,8 +135,8 @@ export function tempRoot(repo: string): string {
 /** The data folder's name before 18 November 2026, in two parts so tools/rename-identifiers.js has nothing to rename here. */
 const OLD_DATA = "." + ["agent", "board"].join("");
 /**
- * The first old data folder in `dirs` (the home folder, the workspace folder) with no .entomatical beside it: tools/cutover-entomatical.js
- * has not moved it yet, and a board started now would be empty. Undefined when there is none.
+ * The first old data folder in `dirs` (the home folder, the workspace folder) with no .entomatical beside it: nobody has renamed it
+ * yet, and a board started now would be empty. Undefined when there is none.
  */
 export function unmovedDataFolder(dirs: string[]): string | undefined {
   return dirs.map((d) => path.join(d, OLD_DATA)).find((old) => fs.existsSync(old) && !fs.existsSync(path.join(path.dirname(old), ".entomatical")));

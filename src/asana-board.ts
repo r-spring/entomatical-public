@@ -20,6 +20,8 @@ export interface AsanaSelection extends AsanaRequest { choice: string }
 export interface AsanaSnapshot extends AsanaRequest { projectName?: string; tasks: AsanaTask[]; truncated?: boolean; error?: string }
 let generation = 0;
 let snapshot: AsanaSnapshot | undefined;
+let lastRefreshAt = 0;
+let hasBoard = false;
 
 // entomatical.asana.project is resource-scoped: read it for the board's folder, or VS Code logs a warning on every read.
 const settingsFor = () => vscode.workspace.getConfiguration("entomatical", vscode.workspace.workspaceFolders?.[0]?.uri);
@@ -42,6 +44,7 @@ async function client(): Promise<Asana> {
 export async function refreshAsana(): Promise<AsanaSnapshot | undefined> {
   const gid = project();
   const id = ++generation;
+  lastRefreshAt = Date.now();
   if (snapshot && snapshot.project !== gid) {
     snapshot = undefined;
     changed();
@@ -63,13 +66,25 @@ export async function refreshAsana(): Promise<AsanaSnapshot | undefined> {
   return next;
 }
 
-export function registerAsana(context: vscode.ExtensionContext, board: Board | undefined, onChange: () => void) {
+export function refreshAsanaIfStale(): void {
+  if (!hasBoard || !asanaActive() || !project()) return;
+  if (!lastRefreshAt || Date.now() - lastRefreshAt >= REFRESH_MS) void refreshAsana();
+}
+
+export function registerAsana(context: vscode.ExtensionContext, board: Board | undefined, onChange: () => void, isVisible: () => boolean = () => true) {
   secrets = context.secrets;
   changed = onChange;
+  hasBoard = !!board;
+  lastRefreshAt = 0;
   const report = (p: Promise<unknown>) => p.catch((e) => vscode.window.showErrorMessage(`Entomatical: ${e instanceof Error ? e.message : String(e)}`));
-  const timer = setInterval(() => { if (asanaActive()) void refreshAsana(); }, REFRESH_MS);
-  context.subscriptions.push({ dispose: () => { clearInterval(timer); changed = () => undefined; secrets = undefined; snapshot = undefined; generation++; } },
+  let timer: ReturnType<typeof setInterval> | undefined;
+  if (board) {
+    timer = setInterval(() => { if (isVisible() && asanaActive()) void refreshAsana(); }, REFRESH_MS);
+    timer.unref?.();
+  }
+  context.subscriptions.push({ dispose: () => { if (timer !== undefined) clearInterval(timer); changed = () => undefined; secrets = undefined; snapshot = undefined; lastRefreshAt = 0; hasBoard = false; generation++; } },
     vscode.workspace.onDidChangeConfiguration((e) => {
+      if (!board) return;
       if (e.affectsConfiguration("entomatical.asana") || (e.affectsConfiguration("entomatical.contextSource") && asanaActive())) void refreshAsana();
     }),
     vscode.commands.registerCommand("entomatical.asanaToken", () => report(setToken())),
@@ -88,8 +103,8 @@ export function registerAsana(context: vscode.ExtensionContext, board: Board | u
       }
       catch (e) { void vscode.window.showWarningMessage(`Entomatical: "${task.title}" starts without its Asana context. ${e instanceof Error ? e.message : String(e)}`); }
     };
+    if (isVisible() && asanaActive()) void refreshAsana();
   }
-  if (asanaActive()) void refreshAsana();
 }
 
 async function setToken() {

@@ -13,14 +13,22 @@ import * as os from "os";
 import * as path from "path";
 import { samePath, type Inventory, type Item } from "./profiles";
 
-export interface StrictClaude { args: string[]; enabledPlugins: Record<string, boolean>; mcpConfig: { mcpServers: Record<string, unknown> } }
+export interface StrictClaude { args: string[]; enabledPlugins: Record<string, boolean>; mcpConfig: { mcpServers: Record<string, unknown> }; copiedDefinitions: string[] }
 
 /** Built-in plugins bundled in the CLI (2.1.327, read from the binary): easel adds an MCP server (chart) and hooks. sec-default is left alone:
  * it is a security default that seats itself only under managed settings or a Team or Enterprise organization. */
-export const BUILTIN_PLUGINS = ["easel@builtin", "plugin-authoring@builtin"];
+const BUILTIN_PLUGINS = ["easel@builtin", "plugin-authoring@builtin"];
 
 const readJson = (f: string): Record<string, unknown> | undefined => { try { return JSON.parse(fs.readFileSync(f, "utf8")); } catch { return undefined; } };
 const servers = (o: unknown): Record<string, unknown> => o && typeof o === "object" && !Array.isArray(o) ? o as Record<string, unknown> : {};
+
+/** Whether an MCP server definition carries env or headers (copied into the mode-0600 per-launch file by default). */
+export function serverHasEnvOrHeaders(def: unknown): boolean {
+  if (!def || typeof def !== "object" || Array.isArray(def)) return false;
+  const o = def as Record<string, unknown>;
+  const nonEmpty = (v: unknown) => !!v && typeof v === "object" && !Array.isArray(v) && Object.keys(v).length > 0;
+  return nonEmpty(o.env) || nonEmpty(o.headers);
+}
 
 /** Where a selected MCP server is defined, in the CLI's order of precedence: local (this folder in .claude.json), project (.mcp.json), user. */
 export function mcpDefinition(id: string, configDir: string, cwd: string, platform: string = process.platform): unknown {
@@ -35,12 +43,23 @@ export function mcpDefinition(id: string, configDir: string, cwd: string, platfo
 export function strictClaude(items: Item[], inv: Inventory, configDir: string, cwd: string, mcpFile: string, platform: string = process.platform): StrictClaude | string {
   const other = items.filter((i) => i.kind !== "mcp");
   if (other.length) return `this launch recipe enforces only MCP servers; ${other.map((i) => `${i.kind} ${i.id}`).join(", ")} cannot be selected alone (--disable-slash-commands turns off every skill)`;
+  // Read .claude.json and .mcp.json once per launch instead of once per selected MCP server.
+  const state = items.length ? (readJson(configDir ? path.join(configDir, ".claude.json") : path.join(os.homedir(), ".claude.json")) ?? {}) : {};
+  const projectEntries = items.length
+    ? Object.entries(servers(state.projects)).filter(([k]) => samePath(k, cwd, platform)).map(([, p]) => servers((p as { mcpServers?: unknown })?.mcpServers))
+    : [];
+  const cwdServers = items.length ? servers(readJson(path.join(cwd, ".mcp.json"))?.mcpServers) : {};
+  const userServers = servers(state.mcpServers);
   const mcpServers: Record<string, unknown> = {};
+  const copiedDefinitions: string[] = [];
   for (const i of items) {
-    const def = mcpDefinition(i.id, configDir, cwd, platform);
+    let def: unknown;
+    for (const s of projectEntries) { if (s[i.id]) { def = s[i.id]; break; } }
+    def = def ?? cwdServers[i.id] ?? userServers[i.id];
     if (!def) return `MCP server ${i.id} has no definition in this account's .claude.json or the worktree's .mcp.json (a plugin's server cannot be selected without its plugin)`;
     mcpServers[i.id] = def;
+    if (serverHasEnvOrHeaders(def)) copiedDefinitions.push(i.id);
   }
   const enabledPlugins = Object.fromEntries([...inv.items.filter((f) => f.kind === "plugin").map((f) => f.id), ...BUILTIN_PLUGINS].map((id) => [id, false]));
-  return { args: ["--strict-mcp-config", "--mcp-config", mcpFile, "--disable-slash-commands", "--no-chrome"], enabledPlugins, mcpConfig: { mcpServers } };
+  return { args: ["--strict-mcp-config", "--mcp-config", mcpFile, "--disable-slash-commands", "--no-chrome"], enabledPlugins, mcpConfig: { mcpServers }, copiedDefinitions };
 }

@@ -14,7 +14,7 @@
     return capture({ ...settings, steps: Object.entries(settings?.steps || {}).map(([id, values]) => ({ ...values, id })) });
   }
   function apply(plan, settings) {
-    const next = JSON.parse(JSON.stringify(plan)), safe = clean(settings);
+    const next = typeof structuredClone === "function" ? structuredClone(plan) : JSON.parse(JSON.stringify(plan)), safe = clean(settings);
     for (const key of fields) { delete next[key]; if (key in safe) next[key] = safe[key]; }
     delete next.reviewer;
     if (safe.reviewer && next.review === "model") next.reviewer = safe.reviewer;

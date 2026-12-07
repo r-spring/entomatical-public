@@ -60,10 +60,19 @@
 "use strict";
 const fs = require("fs");
 const path = require("path");
-const crypto = require("crypto");
+let _crypto, _waitBuf;
+const getCrypto = () => (_crypto ??= require("crypto"));
+const waitMs = (ms) => Atomics.wait((_waitBuf ??= new Int32Array(new SharedArrayBuffer(4))), 0, 0, ms);
 
 const WAIT_POLL_MS = 2000;
 const ID = /^[0-9a-f]{6}$/;
+const CHECK_JSON_RE = /^check-\d+\.json$/;
+const WAIT_CHIP_RE = /interrupted|input|cancelled|ready|taken over|handed to|takeover/;
+const ACK_RE = /^\d+\.ack$/;
+const NUM_RE = /^\d+$/;
+const SLOT_RE = /^(\d+)(?:\.ack)?$/;
+const NONCE_RE = /^[a-z0-9]+-[0-9a-f]{8}$/;
+const SETTLED_STATUSES = new Set(["review", "needs-input", "done"]);
 const PROTOCOL_VERSION = 3;
 function capabilities(repo) {
   try { return JSON.parse(fs.readFileSync(path.join(repo, ".entomatical", "capabilities.json"), "utf8")); }
@@ -101,19 +110,94 @@ function messagingCardId(repo, env) {
 }
 const statusFile = (repo) => path.join(repo, ".entomatical", "status.jsonl");
 const eventsFile = (repo, id) => path.join(repo, ".entomatical", "events", `${id}.jsonl`);
-const readEvents = (repo, id) => { try { return fs.readFileSync(eventsFile(repo, id), "utf8").split("\n").filter(Boolean).flatMap((l) => { try { return [JSON.parse(l)]; } catch { return []; } }); } catch { return []; } };
+/**
+ * Streams an events JSONL file in 64 KB chunks to extract everything `show` needs in O(lastCount) memory:
+ * prompt count, tool call count, the last Stop reply (trimmed to 600 chars), and the last `lastCount` top-level events.
+ */
+function summarizeEvents(repo, id, lastCount) {
+  let fd;
+  try { fd = fs.openSync(eventsFile(repo, id), "r"); } catch { return { prompts: 0, calls: 0, reply: undefined, last: [] }; }
+  try {
+    const size = fs.fstatSync(fd).size;
+    if (size === 0) return { prompts: 0, calls: 0, reply: undefined, last: [] };
+    const CHUNK = 64 * 1024;
+    const buf = Buffer.alloc(Math.min(CHUNK, size));
+    let pos = 0, carry = Buffer.alloc(0);
+    let prompts = 0, calls = 0, reply;
+    const ring = new Array(lastCount);
+    let ringPos = 0, ringCount = 0;
+    const handleLine = (lineBuf) => {
+      if (!lineBuf.length) return;
+      let e;
+      try { e = JSON.parse(lineBuf.toString("utf8")); } catch { return; }
+      if (!e || typeof e !== "object") return;
+      const ev = e.hook_event_name;
+      if (ev === "Stop" && typeof e.last_assistant_message === "string") reply = e.last_assistant_message.trim().slice(0, 600);
+      if (e.agent_id !== undefined) return;
+      if (ev === "UserPromptSubmit") prompts++;
+      else if (ev === "PostToolUse") calls++;
+      ring[ringPos] = {
+        t: e.t,
+        hook_event_name: ev,
+        desc: e.desc,
+        source: e.source,
+        error: e.error,
+        tool_name: e.tool_name,
+        prompt: typeof e.prompt === "string" ? e.prompt.slice(0, 256) : undefined,
+        last_assistant_message: typeof e.last_assistant_message === "string" ? e.last_assistant_message.slice(0, 256) : undefined,
+      };
+      ringPos = (ringPos + 1) % lastCount;
+      if (ringCount < lastCount) ringCount++;
+    };
+    while (pos < size) {
+      const want = Math.min(buf.length, size - pos);
+      const bytesRead = fs.readSync(fd, buf, 0, want, pos);
+      if (bytesRead <= 0) break;
+      pos += bytesRead;
+      let start = 0;
+      for (let nl; (nl = buf.indexOf(10, start)) >= 0 && nl < bytesRead; start = nl + 1) {
+        const part = buf.subarray(start, nl);
+        const lineBuf = carry.length ? Buffer.concat([carry, part]) : part;
+        carry = Buffer.alloc(0);
+        handleLine(lineBuf);
+      }
+      if (start < bytesRead) {
+        const rem = Buffer.from(buf.subarray(start, bytesRead));
+        carry = carry.length ? Buffer.concat([carry, rem]) : rem;
+      }
+    }
+    if (carry.length) handleLine(carry);
+    const last = [];
+    const firstIdx = ringCount < lastCount ? 0 : ringPos;
+    for (let i = 0; i < ringCount; i++) last.push(ring[(firstIdx + i) % lastCount]);
+    return { prompts, calls, reply, last };
+  } finally { fs.closeSync(fd); }
+}
+/** Reads the last `maxBytes` of a log file so `show` never loads megabytes just for the trailing 6 lines. */
+function readTail(file, maxBytes = 32 * 1024) {
+  let fd;
+  try {
+    fd = fs.openSync(file, "r");
+    const size = fs.fstatSync(fd).size;
+    const len = Math.min(size, maxBytes);
+    const buf = Buffer.alloc(len);
+    const n = fs.readSync(fd, buf, 0, len, size - len);
+    return buf.toString("utf8", 0, n);
+  } finally { if (fd !== undefined) fs.closeSync(fd); }
+}
 /**
  * Every complete record of status.jsonl from byte `from`, with the byte offset after the last complete line (an append in progress
  * is read next time). Bytes, not characters: the lines hold "·" and "…", so a character slice drifted off the file (seen live on
  * 4 November 2026: a master's `wait` missed its child's settle). The file is truncated when a window takes the board over.
  */
 function readStatus(repo, from = 0, { latestOnly = false } = {}) {
+  const empty = (offset) => (latestOnly ? { records: [], byId: new Map(), offset } : { records: [], offset });
   let fd;
-  try { fd = fs.openSync(statusFile(repo), "r"); } catch { return { records: [], offset: 0 }; }
+  try { fd = fs.openSync(statusFile(repo), "r"); } catch { return empty(0); }
   try {
     const size = fs.fstatSync(fd).size;
     if (size < from) from = 0;
-    if (size === from) return { records: [], offset: from };
+    if (size === from) return empty(from);
     const CHUNK = 64 * 1024;
     const buf = Buffer.alloc(Math.min(CHUNK, size - from));
     const records = [];
@@ -145,8 +229,36 @@ function readStatus(repo, from = 0, { latestOnly = false } = {}) {
         carry = carry.length ? Buffer.concat([carry, rem]) : rem;
       }
     }
-    return { records: byId ? [...byId.values()] : records, offset };
+    if (byId) return { get records() { return [...byId.values()]; }, byId, offset };
+    return { records, offset };
   } finally { fs.closeSync(fd); }
+}
+/** Coalesced wake primitive shared by waitFor, listen and request: fs.watch triggers immediate wakeup with a timer/sleep fallback. */
+function createWaker(sleep) {
+  let poke = false, wakeResolve;
+  return {
+    reset() { poke = false; },
+    trigger() {
+      poke = true;
+      if (wakeResolve) { const r = wakeResolve; wakeResolve = undefined; r(); }
+    },
+    wait(ms) {
+      if (poke) return Promise.resolve();
+      return new Promise((resolve) => {
+        let settled = false, timer;
+        const done = () => {
+          if (settled) return;
+          settled = true;
+          if (timer) clearTimeout(timer);
+          if (wakeResolve === done) wakeResolve = undefined;
+          resolve();
+        };
+        wakeResolve = done;
+        if (sleep) Promise.resolve(sleep(ms)).then(done, done);
+        else timer = setTimeout(done, ms);
+      });
+    },
+  };
 }
 /** The latest record per card. */
 const latest = (records) => { const m = new Map(); for (const r of records) if (r && typeof r.id === "string") m.set(r.id, r); return m; };
@@ -188,10 +300,8 @@ function showText(repo, id, now = Date.now(), lastCount = 5) {
     if (!parent) break;
     root = parent;
   }
-  const events = readEvents(repo, id);
-  const record = latest(readStatus(repo, 0, { latestOnly: true }).records).get(id);
-  const stop = events.findLast((e) => e.hook_event_name === "Stop" && typeof e.last_assistant_message === "string");
-  const reply = stop ? stop.last_assistant_message.trim().slice(0, 600) : undefined;
+  const { prompts, calls, reply, last } = summarizeEvents(repo, id, lastCount);
+  const record = readStatus(repo, 0, { latestOnly: true }).byId.get(id);
   const since = Date.parse(task.statusAt ?? task.updatedAt);
   const out = [];
   let snapshot = {}; try { snapshot = capabilities(repo); } catch { /* older owner: preserve ISO below */ }
@@ -227,9 +337,9 @@ function showText(repo, id, now = Date.now(), lastCount = 5) {
     if (c?.status === "error" && c.run) {
       // The failing command's last lines, from the run folder the board keeps.
       try {
-        const n = fs.readdirSync(c.run).filter((f) => /^check-\d+\.json$/.test(f)).map((f) => JSON.parse(fs.readFileSync(path.join(c.run, f), "utf8"))).find((j) => j.exitCode !== 0);
+        const n = fs.readdirSync(c.run).filter((f) => CHECK_JSON_RE.test(f)).map((f) => JSON.parse(fs.readFileSync(path.join(c.run, f), "utf8"))).find((j) => j.exitCode !== 0);
         const i = n ? commands.indexOf(n.command) : -1;
-        if (i >= 0) { const tail = fs.readFileSync(path.join(c.run, `check-${i}.log`), "utf8").trim().split("\n").slice(-6); line += `\n  ${n.command} (exit ${n.exitCode}):\n  ` + tail.join("\n  "); }
+        if (i >= 0) { const tail = readTail(path.join(c.run, `check-${i}.log`)).trim().split("\n").slice(-6); line += `\n  ${n.command} (exit ${n.exitCode}):\n  ` + tail.join("\n  "); }
       } catch { /* no log */ }
       if (c.error) line += `\n  ${c.error}`;
     }
@@ -258,8 +368,6 @@ function showText(repo, id, now = Date.now(), lastCount = 5) {
   if (waiting) chips.push(waiting);
   out.push(`chips: ${chips.join(", ") || "none"}`);
   // Cost: prompts from the events and the points the account moved during its runs.
-  const prompts = events.filter((e) => e.hook_event_name === "UserPromptSubmit" && e.agent_id === undefined).length;
-  const calls = events.filter((e) => e.hook_event_name === "PostToolUse" && e.agent_id === undefined).length;
   const isAcp = task.provider === "grok" || task.provider === "antigravity";
   const finished = (task.usageRuns ?? []).filter(r => r.endedAt);
   const movement = (key, minutes, label) => {
@@ -275,15 +383,13 @@ function showText(repo, id, now = Date.now(), lastCount = 5) {
   };
   out.push(`cost: ${prompts} prompt${prompts === 1 ? "" : "s"} · ${calls} tool call${calls === 1 ? "" : "s"}` + (isAcp ? " · Provider usage unavailable" : finished.length ? ` · account moved ${movement("week", 10080, "weekly")}, ${movement("fiveHour", 300, "5-hour")}` : ""));
   out.push(`branch: ${task.branch ?? "none"}  worktree: ${task.worktree ?? "none"}${task.account ? `  account: ${task.account}` : ""}${task.model ? `  model: ${task.model}` : ""}`);
-  const last = events.filter((e) => e.agent_id === undefined).slice(-lastCount);
   if (last.length) out.push("events:", ...last.map((e) => `  ${time(e.t)} ${label(e)}`));
   return out.join("\n");
 }
 
 /** Lines for `list`: the latest status line per card from status.jsonl, else a plain line built from tasks.json (no owner yet). */
-function listLines(repo, keep, all) {
-  const tasks = readTasks(repo);
-  const records = latest(readStatus(repo, 0, { latestOnly: true }).records);
+function listLines(repo, keep, all, tasks = readTasks(repo)) {
+  const records = readStatus(repo, 0, { latestOnly: true }).byId;
   const lines = [];
   for (const t of tasks) {
     if (!all && t.status === "done") continue;
@@ -301,11 +407,11 @@ async function waitFor(repo, keep, timeoutMs, once, write, sleep, observationFil
   if (waiting) { write(waiting.hint + "\n"); return 0; }
   const initial = readStatus(repo, 0, { latestOnly: true });
   let { offset } = initial;
-  const settled = (r) => ["review", "needs-input", "done"].includes(r.status);
-  const stateKey = (r) => JSON.stringify([r.status, r.checks, r.chips?.filter((c) => /interrupted|input|cancelled|ready|taken over|handed to|takeover/.test(c)), settled(r) ? [r.last, r.since] : null, r.status === "needs-input" ? r.asks : null]);
+  const settled = (r) => SETTLED_STATUSES.has(r.status);
+  const stateKey = (r) => JSON.stringify([r.status, r.checks, r.chips?.filter((c) => WAIT_CHIP_RE.test(c)), settled(r) ? [r.last, r.since] : null, r.status === "needs-input" ? r.asks : null]);
   let observed = {};
   if (observationFile) try { observed = JSON.parse(fs.readFileSync(observationFile, "utf8")); } catch { /* first wait or damaged cursor: report settled cards again */ }
-  const states = new Map(observationFile ? Object.entries(observed && typeof observed === "object" ? observed : {}) : [...latest(initial.records)].map(([id, r]) => [id, stateKey(r)]));
+  const states = new Map(observationFile ? Object.entries(observed && typeof observed === "object" ? observed : {}) : [...initial.byId].map(([id, r]) => [id, stateKey(r)]));
   let dirty = false;
   let lastPrune = Date.now();
   const pruneStates = (recentIds) => {
@@ -336,13 +442,13 @@ async function waitFor(repo, keep, timeoutMs, once, write, sleep, observationFil
   const saveObserved = () => {
     if (!observationFile || !dirty) return;
     fs.mkdirSync(path.dirname(observationFile), { recursive: true });
-    const tmp = `${observationFile}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+    const tmp = `${observationFile}.${process.pid}.${Date.now().toString(36)}.tmp`;
     try {
       fs.writeFileSync(tmp, JSON.stringify(Object.fromEntries(states)));
       for (let attempt = 1; ; attempt++) {
         try { fs.renameSync(tmp, observationFile); break; } catch (e) {
           if (attempt >= 5 || (e.code !== "EPERM" && e.code !== "EBUSY")) throw e;
-          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+          waitMs(25);
         }
       }
       dirty = false;
@@ -350,39 +456,22 @@ async function waitFor(repo, keep, timeoutMs, once, write, sleep, observationFil
       try { fs.rmSync(tmp, { force: true }); } catch { /* gone */ }
     }
   };
-  pruneStates(initial.records.map((r) => r.id));
+  pruneStates(initial.byId.keys());
   if (observationFile) {
-    const unseen = changedSinceSeen([...latest(initial.records).values()], true);
+    const unseen = changedSinceSeen([...initial.byId.values()], true);
     for (const r of unseen) write(`${r.line ?? JSON.stringify(r)}\n`);
     saveObserved();
     if (unseen.length && once) return 0;
   }
   let seenAt = offset;
   const dir = path.join(repo, ".entomatical");
-  let poke = false, wakeResolve;
-  const triggerWake = () => { poke = true; if (wakeResolve) { const r = wakeResolve; wakeResolve = undefined; r(); } };
-  const waitUntilPoke = (ms) => {
-    if (poke) return Promise.resolve();
-    return new Promise((resolve) => {
-      let settledWait = false, timer;
-      const done = () => {
-        if (settledWait) return;
-        settledWait = true;
-        if (timer) clearTimeout(timer);
-        if (wakeResolve === done) wakeResolve = undefined;
-        resolve();
-      };
-      wakeResolve = done;
-      if (sleep) Promise.resolve(sleep(ms)).then(done, done);
-      else timer = setTimeout(done, ms);
-    });
-  };
+  const waker = createWaker(sleep);
   let watcher;
-  try { watcher = fs.watch(dir, (_e, f) => { if (f === "status.jsonl" || priority && f === "notifications.json") triggerWake(); }); watcher.on("error", () => {}); } catch { /* the poll still runs */ }
+  try { watcher = fs.watch(dir, (_e, f) => { if (f === "status.jsonl" || priority && f === "notifications.json") waker.trigger(); }); watcher.on("error", () => {}); } catch { /* the poll still runs */ }
   const end = Date.now() + timeoutMs;
   try {
     for (;;) {
-      poke = false;
+      waker.reset();
       const mail = priority?.();
       if (mail) { write(mail.hint + "\n"); return 0; }
       const { records, offset: next } = readStatus(repo, offset);
@@ -394,7 +483,7 @@ async function waitFor(repo, keep, timeoutMs, once, write, sleep, observationFil
       saveObserved();
       if (once && Date.now() >= end) return 2;
       const waitMs = once ? Math.min(WAIT_POLL_MS, Math.max(1, end - Date.now())) : WAIT_POLL_MS;
-      await waitUntilPoke(waitMs);
+      await waker.wait(waitMs);
     }
   } finally { watcher?.close(); }
 }
@@ -407,8 +496,15 @@ function readArgText(argv, fileFlag, textFlag) {
   return typeof text === "string" ? text : undefined;
 }
 /** The operator's signature (src/operator.ts operatorMac): HMAC-SHA256 of the nonce and the request without `mac`. */
-const operatorMac = (token, nonce, req) => crypto.createHmac("sha256", token).update(`${nonce}\n${JSON.stringify(req)}`).digest("hex");
+const operatorMac = (token, nonce, req) => getCrypto().createHmac("sha256", token).update(`${nonce}\n${JSON.stringify(req)}`).digest("hex");
 const OPERATOR_VERBS = ["stop", "start", "resume", "done", "cancel", "send", "transfer", "handoff", "approve", "deny"];
+const OPERATOR_VERB_SET = new Set(OPERATOR_VERBS);
+const ID_VERBS = new Set(["send", "stop", "start", "resume", "done", "cancel", "adopt", "discard", "switch", "claim", "claim-tree", "request-takeover", "approve", "deny", "integrate", "readiness"]);
+const COUNCIL_ACTIONS = new Set(["convene", "reconcile", "retry", "show"]);
+const READ_VERBS = new Set(["list", "show", "wait", "watch", "listen", "mcp", "events", "models", "accounts", "capabilities", "overview"]);
+const WRITE_VERBS = new Set(["add", "send", "receive", "stop", "start", "resume", "done", "cancel", "adopt", "rebind", "ready", "note", "plan", "discard", "switch", "finish", "screen", "type",
+  "claim", "claim-tree", "request-takeover", "transfer", "handoff", "turn-done", "submit", "integrate", "readiness", "council"]);
+const LOG_LEVELS = new Map([["debug", 0], ["info", 1], ["notice", 2], ["warning", 3], ["error", 4], ["critical", 5], ["alert", 6], ["emergency", 7]]);
 /**
  * F95: the verb `transfer` was `handoff` until 27 November 2026; both are accepted. The request says "transfer" to a host that lists it
  * in capabilities.json, and "handoff" to an older one, which knows no other name.
@@ -453,6 +549,7 @@ function priorityMail(dir, session) {
  * Measured on card f69592 (27 November 2026): Monitor delivers one notice of several lines as one event, without its blank lines.
  */
 const LISTEN_FRESH_MS = 10_000;
+const LISTEN_BEAT_MS = 4_000;
 const NOTICE_FILE = /^\d{15}-\d{4}\.txt$/;
 async function listen(repo, env, write, sleep, stop = () => false) {
   const delay = sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
@@ -463,13 +560,15 @@ async function listen(repo, env, write, sleep, stop = () => false) {
   const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === "EPERM"; } };
   const marked = () => { try { return JSON.parse(fs.readFileSync(mark, "utf8")); } catch { return undefined; } }; // none yet, or being written
   const another = (m) => !!m && m.pid !== process.pid && alive(m.pid);
+  let lastBeat = 0;
   // Written aside and renamed in, as saveObserved does: the board reading it halfway took it for no listener and took a notice back.
   const beat = async () => {
     const tmp = `${mark}.${process.pid}.tmp`;
+    const at = Date.now();
     try {
-      fs.writeFileSync(tmp, JSON.stringify({ session: sessionOf(env) || null, pid: process.pid, started, at: Date.now() }));
+      fs.writeFileSync(tmp, JSON.stringify({ session: sessionOf(env) || null, pid: process.pid, started, at }));
       for (let attempt = 1; ; attempt++) { // as writeFileAtomic (src/sessions.ts): Windows refuses the rename while the board has the file open
-        try { fs.renameSync(tmp, mark); return; } catch (e) {
+        try { fs.renameSync(tmp, mark); lastBeat = at; return; } catch (e) {
           if (attempt >= 3 || (e.code !== "EPERM" && e.code !== "EBUSY")) throw e;
           await delay(50 * attempt);
         }
@@ -483,31 +582,15 @@ async function listen(repo, env, write, sleep, stop = () => false) {
   if (another(before) && Date.now() - before.at < LISTEN_FRESH_MS) await delay(WAIT_POLL_MS + 500);
   // What a killed listener had taken but perhaps not printed is printed again, in its place.
   for (const f of names().filter((n) => n.endsWith(".txt.printing"))) try { fs.renameSync(path.join(dir, f), path.join(dir, f.slice(0, -9))); } catch { /* the board took it back to the inbox */ }
-  let poke = false, wakeResolve, watcher, lastPriority;
-  const triggerWake = () => { poke = true; if (wakeResolve) { const r = wakeResolve; wakeResolve = undefined; r(); } };
-  const waitUntilPoke = (ms) => {
-    if (poke) return Promise.resolve();
-    return new Promise((resolve) => {
-      let settledWait = false, timer;
-      const done = () => {
-        if (settledWait) return;
-        settledWait = true;
-        if (timer) clearTimeout(timer);
-        if (wakeResolve === done) wakeResolve = undefined;
-        resolve();
-      };
-      wakeResolve = done;
-      if (sleep) Promise.resolve(sleep(ms)).then(done, done);
-      else timer = setTimeout(done, ms);
-    });
-  };
-  try { watcher = fs.watch(dir, (_e, f) => { if (f === "priority.json" || f && NOTICE_FILE.test(f)) triggerWake(); }); watcher.on("error", () => {}); } catch { /* the poll still runs */ }
+  const waker = createWaker(sleep);
+  let watcher, lastPriority;
+  try { watcher = fs.watch(dir, (_e, f) => { if (f === "priority.json" || f && NOTICE_FILE.test(f)) waker.trigger(); }); watcher.on("error", () => {}); } catch { /* the poll still runs */ }
   try {
     for (;;) {
       const now = marked();
       if (another(now) && now.started > started) return 0; // a newer listener is the card's now
-      await beat();
-      poke = false;
+      if (Date.now() - lastBeat >= LISTEN_BEAT_MS) await beat();
+      waker.reset();
       const mail = priorityMail(dir, sessionOf(env));
       if (mail && mail.key !== lastPriority) await write(mail.hint + "\n");
       lastPriority = mail?.key;
@@ -520,7 +603,7 @@ async function listen(repo, env, write, sleep, stop = () => false) {
         fs.rmSync(taken, { force: true });
       }
       if (stop()) return 0;
-      await waitUntilPoke(WAIT_POLL_MS);
+      await waker.wait(WAIT_POLL_MS);
     }
   } finally { watcher?.close(); }
 }
@@ -537,11 +620,11 @@ function prunePendingAdds(rootDir, keepKey) {
     const d = path.join(rootDir, k);
     let files;
     try { files = fs.readdirSync(d); } catch { continue; }
-    const acks = new Set(files.filter((f) => /^\d+\.ack$/.test(f)).map((f) => f.slice(0, -4)));
+    const acks = new Set(files.filter((f) => ACK_RE.test(f)).map((f) => f.slice(0, -4)));
     let newestAck = 0;
     let hasUnacked = false;
     for (const f of files) {
-      if (/^\d+$/.test(f)) {
+      if (NUM_RE.test(f)) {
         if (acks.has(f)) {
           try {
             const mt = fs.statSync(path.join(d, `${f}.ack`)).mtimeMs;
@@ -554,7 +637,7 @@ function prunePendingAdds(rootDir, keepKey) {
         } else {
           hasUnacked = true;
         }
-      } else if (!/^\d+\.ack$/.test(f)) {
+      } else if (!ACK_RE.test(f)) {
         try {
           if (now - fs.statSync(path.join(d, f)).mtimeMs >= PENDING_ADD_ACK_TTL_MS) fs.rmSync(path.join(d, f), { force: true });
         } catch { /* gone */ }
@@ -578,9 +661,11 @@ function prunePendingAdds(rootDir, keepKey) {
 const STARTED_WAIT_MS = 600_000;
 
 /** Writes the request and waits for the owner window's answer. With none, the result has `noAnswer` and says whether the board had `started`. */
-async function request(repo, body, env, timeoutMs = 20_000, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), token, startedMs = STARTED_WAIT_MS) {
+async function request(repo, body, env, timeoutMs = 20_000, sleep, token, startedMs = STARTED_WAIT_MS) {
+  const crypto = getCrypto();
   const inbox = path.join(repo, ".entomatical", "inbox");
-  fs.mkdirSync(path.join(inbox, "done"), { recursive: true });
+  const doneDir = path.join(inbox, "done");
+  fs.mkdirSync(doneDir, { recursive: true });
   let nonce = `${Date.now().toString(36)}-${crypto.randomBytes(4).toString("hex")}`;
   const session = sessionOf(env);
   // Phase 3: a host that speaks protocol 3 gets it named, so a governed run can refuse older clients; an older host never sees the field.
@@ -588,16 +673,16 @@ async function request(repo, body, env, timeoutMs = 20_000, sleep = (ms) => new 
   let req = { v: 1, by: env.ENTOMATICAL_TASK ?? null, session: session || null, at: new Date().toISOString(), ...(hostProtocol >= 3 && !token ? { protocol: PROTOCOL_VERSION } : {}), ...body };
   if (token) { req = { v: 1, by: "operator", session: null, at: new Date().toISOString(), ...body }; req = { ...req, mac: operatorMac(token, nonce, req) }; }
   // An add can outlive its sender. Keep the same journal nonce and envelope until that caller reads its answer.
-  let pending, pendingDir, pendingRoot, pendingGen;
+  let pending, pendingDir, pendingGen;
   if (body.op === "add" && !token) {
     const key = crypto.createHash("sha256").update(JSON.stringify([req.by, req.session, body])).digest("hex");
-    pendingRoot = path.join(inbox, "pending-adds");
+    const pendingRoot = path.join(inbox, "pending-adds");
     const dir = path.join(pendingRoot, key);
     pendingDir = dir;
     fs.mkdirSync(dir, { recursive: true });
     prunePendingAdds(pendingRoot, key);
     // One slot per acknowledged repetition. Concurrent retries share an immutable nonce and can acknowledge only their own slot.
-    const generation = fs.readdirSync(dir).reduce((n, file) => /^\d+\.ack$/.test(file) ? Math.max(n, parseInt(file, 10) + 1) : n, 0);
+    const generation = fs.readdirSync(dir).reduce((n, file) => ACK_RE.test(file) ? Math.max(n, parseInt(file, 10) + 1) : n, 0);
     pendingGen = generation;
     const slot = path.join(dir, String(generation)), fresh = path.join(dir, nonce);
     pending = slot + ".ack";
@@ -606,10 +691,10 @@ async function request(repo, body, env, timeoutMs = 20_000, sleep = (ms) => new 
     catch (e) {
       if (e.code !== "EEXIST") throw e;
       const prior = JSON.parse(fs.readFileSync(slot, "utf8"));
-      if (!/^[a-z0-9]+-[0-9a-f]{8}$/.test(prior.nonce) || !Number.isFinite(Date.parse(prior.at)))
+      if (!NONCE_RE.test(prior.nonce) || !Number.isFinite(Date.parse(prior.at)))
         throw new Error("The unfinished add has an unreadable request record. Check board.js list --mine before retrying.");
       nonce = prior.nonce;
-      const priorDone = path.join(inbox, "done", `${prior.nonce}.json`);
+      const priorDone = path.join(doneDir, `${prior.nonce}.json`);
       // Refresh `at` if the prior attempt timed out past the board's 2-minute staleness cutoff and has no done receipt.
       // Keeping `prior.nonce` still lets the board's request journal reject duplicates if it was already handled.
       const at = !fs.existsSync(priorDone) && Date.now() - Date.parse(prior.at) >= 110_000 ? new Date().toISOString() : prior.at;
@@ -617,69 +702,83 @@ async function request(repo, body, env, timeoutMs = 20_000, sleep = (ms) => new 
     } finally { fs.rmSync(fresh, { force: true }); }
   }
   const file = path.join(inbox, `${nonce}.json`), tmp = `${file}.${crypto.randomUUID()}.tmp`;
-  const done = path.join(inbox, "done", `${nonce}.json`);
-  if (!fs.existsSync(done)) {
-    try {
-      fs.writeFileSync(tmp, JSON.stringify(req, null, 2));
-      for (let attempt = 1; ; attempt++) {
-        try { fs.renameSync(tmp, file); break; } catch (e) {
-          if (attempt >= 5 || (e.code !== "EPERM" && e.code !== "EBUSY")) throw e;
-          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+  const doneName = `${nonce}.json`;
+  const done = path.join(doneDir, doneName);
+  const waker = createWaker(sleep);
+  let watcher;
+  try { watcher = fs.watch(doneDir, (_e, f) => { if (!f || f === doneName) waker.trigger(); }); watcher.on("error", () => {}); } catch { /* the poll still runs */ }
+  try {
+    if (!fs.existsSync(done)) {
+      try {
+        fs.writeFileSync(tmp, JSON.stringify(req, null, 2));
+        for (let attempt = 1; ; attempt++) {
+          try { fs.renameSync(tmp, file); break; } catch (e) {
+            if (attempt >= 5 || (e.code !== "EPERM" && e.code !== "EBUSY")) throw e;
+            waitMs(25);
+          }
+        }
+      } catch (e) {
+        try { fs.rmSync(tmp, { force: true }); } catch { /* gone */ }
+        throw e;
+      }
+    }
+    const read = () => {
+      if (!fs.existsSync(done)) return undefined;
+      let answer;
+      try { answer = JSON.parse(fs.readFileSync(done, "utf8")); } catch { return undefined; } // mid-write: read again
+      if (pending) {
+        fs.closeSync(fs.openSync(pending, "a", 0o600));
+        // Clean up earlier acknowledged slots in this key directory (other key dirs were already pruned above).
+        try {
+          for (const f of fs.readdirSync(pendingDir)) {
+            const m = SLOT_RE.exec(f);
+            if (m && parseInt(m[1], 10) < pendingGen) fs.rmSync(path.join(pendingDir, f), { force: true });
+          }
+        } catch { /* best effort */ }
+      }
+      return answer;
+    };
+    // Audit of 4 December 2026, finding 6. The board writes inbox/started/<nonce> when it starts on a request and removes it with the
+    // answer (src/board.ts processInbox). While that mark is there the request is being carried out: this waits on, until the mark is
+    // startedMs old (a dead board must not hold a caller for ever), and never deletes the request. With no mark the short limit holds
+    // and the request is withdrawn: deleted first, then one more look, because the board writes its mark before it checks that the
+    // request is still there. So "withdrawn" is said only of a request the board did not carry out.
+    const started = path.join(inbox, "started", nonce), begin = Date.now();
+    let marked = false, withdrawn = false, pollMs = 20;
+    for (;;) {
+      waker.reset();
+      const answer = read();
+      if (answer) return answer;
+      let markedAt;
+      try { markedAt = fs.statSync(started, { throwIfNoEntry: false })?.mtimeMs; } catch { /* being removed */ }
+      marked = markedAt !== undefined;
+      const now = Date.now();
+      if (marked) {
+        if (now - markedAt >= startedMs) break;
+      } else {
+        if (withdrawn) break;
+        if (now - begin >= timeoutMs) {
+          fs.rmSync(file, { force: true }); withdrawn = true; // nobody waits for it now: not started later (the board's 2-minute limit covers a killed client)
         }
       }
-    } catch (e) {
-      try { fs.rmSync(tmp, { force: true }); } catch { /* gone */ }
-      throw e;
+      const nextWait = marked || withdrawn ? pollMs : Math.min(pollMs, Math.max(1, timeoutMs - (now - begin)));
+      pollMs = Math.min(200, Math.round(pollMs * 1.5));
+      await waker.wait(nextWait);
     }
-  }
-  const read = () => {
-    if (!fs.existsSync(done)) return undefined;
-    let answer;
-    try { answer = JSON.parse(fs.readFileSync(done, "utf8")); } catch { return undefined; } // mid-write: read again
-    if (pending) {
-      fs.closeSync(fs.openSync(pending, "a", 0o600));
-      // Clean up earlier acknowledged slots in this key directory and sweep old pending-adds.
-      try {
-        for (const f of fs.readdirSync(pendingDir)) {
-          const m = /^(\d+)(?:\.ack)?$/.exec(f);
-          if (m && parseInt(m[1], 10) < pendingGen) fs.rmSync(path.join(pendingDir, f), { force: true });
-        }
-      } catch { /* best effort */ }
-      prunePendingAdds(pendingRoot);
-    }
-    return answer;
-  };
-  // Audit of 4 December 2026, finding 6. The board writes inbox/started/<nonce> when it starts on a request and removes it with the
-  // answer (src/board.ts processInbox). While that mark is there the request is being carried out: this waits on, until the mark is
-  // startedMs old (a dead board must not hold a caller for ever), and never deletes the request. With no mark the short limit holds
-  // and the request is withdrawn: deleted first, then one more look, because the board writes its mark before it checks that the
-  // request is still there. So "withdrawn" is said only of a request the board did not carry out.
-  const started = path.join(inbox, "started", nonce), begin = Date.now();
-  let marked = false, withdrawn = false;
-  for (;; await sleep(200)) {
-    const answer = read();
-    if (answer) return answer;
-    let markedAt;
-    try { markedAt = fs.statSync(started, { throwIfNoEntry: false })?.mtimeMs; } catch { /* being removed */ }
-    marked = markedAt !== undefined;
-    if (marked) { if (Date.now() - markedAt >= startedMs) break; continue; }
-    if (withdrawn) break;
-    if (Date.now() - begin < timeoutMs) continue;
-    fs.rmSync(file, { force: true }); withdrawn = true; // nobody waits for it now: not started later (the board's 2-minute limit covers a killed client)
-  }
-  const late = read(); // written between the last two looks
-  if (late) return late;
-  const seconds = (ms) => Math.round(ms / 1000);
-  return marked
-    ? { noAnswer: true, started: true, error: `The board started on this request over ${seconds(startedMs)} s ago and has not answered. The request is not withdrawn and may still be carried out: do not send it again, check with board.js list --mine (or show <id>). If no VS Code window owns this repo's board, tell the user.` }
-    : { noAnswer: true, started: false, error: `The board did not start on this request in ${seconds(timeoutMs)} s. The request is withdrawn and nothing was done. The board may be busy with another request, or no VS Code window owns this repo's board. Send it again later.` };
+    const late = read(); // written between the last two looks
+    if (late) return late;
+    const seconds = (ms) => Math.round(ms / 1000);
+    return marked
+      ? { noAnswer: true, started: true, error: `The board started on this request over ${seconds(startedMs)} s ago and has not answered. The request is not withdrawn and may still be carried out: do not send it again, check with board.js list --mine (or show <id>). If no VS Code window owns this repo's board, tell the user.` }
+      : { noAnswer: true, started: false, error: `The board did not start on this request in ${seconds(timeoutMs)} s. The request is withdrawn and nothing was done. The board may be busy with another request, or no VS Code window owns this repo's board. Send it again later.` };
+  } finally { watcher?.close(); }
 }
 async function writeVerb(argv, repo, env, timeoutMs, home) {
   const verb = argv[0];
   const token = operatorToken(argv, env, home);
-  if (token && !OPERATOR_VERBS.includes(verb)) throw new Error(`From the user's terminal: ${OPERATOR_VERBS.filter((v) => v !== "handoff").join(", ")}. ${verb} needs a card's session (ENTOMATICAL_TASK).`);
+  if (token && !OPERATOR_VERB_SET.has(verb)) throw new Error(`From the user's terminal: ${OPERATOR_VERBS.filter((v) => v !== "handoff").join(", ")}. ${verb} needs a card's session (ENTOMATICAL_TASK).`);
   if (!token && (verb === "approve" || verb === "deny")) throw new Error(`${verb} answers a takeover request and is the user's: use Approve or Deny on the notification.`);
-  const id = ["send", "stop", "start", "resume", "done", "cancel", "adopt", "discard", "switch", "claim", "claim-tree", "request-takeover", "approve", "deny", "integrate", "readiness"].includes(verb) ? resolveId(argv[1], env) : undefined;
+  const id = ID_VERBS.has(verb) ? resolveId(argv[1], env) : undefined;
   let body;
   switch (verb) {
     case "claim": case "claim-tree": case "request-takeover": {
@@ -739,7 +838,7 @@ async function writeVerb(argv, repo, env, timeoutMs, home) {
     case "receive": body = { op: verb }; break;
     case "council": {
       const action = argv[1], cp = argv[2];
-      if (!["convene", "reconcile", "retry", "show"].includes(action)) throw new Error("council needs convene, reconcile, retry or show.");
+      if (!COUNCIL_ACTIONS.has(action)) throw new Error("council needs convene, reconcile, retry or show.");
       if (action !== "show" && !cp) throw new Error(`council ${action} needs a checkpoint (plan, milestone or final).`);
       if (action === "retry" && !argv[3]) throw new Error("council retry needs the member's key.");
       if (action === "reconcile" && !opt(argv, "--file")) throw new Error("council reconcile needs --file F.json (a list of dispositions).");
@@ -808,7 +907,6 @@ async function messagingServer(repo, io) {
     { name: "board_receive", description: "Read this card's inbox during work. Direct messages come first.", inputSchema: schema({}) },
   ];
   let initialized = false, ready = false, lastKey, logPriority = true;
-  const logs = ["debug", "info", "notice", "warning", "error", "critical", "alert", "emergency"];
   let watcher;
   const watchNotices = () => {
     if (watcher) return;
@@ -832,8 +930,13 @@ async function messagingServer(repo, io) {
     }
   };
   watchNotices();
-  const wake = setInterval(checkPriority, 5000);
-  wake.unref();
+  let wake, closed = false;
+  const scheduleWake = () => {
+    if (closed) return;
+    wake = setTimeout(() => { checkPriority(); scheduleWake(); }, watcher ? 15_000 : 5_000);
+    wake.unref();
+  };
+  scheduleWake();
   const MAX_INFLIGHT = 16;
   const inflight = new Set();
   try {
@@ -851,8 +954,9 @@ async function messagingServer(repo, io) {
       else if (!ready) error(-32600, "Initialize the messaging session first");
       else if (method === "tools/list") send({ id, result: { tools } });
       else if (method === "logging/setLevel") {
-        if (!logs.includes(params?.level)) { error(-32602, "Invalid log level"); continue; }
-        logPriority = logs.indexOf(params.level) <= logs.indexOf("warning");
+        const lvl = LOG_LEVELS.get(params?.level);
+        if (lvl === undefined) { error(-32602, "Invalid log level"); continue; }
+        logPriority = lvl <= 3;
         send({ id, result: {} });
         if (logPriority) checkPriority();
       } else if (method === "tools/call") {
@@ -873,7 +977,7 @@ async function messagingServer(repo, io) {
             if (!bound) throw new Error("This messaging server is no longer bound to the card's session.");
             const caller = env.ENTOMATICAL_TASK ? { ...env, CLAUDE_CODE_SESSION_ID: undefined, CODEX_THREAD_ID: undefined, ENTOMATICAL_SESSION: bound } : env;
             const reply = await submitRequest(repo, body, caller, io.timeoutMs);
-            send({ id, result: { isError: !!reply.error, content: [{ type: "text", text: reply.noAnswer ? `no answer yet: ${reply.error}` : reply.error ?? (sending ? reply.note : JSON.stringify(reply.messages ?? [])) }] } });
+            send({ id, result: { isError: !!(reply.error || reply.noAnswer || reply.uncertain), content: [{ type: "text", text: reply.noAnswer ? `no answer yet: ${reply.error}` : reply.uncertain ? `uncertain: ${reply.error ?? "whether the request took effect is uncertain"}` : reply.error ?? (sending ? reply.note : JSON.stringify(reply.messages ?? [])) }] } });
           } catch (e) { send({ id, result: { isError: true, content: [{ type: "text", text: e.message }] } }); }
         })();
         inflight.add(run);
@@ -881,7 +985,8 @@ async function messagingServer(repo, io) {
       } else error(-32601, "Unknown method");
     }
   } finally {
-    clearInterval(wake);
+    closed = true;
+    clearTimeout(wake);
     try { watcher?.close(); } catch { /* closing */ }
     lines.close();
     await Promise.allSettled([...inflight]);
@@ -928,11 +1033,11 @@ function overview(repo, argv, io) {
   const root = id && governedRoot(tasks, id);
   if (!root) throw new Error(`overview: ${id || "this session"} is not in a governed run.`);
   let snap; try { snap = JSON.parse(fs.readFileSync(path.join(repo, ".entomatical", "governed", `${root.id}.json`), "utf8")); } catch { throw new Error("overview: no snapshot yet; open the owning window."); }
-  let events = []; try { events = fs.readFileSync(path.join(repo, ".entomatical", "governed", `${root.id}.events.jsonl`), "utf8").split("\n").filter(Boolean).flatMap((l) => { try { return [JSON.parse(l)]; } catch { return []; } }); } catch { /* none yet */ }
   const sinceArg = opt(argv, "--since");
   if (sinceArg === undefined) { io.write(JSON.stringify({ ...snap, cursor: snap.overview.seq }, null, 2) + "\n"); return 0; }
   const since = Number(sinceArg);
   if (!Number.isInteger(since) || since < 0) throw new Error("--since must be a whole number (the cursor of your last overview)");
+  let events = []; try { events = fs.readFileSync(path.join(repo, ".entomatical", "governed", `${root.id}.events.jsonl`), "utf8").split("\n").filter(Boolean).flatMap((l) => { try { return [JSON.parse(l)]; } catch { return []; } }); } catch { /* none yet */ }
   const first = events.length ? events[0].seq : snap.overview.seq + 1;
   if (since < first - 1) { io.write(JSON.stringify({ expired: true, note: "events before your cursor were compacted; rebuild from this snapshot", ...snap, cursor: snap.overview.seq }, null, 2) + "\n"); return 0; }
   const delta = events.filter((e) => e.seq > since);
@@ -952,9 +1057,7 @@ function reloadWindows(io) {
 async function main(argv, io = { cwd: process.cwd(), env: process.env, write: (s) => process.stdout.write(s), written: (s) => new Promise((done, fail) => process.stdout.write(s, (e) => (e ? fail(e) : done()))) }) {
   const verb = argv[0];
   if (verb === "reload-windows") return reloadWindows(io);
-  const read = ["list", "show", "wait", "watch", "listen", "mcp", "events", "models", "accounts", "capabilities", "overview"], write = ["add", "send", "receive", "stop", "start", "resume", "done", "cancel", "adopt", "rebind", "ready", "note", "plan", "discard", "switch", "finish", "screen", "type",
-    "claim", "claim-tree", "request-takeover", "transfer", "handoff", "turn-done", "submit", "integrate", "readiness", "council"];
-  if (!verb || flag(argv, "--help") || !(read.includes(verb) || write.includes(verb) || OPERATOR_VERBS.includes(verb))) {
+  if (!verb || flag(argv, "--help") || !(READ_VERBS.has(verb) || WRITE_VERBS.has(verb) || OPERATOR_VERB_SET.has(verb))) {
     io.write(fs.readFileSync(__filename, "utf8").split("\n").filter((l) => l.startsWith("//   ")).map((l) => l.slice(5)).join("\n") + "\n");
     return !verb || flag(argv, "--help") ? 0 : 1;
   }
@@ -978,8 +1081,9 @@ async function main(argv, io = { cwd: process.cwd(), env: process.env, write: (s
       return 0;
     }
     case "list": {
-      const keep = filterFor(argv, io.env, readTasks(repo)), live = flag(argv, "--live") ? new Set(freshCapabilities(repo).live) : null;
-      const lines = listLines(repo, (r) => keep(r) && (!live || live.has(r.id)), flag(argv, "--all")); io.write(lines.length ? lines.join("\n") + "\n" : "No cards.\n"); return 0;
+      const tasks = readTasks(repo);
+      const keep = filterFor(argv, io.env, tasks), live = flag(argv, "--live") ? new Set(freshCapabilities(repo).live) : null;
+      const lines = listLines(repo, (r) => keep(r) && (!live || live.has(r.id)), flag(argv, "--all"), tasks); io.write(lines.length ? lines.join("\n") + "\n" : "No cards.\n"); return 0;
     }
     case "show": {
       const n = Number(opt(argv, "--last") ?? 5); if (!Number.isInteger(n) || n < 1 || n > 1000) throw new Error("--last must be between 1 and 1000");
@@ -990,17 +1094,18 @@ async function main(argv, io = { cwd: process.cwd(), env: process.env, write: (s
       let text = ""; try { text = fs.readFileSync(eventsFile(repo, id), "utf8"); } catch { /* none */ }
       // F95: the card's transfer records follow its hook events (their own file; status.jsonl is rewritten by a new owner window).
       let moves = ""; try { moves = fs.readFileSync(path.join(repo, ".entomatical", "transfers.jsonl"), "utf8"); } catch { /* none */ }
-      const transfers = moves.split("\n").filter((l) => { try { return JSON.parse(l).id === id; } catch { return false; } });
+      const transfers = moves ? moves.split("\n").filter((l) => { if (!l.includes(id)) return false; try { return JSON.parse(l).id === id; } catch { return false; } }) : [];
       const lines = [...text.split("\n").filter(Boolean), ...transfers].slice(from);
       io.write(lines.length ? lines.join("\n") + "\n" : "No events.\n"); return 0;
     }
     case "wait": {
       const me = io.env.ENTOMATICAL_TASK;
-      return waitFor(repo, filterFor(argv, io.env, readTasks(repo)), (Number(opt(argv, "--timeout") ?? 600) || 600) * 1000, true, io.write, undefined,
+      const tasks = flag(argv, "--mine") ? readTasks(repo) : [];
+      return waitFor(repo, filterFor(argv, io.env, tasks), (Number(opt(argv, "--timeout") ?? 600) || 600) * 1000, true, io.write, undefined,
         ID.test(me || "") ? path.join(repo, ".entomatical", "wait", `${me}.json`) : undefined,
         ID.test(me || "") ? () => priorityMail(path.join(repo, ".entomatical", "notices", me), sessionOf(io.env)) : undefined);
     }
-    case "watch": return waitFor(repo, filterFor(argv, io.env, readTasks(repo)), Infinity, false, io.write);
+    case "watch": return waitFor(repo, filterFor(argv, io.env, flag(argv, "--mine") ? readTasks(repo) : []), Infinity, false, io.write);
     case "listen":
       // `written` resolves once the text has left this process and rejects when it could not: a closed pipe is then that failed write,
       // which puts the notice back, and not an uncaught error on the stream.
@@ -1008,9 +1113,10 @@ async function main(argv, io = { cwd: process.cwd(), env: process.env, write: (s
       return listen(repo, io.env, io.written ?? io.write);
     default: {
       const result = await writeVerb(argv, repo, io.env, io.timeoutMs, io.home);
-      if (verb === "add" && flag(argv, "--json")) { io.write(JSON.stringify(result) + "\n"); return result.noAnswer ? 2 : result.error || result.launchError ? 1 : 0; }
-      // No answer is not a refusal (finding 6 of the audit of 4 December 2026): exit 2, and the text says whether the board had started.
+      if (verb === "add" && flag(argv, "--json")) { io.write(JSON.stringify(result) + "\n"); return result.noAnswer || result.uncertain ? 2 : result.error || result.launchError ? 1 : 0; }
+      // No answer or uncertain outcome is not a refusal (finding 6 of the audit of 4 December 2026): exit 2, never fall through to refused (exit 1).
       if (result.noAnswer) { io.write(`no answer yet: ${result.error}\n`); return 2; }
+      if (result.uncertain) { io.write(`uncertain: ${result.error ?? "whether the request took effect is uncertain"}\n`); return 2; }
       if (result.error) { io.write(`refused: ${result.error}\n`); return 1; }
       if (verb === "screen") { io.write(`${result.text ?? ""}\n-- ${result.live ? "live" : "ended"}, ${result.cols}x${result.rows}; the user last typed here: ${result.userInputAt ?? "never"}\n`); return 0; }
       if (verb === "receive") { io.write(JSON.stringify(result.messages || [], null, 2) + "\n"); return 0; }

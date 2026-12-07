@@ -7,6 +7,7 @@ import * as path from "path";
 import { exactModel, familyLabel, isExactModel, newestOf, parseModel, tryResolve } from "./models";
 import { ownPids } from "./acpSessions";
 import { programCommand, programPath } from "./program";
+import type { Usage, UsageWindow } from "./sessions";
 
 export type AcpProvider = "grok" | "antigravity";
 export interface AcpOption { id: string; name: string; category?: string; currentValue?: string; values: { value: string; name: string }[] }
@@ -16,83 +17,156 @@ type Pending = { resolve: (value: any) => void; reject: (error: Error) => void }
 
 export interface GrokWeeklyQuota { percentUsed: number; readAt: string; resetsAt?: string }
 
-/** The Antigravity models a task can pick (the user, 6 November 2026: only Opus and Argon; 14 November 2026: Carbon too, for the
- *  Battle Royale button), each the newest version `agy models` lists (fix 11: claude-opus-5-5 and gemini-4-argon on 6 November 2026,
+/** The Antigravity models a task can pick (the user, 6 November 2026: only Opus and Argon; 14 November 2026: Carbon too), each the newest version `agy models` lists (fix 11: claude-opus-5-5 and gemini-4-argon on 6 November 2026,
  *  gemini-4-carbon on 14 November 2026), passed to agy as --model and --effort. Opus stays first, so it stays preselected. agy 1.5.2
  *  offers low, medium and high for each and refuses max ("claude-opus-5-5 has no "max" effort"), so the default is the highest it
  *  offers: the user asked for max by default. */
-export const ANTIGRAVITY_FAMILIES = ["opus", "argon", "carbon"];
-export const ANTIGRAVITY_EFFORTS = ["low", "medium", "high"];
+export const ANTIGRAVITY_FAMILIES = ["neon", "opus", "argon", "carbon"];
+export const ANTIGRAVITY_EFFORTS = ["low", "medium", "high", "xhigh", "max"];
 const ANTIGRAVITY_DEFAULT_EFFORT = "high";
-const EFFORT_IN_ID = /-(low|medium|high)$/;
+const EFFORT_IN_ID = /-(low|medium|high|xhigh|max)$/;
+const EFFORT_IN_LABEL = /\s*\((low|medium|high|xhigh|extra(?:\s+high)?|max)\)$/i;
 /** What `agy models` last listed for this machine's sign-in; undefined until it answered (no agy, or not asked yet). */
 let agyListed: [string, string][] | undefined;
 /** `agy models` output: one "id<TAB>name" line per model, after a "Fetching available models..." line. */
 export const parseAgyModels = (text: string): [string, string][] =>
   text.split(/\r?\n/).map((l) => l.split("\t")).filter((p) => p.length === 2 && /^[\w.-]+$/.test(p[0].trim()) && p[1].trim()).map(([id, name]) => [id.trim(), name.trim()]);
 export const setAntigravityModels = (models: [string, string][] | undefined) => { agyListed = models; };
-/** The ids `agy models` last listed, as listed (some carry their effort: claude-opus-5-5-high); [] before it answered. */
+/** The ids `agy models` last listed, as listed (some carry their effort: claude-opus-5-5-high, gemini-4-neon-xhigh); [] before it answered. */
 export const antigravityListed = (): string[] => (agyListed ?? []).map(([id]) => id);
-/** the user's three (Opus, Argon, Carbon) take the card's --effort; agy's other ids carry their own (gemini-3.8-flash-low), so they take none. */
-export const antigravityTakesEffort = (model?: string) => !!model && !EFFORT_IN_ID.test(model) && ANTIGRAVITY_FAMILIES.includes(parseModel("antigravity", model)?.family ?? "");
+/**
+ * `agy models` grouped by base model id (stripping any trailing effort suffix) with each model's available effort levels in
+ * ANTIGRAVITY_EFFORTS order. Matches `agy acp`'s model/thought_level split and `agy --model <base> --effort <level>`.
+ */
+export function antigravityGrouped(): { id: string; label: string; efforts: string[] }[] {
+  const byId = new Map<string, { id: string; label: string; efforts: string[] }>();
+  for (const [rawId, rawLabel] of agyListed ?? []) {
+    const effort = EFFORT_IN_ID.exec(rawId)?.[1];
+    const id = effort ? rawId.replace(EFFORT_IN_ID, "") : rawId;
+    const label = effort ? rawLabel.replace(EFFORT_IN_LABEL, "") : rawLabel;
+    let entry = byId.get(id);
+    if (!entry) { entry = { id, label, efforts: [] }; byId.set(id, entry); }
+    if (effort && !entry.efforts.includes(effort)) entry.efforts.push(effort);
+  }
+  for (const entry of byId.values()) entry.efforts.sort((a, b) => ANTIGRAVITY_EFFORTS.indexOf(a) - ANTIGRAVITY_EFFORTS.indexOf(b));
+  return [...byId.values()];
+}
+/** The effort levels a given Antigravity model accepts (--effort); empty for models with fixed reasoning or ids that already carry an effort suffix. */
+export function antigravityEffortsFor(model?: string): string[] {
+  if (!model || EFFORT_IN_ID.test(model)) return [];
+  const grouped = antigravityGrouped();
+  if (grouped.length) {
+    const exact = grouped.find((m) => m.id === model);
+    if (exact) return exact.efforts;
+    const family = parseModel("antigravity", model)?.family;
+    if (family) {
+      const byFamily = grouped.find((m) => parseModel("antigravity", m.id)?.family === family);
+      if (byFamily) return byFamily.efforts;
+    }
+    return [];
+  }
+  const family = parseModel("antigravity", model)?.family ?? "";
+  if (!ANTIGRAVITY_FAMILIES.includes(family)) return [];
+  return family === "neon" ? ["low", "medium", "high", "xhigh"] : ["low", "medium", "high"];
+}
+/** Whether an Antigravity model accepts a separate --effort flag (empty for fixed-effort models like Orchestrator or ids carrying their own effort suffix). */
+export const antigravityTakesEffort = (model?: string) => antigravityEffortsFor(model).length > 0;
 /**
  * The models an Antigravity card can pick, as [value, label] (F88, F92). the user, 6 November 2026: "List agy's own models", after
- * linux's sign-in listed neither of his two and agy quietly ran its own default. His three (Opus, Argon and, from 14 November 2026,
- * Carbon) where the sign-in lists them, only those it lists, each the newest version it lists ("Opus (claude-opus-5-5)"; fix 11: a short
- * name always runs the newest); otherwise everything it lists, as listed; the three until agy has answered ("Opus (newest)").
- * media/board.js shows them from the board state's antigravityModels.
+ * linux's sign-in listed neither of his two and agy quietly ran its own default. His preferred families where the sign-in lists
+ * them, each the newest version it lists ("Opus (claude-opus-5-5)"; fix 11: a short name always runs the newest); otherwise
+ * everything it lists, grouped by base model; the fallback families until agy has answered ("Neon (newest)").
  */
 export function antigravityModels(): [string, string][] {
   const ids = antigravityListed();
   if (!ids.length) return ANTIGRAVITY_FAMILIES.map((f) => [f, `${familyLabel(f)} (newest)`]);
   const preferred = ANTIGRAVITY_FAMILIES.map((f) => [f, newestOf("antigravity", f, ids)?.replace(EFFORT_IN_ID, "")] as const).filter(([, id]) => id);
-  return preferred.length ? preferred.map(([f, id]) => [f, `${familyLabel(f)} (${id})`]) : agyListed!;
+  return preferred.length ? preferred.map(([f, id]) => [f, `${familyLabel(f)} (${id})`]) : antigravityGrouped().map((m) => [m.id, m.label]);
 }
-/** The form's Antigravity menu (the user, 23 November 2026): every model `agy models` lists, by its id and agy's own name; the three until it has answered. */
-export const antigravityChoices = (): [string, string][] => (agyListed?.length ? agyListed : antigravityModels());
-/** The first model offered, at high for the user's three. shortcut: no --effort for agy's other models, until agy says which levels each takes. */
+/** The form's Antigravity menu: every distinct base model `agy models` lists, paired with agy's own name (efforts are picked in the Effort menu); fallback families until it has answered. */
+export const antigravityChoices = (): [string, string][] => (agyListed?.length ? antigravityGrouped().map((m) => [m.id, m.label]) : antigravityModels());
+/** The first model offered, at high when it accepts effort. */
 export const antigravityDefault = () => {
-  const model = antigravityModels()[0][0];
-  return { model, effort: antigravityTakesEffort(model) ? ANTIGRAVITY_DEFAULT_EFFORT : undefined };
+  const model = antigravityChoices()[0][0];
+  const efforts = antigravityEffortsFor(model);
+  return { model, effort: efforts.includes(ANTIGRAVITY_DEFAULT_EFFORT) ? ANTIGRAVITY_DEFAULT_EFFORT : efforts[0] };
 };
-/** Asks agy which models its sign-in has (the account scan, and Connect Antigravity); a failed or slow answer keeps the last list. */
-export function discoverAntigravityModels(): Promise<void> {
+let agyDiscoverInFlight: Promise<{ ok: boolean; ids: string[]; error?: string }> | undefined;
+/** Asks agy which models its sign-in has, returning refresh status separately from the retained cache. */
+export function discoverAntigravityModelsResult(): Promise<{ ok: boolean; ids: string[]; error?: string }> {
+  if (agyDiscoverInFlight) return agyDiscoverInFlight;
   const { file, args, env, verbatim } = acpProgram("antigravity", ["models"]);
-  return new Promise((resolve) => {
+  const probe = new Promise<{ ok: boolean; ids: string[]; error?: string }>((resolve) => {
     try {
-      execFile(file, args, { env, windowsVerbatimArguments: verbatim, timeout: 20_000, windowsHide: true, encoding: "utf8" }, (error, stdout) => {
-        const listed = error ? [] : parseAgyModels(stdout);
+      const child = execFile(file, args, { env, windowsVerbatimArguments: verbatim, timeout: 20_000, windowsHide: true, encoding: "utf8" }, (error, stdout) => {
+        if (error) {
+          resolve({ ok: false, ids: [], error: error.message || "agy models failed" });
+          return;
+        }
+        const listed = parseAgyModels(stdout);
         if (listed.length) agyListed = listed;
-        resolve();
+        resolve({ ok: true, ids: listed.map(([id]) => id) });
       });
-    } catch { resolve(); }
-  });
+      child.unref?.();
+    } catch (e) {
+      resolve({ ok: false, ids: [], error: e instanceof Error ? e.message : String(e) });
+    }
+  }).finally(() => { if (agyDiscoverInFlight === probe) agyDiscoverInFlight = undefined; });
+  agyDiscoverInFlight = probe;
+  return probe;
 }
-/** The board's permission choices (PERMISSIONS in board.ts) as agy flags (agy --help: --mode accept-edits|auto|plan,
- *  --dangerously-skip-permissions). Ask passes none: agy asks unless its own settings allow the tool. */
-export const ANTIGRAVITY_PERMISSIONS: Record<string, string[]> = { ask: [], edits: ["--mode=accept-edits"], auto: ["--mode=auto"], bypass: ["--dangerously-skip-permissions"] };
-/** The same choices as Grok flags (grok --help, Grok Build 1.0.77: --permission-mode default|acceptEdits|auto|dontAsk|bypassPermissions|plan). */
-export const GROK_PERMISSIONS: Record<string, string[]> = { ask: ["--permission-mode=default"], edits: ["--permission-mode=acceptEdits"], auto: ["--permission-mode=auto"],
-  bypass: ["--permission-mode=bypassPermissions"] };
+/** Asks agy which models its sign-in has (the account scan, and Connect Antigravity); a failed or slow answer keeps the last list. */
+export async function discoverAntigravityModels(): Promise<void> {
+  await discoverAntigravityModelsResult();
+}
+/** Antigravity's permission/execution modes as agy flags (agy --help: --mode accept-edits|auto|plan,
+ *  --dangerously-skip-permissions). Ask ("Request review") passes none: agy asks unless its own settings allow the tool. */
+export const ANTIGRAVITY_PERMISSIONS: Record<string, string[]> = {
+  ask: [],
+  edits: ["--mode=accept-edits"],
+  auto: ["--mode=auto"],
+  plan: ["--mode=plan"],
+  bypass: ["--dangerously-skip-permissions"],
+};
+/** Grok's permission modes as CLI flags (grok --help, Grok Build 1.0.104: --permission-mode default|acceptEdits|auto|dontAsk|bypassPermissions|plan). */
+export const GROK_PERMISSIONS: Record<string, string[]> = {
+  ask: ["--permission-mode=default"],
+  edits: ["--permission-mode=acceptEdits"],
+  auto: ["--permission-mode=auto"],
+  dontAsk: ["--permission-mode=dontAsk"],
+  plan: ["--permission-mode=plan"],
+  bypass: ["--permission-mode=bypassPermissions"],
+};
 /** the user, 6 November 2026: a Grok or Antigravity card runs the provider's most permissive mode unless another is picked (F88). */
 export const PROVIDER_DEFAULT_PERMISSION = "bypass";
 export const providerPermissionOk = (provider: AcpProvider, permission?: string) =>
   !!permission && Object.hasOwn(provider === "grok" ? GROK_PERMISSIONS : ANTIGRAVITY_PERMISSIONS, permission);
 /**
- * A model the form offers, or any version of one (fix 11): claude-opus-5-5 is Opus; an older gemini-3.7-flash-low is the offered
- * gemini-3.8-flash-low (the effort in agy's own ids must match).
+ * A model the form offers, or any version of one (fix 11): gemini-4-neon or neon is Neon; claude-opus-5-5 is Opus; an older
+ * gemini-3.7-flash-low is the offered gemini-3.8-flash-low (the effort in agy's own ids must match when present).
  */
 export function antigravityModelOk(model?: string): boolean {
   if (!model) return false;
-  const offered = antigravityModels().map(([v]) => v), p = parseModel("antigravity", model);
-  return offered.includes(model) || antigravityListed().includes(model) || (!!p && offered.some((v) => parseModel("antigravity", v)?.family === p.family
-    && (ANTIGRAVITY_FAMILIES.includes(v) ? !EFFORT_IN_ID.test(model) : EFFORT_IN_ID.exec(v)?.[1] === EFFORT_IN_ID.exec(model)?.[1])));
+  const grouped = antigravityGrouped().map((m) => m.id);
+  const offered = antigravityModels().map(([v]) => v);
+  const p = parseModel("antigravity", model);
+  if (grouped.includes(model) || offered.includes(model) || antigravityListed().includes(model)) return true;
+  if (!p) return false;
+  if (grouped.length) {
+    return grouped.some((v) => parseModel("antigravity", v)?.family === p.family
+      && (!EFFORT_IN_ID.test(model) || antigravityEffortsFor(v).includes(EFFORT_IN_ID.exec(model)![1])));
+  }
+  return offered.some((v) => parseModel("antigravity", v)?.family === p.family
+    && (ANTIGRAVITY_FAMILIES.includes(v) ? !EFFORT_IN_ID.test(model) : EFFORT_IN_ID.exec(v)?.[1] === EFFORT_IN_ID.exec(model)?.[1]));
 }
 /** agy's flags for a task's model, effort and permission; throws on a value the board does not offer. The terminal passes the resolved id. */
 export function antigravityArgs(o: { model?: string; effort?: string; permission?: string }): string[] {
-  if (o.model && !antigravityModelOk(o.model)) throw new Error(`Unknown Antigravity model ${o.model}. Valid models: ${antigravityModels().map(([id]) => id).join(", ")}${antigravityModels().some(([v]) => ANTIGRAVITY_FAMILIES.includes(v)) ? " (each runs its newest version), or a full id of one of them" : ""}.`);
-  if (o.effort && o.model && !antigravityTakesEffort(o.model)) throw new Error(`Antigravity's ${o.model} takes no effort level: it runs at the effort agy gives it.`);
-  if (o.effort && !ANTIGRAVITY_EFFORTS.includes(o.effort)) throw new Error(`Unknown effort level ${o.effort} for Antigravity. Valid levels: ${ANTIGRAVITY_EFFORTS.join(", ")}`);
+  if (o.model && !antigravityModelOk(o.model)) throw new Error(`Unknown Antigravity model ${o.model}. Valid models: ${antigravityChoices().map(([id]) => id).join(", ")}${!agyListed?.length ? " (each runs its newest version), or a full id of one of them" : ""}.`);
+  if (o.effort) {
+    const allowed = o.model ? antigravityEffortsFor(o.model) : ANTIGRAVITY_EFFORTS;
+    if (o.model && !allowed.length) throw new Error(`Antigravity's ${o.model} takes no effort level: it runs at the effort agy gives it.`);
+    if (!allowed.includes(o.effort)) throw new Error(`Unknown effort level ${o.effort} for Antigravity${o.model ? ` ${o.model}` : ""}. Valid levels: ${allowed.join(", ")}`);
+  }
   if (o.permission && !Object.hasOwn(ANTIGRAVITY_PERMISSIONS, o.permission)) throw new Error(`Unknown permission mode ${o.permission}.`);
   return [...(o.model ? [`--model=${o.model}`] : []), ...(o.effort ? [`--effort=${o.effort}`] : []), ...(o.permission ? ANTIGRAVITY_PERMISSIONS[o.permission] : [])];
 }
@@ -148,19 +222,33 @@ export const grokListed = (grokHome: string) => ({ asked: grokSeen.has(grokHome)
 export function rememberGrokModels(grokHome: string, listed: { ids: string[]; default?: string }) {
   grokSeen.set(grokHome, listed.ids.length ? listed : { ids: grokSeen.get(grokHome)?.ids ?? [], default: listed.default });
 }
-/** Asks `grok models` (with this profile's GROK_HOME) which models it has and which is its default; a failure lists none. */
-export function discoverGrokModels(grokHome: string): Promise<{ ids: string[]; default?: string }> {
+const grokDiscoverInFlight = new Map<string, Promise<{ ok: boolean; ids: string[]; default?: string; error?: string }>>();
+/** Asks `grok models` (with this profile's GROK_HOME) which models it has and which is its default; a failure keeps the last good list and reports ok: false. */
+export function discoverGrokModels(grokHome: string): Promise<{ ok: boolean; ids: string[]; default?: string; error?: string }> {
+  const inflight = grokDiscoverInFlight.get(grokHome);
+  if (inflight) return inflight;
   const { file, args, env, verbatim } = acpProgram("grok", ["models"], grokHome); // no profile: throws, as acpCommand does
-  return new Promise((resolve) => {
+  const probe = new Promise<{ ok: boolean; ids: string[]; default?: string; error?: string }>((resolve) => {
     try {
-      execFile(file, args, { env, windowsVerbatimArguments: verbatim, timeout: 20_000, windowsHide: true, encoding: "utf8" },
-        (error, stdout) => { const listed = error ? { ids: [] } : parseGrokModels(stdout); rememberGrokModels(grokHome, listed); resolve(listed); });
-    } catch {
-      const listed = { ids: [] };
-      rememberGrokModels(grokHome, listed);
-      resolve(listed);
+      const child = execFile(file, args, { env, windowsVerbatimArguments: verbatim, timeout: 20_000, windowsHide: true, encoding: "utf8" },
+        (error, stdout) => {
+          if (error) {
+            rememberGrokModels(grokHome, { ids: [] });
+            resolve({ ok: false, ids: [], error: error.message || "grok models failed" });
+            return;
+          }
+          const listed = parseGrokModels(stdout);
+          rememberGrokModels(grokHome, listed);
+          resolve({ ok: true, ...listed });
+        });
+      child.unref?.();
+    } catch (e) {
+      rememberGrokModels(grokHome, { ids: [] });
+      resolve({ ok: false, ids: [], error: e instanceof Error ? e.message : String(e) });
     }
-  });
+  }).finally(() => { if (grokDiscoverInFlight.get(grokHome) === probe) grokDiscoverInFlight.delete(grokHome); });
+  grokDiscoverInFlight.set(grokHome, probe);
+  return probe;
 }
 
 /** The agent owns authentication. Remove ambient keys so a selected CLI login is not silently replaced. */
@@ -187,6 +275,7 @@ export function acpProgram(provider: AcpProvider, args: string[], grokHome?: str
   { file: string; args: string[]; env: NodeJS.ProcessEnv; verbatim?: true } {
   const clean = { ...env };
   const clear = (...names: string[]) => { for (const key of Object.keys(clean)) if (names.includes(key.toUpperCase())) delete clean[key]; };
+  clear("ENTOMATICAL_OPERATOR_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "OPENAI_API_KEY", "ASANA_PAT");
   if (provider === "grok") {
     if (!grokHome) throw new Error("Choose a Grok profile before starting a task.");
     clear("GROK_HOME", "XAI_API_KEY", "GROK_DEPLOYMENT_KEY");
@@ -358,21 +447,30 @@ export class AcpSession {
       values: this.modes.filter((mode) => typeof mode.id === "string" && typeof mode.name === "string" && mode.id.length <= 200).slice(0, 100).map((mode) => ({ value: mode.id, name: mode.name.slice(0, 120) })) });
     return options;
   }
-  /** Only selections explicitly advertised by this session may be sent back to the agent. */
-  async configure(id: string, value: string): Promise<void> {
+  /** Only selections explicitly advertised by this session may be sent back to the agent. Bounded by a startup deadline (RT-15). */
+  async configure(id: string, value: string, timeoutMs = 30_000): Promise<void> {
     if (!this.sessionId) throw new Error("Open the agent session first.");
+    const runBounded = async <T>(work: () => Promise<T>): Promise<T> => {
+      const timer = setTimeout(() => {
+        this.fail(new Error(`Agent did not apply ${id} within ${Math.max(1, Math.ceil(timeoutMs / 1000))} seconds.`));
+        killAcpChild(this.child, this.detached);
+      }, timeoutMs);
+      timer.unref?.();
+      try { return await work(); }
+      finally { clearTimeout(timer); }
+    };
     const option = this.configOptions.find((item) => item.id === id && item.type === "select");
     if (option && typeof option.id === "string" && Array.isArray(option.options)) {
       const values = option.options.flatMap((item: JsonObject) => Array.isArray(item.options) ? item.options : [item]);
       if (!values.some((item: JsonObject) => item.value === value)) throw new Error(`The agent did not offer ${id} ${value}.`);
-      const result = await this.request("session/set_config_option", { sessionId: this.sessionId, configId: option.id, value });
+      const result = await runBounded(() => this.request("session/set_config_option", { sessionId: this.sessionId, configId: option.id, value }));
       if (!Array.isArray(result?.configOptions)) throw new Error("The agent did not confirm its configuration.");
       this.configOptions = result.configOptions;
       if (!this.configOptions.some((item) => item.id === option.id && item.currentValue === value)) throw new Error(`The agent did not apply ${id} ${value}.`);
       return;
     }
     if (id === "__acp_mode" && this.modes.some((mode) => mode.id === value)) {
-      await this.request("session/set_mode", { sessionId: this.sessionId, modeId: value });
+      await runBounded(() => this.request("session/set_mode", { sessionId: this.sessionId, modeId: value }));
       return;
     }
     throw new Error(`The agent did not advertise a ${id} selector.`);
@@ -438,9 +536,126 @@ export async function queryGrokWeeklyQuota(dir: string, signal: AbortSignal): Pr
   const session = startAcp("grok", dir, dir);
   const stop = () => { try { session.child.stdin.end(); } catch { /* closed */ } session.close(); };
   const timer = setTimeout(stop, 20_000);
+  timer.unref?.();
   signal.addEventListener("abort", stop, { once: true });
   try { return await session.grokWeeklyQuota(); }
   finally { clearTimeout(timer); signal.removeEventListener("abort", stop); stop(); }
+}
+
+function parseAgyWindowMinutes(window: unknown, name: unknown): number | undefined {
+  const w = typeof window === "string" ? window.trim().toLowerCase() : "";
+  if (w === "weekly" || w === "week") return 7 * 1440;
+  let m = /^(\d+)\s*h(?:ours?)?$/.exec(w);
+  if (m) return Number(m[1]) * 60;
+  m = /^(\d+)\s*d(?:ays?)?$/.exec(w);
+  if (m) return Number(m[1]) * 1440;
+  m = /^(\d+)\s*m(?:in(?:utes?)?)?$/.exec(w);
+  if (m) return Number(m[1]);
+  const n = typeof name === "string" ? name : "";
+  if (/\b(?:five|5)[- ]?hour\b/i.test(n)) return 300;
+  if (/\b(?:weekly|7[- ]?day)\b/i.test(n)) return 7 * 1440;
+  return undefined;
+}
+
+function agyJsonMessage(parsed: any): string | undefined {
+  if (!parsed || typeof parsed !== "object") return undefined;
+  const err = typeof parsed.error === "string" ? parsed.error.trim()
+    : typeof parsed.error?.message === "string" ? parsed.error.message.trim() : "";
+  if (err) return err;
+  const resp = typeof parsed.response === "string" ? parsed.response.split(/\r?\n/).find((l: string) => l.trim())?.trim() : "";
+  return resp || undefined;
+}
+
+function parseAgyJson(text: string): any {
+  const trimmed = text.trim();
+  if (!trimmed) return undefined;
+  try { return JSON.parse(trimmed); } catch {
+    const start = trimmed.indexOf("{");
+    if (start >= 0) {
+      try { return JSON.parse(trimmed.slice(start)); } catch { return undefined; }
+    }
+    return undefined;
+  }
+}
+
+/** Parses `agy usage --json` output into Entomatical's `Usage` shape with `% used` per model-group bucket. */
+export function parseAntigravityUsage(text: string, at = Date.now()): Usage {
+  const parsed = parseAgyJson(text);
+  if (!parsed || typeof parsed !== "object") throw new Error("Antigravity did not return readable quota usage.");
+  if (typeof parsed.status === "string" && parsed.status.toUpperCase() !== "SUCCESS") {
+    throw new Error(agyJsonMessage(parsed) || "Antigravity did not report quota usage. Try signing in again.");
+  }
+  const groups = parsed.command?.data?.groups;
+  const windows: UsageWindow[] = [];
+  if (Array.isArray(groups)) {
+    for (const g of groups) {
+      const group = typeof g?.name === "string" && g.name.trim() ? g.name.trim() : undefined;
+      const groupDescription = typeof g?.description === "string" && g.description.trim() ? g.description.trim() : undefined;
+      const groupWindows: UsageWindow[] = [];
+      for (const b of Array.isArray(g?.buckets) ? g.buckets : []) {
+        const minutes = parseAgyWindowMinutes(b?.window, b?.name);
+        const rem = b?.remaining_fraction;
+        if (!minutes || !(minutes > 0) || typeof rem !== "number" || !Number.isFinite(rem) || rem < 0 || rem > 1) continue;
+        // Guarantee pct === 100 ONLY when remaining_fraction <= 0 so nearly-empty quota never falsely triggers lockout.
+        const pct = rem <= 0 ? 100 : rem >= 1 ? 0 : Math.min(99.9, Math.round((1 - rem) * 1000) / 10);
+        const resetMs = typeof b?.reset_time === "string" ? Date.parse(b.reset_time) : NaN;
+        const resets = Number.isFinite(resetMs) && resetMs > 0 ? Math.round(resetMs / 1000) : undefined;
+        groupWindows.push({
+          minutes,
+          pct,
+          ...(resets !== undefined ? { resets } : {}),
+          ...(group ? { group } : {}),
+          ...(groupDescription ? { groupDescription } : {}),
+        });
+      }
+      groupWindows.sort((a, b) => a.minutes - b.minutes);
+      windows.push(...groupWindows);
+    }
+  }
+  if (!windows.length) throw new Error(agyJsonMessage(parsed) || "Antigravity did not report quota usage. Try signing in again.");
+  return { at, source: "query", windows };
+}
+
+/** Queries `agy usage --json` without opening a session or model turn. */
+export function queryAntigravityUsage(signal?: AbortSignal): Promise<Usage> {
+  if (signal?.aborted) return Promise.reject(new Error("Usage refresh cancelled."));
+  const { file, args, env, verbatim } = acpProgram("antigravity", ["usage", "--json"]);
+  return new Promise<Usage>((resolve, reject) => {
+    let settled = false;
+    let child: ReturnType<typeof execFile> | undefined;
+    const finish = (err?: Error, usage?: Usage) => {
+      if (settled) return;
+      settled = true;
+      signal?.removeEventListener("abort", onAbort);
+      if (err) reject(err); else resolve(usage!);
+    };
+    const onAbort = () => {
+      try { child?.kill(); } catch { /* already gone */ }
+      finish(new Error("Usage refresh cancelled."));
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    try {
+      child = execFile(file, args, { env, windowsVerbatimArguments: verbatim, timeout: 20_000, windowsHide: true, encoding: "utf8" }, (error, stdout, stderr) => {
+        if (settled) return;
+        if (error) {
+          const parsed = typeof stdout === "string" ? parseAgyJson(stdout) : undefined;
+          const jsonMsg = agyJsonMessage(parsed);
+          const errLine = typeof stderr === "string" ? stderr.split(/\r?\n/).find((l) => l.trim())?.trim() : "";
+          if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+            finish(new Error("Could not start Antigravity to refresh usage. Check that agy is installed."));
+          } else {
+            finish(new Error(jsonMsg || errLine || "Could not refresh Antigravity usage. Check that Antigravity is installed and signed in."));
+          }
+          return;
+        }
+        try { finish(undefined, parseAntigravityUsage(typeof stdout === "string" ? stdout : "")); }
+        catch (e) { finish(e instanceof Error ? e : new Error(String(e))); }
+      });
+      child.unref?.();
+    } catch (e) {
+      finish(e instanceof Error ? e : new Error(String(e)));
+    }
+  });
 }
 
 /**

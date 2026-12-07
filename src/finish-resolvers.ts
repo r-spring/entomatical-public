@@ -16,9 +16,10 @@ const tail = (s: string) => s.trim().slice(-4000);
 const name = (p: AcpProvider) => (p === "grok" ? "Grok" : "Antigravity");
 
 /** The inherited session identity a helper must not pass on (as worker.ts and runHeadlessAcp strip it). */
+const SESSION_KEYS = new Set(["ENTOMATICAL_SESSION", "CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID"]);
 export function helperEnv(env: Env = process.env): Env {
   const out = { ...env };
-  for (const key of Object.keys(out)) if (["ENTOMATICAL_SESSION", "CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID"].includes(key.toUpperCase())) delete out[key];
+  for (const key of Object.keys(out)) if (SESSION_KEYS.has(key.toUpperCase())) delete out[key];
   return out;
 }
 

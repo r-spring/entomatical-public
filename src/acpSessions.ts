@@ -6,6 +6,8 @@
 import * as fs from "fs";
 import * as path from "path";
 import type { Status } from "./board";
+import { AGY_BUSY_STATUS, agyConversationFileWaiting, agyRunningAncestors } from "./agyStore";
+import { normalFolder } from "./providerPanel";
 import { samePath, sqlite } from "./providerUsage";
 import { inRepo, LiveSession } from "./sessions";
 
@@ -24,7 +26,7 @@ function owned(procDir: string, pid: number): boolean {
   return false;
 }
 
-export interface AcpOpenFile { pid: number; cwd: string; provider: "grok" | "antigravity"; id: string; file: string }
+interface AcpOpenFile { pid: number; cwd: string; provider: "grok" | "antigravity"; id: string; file: string }
 
 /** Every Grok or Antigravity session file a process in this repo holds open, one per process and session. */
 export function acpOpenFiles(repo: string, procDir = "/proc"): AcpOpenFile[] {
@@ -65,7 +67,7 @@ function parseGrokPromptLine(line: string): string | undefined {
 }
 
 /** The first prompt of a Grok session (its chat_history.jsonl): the first user entry Grok numbered, without its <user_query> tags. */
-export function grokFirstPrompt(history: string): string | undefined {
+function grokFirstPrompt(history: string): string | undefined {
   let fd: number | undefined;
   try {
     fd = fs.openSync(history, "r");
@@ -121,12 +123,127 @@ export function grokFirstPrompt(history: string): string | undefined {
 
 const GROK_STATUS_CACHE_LIMIT = 256;
 const grokStatusCache = new Map<string, { stamp: string; status: Status }>();
+const grokEventCache = new Map<string, { stamp: string; result?: { status: Status; interrupted?: boolean }; pendingPermAt?: number }>();
+
+const GROK_ACTIVE_EVENTS = new Set(["turn_started", "loop_started", "tool_started", "tool_completed", "first_token", "permission_resolved", "phase_changed"]);
+const GROK_WAITING_TOOLS = new Set(["ask_user_question", "ask_question", "exit_plan_mode"]);
+const GROK_PERM_WAIT_MS = 250;
 
 /**
- * A Grok session's card status from its last history entry: Review after an answer with no tool call, else Running.
- * shortcut: a turn cancelled before Grok answered reads Running until the session closes; Grok writes no turn state to read instead.
+ * Turn status from Grok's `events.jsonl` (`turn_started`, `permission_requested`, `phase_changed`, `turn_ended`).
+ * Returns `undefined` when the file is missing, empty, or contains no turn lifecycle events yet.
  */
-function grokStatus(history: string): Status {
+export function grokEventStatus(eventsFile: string, now = Date.now()): { status: Status; interrupted?: boolean } | undefined {
+  let st: fs.Stats;
+  try {
+    st = fs.statSync(eventsFile);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException)?.code === "ENOENT") grokEventCache.delete(eventsFile);
+    return undefined;
+  }
+  if (!st.size) return undefined;
+  const stamp = `${st.dev}:${st.ino}:${st.size}:${st.mtimeMs}`;
+  const hit = grokEventCache.get(eventsFile);
+  if (hit && hit.stamp === stamp) {
+    grokEventCache.delete(eventsFile);
+    grokEventCache.set(eventsFile, hit);
+    if (hit.pendingPermAt !== undefined) return { status: now - hit.pendingPermAt > GROK_PERM_WAIT_MS ? "needs-input" : "running" };
+    return hit.result;
+  }
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(eventsFile, "r");
+    const size = fs.fstatSync(fd).size, n = Math.min(size, 1 << 20), buf = Buffer.alloc(n);
+    const count = n ? fs.readSync(fd, buf, 0, n, size - n) : 0;
+    const lines = buf.subarray(0, count).toString("utf8").trimEnd().split("\n");
+    const start = n < size ? 1 : 0; // first line may be cut mid-record when reading a tail slice
+    let result: { status: Status; interrupted?: boolean } | undefined;
+    let pendingPermAt: number | undefined;
+    for (let i = lines.length - 1; i >= start; i--) {
+      if (!lines[i]) continue;
+      let j: any;
+      try { j = JSON.parse(lines[i]); } catch { continue; }
+      const type = typeof j?.type === "string" ? j.type : "";
+      if (type === "turn_ended") {
+        const interrupted = j.outcome === "interrupted" || j.outcome === "error";
+        result = { status: "review", ...(interrupted ? { interrupted: true } : {}) };
+        break;
+      }
+      if (type === "phase_changed" && j.phase === "permission_prompt") {
+        // permission_prompt phase fires only when a permission UI is actually waiting on the user.
+        result = { status: "needs-input" };
+        break;
+      }
+      if (type === "permission_requested") {
+        const at = typeof j.ts === "string" ? Date.parse(j.ts) : NaN;
+        pendingPermAt = Number.isFinite(at) ? at : st.mtimeMs;
+        result = { status: now - pendingPermAt > GROK_PERM_WAIT_MS ? "needs-input" : "running" };
+        break;
+      }
+      if (type === "tool_started" && GROK_WAITING_TOOLS.has(String(j.tool_name ?? j.tool ?? j.name ?? ""))) {
+        result = { status: "needs-input" };
+        break;
+      }
+      if (GROK_ACTIVE_EVENTS.has(type)) {
+        result = { status: "running" };
+        break;
+      }
+    }
+    if (grokEventCache.has(eventsFile)) grokEventCache.delete(eventsFile);
+    grokEventCache.set(eventsFile, { stamp, result, pendingPermAt });
+    while (grokEventCache.size > GROK_STATUS_CACHE_LIMIT) grokEventCache.delete(grokEventCache.keys().next().value!);
+    return result;
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException)?.code === "ENOENT") grokEventCache.delete(eventsFile);
+    return undefined;
+  } finally { if (fd !== undefined) fs.closeSync(fd); }
+}
+
+/**
+ * Latest turn status for a Grok interactive terminal running in `cwd` under `grokHome`, from its newest `events.jsonl`.
+ * Returns `undefined` when no matching session with turn lifecycle events exists yet.
+ */
+export function grokTerminalStatus(grokHome: string, cwd: string, platform: NodeJS.Platform = process.platform, now = Date.now()): { status: Status; interrupted?: boolean } | undefined {
+  const sessionsRoot = path.join(grokHome, "sessions");
+  const want = normalFolder(cwd, platform);
+  const dirs: string[] = [];
+  const exact = path.join(sessionsRoot, encodeURIComponent(cwd));
+  try {
+    if (fs.statSync(exact).isDirectory()) dirs.push(exact);
+  } catch { /* check case-folded/normalized variants below */ }
+  if (!dirs.length) {
+    let entries: fs.Dirent[];
+    try { entries = fs.readdirSync(sessionsRoot, { withFileTypes: true }); } catch { return undefined; }
+    for (const e of entries) {
+      if (!e.isDirectory()) continue;
+      let decoded: string;
+      try { decoded = decodeURIComponent(e.name); } catch { continue; }
+      if (normalFolder(decoded, platform) === want) dirs.push(path.join(sessionsRoot, e.name));
+    }
+  }
+  let newestFile: string | undefined, newestMtime = -1;
+  for (const dir of dirs) {
+    let sessions: fs.Dirent[];
+    try { sessions = fs.readdirSync(dir, { withFileTypes: true }); } catch { continue; }
+    for (const s of sessions) {
+      if (!s.isDirectory()) continue;
+      const ev = path.join(dir, s.name, "events.jsonl");
+      try {
+        const st = fs.statSync(ev);
+        if (st.isFile() && st.size > 0 && st.mtimeMs > newestMtime) { newestMtime = st.mtimeMs; newestFile = ev; }
+      } catch { /* no events.jsonl */ }
+    }
+  }
+  return newestFile ? grokEventStatus(newestFile, now) : undefined;
+}
+
+/**
+ * A Grok session's card status: prefers `events.jsonl` turn lifecycle events when present, falling back to `chat_history.jsonl`
+ * (Review after an answer with no tool call, else Running).
+ */
+function grokStatus(history: string, eventsFile?: string): Status {
+  const fromEvents = eventsFile ? grokEventStatus(eventsFile)?.status : undefined;
+  if (fromEvents) return fromEvents;
   let st: fs.Stats;
   try {
     st = fs.statSync(history);
@@ -159,7 +276,7 @@ function grokStatus(history: string): Status {
   } finally { if (fd !== undefined) fs.closeSync(fd); }
 }
 
-type AgySummary = { title: string; preview: string; status: string };
+type AgySummary = { title: string; preview: string; status: string; notFullyIdle?: boolean; killed?: boolean; childRunning?: boolean };
 
 function agySummaries(conversations: string[]): Map<string, AgySummary> {
   const out = new Map<string, AgySummary>();
@@ -176,10 +293,18 @@ function agySummaries(conversations: string[]): Map<string, AgySummary> {
     try {
       const db = new Db(dbPath, { readOnly: true });
       try {
-        const stmt = db.prepare("SELECT title, preview, status FROM conversation_summaries WHERE conversation_id = ?");
+        const busyAncestors = agyRunningAncestors(db);
+        let stmt: ReturnType<typeof db.prepare>;
+        try { stmt = db.prepare("SELECT title, preview, status, not_fully_idle, killed FROM conversation_summaries WHERE conversation_id = ?"); }
+        catch { stmt = db.prepare("SELECT title, preview, status FROM conversation_summaries WHERE conversation_id = ?"); }
         for (const { file, id } of items) {
           const r = stmt.get(id);
-          if (r) out.set(file, { title: String(r.title ?? ""), preview: String(r.preview ?? ""), status: String(r.status ?? "") });
+          if (r) out.set(file, {
+            title: String(r.title ?? ""), preview: String(r.preview ?? ""), status: String(r.status ?? ""),
+            notFullyIdle: r.not_fully_idle === 1 || r.not_fully_idle === true,
+            killed: r.killed === 1 || r.killed === true,
+            childRunning: busyAncestors.has(id),
+          });
         }
       } finally { db.close(); }
     } catch { /* unreadable or missing summary DB */ }
@@ -188,7 +313,7 @@ function agySummaries(conversations: string[]): Map<string, AgySummary> {
 }
 
 /** agy's own summary of a conversation (conversation_summaries.db beside its conversations folder), or undefined before agy wrote one. */
-export function agySummary(conversation: string): { title: string; preview: string; status: string } | undefined {
+function agySummary(conversation: string): { title: string; preview: string; status: string } | undefined {
   return agySummaries([conversation]).get(conversation);
 }
 
@@ -212,12 +337,13 @@ export function liveAcpSessions(repo: string, accounts: { name: string; configDi
       const dir = path.dirname(f.file), home = path.dirname(path.dirname(path.dirname(dir))), transcript = path.join(dir, "chat_history.jsonl");
       const account = accounts.find((a) => a.provider === "grok" && !!a.configDir && samePath(a.configDir, home))?.name;
       out.push({ pid: f.pid, sessionId: f.id, cwd: f.cwd, configDir: home, account, provider: "grok", transcript,
-        name: json(path.join(dir, "summary.json"))?.session_summary || undefined, cardStatus: grokStatus(transcript) });
+        name: json(path.join(dir, "summary.json"))?.session_summary || undefined, cardStatus: grokStatus(transcript, f.file) });
     } else {
       const s = agyMap.get(f.file);
-      const busy = /RUNNING|BUSY|CANCELING/.test(s?.status ?? ""); // agy's CASCADE_RUN_STATUS_*: IDLE, RUNNING, BUSY, CANCELING, UNSPECIFIED; none waits for the user
+      const waiting = !s?.killed && agyConversationFileWaiting(f.file);
+      const busy = !s?.killed && (!!s?.notFullyIdle || !!s?.childRunning || AGY_BUSY_STATUS.test(s?.status ?? "")); // agy's CASCADE_RUN_STATUS_*: IDLE, RUNNING, BUSY, CANCELING, UNSPECIFIED; or not_fully_idle / a running subagent/swarm descendant
       out.push({ pid: f.pid, sessionId: f.id, cwd: f.cwd, configDir: "", account: accounts.find((a) => a.provider === "antigravity")?.name,
-        provider: "antigravity", transcript: f.file, name: s?.title || undefined, cardStatus: busy ? "running" : "review" });
+        provider: "antigravity", transcript: f.file, name: s?.title || undefined, cardStatus: waiting ? "needs-input" : busy ? "running" : "review" });
     }
   }
   return out.sort((a, b) => a.pid - b.pid);

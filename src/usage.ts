@@ -53,7 +53,7 @@ export function parseUsage(value: unknown): Usage {
 }
 
 /** Same experimental control request used by Claude's usage panel. No user prompt or inference turn. */
-export function queryUsage(configDir: string, signal: AbortSignal, binary = "claude"): Promise<Usage> {
+export function queryUsage(configDir: string, signal: AbortSignal, binary = "claude", onInitializeModels?: (rawModels: unknown) => void): Promise<Usage> {
   return new Promise((resolve, reject) => {
     if (signal.aborted) return reject(new Error("Usage refresh cancelled."));
     const env = { ...process.env };
@@ -104,7 +104,13 @@ export function queryUsage(configDir: string, signal: AbortSignal, binary = "cla
       const response = message?.response;
       if (message?.type !== "control_response" || !["initialize", "usage"].includes(response?.request_id)) return;
       if (response.subtype !== "success") return finish(new Error("Claude could not refresh usage. Try Refresh or sign in again; this Claude version may not support usage requests."));
-      if (response.request_id === "initialize") { send("usage", "get_usage"); return; }
+      if (response.request_id === "initialize") {
+        if (onInitializeModels && response.response?.models !== undefined) {
+          try { onInitializeModels(response.response.models); } catch { /* ignore model listener error */ }
+        }
+        send("usage", "get_usage");
+        return;
+      }
       try { finish(undefined, parseUsage(response.response)); }
       catch (error) { finish(error as Error); }
     });

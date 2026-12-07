@@ -53,7 +53,7 @@ function setTracked(repo: string, entry: { at: number; files?: string[]; error?:
   timer.unref?.();
   tracked.set(repo, { ...entry, timer });
 }
-export function trackedFiles(repo: string): string[] {
+function trackedFiles(repo: string): string[] {
   const hit = tracked.get(repo);
   // A failure is cached for the same 30 seconds, so a folder git cannot list does not run it on every call (item 5, second review).
   if (hit && Date.now() - hit.at < TRACKED_TTL_MS) {
@@ -107,26 +107,28 @@ export function startWorker(input: string, env: Record<string, string> = {}) {
   child.unref();
 }
 
-export function alive(pid: number) {
-  try { process.kill(pid, 0); return true; } catch { return false; }
-}
+/** A process is running (EPERM: it is, under another user). The one check, in sessions.ts; kept here for older importers. */
+export { alive } from "./sessions";
+
+const lockSleepBuf = new Int32Array(new SharedArrayBuffer(4));
 
 /** Runs fn while holding `<file>.lock` (created exclusively), so a read, change and write of file by two windows cannot interleave. */
 export function withLock<T>(file: string, fn: () => T): T {
-  const lock = `${file}.lock`, until = Date.now() + 2000;
+  const lock = `${file}.lock`, until = Date.now() + 5000;
   for (;;) {
     try { fs.writeFileSync(lock, `${process.pid}\n`, { flag: "wx" }); break; } catch (e) {
-      // Windows answers EPERM, not EEXIST, while the holder is deleting the lock: the name stays taken until the delete completes
-      // (18 November 2026: "three processes saving at once" failed there about one run in two). It is held, so wait like any other.
+      // Windows answers EPERM or EBUSY, not EEXIST, while the holder is deleting or releasing the lock: the name stays taken until the
+      // delete completes (18 November 2026: "three processes saving at once" failed there). It is held, so wait like any other.
       const code = (e as NodeJS.ErrnoException).code;
-      if (code !== "EEXIST" && !(process.platform === "win32" && code === "EPERM")) throw e;
+      if (code !== "EEXIST" && !(process.platform === "win32" && (code === "EPERM" || code === "EBUSY"))) throw e;
     }
     // shortcut: a lock older than 10 s is taken as left by a crashed window (a save takes milliseconds); two takers racing on it can both proceed.
     let stale = false;
     try { stale = Date.now() - fs.statSync(lock).mtimeMs > 10_000; } catch { /* gone meanwhile: the next try takes it, within the same deadline */ }
     if (stale) { try { fs.rmSync(lock, { force: true }); continue; } catch { /* still held open: wait for it within the deadline */ } }
     if (Date.now() > until) throw new Error(`${file} is being saved by another window; try again.`);
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+    // Jittered backoff (5-20 ms) avoids lock starvation when multiple processes save back-to-back under load.
+    Atomics.wait(lockSleepBuf, 0, 0, 5 + Math.floor(Math.random() * 15));
   }
-  try { return fn(); } finally { fs.rmSync(lock, { force: true }); }
+  try { return fn(); } finally { fs.rmSync(lock, { force: true, maxRetries: 5, retryDelay: 20 }); }
 }

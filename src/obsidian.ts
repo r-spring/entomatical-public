@@ -4,7 +4,7 @@ import * as path from "path";
 import { finishComment } from "./asana";
 
 const NOTES_CAP = 6000, MAX_NOTES = 500, MAX_DIRS = 1000;
-export interface ObsidianLink { folder: string; note: string }
+interface ObsidianLink { folder: string; note: string }
 const inside = (root: string, file: string) => {
   const relative = path.relative(root, file);
   return !!relative && relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);

@@ -121,9 +121,12 @@ export function ensureCatalogue(repo: string): Catalogue {
   catch (e) { if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e; }
   return readCatalogue(repo)!;
 }
-const same = (a: string, b: string) => a.trim().replace(/\s+/g, " ") === b.trim().replace(/\s+/g, " ");
-/** A command's catalogue name, by its `run` text or its name; undefined when the catalogue lacks it. */
-export const inCatalogue = (command: string, catalogue: Catalogue) => Object.keys(catalogue).find((name) => same(catalogue[name].run, command) || same(name, command));
+const squashSpace = (s: string) => s.trim().replace(/\s+/g, " ");
+/** A command's catalogue name, by its `run` text or its name; undefined when the catalogue lacks it. The command is normalised once. */
+export const inCatalogue = (command: string, catalogue: Catalogue) => {
+  const c = squashSpace(command);
+  return Object.keys(catalogue).find((name) => squashSpace(catalogue[name].run) === c || squashSpace(name) === c);
+};
 /**
  * Audit, 10 November 2026: an auto-finish check is killed after its catalogue `minutes` times CHECK_TIME_FACTOR; no `minutes` counts
  * as the default.
@@ -148,9 +151,9 @@ export const checkLimitMs = (minutes: unknown) => {
 /** Each command's time limit in ms, for runChecks' job: one for every command, in the catalogue or not. */
 export const checkLimitsMs = (commands: string[], catalogue: Catalogue | undefined) =>
   commands.map((c) => checkLimitMs(catalogue?.[inCatalogue(c, catalogue) ?? ""]?.minutes));
-/** Splits commands into the ones the catalogue allows (as their `run` text) and the ones it refuses. No catalogue: everything is kept. */
+/** Splits commands into the ones the catalogue allows (as their `run` text) and the ones it refuses. No catalogue: fail closed (everything is refused). */
 export function limitToCatalogue(commands: string[], catalogue: Catalogue | undefined): { kept: string[]; refused: string[] } {
-  if (!catalogue) return { kept: [...commands], refused: [] };
+  if (!catalogue) return { kept: [], refused: [...commands] };
   const kept: string[] = [], refused: string[] = [];
   for (const c of commands) { const name = inCatalogue(c, catalogue); if (name) kept.push(catalogue[name].run); else refused.push(c); }
   return { kept, refused };

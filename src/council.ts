@@ -81,15 +81,30 @@ export function validCouncil(raw: unknown, where = "council"): CouncilContent {
   return contentOf(o as unknown as CouncilContent);
 }
 
+/** Parsed council files cached by stat stamp; only files >100 ms old are cached so rapid same-tick in-place edits never hit stale data. */
+const COUNCIL_CACHE_MAX = 32;
+const councilCache = new Map<string, { stamp: string; councils: Council[] }>();
+
 /** Reads the workspace council file. Missing: no councils. Unknown version or a malformed council: throws, so nothing in it is selectable. */
 export function readCouncils(file: string): Council[] {
+  let stamp: string | undefined;
+  let cacheable = false;
+  try {
+    const st = fs.statSync(file, { bigint: true });
+    stamp = `${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`;
+    cacheable = Math.abs(Date.now() - Number(st.mtimeNs / 1_000_000n)) >= 100;
+    const hit = councilCache.get(file);
+    if (hit && hit.stamp === stamp && cacheable) return structuredClone(hit.councils);
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") { councilCache.delete(file); return []; }
+  }
   let raw: string;
-  try { raw = fs.readFileSync(file, "utf8"); } catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") return []; throw e; }
+  try { raw = fs.readFileSync(file, "utf8"); } catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") { councilCache.delete(file); return []; } throw e; }
   const doc = only(JSON.parse(raw), ["version", "councils"], file);
   if (doc.version !== COUNCIL_FILE_VERSION) throw new Error(`${file} has version ${JSON.stringify(doc.version)}, which this Entomatical cannot read`);
   if (!Array.isArray(doc.councils)) throw new Error(`${file}: councils is not a list`);
   const seen = new Set<string>();
-  return doc.councils.map((c, i) => {
+  const parsed = doc.councils.map((c, i) => {
     const o = only(c, ["id", "archived", "revisions"], `councils[${i}]`);
     if (typeof o.id !== "string" || !UUID.test(o.id) || seen.has(o.id)) throw new Error(`councils[${i}].id must be a distinct lower-case UUID`);
     seen.add(o.id);
@@ -103,6 +118,11 @@ export function readCouncils(file: string): Council[] {
     }
     return o as unknown as Council;
   });
+  if (stamp && cacheable) {
+    if (councilCache.size >= COUNCIL_CACHE_MAX) councilCache.delete(councilCache.keys().next().value!);
+    councilCache.set(file, { stamp, councils: structuredClone(parsed) });
+  }
+  return parsed;
 }
 /** A new revision (or a new council); earlier revisions are copied unchanged, so a pinned run never sees an edit. Returns the ref. */
 export function saveCouncilRevision(file: string, content: unknown, id?: string): { ref: string; revision: number } {
@@ -115,6 +135,7 @@ export function saveCouncilRevision(file: string, content: unknown, id?: string)
   x.revisions.push({ revision, ...c, hash: councilHash(c) });
   fs.mkdirSync(path.dirname(file), { recursive: true });
   writeFileAtomic(file, JSON.stringify({ version: COUNCIL_FILE_VERSION, councils }, null, 2) + "\n");
+  councilCache.delete(file);
   return { ref: `workspace:${bare}`, revision };
 }
 export interface CouncilEntry { ref: string; name: string; revision: number; members: number; providers: string; archived: boolean; altered: boolean }
@@ -136,6 +157,7 @@ export function pinCouncil(file: string, ref: string, pinProfile: (id: string) =
     const doc = JSON.parse(fs.readFileSync(file, "utf8"));
     doc.councils.find((x: Council) => x.id === bare).revisions.at(-1).hash = hash;
     writeFileAtomic(file, JSON.stringify(doc, null, 2) + "\n");
+    councilCache.delete(file);
   }
   const profiles: Record<string, ProfileSelection> = {};
   for (const m of r.members) {

@@ -12,19 +12,32 @@ const FORMATS = {
   "ab-mapper": { prefix: "RESULT: ", lines: 40 },
   "ab-test-gate": { prefix: "RESULT: ", lines: 15 },
 };
+let _fs, _path;
+const getFs = () => (_fs ??= require("fs"));
+const getPath = () => (_path ??= require("path"));
+
+/** Finding 15 guard: only gate ab-* sub-agents inside a repo that defines docs/parity/FEATURES.md and .claude/agents/<type>.md. */
+function isEntomaticalAgent(cwd, type) {
+  const fs = getFs(), path = getPath();
+  return fs.existsSync(path.join(cwd, "docs", "parity", "FEATURES.md"))
+    && fs.existsSync(path.join(cwd, ".claude", "agents", `${type}.md`));
+}
 
 /** The SubagentStop output that sends an ab-* sub-agent back to fix its reply, or undefined to let it stop. */
 function gate(event) {
   const type = event?.agent_type;
-  const message = event?.last_assistant_message;
-  // hasOwn, so a type such as "constructor" never reads an Object prototype key.
-  if (!Object.hasOwn(FORMATS, type) || event.stop_hook_active === true || typeof message !== "string" || message === "") return undefined;
+  // Fast O(1) exit for non-ab-* agents; hasOwn so prototype keys such as "constructor" never match.
+  if (typeof type !== "string" || !type.startsWith("ab-") || !Object.hasOwn(FORMATS, type) || event.stop_hook_active === true) return undefined;
+  const message = event.last_assistant_message;
+  if (typeof message !== "string" || message === "") return undefined;
+  if (!isEntomaticalAgent(event.cwd || process.cwd(), type)) return undefined;
   const all = message.split("\n");
   const first = all.findIndex((line) => line.trim() !== "");
   if (first < 0) return undefined; // a reply of blank lines only counts as empty
-  const lines = all.slice(first, all.findLastIndex((line) => line.trim() !== "") + 1);
+  const last = all.findLastIndex((line) => line.trim() !== "");
+  const count = last - first + 1;
   const { prefix, lines: cap } = FORMATS[type];
-  if (lines[0].startsWith(prefix) && lines.length <= cap) return undefined;
+  if (all[first].startsWith(prefix) && count <= cap) return undefined;
   return {
     decision: "block",
     reason: `Reply format for ${type}: first line starts with "${prefix}", at most ${cap} lines. Send the reply again in that form and nothing else.`,
@@ -32,13 +45,22 @@ function gate(event) {
 }
 
 if (require.main === module) {
-  let data = "";
-  process.stdin.setEncoding("utf8");
-  process.stdin.on("error", () => {}).on("data", (c) => (data += c)).on("end", () => {
+  const fs = getFs();
+  const runData = (data) => {
     try {
+      if (!data || !data.includes("ab-")) return;
       const out = gate(JSON.parse(data) ?? {});
       if (out) process.stdout.write(JSON.stringify(out));
     } catch { /* fail open: the sub-agent stops with the reply it gave */ }
-  });
+  };
+  try {
+    runData(fs.readFileSync(0, "utf8"));
+  } catch (e) {
+    if (e && e.code === "EAGAIN") {
+      const chunks = [];
+      process.stdin.setEncoding("utf8");
+      process.stdin.on("error", () => {}).on("data", (c) => chunks.push(c)).on("end", () => runData(chunks.join("")));
+    }
+  }
 }
 module.exports = { FORMATS, gate };

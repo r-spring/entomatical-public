@@ -47,6 +47,9 @@ export function rememberChildren(pid: number, started: string, children: Map<num
  * Synchronous on purpose: the whole of /proc reads in about 12 ms (1,200 processes on Linux, 29 November 2026), but awaited one by
  * one it yielded to a busy extension host 1,200 times and ran past its 2 s limit during Finish.
  */
+const DIGITS_ONLY = /^\d+$/;
+const EUID_LINE = /^Uid:\s+\d+\s+(\d+)/m;
+
 export async function linuxCwdHolders(folder: string): Promise<LinuxHolder[]> {
   let root: string;
   try { root = fs.realpathSync(folder); }
@@ -55,13 +58,13 @@ export async function linuxCwdHolders(folder: string): Promise<LinuxHolder[]> {
   const pids = fs.readdirSync("/proc");
   if (!pids.includes(String(process.pid))) throw new Error("Cannot check working directories in /proc. Retry when procfs is available.");
   for (const pid of pids) {
-    if (!/^\d+$/.test(pid)) continue;
+    if (!DIGITS_ONLY.test(pid)) continue;
     if (performance.now() >= deadline) throw new Error("Checking process working directories timed out. Press Finish again.");
     try {
       const cwd = fs.readlinkSync(`/proc/${pid}/cwd`);
       if (!path.isAbsolute(cwd) || !inside(root, cwd)) continue;
       const status = fs.readFileSync(`/proc/${pid}/status`, "utf8");
-      if (/^Uid:\s+\d+\s+(\d+)/m.exec(status)?.[1] !== uid) continue;
+      if (EUID_LINE.exec(status)?.[1] !== uid) continue;
       let stat: string;
       try { stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8"); }
       catch (e) {

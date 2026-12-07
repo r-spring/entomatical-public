@@ -1,11 +1,12 @@
 // Finds Claude Code sessions already running in a repo, whoever started them (terminal or Claude Code panel).
+import * as crypto from "crypto";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import { execFile } from "child_process";
 import { promisify } from "util";
 import type { Account, Status } from "./board";
-import { programPath } from "./program";
+import { findProgram, programCommand, programPath } from "./program";
 
 export interface LiveSession {
   pid: number;
@@ -65,19 +66,50 @@ export const accountStatuses = () => statuses;
 
 /** Use the folder's credentials even if the editor inherited a different CLI login. */
 export function claudeAccountEnv(configDir: string): Record<string, string | null> {
-  const keys = ["CLAUDE_CONFIG_DIR", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"];
+  const keys = ["CLAUDE_CONFIG_DIR", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "ENTOMATICAL_OPERATOR_TOKEN"];
   const cleared = Object.fromEntries([...keys, ...Object.keys(process.env).filter(key => keys.includes(key.toUpperCase()))].map(key => [key, null]));
   return { ...cleared, CLAUDE_CONFIG_DIR: configDir || null };
 }
 
-/** The claude binary to execute when the caller does not pass one: matches worker.ts:claudeBinary without circular imports. */
-function defaultClaudeBinary(): string {
-  const native = path.join(os.homedir(), ".local", "bin", "claude.exe");
-  return process.platform === "win32" && fs.existsSync(native) ? native : programPath("claude");
+let cachedClaudeBinary: { home: string; pathEnv: string | undefined; platform: NodeJS.Platform; value: string } | undefined;
+/**
+ * The claude binary to spawn: prefers the native Windows claude.exe (~/.local/bin/claude.exe), then a direct .exe/.com on PATH,
+ * then an npm .cmd/.bat shim on PATH. Centralized here and re-exported by worker.ts.
+ */
+export function claudeBinary(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform, home = os.homedir()): string {
+  const isDefault = env === process.env && platform === process.platform && home === os.homedir();
+  const pathEnv = env.PATH ?? env.Path;
+  if (isDefault && cachedClaudeBinary && cachedClaudeBinary.home === home && cachedClaudeBinary.pathEnv === pathEnv && cachedClaudeBinary.platform === platform) {
+    return cachedClaudeBinary.value;
+  }
+  let value: string;
+  if (platform === "win32") {
+    const native = path.win32.join(home, ".local", "bin", "claude.exe");
+    value = fs.existsSync(native)
+      ? native
+      : findProgram("claude", env, platform, false) ?? findProgram("claude", env, platform, true) ?? programPath("claude", env, platform);
+  } else {
+    value = programPath("claude", env, platform);
+  }
+  if (isDefault) cachedClaudeBinary = { home, pathEnv, platform, value };
+  return value;
+}
+
+/**
+ * How to invoke `claude` with `args`: on Windows, a `.cmd`/`.bat` npm shim cannot be spawned directly without a shell (EINVAL),
+ * so it launches through `cmd.exe /d /c` (with strict quoting when args have no cmd-hostile characters). `.exe` runs directly.
+ */
+export function claudeCommand(binary: string, args: string[], env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform):
+  { file: string; args: string[]; verbatim?: true } {
+  if (platform !== "win32") return { file: binary, args };
+  const file = findProgram(binary, env, platform, false) ?? findProgram(binary, env, platform, true) ?? programPath(binary, env, platform);
+  if (!/\.(cmd|bat)$/i.test(file)) return { file, args };
+  if (args.every((a) => !/["%\r\n]/.test(a))) return programCommand(file, args, env, platform);
+  return { file: programPath("cmd.exe", env, platform), args: ["/d", "/c", file, ...args] };
 }
 
 /** Only the current CLI response can confirm an attempted login. */
-export async function freshAuthStatus(configDir: string, binary = defaultClaudeBinary()): Promise<AccountStatus | undefined> {
+export async function freshAuthStatus(configDir: string, binary = claudeBinary()): Promise<AccountStatus | undefined> {
   const env = { ...process.env };
   for (const [key, value] of Object.entries(claudeAccountEnv(configDir))) {
     if (value === null) delete env[key];
@@ -86,7 +118,11 @@ export async function freshAuthStatus(configDir: string, binary = defaultClaudeB
   let stdout = "";
   let success = true;
   try {
-    stdout = (await promisify(execFile)(programPath(binary, env), ["auth", "status"], { cwd: os.homedir(), env, timeout: 30_000, windowsHide: true })).stdout;
+    const run = claudeCommand(binary, ["auth", "status"], env);
+    stdout = (await promisify(execFile)(run.file, run.args, {
+      cwd: os.homedir(), env, timeout: 30_000, windowsHide: true,
+      ...(run.verbatim ? { windowsVerbatimArguments: true } : {}),
+    })).stdout;
   } catch (e) {
     const error = e as { code?: number; stdout?: string };
     if (error.code !== 1) return undefined;
@@ -100,8 +136,7 @@ export async function freshAuthStatus(configDir: string, binary = defaultClaudeB
     let plan = s.subscriptionType;
     if (plan === "max" && (s.planTier === "max_5x" || s.planTier === "max_20x")) plan = `${s.planTier} (CLI tier)`;
     const status = { configDir, loggedIn: s.loggedIn, email: typeof s.email === "string" ? s.email.trim().toLowerCase() : undefined, plan };
-    lastStatus().set(configDir, status);
-    saveStatuses();
+    setAuthStatus(configDir, status);
     return status;
   } catch {
     return undefined;
@@ -116,18 +151,41 @@ export async function authStatus(configDir: string, binary?: string): Promise<Ac
 // answer, so the account vanished and its cards could not start ("Account … is not available") until the 15-minute poll.
 export const authStatusFile = () => path.join(USAGE_DIR, "auth-status.json");
 let statusCache: Map<string, AccountStatus> | undefined;
+const readAuthStatuses = (): Map<string, AccountStatus> => {
+  const map = new Map<string, AccountStatus>();
+  try {
+    const parsed = JSON.parse(fs.readFileSync(authStatusFile(), "utf8"));
+    if (Array.isArray(parsed)) {
+      for (const s of parsed as AccountStatus[]) if (typeof s?.configDir === "string") map.set(s.configDir, s);
+    }
+  } catch { /* none saved yet */ }
+  return map;
+};
 const lastStatus = () => {
-  if (!statusCache) {
-    statusCache = new Map();
-    try { for (const s of JSON.parse(fs.readFileSync(authStatusFile(), "utf8")) as AccountStatus[]) if (typeof s?.configDir === "string") statusCache.set(s.configDir, s); } catch { /* none saved yet */ }
-  }
+  const file = authStatusFile();
+  const fresh = readAuthStatuses();
+  if (fresh.size || fs.existsSync(file)) statusCache = fresh;
+  else statusCache ??= fresh;
   return statusCache;
 };
-const saveStatuses = () => {
-  try { fs.mkdirSync(USAGE_DIR, { recursive: true }); writeFileAtomic(authStatusFile(), JSON.stringify([...lastStatus().values()])); } catch { /* the next check saves it */ }
+const saveStatuses = (map: Map<string, AccountStatus>) => {
+  try { fs.mkdirSync(USAGE_DIR, { recursive: true }); writeFileAtomic(authStatusFile(), JSON.stringify([...map.values()])); } catch { /* the next check saves it */ }
+};
+/** Updates one folder's cached auth status via read-modify-write so another window's sign-out is never clobbered. */
+export const setAuthStatus = (configDir: string, status: AccountStatus) => {
+  const current = readAuthStatuses();
+  current.set(configDir, status);
+  statusCache = current;
+  saveStatuses(current);
 };
 /** After a sign-out or removal the folder's old login must not stand in for a check that fails (a new login in the same folder). */
-export const forgetAuthStatus = (configDir: string) => { if (lastStatus().delete(configDir)) saveStatuses(); };
+export const forgetAuthStatus = (configDir: string) => {
+  const current = readAuthStatuses();
+  const had = current.delete(configDir);
+  const hadCached = statusCache?.delete(configDir) ?? false;
+  statusCache = current;
+  if (had || hadCached) saveStatuses(current);
+};
 
 /** ~/.claude plus every folder in ~/.claude-accounts. */
 const listAccountFolders = perPass((): string[] => {
@@ -235,6 +293,7 @@ export const inRepo = (repo: string, cwd: string) => {
 };
 
 export function alive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
     process.kill(pid, 0);
     return true;
@@ -242,6 +301,9 @@ export function alive(pid: number): boolean {
     return (e as NodeJS.ErrnoException).code === "EPERM";
   }
 }
+
+/** Canonical async pause (Finding 19). */
+export const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 const syncSleepBuf = new Int32Array(new SharedArrayBuffer(4));
 function syncSleep(ms: number): void {
@@ -283,6 +345,13 @@ export function readPass<T>(work: () => T): T {
   pass = new Map();
   try { return work(); } finally { pass = undefined; }
 }
+/** The read pass under way, if any: an object that stays the same for the whole pass (for callers keeping their own per-pass caches). */
+export const passToken = (): object | undefined => pass;
+
+/** One stat per path inside a read pass; null when absent or unreadable. */
+const statInPass = perPass((file: string): fs.Stats | null => {
+  try { return fs.statSync(file); } catch { return null; }
+});
 /**
  * `read`, answered once per key inside a read pass and every time outside one. A read that throws is asked again. Only for what other
  * processes write (transcripts, rollouts, folder listings): code that writes a file and reads it back in the same pass must not use it.
@@ -343,33 +412,70 @@ export interface Operation {
   settled?: { by: "user" | "reconcile"; at: string };
 }
 export const OPEN_OPS: OpState[] = ["prepared", "effect-observed", "uncertain"];
+const isSettledOp = (op: Operation) =>
+  op.state === "abandoned"
+  || (op.state === "committed" && (op.kind === "integrate" ? op.cleanup === "done" || op.result?.outcome === "conflict" : op.cleanup !== "pending"));
 export class Operations {
+  private readonly closedFiles = new Set<string>();
   constructor(private dir: string) {}
   private file(id: string) { return path.join(this.dir, `${id}.json`); }
+  private readFile(name: string): Operation {
+    const p = path.join(this.dir, name);
+    try { return JSON.parse(fs.readFileSync(p, "utf8")); }
+    // A damaged record is never read as "no operation": it becomes an uncertain one, kept beside the damaged bytes.
+    catch { return { id: name.slice(0, -5), kind: "target", card: "?", run: "?", actor: "?", pre: {}, state: "uncertain", at: "", updated: "", result: { damaged: p } }; }
+  }
   list(): Operation[] {
     let names: string[] = [];
     try { names = fs.readdirSync(this.dir).filter((n) => n.endsWith(".json")); } catch { return []; }
     const out: Operation[] = [];
     for (const n of names) {
-      try { out.push(JSON.parse(fs.readFileSync(path.join(this.dir, n), "utf8"))); }
-      // A damaged record is never read as "no operation": it becomes an uncertain one, kept beside the damaged bytes.
-      catch { out.push({ id: n.slice(0, -5), kind: "target", card: "?", run: "?", actor: "?", pre: {}, state: "uncertain", at: "", updated: "", result: { damaged: path.join(this.dir, n) } }); }
+      const op = this.readFile(n);
+      if (isSettledOp(op)) this.closedFiles.add(n);
+      else this.closedFiles.delete(n);
+      out.push(op);
     }
     return out.sort((a, b) => a.at.localeCompare(b.at));
   }
-  get(id: string): Operation | undefined { return this.list().find((o) => o.id === id); }
+  /** Lists operations that may still need reconciliation, skipping files already known to be committed (with cleanup done) or abandoned. */
+  listOpen(): Operation[] {
+    let names: string[] = [];
+    try { names = fs.readdirSync(this.dir).filter((n) => n.endsWith(".json")); } catch { return []; }
+    const out: Operation[] = [];
+    for (const n of names) {
+      if (this.closedFiles.has(n)) continue;
+      const op = this.readFile(n);
+      if (isSettledOp(op)) { this.closedFiles.add(n); continue; }
+      out.push(op);
+    }
+    return out.sort((a, b) => a.at.localeCompare(b.at));
+  }
+  get(id: string): Operation | undefined {
+    if (!id || /[\\/]/.test(id) || id === "." || id === "..") return undefined;
+    const name = `${id}.json`, p = path.join(this.dir, name);
+    try { fs.accessSync(p, fs.constants.F_OK); } catch { return undefined; }
+    const op = this.readFile(name);
+    if (isSettledOp(op)) this.closedFiles.add(name);
+    else this.closedFiles.delete(name);
+    return op;
+  }
   open(o: Omit<Operation, "id" | "state" | "at" | "updated">): Operation {
     const at = new Date().toISOString();
     const op: Operation = { ...o, id: `${o.kind}-${o.card}-${Date.parse(at).toString(36)}-${Math.random().toString(36).slice(2, 6)}`, state: "prepared", at, updated: at };
     fs.mkdirSync(this.dir, { recursive: true });
     writeFileDurable(this.file(op.id), JSON.stringify(op, null, 1));
+    this.closedFiles.delete(`${op.id}.json`);
     return op;
   }
   set(op: Operation, patch: Partial<Operation>): Operation {
     Object.assign(op, patch, { updated: new Date().toISOString() });
     writeFileDurable(this.file(op.id), JSON.stringify(op, null, 1));
+    const name = `${op.id}.json`;
+    if (isSettledOp(op)) this.closedFiles.add(name);
+    else this.closedFiles.delete(name);
     return op;
   }
+  clearCache() { this.closedFiles.clear(); }
 }
 
 // ---- Phase 4: durable request journal (inbox) ----
@@ -439,28 +545,55 @@ export class RequestJournal {
  * save first; any other call (a hook-driven update, a click) refuses until then. A takeover rereads the file 10 ms after writing
  * it and holds only if it still names this window: two windows taking over at once would both think they won.
  */
-export function claimOwner(file: string, pid = process.pid, now = Date.now(), staleMs = 15_000, isAlive: (pid: number) => boolean = alive, takeover = false): boolean {
-  const read = (): { pid?: unknown; at?: unknown } | undefined => {
+const PROCESS_OWNER_ID = crypto.randomBytes(8).toString("hex");
+export function claimOwner(
+  file: string,
+  pid = process.pid,
+  now = Date.now(),
+  staleMs = 15_000,
+  isAlive: (pid: number) => boolean = alive,
+  takeover = false,
+  instanceId = PROCESS_OWNER_ID,
+): boolean {
+  type ReadResult =
+    | { kind: "ok"; data: { pid?: unknown; id?: unknown; at?: unknown } }
+    | { kind: "missing" }
+    | { kind: "corrupt" }
+    | { kind: "transient" };
+  const read = (): ReadResult => {
+    let raw: string;
     try {
-      return JSON.parse(fs.readFileSync(file, "utf8"));
+      raw = fs.readFileSync(file, "utf8");
+    } catch (e) {
+      return (e as NodeJS.ErrnoException)?.code === "ENOENT" ? { kind: "missing" } : { kind: "transient" };
+    }
+    try {
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+        ? { kind: "ok", data: parsed as { pid?: unknown; id?: unknown; at?: unknown } }
+        : { kind: "corrupt" };
     } catch {
-      return undefined; // no owner yet, or unreadable
+      return { kind: "corrupt" };
     }
   };
-  let o = read();
-  if (!o) {
+  let res = read();
+  if (res.kind !== "ok") {
     syncSleep(10); // 10 ms, only after a failed read: the owner may be replacing the file right now
-    o = read() ?? {}; // still unreadable: claim it
+    res = read();
   }
-  if (o.pid === pid) {
-    writeFileAtomic(file, JSON.stringify({ pid, at: now }));
+  if (res.kind === "transient") return false; // persistent EBUSY/EPERM: never overwrite a potentially live owner
+  const o = res.kind === "ok" ? res.data : {};
+  const matchesSelf = o.pid === pid && (o.id === undefined || o.id === instanceId);
+  if (matchesSelf) {
+    writeFileAtomic(file, JSON.stringify({ pid, id: instanceId, at: now }));
     return true;
   }
   const fresh = typeof o.at === "number" && now - o.at < staleMs;
   if (!takeover || (fresh && typeof o.pid === "number" && isAlive(o.pid))) return false;
-  writeFileAtomic(file, JSON.stringify({ pid, at: now }));
+  writeFileAtomic(file, JSON.stringify({ pid, id: instanceId, at: now }));
   syncSleep(10);
-  return read()?.pid === pid;
+  const after = read();
+  return after.kind === "ok" && after.data.pid === pid && after.data.id === instanceId;
 }
 
 /**
@@ -471,16 +604,19 @@ export const MACHINE_OWNER = path.join(process.env.ENTOMATICAL_LEDGER_DIR || pat
 /** Runs `job` every `everyMs` in one window per machine: each window claims `file` every `claimMs` (taken over after 3 missed claims). */
 export function whileMachineOwner(everyMs: number, job: () => unknown, file = MACHINE_OWNER, claimMs = 30_000, pid = process.pid) {
   let owned = false;
+  const instanceId = crypto.randomBytes(8).toString("hex");
   const claim = () => {
-    try { fs.mkdirSync(path.dirname(file), { recursive: true }); owned = claimOwner(file, pid, Date.now(), 3 * claimMs, undefined, true); } catch { owned = false; }
+    try { fs.mkdirSync(path.dirname(file), { recursive: true }); owned = claimOwner(file, pid, Date.now(), 3 * claimMs, undefined, true, instanceId); } catch { owned = false; }
   };
   // Another window may have taken the file since this one's last claim.
-  const mine = () => { try { const o = JSON.parse(fs.readFileSync(file, "utf8")); return typeof o?.pid !== "number" || o.pid === pid; } catch { return true; } };
+  const mine = () => { try { const o = JSON.parse(fs.readFileSync(file, "utf8")); return typeof o?.pid !== "number" || (o.pid === pid && (!o.id || o.id === instanceId)); } catch { return true; } };
   const claimer = setInterval(claim, claimMs), first = setTimeout(claim, 5_000);
+  claimer.unref?.();
   first.unref?.();
   const runner = setInterval(() => {
     if (owned && mine()) Promise.resolve().then(job).catch((e) => console.error(`Entomatical: scheduled job failed: ${e instanceof Error ? e.message : String(e)}`));
   }, everyMs);
+  runner.unref?.();
   return { dispose: () => { clearInterval(claimer); clearTimeout(first); clearInterval(runner); } };
 }
 
@@ -488,15 +624,106 @@ export function whileMachineOwner(everyMs: number, job: () => unknown, file = MA
 // Undocumented; seen in CLI 2.1.299 and 2.1.300. Read only.
 // A crashed session's file whose pid got reused would read as alive. On Linux the CLI writes procStart, its process's start time
 // (/proc/<pid>/stat field 22: equal for a live CLI 2.1.318 session, checked 4 Nov 2026), so a different process with that pid is ignored.
-// On Windows the start time is not compared here: reading it starts a process, and this runs on every scan (the board ignores the
-// sessions its own Stop ended, board.ts scan). Where a reused pid would cost work, Finish compares it (ownerState below, M-02).
-const sameProcess = (s: { pid: number; procStart?: unknown }) => {
-  // Only the form checked (clock ticks since boot): a CLI that wrote it another way must not make every live session look gone.
-  if (process.platform !== "linux" || typeof s.procStart !== "string" || !/^\d+$/.test(s.procStart)) return true;
+// On Windows (VAL-03) procStart is a FILETIME; to avoid blocking hot synchronous scans with per-PID spawns, we keep a short-lived
+// batched async cache refreshed in the background and reject whenever a verified start time disagrees with recorded procStart.
+const WIN_PROC_START_TTL_MS = 10_000;
+const WIN_PROC_START_RECHECK_MS = 1_000;
+const WIN_PROC_START_CACHE_MAX = 512;
+const winProcStartCache = new Map<number, { start: string | null; at: number }>();
+const winProcStartPending = new Set<number>();
+let winProcStartTimer: NodeJS.Timeout | undefined;
+let winProcStartInFlight: Promise<void> | undefined;
+
+async function queryWindowsProcessStarts(pids: number[]): Promise<Map<number, string | undefined>> {
+  const valid = [...new Set(pids.filter((pid) => Number.isInteger(pid) && pid > 0))];
+  const out = new Map<number, string | undefined>();
+  if (!valid.length) return out;
+  // Every pid is a checked positive integer, so nothing untrusted enters the command.
+  const list = valid.join(",");
+  const ps = `$ErrorActionPreference = 'SilentlyContinue'; @(${list}) | ForEach-Object { $id = $_; $t = $null; try { $t = (Get-Process -Id $id -ErrorAction Stop).StartTime.ToFileTimeUtc() } catch { try { $p = Get-CimInstance Win32_Process -Filter "ProcessId=$id" -ErrorAction Stop; if ($p -and $p.CreationDate) { $t = $p.CreationDate.ToFileTimeUtc() } } catch {} }; if ($t) { "$id=$t" } }`;
   try {
-    const stat = fs.readFileSync(`/proc/${s.pid}/stat`, "utf8");
-    return stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19] === s.procStart; // fields after "(comm)" start at field 3
-  } catch { return true; } // unreadable: alive() already said it runs
+    const stdout = (await promisify(execFile)(programPath("powershell.exe"), ["-NoProfile", "-NonInteractive", "-Command", ps], { timeout: 15_000, windowsHide: true })).stdout;
+    for (const line of stdout.split(/\r?\n/)) {
+      const m = /^(\d+)=(\d+)$/.exec(line.trim());
+      if (m) out.set(Number(m[1]), m[2]);
+    }
+  } catch { /* query unavailable: callers fall back conservatively */ }
+  return out;
+}
+
+let windowsProcessStartReader: (pids: number[]) => Promise<Map<number, string | undefined>> = queryWindowsProcessStarts;
+
+function cacheWinProcStart(pid: number, start: string | null, now = Date.now()) {
+  if (winProcStartCache.has(pid)) winProcStartCache.delete(pid);
+  winProcStartCache.set(pid, { start, at: now });
+  while (winProcStartCache.size > WIN_PROC_START_CACHE_MAX) winProcStartCache.delete(winProcStartCache.keys().next().value!);
+}
+
+/** Refreshes cached Windows process start times for `pids` (or all queued PIDs) in one batched async lookup. */
+export function refreshWindowsProcessStarts(pids?: number[]): Promise<void> {
+  if (pids) for (const pid of pids) if (Number.isInteger(pid) && pid > 0) winProcStartPending.add(pid);
+  if (!winProcStartPending.size) return winProcStartInFlight ?? Promise.resolve();
+  const run = async () => {
+    while (winProcStartPending.size) {
+      const batch = [...winProcStartPending];
+      winProcStartPending.clear();
+      let results: Map<number, string | undefined>;
+      try { results = await windowsProcessStartReader(batch); } catch { results = new Map(); }
+      const now = Date.now();
+      for (const pid of batch) {
+        const start = results.get(pid);
+        cacheWinProcStart(pid, start && /^\d+$/.test(start) ? start : null, now);
+      }
+    }
+  };
+  const next = (winProcStartInFlight ?? Promise.resolve()).then(run, run);
+  winProcStartInFlight = next.finally(() => { if (winProcStartInFlight === next) winProcStartInFlight = undefined; });
+  return winProcStartInFlight;
+}
+
+function queueWindowsProcessStart(pid: number) {
+  if (!Number.isInteger(pid) || pid <= 0) return;
+  winProcStartPending.add(pid);
+  if (winProcStartTimer) return;
+  // Coalesce all PIDs discovered during a single synchronous liveSessions() scan into one batched query.
+  winProcStartTimer = setTimeout(() => {
+    winProcStartTimer = undefined;
+    void refreshWindowsProcessStarts();
+  }, 0);
+  winProcStartTimer.unref?.();
+}
+
+/** Test hook for deterministic Windows process-start verification without spawning PowerShell. */
+export function setWindowsProcessStartReaderForTest(reader?: (pids: number[]) => Promise<Map<number, string | undefined>>) {
+  windowsProcessStartReader = reader ?? queryWindowsProcessStarts;
+  winProcStartCache.clear();
+  winProcStartPending.clear();
+  if (winProcStartTimer) { clearTimeout(winProcStartTimer); winProcStartTimer = undefined; }
+}
+
+export const sameProcess = (s: { pid: number; procStart?: unknown }, platform: NodeJS.Platform = process.platform, now = Date.now()): boolean => {
+  // Only the numeric form checked (Linux: clock ticks since boot; Windows: FILETIME): a CLI that wrote it another way must not make every live session look gone.
+  if (typeof s.procStart !== "string" || !/^\d+$/.test(s.procStart)) return true;
+  if (platform === "linux") {
+    try {
+      const stat = fs.readFileSync(`/proc/${s.pid}/stat`, "utf8");
+      return stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19] === s.procStart; // fields after "(comm)" start at field 3
+    } catch { return true; } // unreadable: alive() already said it runs
+  }
+  if (platform === "win32") {
+    if (!Number.isInteger(s.pid) || s.pid <= 0) return true;
+    const hit = winProcStartCache.get(s.pid);
+    if (hit && now - hit.at < WIN_PROC_START_TTL_MS) {
+      if (hit.start === null) return true; // start time truly could not be queried: conservative fallback
+      const matches = sameStart(hit.start, s.procStart, "win32");
+      if (!matches && now - hit.at >= WIN_PROC_START_RECHECK_MS) queueWindowsProcessStart(s.pid);
+      return matches;
+    }
+    queueWindowsProcessStart(s.pid);
+    if (hit && hit.start !== null && !sameStart(hit.start, s.procStart, "win32")) return false;
+    return true;
+  }
+  return true;
 };
 
 // ---- M-02: one process by its pid and when it started ----
@@ -535,7 +762,11 @@ export async function processStart(pid: number): Promise<string | undefined> {
     // runs elevated or as another user ("Access is denied"); CIM reads it for those too, to the microsecond (sameStart).
     const ps = `$ErrorActionPreference = 'Stop'; try { (Get-Process -Id ${pid}).StartTime.ToFileTimeUtc() } catch { $p = Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}'; if ($p -and $p.CreationDate) { $p.CreationDate.ToFileTimeUtc() } }`;
     const out = (await promisify(execFile)(programPath("powershell.exe"), ["-NoProfile", "-NonInteractive", "-Command", ps], { timeout: 15_000, windowsHide: true })).stdout.trim();
-    return /^\d+$/.test(out) ? out : undefined;
+    if (/^\d+$/.test(out)) {
+      cacheWinProcStart(pid, out);
+      return out;
+    }
+    return undefined;
   } catch { return undefined; }
 }
 
@@ -567,7 +798,11 @@ export function liveSessions(repo: string): LiveSession[] {
       try {
         const s = JSON.parse(fs.readFileSync(path.join(dir, "sessions", f), "utf8"));
         const ok = typeof s.pid === "number" && typeof s.sessionId === "string" && typeof s.cwd === "string";
-        return ok && inRepo(repo, s.cwd) && alive(s.pid) && sameProcess(s)
+        if (ok && !alive(s.pid)) {
+          if (process.platform === "win32") winProcStartCache.delete(s.pid);
+          return [];
+        }
+        return ok && inRepo(repo, s.cwd) && sameProcess(s)
           ? [{ pid: s.pid, sessionId: s.sessionId, cwd: s.cwd, status: s.status, configDir: dir, account, name: sessionName(s), address: typeof s.name === "string" && s.name ? s.name : undefined,
             ...(typeof s.nameSource === "string" ? { nameSource: s.nameSource } : {}),
             ...(typeof s.statusUpdatedAt === "number" ? { statusUpdatedAt: s.statusUpdatedAt } : {}),
@@ -599,6 +834,7 @@ export interface SessionPlaces { transcripts: string[]; folders: string[] }
 export const SESSION_INDEX_MS = 60_000;
 const SESSION_INDEX_FORCED_MS = 5_000;
 const FORCED_CHECK_LIMIT = 512;
+const PROJECT_FOLDER_CACHE_LIMIT = 512;
 type ProjectFolderListing = { mtimeMs: number; scannedAt: number; transcripts: [string, string][]; folders: [string, string][] };
 let sessionIndex: { at: number; dirs: string; projectDirs: string[]; places: Map<string, SessionPlaces> } | undefined;
 const projectFolderCache = new Map<string, ProjectFolderListing>();
@@ -643,7 +879,7 @@ export function sessionPlaces(configDirs: string[], sessionId: string, force = f
             else if (e.isDirectory()) subFolders.push([e.name, file]);
           }
           listing = { mtimeMs: folderMtime, scannedAt: now, transcripts, folders: subFolders };
-          projectFolderCache.set(folderPath, listing);
+          lruSet(projectFolderCache, folderPath, listing, PROJECT_FOLDER_CACHE_LIMIT);
         }
         for (const [id, file] of listing.transcripts) place(id).transcripts.push(file);
         for (const [id, file] of listing.folders) place(id).folders.push(file);
@@ -802,38 +1038,95 @@ export function lastModel(file: string): string | undefined {
 export interface Exchange { text: string; reply?: string; replyStatus?: "partial" }
 export const REPLY_CAP = 600;
 
-const CACHE_LIMIT = 256;
-const TITLE_CACHE_LIMIT = 512;
-const AGENT_PARSE_CACHE_LIMIT = 512;
+const CACHE_LIMIT = 2048; // transcriptTurns: above any board's card count (256 thrashed a 282-card board on every redraw)
+const CACHE_BYTE_LIMIT = 32 * 1024 * 1024;
+const TITLE_CACHE_LIMIT = 1024;
+const AGENT_PARSE_CACHE_LIMIT = 1024;
 const AGENT_SUMMARY_CACHE_LIMIT = 4096;
-const REPLY_CACHE_LIMIT = 512;
+const AGENT_META_CACHE_LIMIT = 2048;
+const INTERRUPTED_CACHE_LIMIT = 1024;
+const USAGE_CACHE_LIMIT = 256;
+const REPLY_CACHE_LIMIT = 1024;
 const TITLE_MAX_LINE = 256 * 1024;
 
-function lruGet<K, V>(map: Map<K, V>, key: K): V | undefined {
+/** Canonical LRU helpers (Finding 19): a hit moves the key to the newest end; a set past `limit` drops the oldest. Shared by other modules. */
+export function lruGet<K, V>(map: Map<K, V>, key: K): V | undefined {
   const v = map.get(key);
   if (v !== undefined) { map.delete(key); map.set(key, v); }
   return v;
 }
-function lruSet<K, V>(map: Map<K, V>, key: K, value: V, limit: number): void {
+export function lruSet<K, V>(map: Map<K, V>, key: K, value: V, limit: number): void {
   if (map.has(key)) map.delete(key);
   map.set(key, value);
   while (map.size > limit) map.delete(map.keys().next().value!);
 }
 
-const cache = new Map<string, { key: string; identity: string; offset: number; anchor: Buffer; exchanges: Exchange[]; times: number[]; view: { exchanges: Exchange[]; times: number[] } }>();
+type TranscriptCacheEntry = { key: string; identity: string; offset: number; anchor: Buffer; exchanges: Exchange[]; times: number[]; view: { exchanges: Exchange[]; times: number[] }; bytes: number };
+const cache = new Map<string, TranscriptCacheEntry>();
+let cacheBytes = 0;
+
+function estimateExchangesBytes(exchanges: Exchange[]): number {
+  let bytes = 256;
+  for (let i = 0; i < exchanges.length; i++) {
+    const e = exchanges[i];
+    bytes += (e.text.length + (e.reply ? e.reply.length : 0)) * 2 + 64;
+  }
+  return bytes;
+}
+function cacheDelete(file: string): void {
+  const prev = cache.get(file);
+  if (prev) { cacheBytes -= prev.bytes; cache.delete(file); }
+}
+function cacheSet(file: string, entry: TranscriptCacheEntry): void {
+  cacheDelete(file);
+  cache.set(file, entry);
+  cacheBytes += entry.bytes;
+  while (cache.size > CACHE_LIMIT || (cacheBytes > CACHE_BYTE_LIMIT && cache.size > 1)) {
+    const oldest = cache.keys().next().value;
+    if (oldest === undefined) break;
+    cacheDelete(oldest);
+  }
+}
 
 const titleCache = new Map<string, { identity: string; size: number; mtime: number; offset: number; skipping?: boolean; custom?: string; generated?: string }>();
+const interruptedCache = new Map<string, { key: string; value: boolean }>();
+const subagentMetaCache = new Map<string, { key: string; meta: Record<string, string> }>();
+const usageCache = new Map<string, { key: string; usage: Usage | undefined }>();
+
+/** Clears all module-level session/transcript/subagent/usage caches. */
+export function clearSessionCaches(): void {
+  cache.clear();
+  cacheBytes = 0;
+  titleCache.clear();
+  replyCache.clear();
+  agentCache.clear();
+  agentSummaries.clear();
+  subagentMetaCache.clear();
+  interruptedCache.clear();
+  usageCache.clear();
+  projectFolderCache.clear();
+  forcedChecks.clear();
+  sessionIndex = undefined;
+  crossDevice.clear();
+}
 
 /** Follow Claude's title records, including stopped sessions. Later scans read only appended bytes.
  * customOnly: only a rename (custom-title), never Claude's generated ai-title. */
 export function sessionTitle(file: string, opts: { customOnly?: boolean } = {}): string | undefined {
   const pick = (hit?: { custom?: string; generated?: string }) => hit?.custom || (opts.customOnly ? undefined : hit?.generated);
+  const st0 = statInPass(file);
+  if (!st0) {
+    titleCache.delete(file);
+    return undefined;
+  }
+  const id0 = `${st0.dev}:${st0.ino}`;
+  let hit = lruGet(titleCache, file);
+  if (hit?.identity === id0 && hit.size === st0.size && hit.mtime === st0.mtimeMs) return pick(hit);
   let fd: number | undefined;
   try {
     fd = fs.openSync(file, "r");
     const st = fs.fstatSync(fd);
     const identity = `${st.dev}:${st.ino}`;
-    let hit = lruGet(titleCache, file);
     if (hit?.identity === identity && hit.size === st.size && hit.mtime === st.mtimeMs) return pick(hit);
     if (!hit || hit.identity !== identity || st.size <= hit.size) hit = { identity, size: 0, mtime: 0, offset: 0, skipping: false };
     let position = hit.offset;
@@ -841,7 +1134,7 @@ export function sessionTitle(file: string, opts: { customOnly?: boolean } = {}):
     let skipping = !!hit.skipping;
     let fragments: Buffer[] = [];
     let fragmentBytes = 0;
-    const chunk = Buffer.alloc(64 * 1024);
+    const chunk = Buffer.allocUnsafe(Math.min(64 * 1024, Math.max(1, st.size - position)));
     while (position < st.size) {
       const count = fs.readSync(fd, chunk, 0, Math.min(chunk.length, st.size - position), position);
       if (!count) break;
@@ -952,11 +1245,24 @@ export function readSubagent(file: string): Subagent | undefined {
     lruSet(agentSummaries, file, { key, agent: hit.agent }, AGENT_SUMMARY_CACHE_LIMIT);
     return hit.agent;
   }
+  const metaFile = file.replace(/\.jsonl$/, ".meta.json");
   let meta: Record<string, string> = {};
-  try {
-    meta = JSON.parse(fs.readFileSync(file.replace(/\.jsonl$/, ".meta.json"), "utf8"));
-  } catch {
-    // older layout without a meta file
+  const mst = statInPass(metaFile);
+  if (mst) {
+    const mkey = `${mst.size}:${mst.mtimeMs}`;
+    const mhit = lruGet(subagentMetaCache, metaFile);
+    if (mhit?.key === mkey) {
+      meta = mhit.meta;
+    } else {
+      try {
+        meta = JSON.parse(fs.readFileSync(metaFile, "utf8"));
+        lruSet(subagentMetaCache, metaFile, { key: mkey, meta }, AGENT_META_CACHE_LIMIT);
+      } catch {
+        // older layout or mid-write meta file
+      }
+    }
+  } else {
+    subagentMetaCache.delete(metaFile);
   }
   const previous = hit && hit.identity === identity && st.size >= hit.offset && st.size !== hit.offset ? hit : undefined;
   let offset = previous?.offset ?? 0;
@@ -1045,24 +1351,44 @@ export const notTyped = (text: string) => /^\s*(?:\[Request interrupted\b|<(?:ta
 
 /** An idle process can still be running tools. Only a transcript's explicit interruption note proves an interrupted turn. */
 export function transcriptInterrupted(file: string): boolean {
+  const st0 = statInPass(file);
+  if (!st0) {
+    interruptedCache.delete(file);
+    return false;
+  }
+  const key0 = `${st0.dev}:${st0.ino}:${st0.size}:${st0.mtimeMs}`;
+  const hit0 = lruGet(interruptedCache, file);
+  if (hit0?.key === key0) return hit0.value;
   let fd: number | undefined;
   try {
     fd = fs.openSync(file, "r");
-    const size = fs.fstatSync(fd).size, start = Math.max(0, size - 64 * 1024);
-    const buffer = Buffer.alloc(size - start);
+    const st = fs.fstatSync(fd);
+    const key = `${st.dev}:${st.ino}:${st.size}:${st.mtimeMs}`;
+    if (hit0?.key === key) return hit0.value;
+    const size = st.size, start = Math.max(0, size - 64 * 1024);
+    const buffer = Buffer.allocUnsafe(size - start);
     const count = buffer.length ? fs.readSync(fd, buffer, 0, buffer.length, start) : 0;
     const lines = buffer.subarray(0, count).toString("utf8").split("\n");
     if (start) lines.shift();
-    for (const line of lines.reverse()) {
+    let result = false;
+    for (let i = lines.length - 1; i >= 0; i--) {
+      const line = lines[i];
+      if (!line.includes('"user"') && !line.includes('"assistant"')) continue;
       let e: any;
       try { e = JSON.parse(line); } catch { continue; }
       if (e.type !== "user" && e.type !== "assistant") continue;
       const content = e.message?.content;
       const text = typeof content === "string" ? content : Array.isArray(content)
         ? content.filter((p: any) => p?.type === "text").map((p: any) => p.text).join("\n") : "";
-      return e.type === "user" && text.startsWith("[Request interrupted");
+      result = e.type === "user" && text.startsWith("[Request interrupted");
+      break;
     }
-  } catch { /* unreadable is unknown, never evidence of interruption */ }
+    lruSet(interruptedCache, file, { key, value: result }, INTERRUPTED_CACHE_LIMIT);
+    return result;
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException)?.code === "ENOENT") interruptedCache.delete(file);
+    /* unreadable is unknown, never evidence of interruption */
+  }
   finally { if (fd !== undefined) fs.closeSync(fd); }
   return false;
 }
@@ -1080,30 +1406,33 @@ export const transcriptExchanges = (file: string): Exchange[] => transcriptTurns
  * newline yet is read but not kept: it may still be being written.
  */
 export function transcriptTurns(file: string): { exchanges: Exchange[]; times: number[] } {
-  let st: fs.Stats;
-  try {
-    st = fs.statSync(file);
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException)?.code === "ENOENT") cache.delete(file);
+  return turnsOnce(file);
+}
+/** One stat per transcript per read pass: a redraw asks for each card's turns from prompts, lastReply and the timeline. */
+const turnsOnce = perPass(transcriptTurnsNow);
+function transcriptTurnsNow(file: string): { exchanges: Exchange[]; times: number[] } {
+  const st = statInPass(file);
+  if (!st) {
+    cacheDelete(file);
     return { exchanges: [], times: [] };
   }
   const key = `${st.size}:${st.mtimeMs}`, identity = `${st.dev}:${st.ino}`;
   const hit = lruGet(cache, file);
   if (hit?.key === key) return hit.view;
   let fd: number;
-  try { fd = fs.openSync(file, "r"); } catch (e) { if ((e as NodeJS.ErrnoException)?.code === "ENOENT") cache.delete(file); return { exchanges: [], times: [] }; }
+  try { fd = fs.openSync(file, "r"); } catch (e) { if ((e as NodeJS.ErrnoException)?.code === "ENOENT") cacheDelete(file); return { exchanges: [], times: [] }; }
   try {
     let from = hit && hit.identity === identity && st.size >= hit.offset ? hit : undefined;
     // Rewritten in place rather than appended to (same file, not shorter): the bytes before where the last read stopped differ.
     if (from?.anchor.length) {
-      const now = Buffer.alloc(from.anchor.length);
+      const now = Buffer.allocUnsafe(from.anchor.length);
       if (fs.readSync(fd, now, 0, now.length, from.offset - now.length) !== now.length || !now.equals(from.anchor)) from = undefined;
     }
     // Copies: an Exchange handed out earlier must not change under its holder when the last one gets its reply.
     const exchanges = from ? from.exchanges.slice() : [], times = from ? from.times.slice() : [];
     // Read in slices, each cut at its last newline: a first read of a large transcript never makes one string of all of it.
     let position = from?.offset ?? 0, pending = Buffer.alloc(0);
-    const sliceBuf = position < st.size ? Buffer.alloc(Math.min(TRANSCRIPT_SLICE, st.size - position)) : undefined;
+    const sliceBuf = position < st.size ? Buffer.allocUnsafe(Math.min(TRANSCRIPT_SLICE, st.size - position)) : undefined;
     while (position < st.size && sliceBuf) {
       const count = fs.readSync(fd, sliceBuf, 0, Math.min(sliceBuf.length, st.size - position), position);
       if (!count) break;
@@ -1120,13 +1449,13 @@ export function transcriptTurns(file: string): { exchanges: Exchange[]; times: n
       applyTurns(pending.toString("utf8"), more, moreTimes);
       view = { exchanges: more, times: moreTimes };
     }
-    const anchorBuf = Buffer.alloc(Math.min(TRANSCRIPT_ANCHOR, offset));
+    const anchorBuf = Buffer.allocUnsafe(Math.min(TRANSCRIPT_ANCHOR, offset));
     const anchorCount = anchorBuf.length ? fs.readSync(fd, anchorBuf, 0, anchorBuf.length, offset - anchorBuf.length) : 0;
     const anchor = anchorCount === anchorBuf.length ? anchorBuf : anchorBuf.subarray(0, anchorCount);
-    lruSet(cache, file, { key, identity, offset, anchor, exchanges, times, view }, CACHE_LIMIT);
+    cacheSet(file, { key, identity, offset, anchor, exchanges, times, view, bytes: estimateExchangesBytes(exchanges) });
     return view;
   } catch (e) {
-    if ((e as NodeJS.ErrnoException)?.code === "ENOENT") cache.delete(file);
+    if ((e as NodeJS.ErrnoException)?.code === "ENOENT") cacheDelete(file);
     return { exchanges: [], times: [] };
   } finally {
     fs.closeSync(fd);
@@ -1170,6 +1499,8 @@ export interface UsageWindow {
   minutes: number;
   pct?: number;
   resets?: number;
+  group?: string;
+  groupDescription?: string;
 }
 
 /**
@@ -1197,35 +1528,88 @@ export const windowName = (minutes: number) =>
 
 export const USAGE_DIR = process.env.ENTOMATICAL_USAGE_DIR || path.join(os.homedir(), ".entomatical", "usage");
 
-/** File name for an account's usage: "main" for ~/.claude, else its folder name. Mirrored in wrapper/entomatical-claude.js usageKey. */
-export const usageKey = (configDir: string) => (configDir && norm(configDir) !== norm(DEFAULT_DIR) ? path.basename(configDir).replace(/[^\w.@-]/g, "_") : "main");
+/** Legacy basename-only usage key, retained solely for conservative single-owner migration (RT-11). */
+export const legacyUsageKey = (configDir: string) => (configDir && norm(configDir) !== norm(DEFAULT_DIR) ? path.basename(configDir).replace(/[^\w.@-]/g, "_") : "main");
 
-export function readUsage(configDir: string, dir = USAGE_DIR, key = usageKey(configDir)): Usage | undefined {
+/**
+ * Canonical file name for an account's usage (RT-11): namespaced by provider and canonical full folder path so
+ * ~/.claude, ~/.claude-accounts/main, and distinct providers with the same folder basename never collide.
+ * Mirrored identically in wrapper/entomatical-claude.js usageKey.
+ */
+export function usageKey(configDir: string, provider?: string): string {
+  const trimmed = (configDir || "").replace(/[\\/]+$/, "");
+  const effectiveDir = trimmed || DEFAULT_DIR;
+  const resolved = norm(effectiveDir);
+  const prov = (provider || (trimmed && path.basename(resolved) === ".codex" ? "codex" : "claude")).toLowerCase().replace(/[^a-z0-9_-]/g, "_");
+  const isDefaultClaude = prov === "claude" && (!trimmed || resolved === norm(DEFAULT_DIR));
+  const label = isDefaultClaude ? "main" : (path.basename(resolved).replace(/[^\w.@-]/g, "_") || "account");
+  const hash = crypto.createHash("sha256").update(`${prov}:${resolved}`).digest("hex").slice(0, 12);
+  return `${prov}-${label}-${hash}`;
+}
+
+function parseUsageFile(file: string): Usage | undefined {
+  const st = fs.statSync(file, { throwIfNoEntry: false });
+  if (!st) {
+    usageCache.delete(file);
+    return undefined;
+  }
+  const cacheKey = `${st.size}:${st.mtimeMs}`;
+  const hit = lruGet(usageCache, file);
+  if (hit?.key === cacheKey) return hit.usage ? { ...hit.usage } : undefined;
   try {
-    const raw = JSON.parse(fs.readFileSync(path.join(dir, `${key}.json`), "utf8"));
+    const raw = JSON.parse(fs.readFileSync(file, "utf8"));
     if (!raw || !Number.isFinite(raw.at) || raw.at <= 0 || raw.at > Date.now() + 60_000) return undefined;
     const pct = (v: unknown) => typeof v === "number" && Number.isFinite(v) && v >= 0 && v <= 100 ? v : undefined;
     const reset = (v: unknown) => typeof v === "number" && Number.isFinite(v) && v > 0 ? v : undefined;
     const windows = Array.isArray(raw.windows)
-      ? raw.windows.filter((w: any) => typeof w?.minutes === "number" && w.minutes > 0).map((w: any) => ({ minutes: w.minutes, pct: pct(w.pct), resets: reset(w.resets) }))
+      ? raw.windows.filter((w: any) => typeof w?.minutes === "number" && w.minutes > 0).map((w: any) => ({
+          minutes: w.minutes,
+          pct: pct(w.pct),
+          resets: reset(w.resets),
+          ...(typeof w.group === "string" && w.group.trim() ? { group: w.group.trim() } : {}),
+          ...(typeof w.groupDescription === "string" && w.groupDescription.trim() ? { groupDescription: w.groupDescription.trim() } : {}),
+        }))
       : undefined;
     const scoped = Array.isArray(raw.scoped)
       ? raw.scoped.filter((s: any) => typeof s?.name === "string" && pct(s.pct) !== undefined && Number.isFinite(s.at)).map((s: any) => ({ name: s.name, pct: s.pct, resets: reset(s.resets), at: s.at }))
       : undefined;
-    return { fiveHour: pct(raw.fiveHour), week: pct(raw.week), fiveHourResets: reset(raw.fiveHourResets), weekResets: reset(raw.weekResets),
+    const usage: Usage = { fiveHour: pct(raw.fiveHour), week: pct(raw.week), fiveHourResets: reset(raw.fiveHourResets), weekResets: reset(raw.weekResets),
       ...(windows?.length ? { windows } : {}),
       ...(scoped?.length ? { scoped } : {}),
       ...(raw.quotaCoverage === "weekly-only" || raw.quotaCoverage === "incomplete" ? { quotaCoverage: raw.quotaCoverage } : {}),
       at: raw.at, source: raw.source === "query" ? "query" : raw.source === "stream" ? "stream" : "statusline" };
+    lruSet(usageCache, file, { key: cacheKey, usage }, USAGE_CACHE_LIMIT);
+    return { ...usage };
   } catch {
     return undefined; // no reading yet
   }
+}
+
+export function readUsage(configDir: string, dir = USAGE_DIR, key = usageKey(configDir), options?: { knownDirs?: readonly string[] }): Usage | undefined {
+  const direct = parseUsageFile(path.join(dir, `${key}.json`));
+  if (direct) return direct;
+  const legacy = legacyUsageKey(configDir);
+  if (legacy === key) return undefined;
+  // Conservative legacy migration (RT-11): only read an un-namespaced legacy file when no second known account shares that legacy key.
+  if (options?.knownDirs) {
+    const owners = new Set(options.knownDirs.filter((d) => legacyUsageKey(d) === legacy).map((d) => norm(d || DEFAULT_DIR)));
+    if (owners.size > 1) return undefined;
+  }
+  return parseUsageFile(path.join(dir, `${legacy}.json`));
 }
 
 const replyCache = new Map<string, { key: string; text: string | undefined }>();
 
 /** First line of the latest assistant text in a transcript, capped at 160 characters. Reads only the tail, and only when the file changed. */
 export function lastAssistantText(file: string): string | undefined {
+  const st0 = statInPass(file);
+  if (!st0) {
+    replyCache.delete(file);
+    return undefined;
+  }
+  const key0 = `${st0.size}:${st0.mtimeMs}`;
+  const hit0 = lruGet(replyCache, file);
+  if (hit0?.key === key0) return hit0.text;
   let fd: number;
   try {
     fd = fs.openSync(file, "r");
@@ -1236,10 +1620,9 @@ export function lastAssistantText(file: string): string | undefined {
   try {
     const { size, mtimeMs } = fs.fstatSync(fd);
     const key = `${size}:${mtimeMs}`;
-    const hit = lruGet(replyCache, file);
-    if (hit?.key === key) return hit.text;
+    if (hit0?.key === key) return hit0.text;
     const length = Math.min(size, 256 * 1024);
-    const buffer = Buffer.alloc(length);
+    const buffer = Buffer.allocUnsafe(length);
     const count = fs.readSync(fd, buffer, 0, length, size - length);
     const lines = buffer.subarray(0, count).toString("utf8").split("\n");
     let reply: string | undefined;

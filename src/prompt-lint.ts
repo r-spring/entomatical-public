@@ -8,8 +8,8 @@
 import { isPathLike } from "./compile-check";
 import { quarantined, type TaskRecord } from "./task-record";
 
-export type LintKind = "not-tracked" | "not-script" | "helper-path" | "git-status" | "source-duplicate" | "expansion" | "assumed-obligations";
-export interface LintFinding { kind: LintKind; text: string; message: string }
+type LintKind = "not-tracked" | "not-script" | "helper-path" | "git-status" | "source-duplicate" | "expansion" | "assumed-obligations";
+interface LintFinding { kind: LintKind; text: string; message: string }
 /** What the repository holds: tracked files (git ls-files) and package.json script names. Absent: no existence checks are made. */
 export interface Inventory { files: string[]; scripts: string[] }
 
@@ -19,17 +19,20 @@ const Q = "`";
 const START =
   String.raw`(?:(?<![A-Za-z0-9])[A-Za-z]:[\\/]` + // a drive: c:/ or C:\, not inside a word
   String.raw`|~[\\/]` + // the home folder: ~/ or ~\
-  String.raw`|(?<![A-Za-z0-9./\\])[\\/](?=[^\s\\/"'${Q},;:<>|*?]+[\\/]))`; // a root slash followed by a folder and another slash
-// An absolute path (drive, ~/ or a root slash then a folder): whole when quoted; bare, it may hold spaces and ends after a file
-// extension (and any closing punctuation) or, with none, at white space. /compact, and/or and URLs are not absolute paths.
+  String.raw`|(?<![\w./\\-])[\\/](?=[^\s\\/"'${Q},;:<>|*?]+[\\/]))`; // a root slash (not after a word, as in src/__tests__/) then a folder and a slash
+// An absolute path (drive, ~/ or a root slash then a folder): whole when quoted. Bare, it may hold spaces but not a quote, a line
+// break or , ; : < > | * ?; it ends after its first 1-8 character file extension, an optional :line[:col] or #Lline[-Lline], and
+// any . : ! ? ) ] when white space, a quote, , ; ) ] or the end follows; with no such extension it ends at the next white space.
+// /compact, and/or and URLs are not absolute paths. Known limits: a POSIX path whose first folder holds a space is cut there, and a
+// bare path with no extension (a folder, Makefile, .gitignore) swallows a relative path later on its line.
 const ABS_PATH = new RegExp(
   `"${START}[^"\\r\\n]*"|'${START}[^'\\r\\n]*'|${Q}${START}[^${Q}\\r\\n]*${Q}` +
-  `|${START}(?:[^\\r\\n"'${Q},;:<>|*?]*?\\.[A-Za-z0-9]{1,8}[.:!?)\\]]*(?=[\\s"'${Q},;)\\]]|$)|[^\\s"'${Q},;<>|*?]*)`,
+  `|${START}(?:[^\\r\\n"'${Q},;:<>|*?]*?\\.[A-Za-z0-9]{1,8}(?::\\d+(?::\\d+)?|#L\\d+(?:-L?\\d+)?)?[.:!?)\\]]*(?=[\\s"'${Q},;)\\]]|$)|[^\\s"'${Q},;<>|*?]*)`,
   "g");
 // A helper folder: an absolute path whose folders may hold spaces, or any non-blank run, ending in .entomatical/helpers/<id>.
 const HELPER = new RegExp(
   `${START}(?:[^\\s\\\\/"'${Q}:]+(?: [^\\s\\\\/"'${Q}:]+)*[\\\\/])*?\\.entomatical[\\\\/]helpers[\\\\/][0-9a-f-]{8,}[^\\s${Q}'"]*` +
-  `|[^\\s${Q}'"]*\\.entomatical[\\\\/]helpers[\\\\/][0-9a-f-]{8,}[^\\s${Q}'"]*`,
+  `|(?<![^\\s${Q}'"])[^\\s${Q}'"]*\\.entomatical[\\\\/]helpers[\\\\/][0-9a-f-]{8,}[^\\s${Q}'"]*`,
   "gi");
 // A relative file reference: a path with an extension, optionally ./ or ../. Absolute paths are removed first (ABS_PATH); bare words and URLs are left alone.
 const FILE_REF = /(?<![\w./:@-])(?:\.{1,2}\/)?(?:[\w.-]+\/)+[\w.-]+\.[A-Za-z0-9]{1,8}(?![\w/])/g;
@@ -42,7 +45,8 @@ export function lintText(text: string, inventory?: Inventory): LintFinding[] {
   const seen = new Set<string>();
   const add = (f: LintFinding) => { const k = `${f.kind}:${f.text}`; if (!seen.has(k)) { seen.add(k); out.push(f); } };
   // Helper folders and git status leaked into drafts (b3f41ee9 wrote its own cwd; 4b72f847 carried it on). The user may mean them.
-  for (const m of text.matchAll(HELPER))
+  // HELPER's spaced folders cost time on long lines, so it runs only when a helper folder is named at all.
+  if (/\.entomatical[\\/]helpers[\\/]/i.test(text)) for (const m of text.matchAll(HELPER))
     add({ kind: "helper-path", text: m[0], message: "Names an Entomatical helper folder, likely copied from a helper run. Keep it only if the task is about that folder." });
   for (const m of text.matchAll(/\b(?:on |at )?branch [\w./-]+,? (?:with )?(?:a )?clean (?:working )?tree\b|\bclean working tree\b|\bworking tree (?:is )?clean\b/gi))
     add({ kind: "git-status", text: m[0], message: "Reads like a git status line, possibly from a helper's own folder rather than from you." });

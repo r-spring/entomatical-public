@@ -8,15 +8,15 @@ Entomatical was previously called AgentBoard. Its settings and data folders used
 
 Connect Claude Code, Codex, Grok or Antigravity. Keep a small fix on one card, split a larger job into subtasks, or approve a coordinated run with a defined scope and limits. The board keeps the task, session status and review controls together while you work.
 
-[Release notes for 0.9.1](https://github.com/r-spring/entomatical-public/releases/tag/v0.9.1)
+[Release notes for 0.10.0](https://github.com/r-spring/entomatical-public/releases/tag/v0.10.0)
 
 ## From prompt to reviewed change
 
 - **A board laid out your way.** Choose one of four looks under Settings › Entomatical › Themes: **Lanes** (the default, a lane per status), **Inbox** (one list beside the open card), **Focus** (the card that waits on you fills the board) or **Table** (one row per card). Every look puts the cards that need you first, shows each card as a short summary, and opens one card at a time with all its controls. In the side bar each look switches to a narrow layout.
 - **Separate working copies.** Starting a board task creates or reuses its branch and worktree. Subtasks branch from their parent, so related work can build on the same starting point.
 - **Sessions you can follow.** Open a card's editor session or terminal to continue the conversation, stop work, or see which card needs input. Session and resume behavior varies by provider.
-- **Provider choice per task.** Choose a connected provider and its available model and effort options. Entomatical uses the provider's CLI and your sign-in.
-- **A review step.** Read the reply, inspect changes in source control and examine any configured checks. Review means the session's turn ended; you decide whether the result meets the task.
+- **Provider choice and usage-limit protection.** Choose a connected provider and its available model and effort options. Entomatical uses the provider's CLI and your sign-in, tracks usage windows, and locks out accounts or models that hit a real usage limit so exhausted choices stay greyed out and automatic selection skips them.
+- **A review step and optional GitHub/context links.** Read the reply, inspect changes in source control and examine any configured checks. Review means the session's turn ended; you decide whether the result meets the task. Optionally link tasks to GitHub issues (via `gh` CLI, with previewed Pull Request creation from Review/Done cards), Asana tasks, or Obsidian notes.
 - **Coordination when you need it.** Run saved assignments with dependencies and checks, or enable delegation on a card and approve its plan and limits. Optional review roles and watchers support larger runs.
 - **Optional dictation.** Draft prompts with local Whisper or Parakeet, or select a cloud speech service with your own API key.
 
@@ -46,7 +46,7 @@ Download the Linux x64 or Windows x64 VSIX for your editor. Each release include
 
 1. If you are installing locally, choose the VSIX for your operating system, run **Extensions: Install from VSIX…**, select the archive, and reload when prompted. See the official [VSIX installation instructions](https://code.visualstudio.com/docs/configure/extensions/extension-marketplace#_install-from-a-vsix).
 2. Open your project's saved workspace (see [Required workspace setup](#required-workspace-setup)) and the **Entomatical** activity-bar view. The usage button at the top of the board opens **Accounts**, where you can check or add your signed-in provider accounts. **Entomatical: Open Board in Editor Tab** gives the board more room.
-3. Select **New task**, write a small, specific prompt, pick your account, and select **Add task**. New cards start automatically by default; set `entomatical.autoStart` to `false` to queue them instead. Leave prompt helpers, completion-rule generation and orchestration off for your first task; these can add model calls.
+3. Select **New task**, write a small, specific prompt, pick your account, and select **Add task**. New cards start automatically by default; set `entomatical.autoStart` to `false` to queue them instead. Leave prompt helpers and orchestration off for your first task; these can add model calls.
 4. Approve any required provider hook or repository trust request, then follow the card through **Running**, **Needs you** and **Review**. Click the card to open it, and open its session to answer a question or continue the work.
 5. Inspect the changes and check results. **Merge** integrates committed work locally. **Finish** presents a plan that can commit, integrate, **push to the configured upstream**, and remove the worktree. Review that plan before confirming. **Mark done** changes status without integrating the branch.
 

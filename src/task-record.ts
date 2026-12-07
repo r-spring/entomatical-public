@@ -56,13 +56,16 @@ export const TASK_RECORD_SCHEMA = { type: "object", additionalProperties: false,
   },
   required: ["version", "status", "outcome", "context", "success", "requirements", "permissions", "unresolved", "conflicts"] };
 
+const CONTROL_CHARS = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/;
+const REQ_ID = /^R[1-9]\d*$/;
+const ACC_ID = /^A[1-9]\d*$/;
 const MAX_TEXT = 24_000, MAX_ITEMS = 200;
 const fail = (why: string): never => { throw new Error(`The compiler returned an invalid task record (${why}); the draft is unchanged.`); };
 const text = (v: unknown, where: string): string => {
   if (typeof v !== "string") fail(`${where} is not text`);
   const s = v as string;
   if (s.length > MAX_TEXT) fail(`${where} exceeds ${MAX_TEXT} characters`);
-  if (/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(s)) fail(`${where} contains control characters`);
+  if (CONTROL_CHARS.test(s)) fail(`${where} contains control characters`);
   return s;
 };
 const array = (v: unknown, where: string): unknown[] => {
@@ -132,8 +135,8 @@ export function validTaskRecord(value: unknown): TaskRecord {
   record.context.facts = filled(record.context.facts); record.context.dependencies = filled(record.context.dependencies);
   record.context.identifiers = record.context.identifiers.filter((s) => s.trim());
   for (const k of ["authorized", "confirm", "prohibited"] as const) record.permissions[k] = filled(record.permissions[k]);
-  const known = ids(record.requirements, /^R[1-9]\d*$/, "requirement");
-  ids(record.success.criteria, /^A[1-9]\d*$/, "acceptance");
+  const known = ids(record.requirements, REQ_ID, "requirement");
+  ids(record.success.criteria, ACC_ID, "acceptance");
   for (const a of record.success.criteria) for (const c of a.covers) if (!known.has(c)) fail(`acceptance ${a.id} covers unknown requirement "${c}"`);
   for (const [i, s] of record.requirements.entries()) if (!s.text.trim()) fail(`requirements[${i}] is empty`);
   for (const [i, s] of record.success.criteria.entries()) if (!s.text.trim()) fail(`success.criteria[${i}] is empty`);

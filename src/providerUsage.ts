@@ -8,26 +8,14 @@
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
+import { lruGet, lruSet } from "./sessions";
 
 const CACHE_LIMIT = 512;
-function lruGet<K, V>(map: Map<K, V>, key: K): V | undefined {
-  const v = map.get(key);
-  if (v !== undefined) { map.delete(key); map.set(key, v); }
-  return v;
-}
-function lruSet<K, V>(map: Map<K, V>, key: K, value: V, limit = CACHE_LIMIT): void {
-  if (map.has(key)) map.delete(key);
-  map.set(key, value);
-  while (map.size > limit) map.delete(map.keys().next().value!);
-}
 
 const object = (v: unknown): v is Record<string, any> => !!v && typeof v === "object" && !Array.isArray(v);
 
-/** Same folder on this OS: Windows paths compare without case and with either slash. */
-export function samePath(a: string, b: string): boolean {
-  const norm = (p: string) => { const r = path.resolve(p).replace(/[\\/]+$/, ""); return process.platform === "win32" ? r.replace(/\//g, "\\").toLowerCase() : r; };
-  return norm(a) === norm(b);
-}
+/** Same folder on this OS (one rule for the extension: workspace.ts). */
+export { samePath } from "./workspace";
 
 // ---- Grok ----
 
@@ -112,7 +100,7 @@ export function antigravitySignIn(dir = path.join(AGY_DIR, "log")): { email?: st
       if ((e as NodeJS.ErrnoException)?.code === "ENOENT") signInLogs.delete(f.file);
       continue;
     }
-    lruSet(signInLogs, f.file, { key, email });
+    lruSet(signInLogs, f.file, { key, email }, CACHE_LIMIT);
     if (email !== null) return { email, at: f.at };
   }
   return {};

@@ -1,6 +1,6 @@
 // In-memory source-step edits only. The extension host validates all graph semantics.
 (function (root) {
-  const copy = (value) => JSON.parse(JSON.stringify(value));
+  const copy = (value) => typeof structuredClone === "function" ? structuredClone(value) : JSON.parse(JSON.stringify(value));
   function edit(plan, action) {
     const next = copy(plan), steps = next.steps;
     const index = steps.findIndex((step) => step.id === action.id);
@@ -42,6 +42,16 @@
       container.append(button("Undo dependency edit", undo, !history.length), button("Cancel dependency edits", reset, !history.length));
       if (options.onSaveAs) container.append(button("Save dependency edits as new plan", () => options.onSaveAs(copy(plan))));
       const list = element("ol"); container.append(list);
+      const stepIdSet = new Set(plan.steps.map((s) => s.id));
+      const allIds = [...new Set([...plan.steps.map((s) => s.id), ...(options.externalCards || []).map((s) => typeof s === "string" ? s : s.id)])].filter(Boolean);
+      const expandedByStep = new Map();
+      for (const card of options.expanded || []) {
+        const sid = card.sourceStepId || card.step?.id;
+        if (!sid) continue;
+        let bucket = expandedByStep.get(sid);
+        if (!bucket) { bucket = []; expandedByStep.set(sid, bucket); }
+        bucket.push(card);
+      }
       plan.steps.forEach((step, index) => {
         const row = element("li"); row.dataset.step = step.id;
         row.draggable = true;
@@ -60,20 +70,27 @@
         if (step.goal) { const details = element("details"); details.open = openGoals.has(step.id); details.append(element("summary", "Goal"), element("p", step.goal)); row.append(details); }
         row.append(button(`Move ${step.id} up`, () => change({ type: "move", id: step.id, direction: -1 }), index === 0), button(`Move ${step.id} down`, () => change({ type: "move", id: step.id, direction: 1 }), index === plan.steps.length - 1));
         const dependencies = element("ul");
+        const afterSet = new Set(step.after || []);
         for (const id of step.after || []) {
-          const item = element("li", `${id}${plan.steps.some((s) => s.id === id) ? "" : " (external board card or unresolved)"} `);
+          const item = element("li", `${id}${stepIdSet.has(id) ? "" : " (external board card or unresolved)"} `);
           item.append(button(`Remove ${id} from ${step.id}`, () => change({ type: "removeDependency", id: step.id, dependency: id }))); dependencies.append(item);
         }
         row.append(dependencies);
         const select = element("select"); select.setAttribute("aria-label", `Dependency for ${step.id}`);
-        const ids = [...new Set([...plan.steps.map((s) => s.id), ...(options.externalCards || []).map((s) => typeof s === "string" ? s : s.id)])].filter((id) => id && id !== step.id && !(step.after || []).includes(id));
+        const ids = allIds.filter((id) => id !== step.id && !afterSet.has(id));
         for (const id of ids) { const option = element("option", id); option.value = id; select.append(option); }
         const wanted = previous.get(`Dependency for ${step.id}`);
         if (wanted && !ids.includes(wanted)) { const option = element("option", `${wanted} (no longer available)`); option.value = wanted; select.append(option); }
         if (wanted) select.value = wanted;
         select.disabled = !ids.length;
-        row.append(select, button(`Add dependency to ${step.id}`, () => change({ type: "addDependency", id: step.id, dependency: select.value }), !ids.length));
-        const expanded = (options.expanded || []).filter((card) => card.sourceStepId === step.id || card.step?.id === step.id);
+        const canAdd = () => ids.includes(select.value);
+        const addBtn = button(`Add dependency to ${step.id}`, () => {
+          if (!canAdd()) return;
+          change({ type: "addDependency", id: step.id, dependency: select.value });
+        }, !canAdd());
+        select.addEventListener("change", () => { addBtn.disabled = !canAdd(); });
+        row.append(select, addBtn);
+        const expanded = expandedByStep.get(step.id) || [];
         if (expanded.length) row.append(element("p", `Expanded cards: ${expanded.map((card) => card.key || card.id).join(", ")}`));
         list.append(row);
       });

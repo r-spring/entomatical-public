@@ -1,12 +1,12 @@
-// Entomatical board, new task form: fields, choices, toggles, plan prompt, profiles, Asana, Obsidian, Done pin, Battle Royale, mic and attachments. Loaded after core.js.
+// Entomatical board, new task form: fields, choices, toggles, plan prompt, profiles, Asana, Obsidian, Done pin, mic and attachments. Loaded after core.js.
 // The new-task form is built once so status updates never wipe what is being typed.
 const subtaskOf = el("div", { className: "muted cmp-sub" }); // render fills it; form.css draws its × and Use no parent
 // The add-task title box was removed (F101, the user, 12 November 2026): the Haiku title toggle or the prompt's first line names the card.
 // A title that comes back with a refused create (or an old draft) is held here and sent with the next Add task.
 let pendingTitle = "";
-// The ids tie the composer's visible labels to its controls (compose.js).
-const promptBox = el("textarea", { id: "new-prompt", placeholder: "Task prompt", rows: 4 });
-const accountBox = el("select", { id: "new-account", ariaLabel: "Account for new task" });
+// The ids tie the composer's controls to any labels (compose.js).
+const promptBox = el("textarea", { id: "new-prompt", placeholder: "Task prompt", rows: 2 });
+const accountBox = el("select", { id: "new-account", ariaLabel: "Account for new task", title: "Account for new task" });
 const choose = (label, options) => el("select", { ariaLabel: label, title: label }, ...options.map(([value, text]) => el("option", { value, textContent: text })));
 // Every model menu lists every model its provider's binary lists (the user, 28 November 2026). Claude: what the claude binary lists
 // (state.claudeModels, src/models.ts claudeChoices: its four short names, then its other versions by exact id), the four until it has
@@ -37,12 +37,16 @@ const grokChoices = (account) => {
 // source of the form's terminal menu, so these menus no longer stay at Default until an ACP session of the account has opened. agy's
 // ids carry their effort (gemini-4-neon-high) where `agy acp` advertises the model alone (gemini-4-neon) and the effort apart, so each
 // listed id is split into its model and its effort levels.
-const AGY_EFFORT_IN_ID = /-(low|medium|high|xhigh)$/;
+const AGY_EFFORT_IN_ID = /-(low|medium|high|xhigh|max)$/;
+const AGY_EFFORT_ORDER = ["low", "medium", "high", "xhigh", "max"];
+const AGY_EFFORT_LABELS = { low: "Low", medium: "Medium", high: "High", xhigh: "Extra High", max: "Max" };
+const AGY_FIXED_EFFORT_TIP = "Not adjustable for this model: Antigravity manages its effort automatically.";
+const agyEffortLabel = (v, fallback) => AGY_EFFORT_LABELS[v] || fallback || v;
 const agyListedSplit = () => {
   const named = new Map(state.antigravityModels || []), models = new Map();
   for (const id of state.antigravityListed || []) {
-    const model = id.replace(AGY_EFFORT_IN_ID, ""), effort = AGY_EFFORT_IN_ID.exec(id)?.[1];
-    const entry = models.get(model) || { label: (named.get(id) || model).replace(/ \((low|medium|high|xhigh)\)$/i, ""), efforts: [] };
+    const effort = AGY_EFFORT_IN_ID.exec(id)?.[1], model = effort ? id.replace(AGY_EFFORT_IN_ID, "") : id;
+    const entry = models.get(model) || { label: (named.get(model) || named.get(id) || model).replace(/\s*\((low|medium|high|xhigh|extra(?:\s+high)?|max)\)$/i, ""), efforts: [] };
     if (effort && !entry.efforts.includes(effort)) entry.efforts.push(effort);
     models.set(model, entry);
   }
@@ -50,17 +54,58 @@ const agyListedSplit = () => {
 };
 const agyChoices = (account) => {
   const seen = acpCatalog(account)?.models || [];
-  return [...seen, ...[...agyListedSplit()].filter(([v]) => !seen.some(([s]) => s === v)).map(([v, m]) => [v, m.label])];
+  const listed = agyListedSplit().size
+    ? [...agyListedSplit()].map(([v, m]) => [v, m.label])
+    : (state.antigravityModels || []);
+  return [...seen, ...listed.filter(([v]) => !seen.some(([s]) => s === v))];
 };
-const AGY_EFFORT_ORDER = ["xhigh", "high", "medium", "low"];
-/** The account's advertised effort levels; else the levels `agy models` lists for the model (for every model when none is picked). */
+const agyModelHasFixedEffort = (_account, model) => {
+  if (!model) return false;
+  if (AGY_EFFORT_IN_ID.test(model)) return true;
+  if (state.antigravityEfforts && Object.prototype.hasOwnProperty.call(state.antigravityEfforts, model)) {
+    return state.antigravityEfforts[model].length === 0;
+  }
+  const split = agyListedSplit().get(model);
+  return split ? split.efforts.length === 0 : false;
+};
+/** The effort levels for an Antigravity model (or union across models when none is picked). */
 const agyEffortChoices = (account, model) => {
-  const seen = acpCatalog(account)?.efforts || [];
-  if (seen.length) return seen;
-  const listed = [...agyListedSplit()].filter(([v]) => !model || v === model).flatMap(([, m]) => m.efforts);
-  return AGY_EFFORT_ORDER.filter((e) => listed.includes(e)).map((e) => [e, e]);
+  if (model) {
+    if (AGY_EFFORT_IN_ID.test(model)) return [];
+    if (state.antigravityEfforts && Object.prototype.hasOwnProperty.call(state.antigravityEfforts, model)) {
+      return state.antigravityEfforts[model].map((e) => [e, agyEffortLabel(e)]);
+    }
+    const split = agyListedSplit();
+    if (split.has(model)) {
+      const efforts = split.get(model).efforts;
+      return AGY_EFFORT_ORDER.filter((e) => efforts.includes(e)).map((e) => [e, agyEffortLabel(e)]);
+    }
+    if (!state.antigravityModels?.length && !split.size && AGY_FALLBACK.some(([m]) => m === model)) {
+      return agyEffortsOf(model).map((e) => [e, agyEffortLabel(e)]);
+    }
+    return (acpCatalog(account)?.efforts || []).map(([v, label]) => [v, agyEffortLabel(v, label)]);
+  }
+  if (state.antigravityEfforts) {
+    const all = [...new Set(Object.values(state.antigravityEfforts).flat())];
+    if (all.length) return AGY_EFFORT_ORDER.filter((e) => all.includes(e)).map((e) => [e, agyEffortLabel(e)]);
+  }
+  const split = agyListedSplit();
+  if (split.size) {
+    const listed = [...split.values()].flatMap((m) => m.efforts);
+    if (listed.length) return AGY_EFFORT_ORDER.filter((e) => listed.includes(e)).map((e) => [e, agyEffortLabel(e)]);
+  }
+  return (acpCatalog(account)?.efforts || []).map(([v, label]) => [v, agyEffortLabel(v, label)]);
 };
-const grokEffortChoices = (account, model) => state.grokEfforts?.[account]?.[model || ""] || acpCatalog(account)?.efforts || [];
+const GROK_EFFORT_FALLBACK = {
+  "grok-4.5": [["low", "Low"], ["medium", "Medium"], ["high", "High"]],
+  default: [["low", "Low"], ["medium", "Medium"], ["high", "High"], ["xhigh", "Extra High"]],
+};
+const grokEffortChoices = (account, model, terminal = false) => {
+  const fromHost = state.grokEfforts?.[account]?.[model || ""] || acpCatalog(account)?.efforts;
+  if (fromHost?.length) return fromHost;
+  if (terminal && (state.grokModels?.[account] || []).length) return GROK_EFFORT_FALLBACK[model] || GROK_EFFORT_FALLBACK.default;
+  return [];
+};
 const CLAUDE_EFFORTS = ["low", "medium", "high", "xhigh", "max"];
 // The effort levels the claude binary lists for a model (state.claudeEfforts): Haiku 4.5 lists none, Opus 4.6 no xhigh. All five for "" (the default model) and until it has answered.
 const claudeEffortsOf = (model) => (model && state.claudeEfforts?.[model]) || CLAUDE_EFFORTS;
@@ -72,9 +117,38 @@ const acpCatalog = (account) => state.acpCatalogs?.[account];
 const codexModel = (model) => (state.codex?.models || []).find((m) => m.model === model);
 const modelBox = Object.assign(choose("Model for new task", []), { id: "new-model" });
 const effortBox = Object.assign(choose("Effort for new task", []), { id: "new-effort" });
-// Permission modes (PERMISSIONS in src/board.ts, CODEX_PERMISSIONS in src/codex.ts). Codex has no separate accept-edits mode.
+// Permission modes per provider (PERMISSIONS in src/board.ts, CODEX_PERMISSIONS in src/codex.ts, ANTIGRAVITY_PERMISSIONS and GROK_PERMISSIONS in src/acp.ts).
 const PERMISSION_CHOICES = [["ask", "Ask permissions"], ["edits", "Accept edits"], ["auto", "Auto mode"], ["bypass", "Bypass permissions"]];
 const CODEX_PERMISSION_CHOICES = [["ask", "Ask for approvals"], ["auto", "Approve for me"], ["bypass", "Full access"]];
+const ANTIGRAVITY_PERMISSION_CHOICES = [
+  ["ask", "Request review"],
+  ["edits", "Accept edits"],
+  ["auto", "Auto"],
+  ["plan", "Plan"],
+  ["bypass", "Always proceed (Turbo)"],
+];
+const GROK_PERMISSION_CHOICES = [
+  ["ask", "Default (Ask)"],
+  ["edits", "Accept edits"],
+  ["auto", "Auto"],
+  ["dontAsk", "Don't ask (Deny unapproved)"],
+  ["plan", "Plan"],
+  ["bypass", "Always approve"],
+];
+function permissionChoicesFor(provider, unattended = false) {
+  const list = provider === "codex" ? CODEX_PERMISSION_CHOICES
+    : provider === "antigravity" ? ANTIGRAVITY_PERMISSION_CHOICES
+    : provider === "grok" ? GROK_PERMISSION_CHOICES
+    : PERMISSION_CHOICES;
+  return unattended ? list.filter(([p]) => p === "ask" || p === "bypass") : list;
+}
+function permissionLabel(provider, permission) {
+  if (!permission) return "";
+  const key = permission.startsWith("bypass") ? "bypass" : permission;
+  return permissionChoicesFor(provider).find(([v]) => v === key)?.[1]
+    || PERMISSION_CHOICES.find(([v]) => v === key)?.[1]
+    || permission;
+}
 // ACP_PERMISSIONS in src/board.ts: a Grok or Antigravity unattended card asks or allows once automatically; there is no edits or auto mode.
 const ACP_TERMINAL_DEFAULTS = "A card opened in the provider's own terminal uses the agent's default model and effort; this choice applies to its unattended runs and follow-ups.";
 const ACP_PERMISSION_CHOICES = PERMISSION_CHOICES.filter(([p]) => p === "ask" || p === "bypass");
@@ -92,40 +166,119 @@ permissionBox.addEventListener("change", syncPermissionHint);
 function setChoices(box, options, fallback = "") {
   const key = JSON.stringify(options);
   if (box.dataset.choices === key) return;
-  box.replaceChildren(...options.map(([value, text]) => el("option", { value, textContent: text })));
-  box.value = options.some(([v]) => v === box.dataset.want) ? box.dataset.want : fallback;
+  box.replaceChildren(...options.map(([value, text, disabled, title]) => el("option", { value, textContent: text, ...(disabled ? { disabled: true } : {}), ...(title ? { title } : {}) })));
+  const enabled = (v) => options.some(([val, , disabled]) => val === v && !disabled);
+  const first = options.find(([, , disabled]) => !disabled)?.[0] ?? "";
+  box.value = enabled(box.dataset.want) ? box.dataset.want : enabled(fallback) ? fallback : first;
   box.dataset.choices = key;
 }
 // Antigravity (F88; ANTIGRAVITY_* in src/acp.ts): only Opus, Argon (the user, 6 November 2026) and Carbon (the user, 14 November 2026),
 // and agy's three effort levels, with no "Default" entry, so a task never falls back to another of its models. Opus at high is preselected: agy offers no max.
 // Fix 11 (F92): a model menu offers short names, each running the newest version its provider lists (state.antigravityModels and
 // state.codex.short, from src/models.ts); the label names the id it runs now.
-const ANTIGRAVITY_EFFORTS = ["low", "medium", "high"];
+const ANTIGRAVITY_EFFORTS = ["low", "medium", "high", "xhigh", "max"];
 const codexShort = (name) => (state.codex?.short || []).find((n) => n.name === name);
 /** The card's model as Session details shows it: the short name and the id it runs now, e.g. "sol → gpt-6.1-sol". */
 // The exact id the card's launch sends (F92, 17 November 2026), also for a card on Default model: "Default model → gpt-6.1-sol".
 const modelText = (t) => t.runModel ? `${t.model || "Default model"} → ${t.runModel}` : t.model;
-// F88: what agy lists for its sign-in, as [value, label] (src/acp.ts antigravityModels): the user's three (Opus, Argon, Carbon) as short
-// names where it lists them, else agy's own ids; the three until it has answered. Only the user's three (ANTIGRAVITY_FAMILIES) take an effort.
-const AGY_FALLBACK = [["opus", "Opus (newest)"], ["argon", "Argon (newest)"], ["carbon", "Carbon (newest)"]];
+// F88: what agy lists for its sign-in, grouped by base model (src/acp.ts antigravityChoices) with per-model efforts (state.antigravityEfforts).
+const AGY_FALLBACK = [["neon", "Neon (newest)"], ["opus", "Opus (newest)"], ["argon", "Argon (newest)"], ["carbon", "Carbon (newest)"]];
 const agyModels = () => (state.antigravityModels?.length ? state.antigravityModels : AGY_FALLBACK);
-const agyEffort = (model) => AGY_FALLBACK.some(([m]) => m === model);
+function agyEffortsOf(model) {
+  if (!model || AGY_EFFORT_IN_ID.test(model)) return [];
+  if (state.antigravityEfforts && Object.prototype.hasOwnProperty.call(state.antigravityEfforts, model)) {
+    return state.antigravityEfforts[model];
+  }
+  const split = agyListedSplit().get(model);
+  if (split) return AGY_EFFORT_ORDER.filter((e) => split.efforts.includes(e));
+  if (AGY_FALLBACK.some(([m]) => m === model)) return model === "neon" ? ["low", "medium", "high", "xhigh"] : ["low", "medium", "high"];
+  return [];
+}
+/** Stable key for active limits at `now`, so expiring limits re-enable options automatically with no host message. */
+function activeLimitsKey(now = Date.now()) {
+  const lim = state.limits;
+  if (!lim || typeof lim !== "object") return "";
+  const parts = [];
+  for (const acct of Object.keys(lim).sort()) {
+    const entry = lim[acct];
+    if (!entry) continue;
+    const a = typeof accountLimit === "function" ? accountLimit(state, acct, now) : undefined;
+    if (a) parts.push(`a:${acct}:${a.window}:${a.until}:${a.untilKnown ? 1 : 0}`);
+    const models = entry.models;
+    if (models && typeof models === "object") {
+      for (const m of Object.keys(models).sort()) {
+        const ml = models[m];
+        if (ml && typeof ml.until === "number" && ml.until > now) parts.push(`m:${acct}:${m}:${ml.window}:${ml.until}:${ml.untilKnown ? 1 : 0}`);
+      }
+    }
+  }
+  return parts.join("|");
+}
+let lastChoicesRefs = null;
 function syncChoices() {
+  const now = Date.now();
+  const limitsSig = activeLimitsKey(now);
+  const cRefs = [
+    accountBox.value, modelBox.value, modelBox.dataset.want, effortBox.dataset.want, permissionBox.dataset.want,
+    modelBox.dataset.choices, effortBox.dataset.choices, permissionBox.dataset.choices,
+    orchestrator.box.checked, planFirst.box.checked, cardTerminal.box.checked, cardTerminal.box.disabled, !!selectedPlan,
+    state.codex, state.claudeModels, state.claudeEfforts, state.defaultModels, state.externalProviders,
+    state.acpCatalogs, state.grokModels, state.grokEfforts, state.antigravityModels, state.antigravityEfforts, state.antigravityListed,
+    state.autoStart, state.orchestratorEnabled, state.providerPanels, state.nativePanels, state.planningPrompt, state.planningPromptCodex,
+    limitsSig, state.hostTimezone, state.hostTimeOffsets,
+  ];
+  if (sameRefs(cRefs, lastChoicesRefs)) {
+    if (planFirst.box.checked) syncPlanPrompt();
+    return;
+  }
   const codex = isCodex(accountBox.value), acp = externalProvider(accountBox.value), models = state.codex?.models || [];
   // Unattended Grok or Antigravity (Orchestrator ticked) runs over ACP: the models, efforts and Ask its agent last advertised (run 0db6d1).
-  // In the provider's own terminal: Antigravity's two models and agy's efforts, Grok's own defaults, every permission mode (F88).
+  // In the provider's own terminal/panel: each provider's actual models, per-model effort levels and permission modes.
   const unattended = !!acp && orchestrator.box.checked, seen = unattended ? acpCatalog(accountBox.value) : undefined;
   const name = ACP_NAMES[acp] || "", unattendedModels = !unattended ? [] : acp === "grok" ? grokChoices(accountBox.value) : agyChoices(accountBox.value);
+  let modelLimited = false;
+  let modelNoteText = "";
+  const annotateModels = (acct, list, isClaude) => {
+    const defFallback = isClaude && typeof claudeDefaultFallback === "function" ? claudeDefaultFallback(state, acct, now) : undefined;
+    return list.map(([v, text]) => {
+      if (!v) {
+        if (defFallback && typeof limitDefaultLabel === "function") {
+          const label = limitDefaultLabel(defFallback.nextName, defFallback.limitedName);
+          return [v, label, false, label];
+        }
+        return [v, text, false];
+      }
+      const mLim = typeof modelLimit === "function" ? modelLimit(state, acct, v, text, now) : undefined;
+      if (mLim && typeof limitModelOptionText === "function") {
+        const label = limitModelOptionText(text, mLim, state, now);
+        return [v, label, true, label];
+      }
+      return [v, text, false];
+    });
+  };
+  let agyFixedEffort = false;
+  let unattendedEfforts = [];
   if (unattended) {
-    setChoices(modelBox, [defaultChoice(accountBox.value, !unattendedModels.length ? "Default model (none seen yet)" : undefined), ...unattendedModels]);
-    const unattendedEfforts = acp === "grok" ? grokEffortChoices(accountBox.value, modelBox.value) : agyEffortChoices(accountBox.value, modelBox.value);
-    setChoices(effortBox, [["", !unattendedEfforts.length ? "Default effort (none seen yet)" : "Default effort"], ...unattendedEfforts]);
+    const list = annotateModels(accountBox.value, [defaultChoice(accountBox.value, !unattendedModels.length ? "Default model (none seen yet)" : undefined), ...unattendedModels], false);
+    setChoices(modelBox, list);
+    unattendedEfforts = acp === "grok" ? grokEffortChoices(accountBox.value, modelBox.value) : agyEffortChoices(accountBox.value, modelBox.value);
+    if (acp === "antigravity" && agyModelHasFixedEffort(accountBox.value, modelBox.value)) {
+      agyFixedEffort = true;
+      setChoices(effortBox, [["", "Not adjustable"]]);
+    } else {
+      setChoices(effortBox, [["", !unattendedEfforts.length ? "Default effort (none seen yet)" : "Default effort"], ...unattendedEfforts]);
+    }
     // Ask runs it in the mode its agent advertised as asking first (askMode in src/acp.ts); an account that advertised none offers no Ask.
-    setChoices(permissionBox, ACP_PERMISSION_CHOICES.filter(([p]) => p !== "ask" || seen?.ask !== null), "bypass");
+    setChoices(permissionBox, permissionChoicesFor(acp, true).filter(([p]) => p !== "ask" || seen?.ask !== null), "bypass");
   } else if (acp === "antigravity") {
-    setChoices(modelBox, agyModels(), agyModels()[0][0]);
-    if (agyEffort(modelBox.value)) setChoices(effortBox, ANTIGRAVITY_EFFORTS.map((e) => [e, `${e} effort`]), "high");
-    else setChoices(effortBox, [["", "Default effort"]]);
+    setChoices(modelBox, annotateModels(accountBox.value, agyModels(), false), agyModels()[0][0]);
+    const agyEfforts = agyEffortsOf(modelBox.value);
+    if (agyEfforts.length) {
+      setChoices(effortBox, agyEfforts.map((e) => [e, agyEffortLabel(e)]), agyEfforts.includes("high") ? "high" : agyEfforts[0]);
+    } else {
+      agyFixedEffort = true;
+      setChoices(effortBox, [["", "Not adjustable"]]);
+    }
   } else if (codex && planFirst.box.checked && !orchestrator.box.checked) {
     // Plan first on Codex (the user, 12 November 2026): the newest Astra at ultra effort (src/board.ts add), shown and fixed while ticked.
     // The picks stay in data-want, so unticking brings them back.
@@ -134,17 +287,44 @@ function syncChoices() {
     setChoices(effortBox, [["ultra", "ultra effort"]], "ultra");
   } else {
     // A Grok terminal card: every Grok model (grokChoices; the host passes the pick as --model) and the picked model's effort levels
-    // (--reasoning-effort, since 3 December 2026).
-    setChoices(modelBox, [defaultChoice(accountBox.value), ...(acp ? grokChoices(accountBox.value) : codex ? codexChoices() : claudeModels())]);
+    // (--reasoning-effort, since 3 December 2026). On Claude, models at a usage limit on the selected account are greyed out (FR-26),
+    // Default stays pickable and names what it runs on, and a saved limited model falls back to Default with a one-line D2 note.
+    const acct = accountBox.value;
+    const isClaude = !acp && !codex;
+    const rawList = [defaultChoice(acct), ...(isClaude ? claudeModels() : acp ? grokChoices(acct) : codexChoices())];
+    const annotated = annotateModels(acct, rawList, isClaude);
+    setChoices(modelBox, annotated, "");
+    const wantModel = modelBox.dataset.want || "";
+    const wantRaw = rawList.find(([v]) => v === wantModel);
+    const wantLim = wantModel && typeof modelLimit === "function" ? modelLimit(state, acct, wantModel, wantRaw?.[1] || wantModel, now) : undefined;
+    modelLimited = !!wantLim && annotated.some(([v, , disabled]) => v === wantModel && disabled);
+    if (modelLimited) {
+      const defText = annotated.find(([v]) => v === "")?.[1] || "Default";
+      if (typeof limitModelFallbackNote === "function") {
+        modelNoteText = limitModelFallbackNote(wantRaw?.[1] || wantModel, acct, wantLim, defText, state, now);
+      }
+      const mark = `${acct}\0${wantModel}`;
+      if (modelBox.dataset.limited !== mark) {
+        modelBox.dataset.limited = mark;
+        effortBox.dataset.want = "";
+      }
+    }
     const efforts = acp ? [] : !codex ? claudeEffortsOf(modelBox.value) : modelBox.value ? codexModel(codexShort(modelBox.value)?.id || modelBox.value)?.efforts || [] : [...new Set(models.flatMap((m) => m.efforts))];
-    setChoices(effortBox, [["", "Default effort"], ...(acp ? grokEffortChoices(accountBox.value, modelBox.value) : efforts.map((e) => [e, `${e} effort`]))]);
+    setChoices(effortBox, [["", "Default effort"], ...(acp ? grokEffortChoices(acct, modelBox.value, true) : efforts.map((e) => [e, `${e} effort`]))]);
+    if (modelLimited && !effortBox.dataset.want && effortBox.value) effortBox.value = "";
   }
-  // Every provider starts on its most permissive mode (F81, F88).
-  if (!unattended) setChoices(permissionBox, codex ? CODEX_PERMISSION_CHOICES : PERMISSION_CHOICES, "bypass");
+  if (!modelLimited) delete modelBox.dataset.limited;
+  if (typeof modelLimitNote !== "undefined") {
+    if (modelLimitNote.textContent !== modelNoteText) modelLimitNote.textContent = modelNoteText;
+    modelLimitNote.hidden = !modelNoteText;
+  }
+  // Every provider starts on its most permissive mode (F81, F88), using each provider's own permission labels.
+  if (!unattended) setChoices(permissionBox, permissionChoicesFor(acp || (codex ? "codex" : "claude")), "bypass");
   const astraPlan = codex && planFirst.box.checked && !orchestrator.box.checked;
-  modelBox.disabled = effortBox.disabled = astraPlan;
+  modelBox.disabled = astraPlan;
+  effortBox.disabled = astraPlan || agyFixedEffort;
   modelBox.title = astraPlan ? PLAN_FIRST_ASTRA : !unattended ? "Model for new task" : seen?.models.length ? `Models ${accountBox.value} last advertised, ${stamp(seen.at)}${acp === "grok" ? ", and the others grok models lists" : ", and the others agy models lists"}` : unattendedModels.length ? (acp === "grok" ? "Models grok models lists for this profile" : "Models agy models lists") : `${name} lists no models until a session of this account has opened.`;
-  effortBox.title = astraPlan ? PLAN_FIRST_ASTRA : !unattended ? "Effort for new task" : seen?.efforts.length ? `Effort levels ${accountBox.value} last advertised, ${stamp(seen.at)}` : acp === "antigravity" && agyEffortChoices(accountBox.value, modelBox.value).length ? "Effort levels agy models lists" : `${name} lists no effort levels until a session of this account has opened.`;
+  effortBox.title = astraPlan ? PLAN_FIRST_ASTRA : agyFixedEffort ? AGY_FIXED_EFFORT_TIP : !unattended ? "Effort for new task" : seen?.efforts.length ? `Effort levels ${accountBox.value} last advertised, ${stamp(seen.at)}` : acp === "antigravity" && unattendedEfforts.length ? "Effort levels agy models lists" : `${name} lists no effort levels until a session of this account has opened.`;
   permissionBox.title = unattended ? "Permission mode for an unattended Grok or Antigravity card (orchestrator, plan step or worker). A card opened in the provider's own terminal uses that provider's permissions." + " " + (seen?.ask ? `Ask runs it in the agent's advertised mode ${seen.ask}.` : seen?.ask === null ? `${accountBox.value} advertises no mode that asks for approval, so Ask is not offered.` : "Ask runs it in a mode the agent advertises as asking first; an account that advertises none refuses Ask.") : "Permission mode for new task";
   // Plan first (F78): Claude's plan mode, or Astra at ultra effort on Codex; greyed out with the reason for a Grok or Antigravity account.
   planFirst.box.disabled = !!acp;
@@ -166,6 +346,16 @@ function syncChoices() {
   launchBox.hidden = (orchestrator.box.checked && state.orchestratorEnabled !== false) || !!selectedPlan || cardTerminal.box.checked || !hasProviderPanel(acp || (codex ? "codex" : undefined));
   syncPlanPrompt();
   syncPermissionHint();
+  if (typeof syncAccountColor === "function") syncAccountColor();
+  lastChoicesRefs = [
+    accountBox.value, modelBox.value, modelBox.dataset.want, effortBox.dataset.want, permissionBox.dataset.want,
+    modelBox.dataset.choices, effortBox.dataset.choices, permissionBox.dataset.choices,
+    orchestrator.box.checked, planFirst.box.checked, cardTerminal.box.checked, cardTerminal.box.disabled, !!selectedPlan,
+    state.codex, state.claudeModels, state.claudeEfforts, state.defaultModels, state.externalProviders,
+    state.acpCatalogs, state.grokModels, state.grokEfforts, state.antigravityModels, state.antigravityEfforts, state.antigravityListed,
+    state.autoStart, state.orchestratorEnabled, state.providerPanels, state.nativePanels, state.planningPrompt, state.planningPromptCodex,
+    limitsSig, state.hostTimezone, state.hostTimeOffsets,
+  ];
 }
 // Beside Add task: Haiku names the task. A task's Done when comes from Refine draft or Improve prompt, applied with the draft (below);
 // the Done When toggle that wrote one at Add task was removed on 28 November 2026 (plan "Redesign Done when", step 4).
@@ -217,8 +407,16 @@ function helperToggle(t, action, name, def, text) {
 }
 const titleSplit = helperToggle(autoTitle, "title", "Title", { model: "haiku", effort: "low", codex: "luna" },
   (name, effort) => effort === "low" ? `Title: ${name}` : `Title: ${name}·${effort}`);
+let lastHelperToggleRefs = null;
 /** Title's mouse-over, after a pick, an account change or the host's state. */
 function drawHelperToggles() {
+  const hRefs = [
+    accountBox.value, state.autoStart, state.actionPicks, state.accounts, state.codex, state.claudeModels,
+    state.externalProviders, state.acpCatalogs, state.grokModels, state.antigravityModels, state.antigravityEfforts, state.antigravityListed,
+    activeLimitsKey(),
+  ];
+  if (sameRefs(hRefs, lastHelperToggleRefs)) return;
+  lastHelperToggleRefs = hRefs;
   // On a Claude account no helper names the task: Claude Code does (card ca0778). The pick still applies to Generate title and the
   // other providers' tasks, so the mouse-over keeps naming it.
   titleSplit.draw(state.autoStart === false ? "Auto-start is off (entomatical.autoStart), so an untitled task is not named automatically. Type a title, or use Generate title with Haiku from the card's menu." : AUTO_TITLE_TIP,
@@ -282,7 +480,7 @@ const launchBox = launchChoice();
 launchBox.value = "panel";
 const startIn = new Map();
 // A card whose Resume offers the choice, and what the user picked there before pressing Resume (a redraw keeps it).
-const panelChoice = (t) => !!t.orchestrator && !t.provider && !t.headless && !t.openedBy && !t.battle && !t.planRun && !t.role && !t.council;
+const panelChoice = (t) => !!t.orchestrator && !t.provider && !t.headless && !t.openedBy && !t.planRun && !t.role && !t.council;
 const resumeIn = new Map();
 // Plan first (F78): the first turn runs in Claude's plan mode (permissions.defaultMode "plan" in the task's --settings file, src/board.ts
 // writeHooks), and the next turns in the permission mode picked above. Remembered like the tickboxes beside it; off by default.
@@ -320,19 +518,28 @@ const profileNote = el("p", { className: "muted profile-note", role: "status" })
 const profileListBody = el("div", { className: "muted" });
 const profileLists = el("details", { className: "profile-lists", hidden: true }, el("summary", { textContent: "Show all" }), profileListBody);
 const shownProfile = () => profileBox.value ? { ref: profileBox.value, revision: state.profiles?.entries.find((e) => e.ref === profileBox.value)?.revision } : undefined;
+let lastProfilesRefs = null;
 function syncProfiles() {
+  const pRefs = [state.profiles, accountBox.value, profileBox.value, profileBox.dataset.want, profileBox.dataset.choices, draftProfile, snapshotReady];
+  if (sameRefs(pRefs, lastProfilesRefs)) return;
   const p = state.profiles;
   if (snapshotReady && draftProfile && draftProfile.ref !== "provider-defaults" &&
       !p?.entries.some((e) => e.ref === draftProfile.ref && e.revision === draftProfile.revision)) draftProfile = null;
   profileBox.hidden = !p && draftProfile === undefined;
   profileNote.hidden = !p || draftProfile === null;
   profileLists.hidden = true;
-  if (profileBox.hidden) return;
+  if (profileBox.hidden) {
+    lastProfilesRefs = [state.profiles, accountBox.value, profileBox.value, profileBox.dataset.want, profileBox.dataset.choices, draftProfile, snapshotReady];
+    return;
+  }
   const choices = [["provider-defaults", "Provider defaults"], ...(p?.entries || []).map((e) => [e.ref, `${e.name} (${e.scope}) r${e.revision}`])];
   if (draftProfile === null) choices.unshift(["", "Choose a capability profile"]);
   setChoices(profileBox, choices, "provider-defaults");
   if (draftProfile !== undefined) profileBox.value = profileBox.dataset.want = draftProfile?.ref || "";
-  if (profileNote.hidden) return;
+  if (profileNote.hidden) {
+    lastProfilesRefs = [state.profiles, accountBox.value, profileBox.value, profileBox.dataset.want, profileBox.dataset.choices, draftProfile, snapshotReady];
+    return;
+  }
   const e = p.entries.find((x) => x.ref === profileBox.value), why = e?.blocked?.[accountBox.value], lists = (why && e.lists?.[accountBox.value]) || [];
   // The full choice in the mouse-over and at the start of the line: a 180 px side bar cuts the menu to "Docs reader (w…" (F110 finding F3).
   profileBox.title = profileBox.selectedOptions[0]?.textContent || "Capability profile for new task";
@@ -341,6 +548,7 @@ function syncProfiles() {
   profileNote.classList.toggle("asks", !!why || p.errors.length > 0);
   profileListBody.replaceChildren(...lists.map((x) => el("p", { textContent: x })));
   profileLists.hidden = !lists.length;
+  lastProfilesRefs = [state.profiles, accountBox.value, profileBox.value, profileBox.dataset.want, profileBox.dataset.choices, draftProfile, snapshotReady];
 }
 profileBox.addEventListener("change", () => {
   if (!profileBox.value) return;
@@ -349,72 +557,98 @@ profileBox.addEventListener("change", () => {
 accountBox.addEventListener("change", syncProfiles);
 // The linked Asana task (src/asana-board.ts): shown only when the workspace has an Asana project. Its context goes in with the first prompt.
 const asanaBox = Object.assign(choose("Asana task for new task", []), { id: "new-link" });
-let asanaGeneration;
+let asanaGeneration, lastAsanaRefs = null;
 function syncAsana() {
+  const aRefs = [state.asana, state.contextSource, asanaBox.dataset.choices];
+  if (sameRefs(aRefs, lastAsanaRefs)) return;
   const a = state.asana;
-  asanaBox.hidden = state.contextSource === "obsidian" || state.contextSource === "none" || !a;
+  asanaBox.hidden = state.contextSource === "obsidian" || state.contextSource === "github" || state.contextSource === "none" || !a;
   if (asanaGeneration !== a?.generation) {
     asanaGeneration = a?.generation;
     asanaBox.value = asanaBox.dataset.want = "";
     delete asanaBox.dataset.choices;
   }
-  if (!a) return;
+  if (!a) { lastAsanaRefs = [state.asana, state.contextSource, asanaBox.dataset.choices]; return; }
   const open = (a.tasks || []).map((t) => [t.gid, t.name]);
   setChoices(asanaBox, [["", a.error ? "Asana: not readable" : "No Asana task"], ["new", "New Asana task"], ...open]);
   asanaBox.title = a.error || `Asana project: ${a.projectName || ""}${a.truncated ? " (only the first 500 open tasks are listed)" : ""}`;
+  lastAsanaRefs = [state.asana, state.contextSource, asanaBox.dataset.choices];
 }
 asanaBox.addEventListener("change", () => { asanaBox.dataset.want = asanaBox.value; });
 // The selected Obsidian folder replaces the Asana selector for new cards.
 const obsidianBox = choose("Obsidian note for new task", []);
+let lastObsidianRefs = null;
 function syncObsidian() {
+  const oRefs = [state.obsidian, state.contextSource, obsidianBox.dataset.choices];
+  if (sameRefs(oRefs, lastObsidianRefs)) return;
   const o = state.obsidian;
   obsidianBox.hidden = state.contextSource !== "obsidian" || !o;
-  if (!o) return;
+  if (!o) { lastObsidianRefs = [state.obsidian, state.contextSource, obsidianBox.dataset.choices]; return; }
   obsidianBox.disabled = !!o.error;
   setChoices(obsidianBox, [["", o.error ? "Obsidian: not readable" : "No Obsidian note"], ["new", "New Obsidian note"], ...(o.notes || []).map((n) => [n, n])]);
   obsidianBox.title = o.error || `Obsidian folder: ${o.folderName || ""}${o.truncated ? " (only the first 500 notes are listed; choose a smaller folder)" : ""}`;
+  lastObsidianRefs = [state.obsidian, state.contextSource, obsidianBox.dataset.choices];
 }
 obsidianBox.addEventListener("change", () => { obsidianBox.dataset.want = obsidianBox.value; });
-// Under the composer's Link to menu: picks the Asana workspace, then the project (Entomatical: Choose Asana Project). Names the project once set.
-const asanaButton = Object.assign(button("Choose context source", () => send("contextSource"), "Choose an Asana project or Obsidian folder for new cards"), { className: "lnk" });
-function paintAsanaButton() {
-  const a = state.asana, o = state.obsidian;
-  asanaButton.textContent = state.contextSource === "obsidian" ? (!o ? "Choose context source" : o.error ? "Obsidian: not readable" : `Obsidian: ${o.folderName || "folder"}`) : state.contextSource === "none" || !a ? "Choose context source" : a.error ? "Asana: not readable" : `Asana: ${a.projectName || "project"}`;
-  asanaButton.title = (state.contextSource === "obsidian" ? o?.error : a?.error) || "Choose an Asana project or Obsidian folder for new cards";
+// Linked GitHub issue (FR-21, src/github-board.ts): shown when contextSource is "github".
+const githubBox = choose("GitHub issue for new task", []);
+const githubRefreshBtn = button("Refresh GitHub issues", () => send("githubRefresh"), "Refresh GitHub issues");
+githubRefreshBtn.className = "b b-ghost";
+const githubHint = el("span", { className: "muted cmp-limit-note", role: "status", hidden: true });
+const githubControls = el("div", { className: "row", hidden: true }, githubBox, githubRefreshBtn);
+let lastGithubRefs = null;
+function syncGithub() {
+  const gRefs = [state.github, state.contextSource, githubBox.dataset.choices];
+  if (sameRefs(gRefs, lastGithubRefs)) return;
+  const on = state.contextSource === "github";
+  const g = state.github;
+  githubControls.hidden = !on;
+  if (!on) {
+    githubHint.hidden = true;
+    lastGithubRefs = [state.github, state.contextSource, githubBox.dataset.choices];
+    return;
+  }
+  const issues = (g?.issues || []).map((i) => [String(i.number), `#${i.number} ${i.title}`]);
+  const firstLabel = g?.loading ? "Loading…" : g?.error ? "GitHub: not readable" : "No issue";
+  setChoices(githubBox, [["", firstLabel], ...issues]);
+  githubBox.disabled = !!g?.error || !!g?.loading;
+  githubBox.title = g?.error || (g?.repo?.nameWithOwner ? `GitHub: ${g.repo.nameWithOwner}` : "GitHub");
+  githubRefreshBtn.disabled = !!g?.loading;
+  const errText = g?.error || "";
+  if (githubHint.textContent !== errText) githubHint.textContent = errText;
+  githubHint.hidden = !errText;
+  lastGithubRefs = [state.github, state.contextSource, githubBox.dataset.choices];
 }
-// What Add task sends with `create`; Battle Royale (F105) sends the same fields with each of its messages.
+githubBox.addEventListener("change", () => { githubBox.dataset.want = githubBox.value; });
+// Context source dropdown in the composer: picks an Asana project, an Obsidian folder, GitHub, or no context source directly.
+const contextSourceBox = Object.assign(choose("Choose context source", []), { id: "new-context-source", className: "ctx-source" });
+contextSourceBox.addEventListener("change", () => {
+  const source = contextSourceBox.value;
+  contextSourceBox.value = "";
+  if (source) send("contextSource", { source });
+});
+let lastContextSourceRefs = null;
+function paintContextSource() {
+  const bRefs = [state.asana, state.obsidian, state.github, state.contextSource];
+  if (sameRefs(bRefs, lastContextSourceRefs)) return;
+  lastContextSourceRefs = bRefs;
+  const a = state.asana, o = state.obsidian, g = state.github;
+  const hasSource = state.contextSource === "obsidian" ? !!o : state.contextSource === "github" ? true : state.contextSource !== "none" && !!a;
+  const label = state.contextSource === "obsidian" ? (!o ? "Choose context source" : o.error ? "Obsidian: not readable" : `Obsidian: ${o.folderName || "folder"}`)
+    : state.contextSource === "github" ? (g?.error ? "GitHub: not readable" : g?.repo?.nameWithOwner ? `GitHub: ${g.repo.nameWithOwner}` : "GitHub")
+    : state.contextSource === "none" || !a ? "Choose context source" : a.error ? "Asana: not readable" : `Asana: ${a.projectName || "project"}`;
+  setChoices(contextSourceBox, [["", label], ["asana", "Asana project…"], ["obsidian", "Obsidian vault or folder…"], ["github", "GitHub"], ...(hasSource ? [["none", "No context source"]] : [])]);
+  contextSourceBox.value = "";
+  contextSourceBox.title = (state.contextSource === "obsidian" ? o?.error : state.contextSource === "github" ? g?.error : a?.error) || "Choose an Asana project or Obsidian folder for new cards";
+}
+// What Add task sends with `create`.
 const newTaskFields = () => ({ title: pendingTitle, prompt: promptBox.value, account: accountBox.value, model: modelBox.value, effort: effortBox.value, permission: permissionBox.value, profile: profileBox.hidden ? "" : profileBox.value, parentId, helpers: helperChain("new"),
   autoTitle: autoTitle.box.checked && !autoTitle.box.disabled,
   mayOpen: orchestrator.box.checked && state.orchestratorEnabled !== false, openIn: openInBox.hidden ? "terminal" : openInBox.value, planFirst: planFirst.box.checked && !planFirst.box.disabled, cardTerminal: cardTerminal.box.checked && !cardTerminal.box.disabled,
   ...(launchBox.hidden ? {} : { launchIn: launchBox.value }),
   asana: asanaBox.hidden ? "" : asanaBox.value, asanaProject: state.asana?.project, asanaGeneration: state.asana?.generation, obsidian: obsidianBox.hidden ? "" : obsidianBox.value,
-  // Only a reference: the host keeps the criteria it saved under this request (src/extension.ts boundDone).
-  ...(donePin ? { done: { requestId: donePin.requestId, kind: donePin.kind } } : {}) });
-// ---- The Done when applied with the new-task draft (plan "Redesign Done when", step 2) ----
-// Apply on a Refine or Improve result pins the box's text and the Done when proposed with it as one pair: { requestId, kind, text, goal,
-// conditions }. It is saved with the drafts, comes back with a refused Add task, and outlives the result's own view (Keep applied draft).
-let donePin = savedDrafts.donePin || undefined;
-/** Add task or Battle Royale was held back because the draft changed after its Done when was applied. */
-let pinRefused = false;
-const pinStale = () => !!donePin && donePin.text !== promptBox.value;
-const pinKey = () => donePin?.requestId || "";
-/** Apply: the entry remembers the pin it replaces, for Restore. A result with no saved Done when leaves the pin as it is. */
-function pinDone(entry, kind, target, text) {
-  if (target !== "new") return;
-  entry.pinBefore = donePin || null;
-  if (entry.done && entry.doneBindable !== false) donePin = { requestId: entry.requestId, kind, text, goal: entry.done.goal,
-    conditions: entry.done.conditions.map(({ text, evidence, check, basis, note }) => ({ text, evidence, check, basis, note })) };
-  pinRefused = false;
-}
-function unpinDone(entry, target) {
-  if (target !== "new" || entry.pinBefore === undefined) return;
-  donePin = entry.pinBefore || undefined; delete entry.pinBefore; pinRefused = false;
-}
-/** Carry the entire pin. The host reports oversized saved proposals before calling a helper. */
-const acceptedOf = (target) => target === "new" && donePin
-  ? { goal: donePin.goal, conditions: donePin.conditions.map(({ text, evidence, check }) => ({ text, evidence, check })) } : undefined;
-/** Sends the form as `type` and clears it, as Add task always has; the box always empties; the host refuses an empty prompt and a refusal puts the text back. */
-let battleSubmitted;
+  ...(githubControls.hidden || !githubBox.value ? {} : { githubIssue: Number(githubBox.value) }) });
+/** Sends the form as `create` and clears it; the box always empties; the host refuses an empty prompt and a refusal puts the text back. */
 const MAX_SAVED_CREATES = 10;
 const PENDING_CREATE_TTL_MS = 10 * 60 * 1000;
 const capMap = (map, max = MAX_SAVED_CREATES) => {
@@ -432,182 +666,31 @@ let latestCreate = pendingCreates.has(savedDrafts.latestCreate) ? savedDrafts.la
 // Compare the operator's draft choices. Snapshot-derived menu defaults can differ while the view loads.
 const createFormKey = () => JSON.stringify([
   promptBox.value, pendingTitle, parentId, draftAccount, draftProfile,
-  ...[modelBox, effortBox, permissionBox, asanaBox, obsidianBox].map((box) => box.dataset.want || ""),
+  ...[modelBox, effortBox, permissionBox, asanaBox, obsidianBox, githubBox].map((box) => box.dataset.want || ""),
   ...[autoTitle, planFirst, orchestrator].map(({ box }) => box.checked),
   cardTerminal.box.disabled ? cardTerminal.box.dataset.was === "true" : cardTerminal.box.checked,
-  helperChain("new"), pinKey(),
+  helperChain("new"),
 ]);
-/** A draft edited after its Done when was applied is not sent: the form asks for a refreshed proposal, or for the Done when to be removed. */
-const heldForDone = () => { if (!pinStale()) return false; pinRefused = true; refreshRefinement("new"); return true; };
 const submitTask = (type) => {
-  if (taskButton.disabled || heldForDone()) return;
+  if (taskButton.disabled) return;
   const fields = newTaskFields();
-  const helpers = { compilation: compilations.get("new"), refinement: refinements.get("new"), pin: donePin };
-  if (type === "create") {
-    fields.createId = latestCreate = newRequestId();
-    fields.profileRevision = shownProfile()?.revision;
-    // F140: the picks, not what a fixed menu shows (Plan first on Codex); the host keeps them for the next form in this workspace.
-    fields.lastUsed = { model: modelBox.dataset.want || "", effort: effortBox.dataset.want || "", permission: permissionBox.dataset.want || "" };
-  } else {
-    battleSubmitted = { ...helpers, at: Date.now(), knownBattles: new Set((state.tasks || []).map((t) => t.battle).filter(Boolean)) };
-    send(type, fields);
-  }
+  const helpers = { compilation: compilations.get("new"), refinement: refinements.get("new") };
+  fields.createId = latestCreate = newRequestId();
+  fields.profileRevision = shownProfile()?.revision;
+  // F140: the picks, not what a fixed menu shows (Plan first on Codex); a used-up model saves what actually ran.
+  const astraPlan = isCodex(accountBox.value) && planFirst.box.checked && !orchestrator.box.checked;
+  fields.lastUsed = { model: astraPlan ? modelBox.dataset.want || "" : modelBox.value, effort: astraPlan ? effortBox.dataset.want || "" : effortBox.value, permission: permissionBox.dataset.want || "" };
   const filled = promptBox.value.trim(); promptBox.value = ""; grow(promptBox);
   // A Mic still running went with the task (the user, 3 December 2026): it is stopped, and its late text stays out of the emptied box.
   if (recording) { dropDictation = true; liveText = ""; send("dictateCancel"); }
-  if (filled) { pendingTitle = ""; parentId = ""; draftAccount = draftProfile = undefined; asanaBox.value = asanaBox.dataset.want = ""; obsidianBox.value = obsidianBox.dataset.want = ""; orchestrator.box.checked = false; openInBox.value = launchBox.value = "panel"; donePin = undefined; pinRefused = false; clearRefinement("new"); clearCompilation("new"); }
-  if (type === "create") {
-    pendingCreates.set(latestCreate, { message: { type, ...fields }, ...helpers, emptyForm: createFormKey(), at: Date.now() });
-    capMap(pendingCreates);
-    saveDrafts(); // Save the cleared composer and its pending submission together before dispatch.
-    send(type, fields);
-  } else if (filled) saveDrafts();
+  if (filled) { pendingTitle = ""; parentId = ""; draftAccount = draftProfile = undefined; asanaBox.value = asanaBox.dataset.want = ""; obsidianBox.value = obsidianBox.dataset.want = ""; githubBox.value = githubBox.dataset.want = ""; orchestrator.box.checked = false; openInBox.value = launchBox.value = "panel"; clearRefinement("new"); clearCompilation("new"); }
+  pendingCreates.set(latestCreate, { message: { type, ...fields }, ...helpers, emptyForm: createFormKey(), at: Date.now() });
+  capMap(pendingCreates);
+  saveDrafts(); // Save the cleared composer and its pending submission together before dispatch.
+  send(type, fields);
   if (filled) render();
 };
 const addTask = () => submitTask("create");
-// Battle Royale (F105, the user, 14 November 2026): the button right after Add task, and its two-step warning in a popup inside the board.
-// The host (src/extension.ts, src/arena.ts) answers battlePrepare with battleReady or battleRefused; battleWarn gives every running card its
-// 30 seconds, battleCancel calls that off, and battle clears the arena and starts the contestants. The button shows only with the setting
-// entomatical.battleRoyale.enabled on (state.battleRoyale: { size, clearArena }). The user, 17 November 2026: "a lot more offensive and
-// aggressive and sarcastic", ten ways per text box, rotated: each opening of the popup takes the next set, and the tip moves on with it.
-const BATTLE_TIPS = [
-  (n) => `Attention, crawler! Press this and ${n} models fight over your one prompt at top effort, each in its own card terminal. Your wallet has been notified. It is crying.`,
-  (n) => `The "I can't write a decent prompt so I'll throw ${n} models at it" button. Go on, you've earned it. Not really.`,
-  (n) => `Press me, coward. ${n} models, one prompt, and not a single brain cell involved. Yours, specifically.`,
-  (n) => `${n} models doing a job one could do, because you can't make a damn decision. Classic you.`,
-  (n) => `For when one model ignoring your vague garbage prompt isn't enough. Now ${n} of them can ignore it at once.`,
-  (n) => `Click here to set fire to ${n} models' worth of tokens. Very mature. Very adult. Very broke.`,
-  (n) => `Oh, you again? Fine. ${n} models, one prompt, and your bank account as the guaranteed loser.`,
-  (n) => `Side effects include ${n} times the bill and zero times the competence on your end of the keyboard.`,
-  (n) => `Hire ${n} geniuses to clean up the mess you typed. They'll still blame you. Rightly.`,
-  (n) => `Go ahead, press it. Nothing says "senior developer" like ${n} AIs doing your homework while you eat crisps.`,
-];
-const BATTLE_OPENS = [
-  "WARNING, CRAWLER! Put the mouse down and step away from the button, you absolute walnut.",
-  "Oh look, it's you again. Bored? Broke? Both? Let's find out.",
-  "Congratulations, genius. You found the most expensive button in this whole damn extension.",
-  "Hey, dumbass. Quick reality check before you set your money on fire.",
-  "Wow. Couldn't pick one model, so you're hiring all of them? Peak leadership.",
-  "Listen up, you magnificent waste of electricity.",
-  "Ah, Battle Royale: the button for people whose prompts are too weak for one model.",
-  "STOP. Read this. Yes, actually read it. I know that's hard for you.",
-  "Back for more? Your bank called. It wants a restraining order.",
-  "Alright, big shot. So your prompt deserves a whole damn tournament now?",
-];
-const BATTLE_CLOSES = [
-  "Is this a good idea? No. Proceed anyway, like you always do?",
-  "Any sane developer would press No. So, Yes?",
-  "Your call, champ. It's always your call, and look where that got you.",
-  "Press Yes if you hate money. Press No if you own one working brain cell.",
-  "Go on. Make the worst decision of your afternoon.",
-  "Proceed? I'm not your mother, but she'd say no too.",
-  "Think it over. Ha, kidding, you never do. Proceed?",
-  "Yes or No. Even you can manage two buttons.",
-  "Last chance to pretend you're a responsible adult. Proceed?",
-  "Do it. I dare you. Coward.",
-];
-// What happens, said every time whatever the insult around it: with the arena cleared, and without.
-const battleFacts = (n, clear) => clear
-  ? `Here is what you're about to do. One: every running card on every board in this window gets 30 seconds to save its work. Two: they're shut down and parked in Review, where you can resume them later if you can be bothered. Three: leftover agent processes are hunted down and killed. Four: ${n} absurdly expensive models get your one prompt, every permission, and nobody to stop them.`
-  : `Here is what you're about to do: ${n} absurdly expensive models get your one prompt, every permission, and nobody to stop them. Your running cards are left alone, so they get to fight the newcomers for memory and rate limits too.`;
-const BATTLE_SECONDS = [
-  (n) => `New achievement: Money Is No Object! Oh, you must be SO rich. Your reward: the same answer, ${n} times, slightly different.`,
-  (n) => `Achievement unlocked: Can't Pick A Model! ${n} answers incoming, and you'll still copy-paste the wrong one.`,
-  (n) => `Bold. Stupid, but bold. ${n} models are sharpening their knives over your half-baked prompt.`,
-  (n) => `You actually pressed Yes. Of course you did. ${n} times the tokens, same old you.`,
-  (n) => `Fantastic. ${n} frontier models are about to read the prompt you wrote in four seconds. They're embarrassed for you.`,
-  (n) => `Achievement unlocked: Climate Villain! ${n} data centres just sighed in unison.`,
-  (n) => `Oh good, you're committed. To being wrong, mostly. ${n} contestants are warming up.`,
-  (n) => `Brave little crawler. ${n} models enter, one answer survives, and you still won't read it properly.`,
-  (n) => `Look at you, CEO of ${n} robots and still unable to name a variable.`,
-  (n) => `Yes? Really? Fine. ${n} models, one prompt, and a bill you'll pretend not to see.`,
-];
-const BATTLE_GOS = [
-  "Yes, I'm sure! Now make them fight!",
-  "Yes, burn my money!",
-  "Yes, I have no self-control!",
-  "Yes, I'm an idiot, release them!",
-  "Do it, I hate my wallet!",
-  "Yes! Let the bloodbath begin!",
-  "Fight, you expensive bastards!",
-  "Yes, and I won't read any of it!",
-  "Unleash hell (and the invoice)!",
-  "Yes, I'm sure, stop judging me!",
-];
-let battleRound = Math.floor(Math.random() * BATTLE_TIPS.length); // where the rotation starts in this webview
-const battleSize = () => state.battleRoyale?.size || 4;
-const battleButton = button("Battle Royale", () => openBattle(), BATTLE_TIPS[battleRound](battleSize()));
-battleButton.className = "battle-button"; // the neon look (battle.css)
-battleButton.hidden = true; // until the host says the setting is on
-const battleNote = el("p", { role: "alert", className: "battle-note", hidden: true }); // a refused battlePrepare or battleWarn says why here
-const battleText = el("p", { id: "battle-text" });
-const battleCount = el("p", { className: "muted", hidden: true });
-const battleWater = el("p", { className: "battle-water", hidden: true });
-const battleYes = button("Yes", () => battleYesClicked());
-const battleNo = button("No", () => closeBattle(true));
-battleYes.className = "danger";
-const battleDialog = attrs(el("div", { className: "battle-dialog", role: "dialog" }, battleText, battleCount, battleWater, el("div", { className: "row" }, battleYes, battleNo)),
-  { "aria-modal": "true", "aria-labelledby": "battle-text" });
-const battleOverlay = el("div", { className: "battle-overlay", hidden: true }, battleDialog);
-let battleStep = 0; // 0 closed, 1 the first text, 2 after the first Yes (the cards have been warned)
-let waterTimer, water = 0;
-const paintWater = () => { battleWater.textContent = `Estimated water about to evaporate: ${water.toLocaleString("en-US")} litres`; };
-function openBattle() {
-  if (taskButton.disabled || heldForDone()) return;
-  battleNote.hidden = true; battleNote.textContent = "";
-  // An empty prompt goes straight to the host, which refuses it as it refuses an empty Add task.
-  if (!promptBox.value.trim()) { submitTask("battle"); return; }
-  battleStep = 1;
-  battleButton.classList.add("battle-armed");
-  const i = battleRound % BATTLE_OPENS.length, n = battleSize(), clear = state.battleRoyale?.clearArena !== false;
-  battleText.textContent = `${BATTLE_OPENS[i]} ${battleFacts(n, clear)} ${BATTLE_CLOSES[i]}`;
-  battleText.dataset.round = String(i); // the second text and the last Yes come from the same set
-  battleCount.hidden = battleWater.hidden = true; battleCount.textContent = "";
-  battleYes.textContent = "Yes";
-  battleOverlay.hidden = false;
-  send("battlePrepare", newTaskFields());
-  battleNo.focus();
-}
-function battleYesClicked() {
-  if (taskButton.disabled) { closeBattle(true); return; }
-  if (battleStep === 1) {
-    battleStep = 2;
-    send("battleWarn", newTaskFields());
-    const i = Number(battleText.dataset.round);
-    battleText.textContent = BATTLE_SECONDS[i](battleSize()) + (state.battleRoyale?.clearArena !== false ? " The arena is being swept while you read this." : "");
-    battleYes.textContent = BATTLE_GOS[i];
-    // Millions of litres, rising by silly amounts several times a second; one fixed silly number when motion is reduced.
-    const still = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
-    water = still ? 8675309 : 3000000 + Math.floor(Math.random() * 5000000);
-    paintWater(); battleWater.hidden = false;
-    clearInterval(waterTimer);
-    if (!still) waterTimer = setInterval(() => { water += 1000 + Math.floor(Math.random() * 250000); paintWater(); }, 150);
-    battleNo.focus();
-    return;
-  }
-  closeBattle(false);
-  submitTask("battle");
-}
-/** Closes the popup and puts the button back. `cancel`: No or Escape, which calls off the warning the first Yes sent. The prompt stays. */
-function closeBattle(cancel) {
-  if (!battleStep) return;
-  if (cancel && battleStep === 2) send("battleCancel", newTaskFields());
-  battleStep = 0;
-  battleRound++; battleButton.title = BATTLE_TIPS[battleRound % BATTLE_TIPS.length](battleSize()); // the next set, the tip with it
-  clearInterval(waterTimer); waterTimer = undefined;
-  battleOverlay.hidden = true;
-  battleButton.classList.remove("battle-armed");
-  battleButton.focus();
-}
-document.addEventListener("keydown", (e) => {
-  if (!battleStep) return;
-  if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); closeBattle(true); return; }
-  // Tab stays inside the popup while it is open.
-  if (e.key === "Tab") {
-    const keys = [battleYes, battleNo], i = keys.indexOf(document.activeElement);
-    e.preventDefault(); keys[(i + (e.shiftKey ? keys.length - 1 : 1)) % keys.length].focus();
-  }
-}, true);
 // Handlers use statement bodies: a DOM0 handler that returns false cancels the keystroke.
 promptBox.onkeydown = (e) => { if (e.key === "Enter" && e.ctrlKey) addTask(); };
 // All providers use the same draft. Provider and local-model choices are persisted by the host.

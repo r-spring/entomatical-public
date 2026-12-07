@@ -3,7 +3,7 @@
 import * as crypto from "crypto";
 import * as fs from "fs";
 import * as path from "path";
-import { execFileSync, spawnSync } from "child_process";
+import { spawnSync } from "child_process";
 import type { PlanFile, PlanCard } from "./plan";
 import type { Catalogue } from "./checks";
 import type { Governance } from "./orchestrator";
@@ -64,7 +64,7 @@ export interface Manifest {
 }
 export interface PlanApproval { id: string; hash: string; manifest: Manifest }
 const HASH_CHUNK = 1 << 20; // 1 MiB chunked reads/copies so large plan inputs never allocate a single huge buffer
-const MAX_PLAN_INPUT_BYTES = 50 << 20; // 50 MiB cap for synchronous plan input retention
+const MAX_PLAN_INPUT_BYTES = 50 << 20; // 50 MiB cap for synchronous plan input retention (and the most a git blob read may buffer)
 const GIT_TIMEOUT_MS = 20_000;
 
 class InputSizeError extends Error {}
@@ -76,18 +76,28 @@ function resolveSourceFile(repo: string, rel: string): string {
   if (!real.startsWith(root + path.sep) || !fs.statSync(real).isFile()) throw new Error(`Plan source is not a file in the repository: ${rel}`);
   return real;
 }
+/** Hashes by file identity: the same path with the same size, mtime, ctime and inode is not read again (launch checks re-verify every input). */
+const HASH_CACHE_MAX = 256;
+const hashCache = new Map<string, { stamp: string; hash: string }>();
 function hashFile(file: string): string {
-  const h = crypto.createHash("sha256");
   const fd = fs.openSync(file, "r");
   try {
+    const st = fs.fstatSync(fd), stamp = `${st.size}:${st.mtimeMs}:${st.ctimeMs}:${st.ino}`;
+    const hit = hashCache.get(file);
+    if (hit?.stamp === stamp) return hit.hash;
+    const h = crypto.createHash("sha256");
     const buf = Buffer.allocUnsafe(HASH_CHUNK);
     for (;;) {
       const n = fs.readSync(fd, buf, 0, buf.length, null);
       if (!n) break;
       h.update(n === buf.length ? buf : buf.subarray(0, n));
     }
+    const hash = h.digest("hex");
+    hashCache.delete(file);
+    if (hashCache.size >= HASH_CACHE_MAX) hashCache.delete(hashCache.keys().next().value!);
+    hashCache.set(file, { stamp, hash });
+    return hash;
   } finally { fs.closeSync(fd); }
-  return h.digest("hex");
 }
 export const sourceHash = (repo: string, rel: string) => hashFile(resolveSourceFile(repo, rel));
 
@@ -95,6 +105,7 @@ function writeChunk(fd: number, buf: Buffer, len: number) {
   let pos = 0;
   while (pos < len) pos += fs.writeSync(fd, buf, pos, len - pos);
 }
+const RENAME_WAIT = new Int32Array(new SharedArrayBuffer(4));
 function atomicRename(tmp: string, target: string) {
   for (let attempt = 1; ; attempt++) {
     try {
@@ -103,8 +114,7 @@ function atomicRename(tmp: string, target: string) {
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code;
       if (attempt >= 4 || (code !== "EPERM" && code !== "EBUSY")) throw err;
-      const until = Date.now() + 50 * attempt;
-      while (Date.now() < until);
+      Atomics.wait(RENAME_WAIT, 0, 0, 50 * attempt); // sleeps without spinning a core
     }
   }
 }
@@ -138,24 +148,20 @@ function copyFileChecked(src: string, target: string, expectedHash: string, name
     fs.closeSync(srcFd);
   }
 }
+/** One git call reads the blob, capped at the retention limit (a larger blob ends the read with ENOBUFS); nothing is written unless it hashes right. */
 function gitCatFileChecked(repo: string, object: string, target: string, expectedHash: string, name: string): boolean {
-  const sizeText = execFileSync(programPath("git"), ["cat-file", "-s", object], { cwd: repo, windowsHide: true, timeout: GIT_TIMEOUT_MS, stdio: ["ignore", "pipe", "ignore"] }).toString("utf8").trim();
-  const size = Number(sizeText);
-  if (!Number.isFinite(size) || size < 0) return false;
-  if (size > MAX_PLAN_INPUT_BYTES) throw new InputSizeError(`Plan input ${name} exceeds the 50 MiB retention limit.`);
+  const res = spawnSync(programPath("git"), ["cat-file", "blob", object], { cwd: repo, windowsHide: true, timeout: GIT_TIMEOUT_MS, maxBuffer: MAX_PLAN_INPUT_BYTES, stdio: ["ignore", "pipe", "ignore"] });
+  if ((res.error as NodeJS.ErrnoException | undefined)?.code === "ENOBUFS") throw new InputSizeError(`Plan input ${name} exceeds the 50 MiB retention limit.`);
+  if (res.error || res.status !== 0 || !res.stdout) return false;
+  const blob = res.stdout;
+  if (crypto.createHash("sha256").update(blob).digest("hex") !== expectedHash) return false;
   const tmp = `${target}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
   let dstFd: number | undefined;
   try {
     dstFd = fs.openSync(tmp, "w");
-    const res = spawnSync(programPath("git"), ["cat-file", "blob", object], { cwd: repo, windowsHide: true, timeout: GIT_TIMEOUT_MS, stdio: ["ignore", dstFd, "ignore"] });
-    if (res.error || res.status !== 0) {
-      fs.closeSync(dstFd); dstFd = undefined;
-      fs.rmSync(tmp, { force: true });
-      return false;
-    }
+    writeChunk(dstFd, blob, blob.length);
     fs.fsyncSync(dstFd);
     fs.closeSync(dstFd); dstFd = undefined;
-    if (hashFile(tmp) !== expectedHash) { fs.rmSync(tmp, { force: true }); return false; }
     atomicRename(tmp, target);
     return true;
   } catch (err) {

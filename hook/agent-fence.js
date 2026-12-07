@@ -7,7 +7,8 @@
 // are not understood), so it stops a role's mistakes, not an attacker; move to a real tokenizer if a fenced role is seen getting past it.
 // PowerShell cmdlets (Remove-Item, Set-Content) are not word-matched either: in the PowerShell tool only the git rules hold.
 const fs = require("fs");
-const path = require("path");
+let _path;
+const getPath = () => (_path ??= require("path"));
 const READ_ONLY = new Set(["ab-reviewer", "ab-mapper", "ab-test-gate", "ab-host-investigator"]);
 // the user, 15 November 2026: a card's node_modules is a link to the main checkout's (linkModules, src/git.ts), and `npm ci` empties
 // node_modules before it installs. On 14 November card ba055b followed a plan step's "First run `npm ci`" and deleted the packages of
@@ -15,22 +16,39 @@ const READ_ONLY = new Set(["ab-reviewer", "ab-mapper", "ab-test-gate", "ab-host-
 // shortcut: `npm --prefix <dir> ci` and a folder change the words do not show (a script, `git -C`) are not followed.
 const CLEAN_INSTALL = new Set(["ci", "clean-install", "ic", "install-clean", "isntall-clean"]);
 const MOVE = /^(?:cd|pushd|sl|chdir|Set-Location|Push-Location)\s+(?:-(?:Literal)?Path\s+)?(.+)$/i;
+const NPM_ANY_RE = /npm/i;
+const NPM_WORD_RE = /\bnpm(?:\.cmd)?\b/i;
+const NPM_BIN_RE = /^npm(\.cmd)?$/i;
+const GIT_BIN_RE = /^git(\.exe)?$/i;
+const QUOTES_RE = /^(["'])(.*)\1$/;
+const GIT_BASH_DRIVE_RE = /^\/([A-Za-z])(?=\/|$)/;
+const SEP_RE = /&&|\|\||[;|\n]/;
+const WS_RE = /\s+/;
+const DOTDOT_RE = /(^|[\\/])\.\.([\\/]|$)/;
+const SAFE_ENTO_SUB_RE = /\.entomatical[\\/](wt[\\/][A-Za-z0-9_-]+|tmp)[\\/]./;
 const SHARED = "[agent fence] node_modules here is a link to the main checkout's packages, which every card shares: npm ci would delete them "
   + "for all of them. The packages are already installed, so skip this step and go on. Only if this branch changes package-lock.json: remove "
   + "the link itself first (Windows: cmd /c rmdir node_modules; Linux: rm node_modules), then run npm ci.";
 
 /** True when the words are npm's clean install: the first word after "npm" that is not an option is ci or one of its aliases. */
-const cleanInstall = (words) => /^npm(\.cmd)?$/i.test(words[0] ?? "") && CLEAN_INSTALL.has(words.slice(1).find((w) => !w.startsWith("-")));
+const cleanInstall = (words) => {
+  if (!NPM_BIN_RE.test(words[0] ?? "")) return false;
+  for (let i = 1; i < words.length; i++) {
+    if (!words[i].startsWith("-")) return CLEAN_INSTALL.has(words[i]);
+  }
+  return false;
+};
 
 /** The folder a cd or Set-Location segment moves to from dir, or dir when the segment is none. gitBash: read /c/… as c:/… (the Bash tool on Windows). */
 function moved(dir, segment, gitBash = false) {
-  const to = MOVE.exec(segment)?.[1].trim().replace(/^(["'])(.*)\1$/, "$2");
+  const to = MOVE.exec(segment)?.[1].trim().replace(QUOTES_RE, "$2");
   if (!to) return dir;
-  return path.resolve(dir, gitBash ? to.replace(/^\/([A-Za-z])(?=\/|$)/, "$1:") : to);
+  return getPath().resolve(dir, gitBash ? to.replace(GIT_BASH_DRIVE_RE, "$1:") : to);
 }
 
 /** True when npm run in dir would work on a linked node_modules: npm's folder is the nearest one above with a node_modules or a package.json. */
 function sharedModules(dir) {
+  const path = getPath();
   for (let d = path.resolve(dir); ; d = path.dirname(d)) {
     try { return fs.lstatSync(path.join(d, "node_modules")).isSymbolicLink(); } catch { /* none here */ }
     if (fs.existsSync(path.join(d, "package.json")) || path.dirname(d) === d) return false;
@@ -40,12 +58,10 @@ function sharedModules(dir) {
 const REPO_CHANGING = new Set(["commit", "checkout", "switch", "merge", "stash", "reset", "rebase", "add", "rm", "mv", "cherry-pick", "clean",
   "restore", "pull", "revert", "apply", "am"]);
 const WRITERS = new Set(["rm", "mv", "mkdir", "tee", "touch", "truncate"]);
-// The two-character separators first, so "||" is not read as two pipes.
-const SEPARATORS = ["&&", "||", ";", "|", "\n"];
 
 /** The git verb of a segment's words: the first word after "git" that is not an option, skipping the value of -C and -c. */
 function gitVerb(words) {
-  if (!/^git(\.exe)?$/i.test(words[0] ?? "")) return undefined;
+  if (!GIT_BIN_RE.test(words[0] ?? "")) return undefined;
   for (let i = 1; i < words.length; i++) {
     if (words[i] === "-C" || words[i] === "-c") {
       const quote = words[++i]?.[0];
@@ -72,7 +88,7 @@ function target(words) {
  * True when a target word names .entomatical state or a .claude folder. A path inside a worktree (.entomatical/wt/<id>/…) is not state,
  * nor one inside the workspace's temporary folders (.entomatical/tmp/…), where scratch copies now go (src/workspace.ts, 13 Nov 2026).
  */
-const isState = (word) => word.includes(".claude") || (word.includes(".entomatical") && (/(^|[\\/])\.\.([\\/]|$)/.test(word) || !/\.entomatical[\\/](wt[\\/][A-Za-z0-9_-]+|tmp)[\\/]./.test(word)));
+const isState = (word) => word.includes(".claude") || (word.includes(".entomatical") && (DOTDOT_RE.test(word) || !SAFE_ENTO_SUB_RE.test(word)));
 
 const deny = (permissionDecisionReason) => ({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason } });
 
@@ -81,15 +97,20 @@ const deny = (permissionDecisionReason) => ({ hookSpecificOutput: { hookEventNam
  * and the ab-* rules in an ab-* sub-agent. linked is sharedModules, passed in for tests.
  */
 function fence(event, linked = sharedModules) {
-  const type = event?.agent_type;
+  const tool = event?.tool_name;
   const command = event?.tool_input?.command;
-  if (!(event?.tool_name === "Bash" || event?.tool_name === "PowerShell") || typeof command !== "string") return undefined;
+  if ((tool !== "Bash" && tool !== "PowerShell") || typeof command !== "string") return undefined;
+  const type = event.agent_type;
   const ab = typeof type === "string" && type.startsWith("ab-");
+  if (!ab && !NPM_WORD_RE.test(command)) return undefined;
   let dir = typeof event.cwd === "string" ? event.cwd : "";
-  const segments = SEPARATORS.reduce((parts, sep) => parts.flatMap((p) => p.split(sep)), [command]);
-  for (const segment of segments) {
-    const words = segment.trim().split(/\s+/);
-    if (dir) dir = moved(dir, segment.trim(), event.tool_name === "Bash" && process.platform === "win32");
+  const gitBash = tool === "Bash" && process.platform === "win32";
+  const segments = command.split(SEP_RE);
+  for (let s = 0; s < segments.length; s++) {
+    const trimmed = segments[s].trim();
+    if (!trimmed) continue;
+    const words = trimmed.split(WS_RE);
+    if (dir) dir = moved(dir, trimmed, gitBash);
     if (dir && cleanInstall(words) && linked(dir)) return deny(SHARED);
     if (!ab) continue;
     if (words[0] === "cd") continue; // cd changes nothing, and its folder may be any path
@@ -102,11 +123,23 @@ function fence(event, linked = sharedModules) {
   return undefined;
 }
 
-if (require.main === module) {
-  let data = "";
+function readStdin(cb) {
+  try {
+    cb(fs.readFileSync(0, "utf8"));
+    return;
+  } catch (e) {
+    if (e && e.code !== "EAGAIN") { cb(""); return; }
+  }
+  const chunks = [];
   process.stdin.setEncoding("utf8");
-  process.stdin.on("error", () => {}).on("data", (c) => (data += c)).on("end", () => {
+  process.stdin.on("error", () => {}).on("data", (c) => chunks.push(c)).on("end", () => cb(chunks.join("")));
+}
+
+if (require.main === module) {
+  readStdin((data) => {
     try {
+      if (!data || (!data.includes("ab-") && !NPM_ANY_RE.test(data))) return;
+      if (!data.includes('"Bash"') && !data.includes('"PowerShell"')) return;
       const out = fence(JSON.parse(data) ?? {});
       if (out) process.stdout.write(JSON.stringify(out));
     } catch { /* fail open: the command runs as asked */ }

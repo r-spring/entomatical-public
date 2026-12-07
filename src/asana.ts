@@ -13,8 +13,8 @@ export const NOTES_CAP = 6000, COMMENT_CAP = 800, COMMENTS = 10, REPLY_CAP = 300
 const PAGE = 100, MAX_PAGES = 5;
 
 export interface AsanaTask { gid: string; name: string; url?: string }
-export interface AsanaLink { gid: string; name: string; url?: string }
-type Fetch = (url: string, init?: { method?: string; headers?: Record<string, string>; body?: string; signal?: AbortSignal }) => Promise<{ ok: boolean; status: number; json(): Promise<any> }>;
+interface AsanaLink { gid: string; name: string; url?: string }
+type Fetch = (url: string, init?: { method?: string; headers?: Record<string, string>; body?: string; signal?: AbortSignal; redirect?: "error" }) => Promise<{ ok: boolean; status: number; json(): Promise<any> }>;
 
 export class Asana {
   constructor(private readonly token: string, private readonly fetchFn: Fetch = (globalThis as any).fetch, private readonly timeoutMs = 20_000) {
@@ -27,6 +27,7 @@ export class Asana {
       headers: { Authorization: `Bearer ${this.token}`, Accept: "application/json", ...(data ? { "Content-Type": "application/json" } : {}) },
       body: data ? JSON.stringify({ data }) : undefined,
       signal: AbortSignal.timeout(this.timeoutMs),
+      redirect: "error",
     });
     const body = await r.json().catch(() => ({}));
     if (!r.ok) {

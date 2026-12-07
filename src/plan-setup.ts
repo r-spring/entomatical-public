@@ -1,5 +1,6 @@
 // Run-only overlays. Effective provider settings and the resulting plan are still checked by Board.checkPlan.
-import { VAR_CAP } from "./plan";
+import { MAX_EACH, VAR_CAP } from "./plan";
+import type { InputValues } from "./plan-contract";
 
 type ObjectValue = Record<string, unknown>;
 const object = (value: unknown): value is ObjectValue => !!value && typeof value === "object" && !Array.isArray(value) &&
@@ -9,14 +10,14 @@ const runtime = ["account", "model", "effort", "permission"];
 const control = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/;
 
 /** Omission preserves the source; null or empty runtime values remove an override. Never modifies either input. */
-export function applyPlanSetup(raw: unknown, draft: unknown): { raw: unknown; vars: Record<string, string> } | { errors: string[] } {
+export function applyPlanSetup(raw: unknown, draft: unknown): { raw: unknown; vars: InputValues } | { errors: string[] } {
   if (!object(raw)) return { errors: ["The selected plan must be a JSON object."] };
   if (!object(draft)) return { errors: ["Plan setup must be an object."] };
   const errors: string[] = [];
   const allowed = (value: ObjectValue, keys: string[], where: string) => {
     for (const key of Object.keys(value)) if (!keys.includes(key)) errors.push(`${where}: unknown field "${key}".`);
   };
-  allowed(draft, ["defaults", "vars", "steps", "reviewer", "judge", "scribe", "order", "dependencies"], "Plan setup");
+  allowed(draft, ["defaults", "vars", "inputs", "steps", "reviewer", "judge", "scribe", "order", "dependencies"], "Plan setup");
   let result: ObjectValue;
   try { result = structuredClone(raw); } catch { return { errors: ["The selected plan must contain cloneable JSON data."] }; }
   const settings = (value: unknown, target: ObjectValue, keys: string[], where: string) => {
@@ -32,13 +33,31 @@ export function applyPlanSetup(raw: unknown, draft: unknown): { raw: unknown; va
     }
   };
   if (own(draft, "defaults")) settings(draft.defaults, result, runtime, "Defaults");
-  const vars: Record<string, string> = {};
+  const vars: InputValues = {};
   if (own(draft, "vars")) {
     if (!object(draft.vars)) errors.push("Variables must be an object of declared variable names and text values.");
+    else if (raw.v === 2 && Object.keys(draft.vars).length) errors.push("v2 uses typed inputs instead of vars.");
     else for (const [name, value] of Object.entries(draft.vars)) {
       if (!object(raw.vars) || !own(raw.vars, name)) errors.push(`The plan has no variable "${name}".`);
       else if (typeof value !== "string" || value.length > VAR_CAP || control.test(value)) errors.push(`Variable "${name}" must be text up to ${VAR_CAP} characters without control characters.`);
       else Object.defineProperty(vars, name, { value, enumerable: true, configurable: true, writable: true });
+    }
+  }
+  if (own(draft, "inputs")) {
+    if (raw.v !== 2) errors.push("Typed inputs require a v2 plan.");
+    else if (!object(draft.inputs)) errors.push("Inputs must be an object of declared input names and typed values.");
+    else for (const [name, value] of Object.entries(draft.inputs)) {
+      if (!object(raw.inputs) || !own(raw.inputs, name)) { errors.push(`The plan has no input "${name}".`); continue; }
+      const def = raw.inputs[name];
+      if (!object(def) || (def.type !== "text" && def.type !== "list")) continue;
+      if (def.type === "text") {
+        if (typeof value !== "string" || value.length > VAR_CAP || control.test(value)) errors.push(`Input "${name}" must be text up to ${VAR_CAP} characters without control characters.`);
+        else Object.defineProperty(vars, name, { value, enumerable: true, configurable: true, writable: true });
+      } else {
+        if (!Array.isArray(value) || value.length > MAX_EACH || !value.every((item) => typeof item === "string" && item.trim() && item.length <= VAR_CAP && !control.test(item)))
+          errors.push(`Input "${name}" must be a list of up to ${MAX_EACH} nonblank items without control characters.`);
+        else Object.defineProperty(vars, name, { value: [...value], enumerable: true, configurable: true, writable: true });
+      }
     }
   }
   if (own(draft, "steps")) {

@@ -38,6 +38,7 @@
  */
 import { ANTIGRAVITY_FAMILIES, antigravityChoices, antigravityTakesEffort } from "./acp";
 import { newestOf } from "./models";
+import { alive as pidAlive, sleep as pause } from "./sessions";
 import { createHash, randomUUID } from "crypto";
 import * as fs from "fs";
 import * as net from "net";
@@ -50,6 +51,8 @@ export interface PanelHost {
   installed(id: string): boolean;
   /** Activates the extension and returns what it exports; undefined when it is not installed here. */
   activate(id: string): Promise<unknown>;
+  /** Returns the extension's exports only if it is already active (never triggers activation); used by passive background polling. */
+  exportsIfActive?(id: string): unknown;
   command(id: string, ...args: unknown[]): Promise<unknown>;
   /** The URI VS Code makes for a folder (vscode.Uri.file(...).toString()). */
   fileUri(file: string): string;
@@ -59,6 +62,14 @@ export interface PanelHost {
   post(url: string, headers: Record<string, string>, body: string): Promise<{ status: number; text: string }>;
   /** Whether this window has an editor tab of that webview type open. Absent: the host cannot tell, and the chat stays where it is. */
   webviewTab?(viewType: string): boolean;
+  /** Whether an editor tab of that webview type is the active tab of the active editor group. */
+  webviewTabActive?(viewType: string): boolean;
+  /** Closes every open editor tab of that webview type (used to recover a dead or sidebar-detached tab). */
+  closeWebviewTab?(viewType: string): Promise<void>;
+  /** Whether the board's own sidebar view is currently visible (used to detect Antigravity hijacking the sidebar). */
+  boardSidebarVisible?(): boolean;
+  /** Timeout for Antigravity UI commands before attempting recovery or failing; defaults to 10 s. */
+  commandTimeoutMs?: number;
   sleep?(ms: number): Promise<void>;
   platform?: NodeJS.Platform;
 }
@@ -66,14 +77,13 @@ export interface PanelHost {
 /** One conversation as the extension reports it. */
 export interface PanelConversation {
   running: boolean;
+  /** Paused waiting for the user to answer a question or approve an action. */
+  waiting?: boolean;
   /** The folders it works in, normalized (normalFolder). */
   folders: string[];
   projectId?: string;
   created?: number;
   lastInput?: number;
-  /** How many steps the extension holds of it, and when it last changed there (agyStore.ts compares them with agy's store). */
-  steps?: number;
-  modified?: number;
   /** Its last turn was cancelled, or ended with an error. */
   cancelled?: boolean;
   failed?: boolean;
@@ -96,6 +106,8 @@ export interface ProviderPanel {
   close?(conversation: string, cwd: string, timeoutMs: number): Promise<void>;
   /** The conversations the extension can report on now, by id. One it does not list is unknown, not finished. */
   conversations?(): Promise<Map<string, PanelConversation>>;
+  /** Recovers an orphaned editor tab left open across a window reload or extension host restart once the provider's server is ready. */
+  recoverStaleTab?(isDisposed?: () => boolean): Promise<boolean>;
 }
 
 /** What a card keeps about its panel conversation (Task.providerPanel). */
@@ -115,7 +127,6 @@ export const GROK_INNER = path.join(os.homedir(), ".entomatical", "grok-inner");
 /** The relay's pending start, and each carried session's <id>.json and <id>.sock. */
 export const GROK_RELAY_DIR = path.join(os.homedir(), ".entomatical", "grok-relay");
 const HUB_SERVICE = "exa.language_server_pb.LanguageServerService";
-const pause = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 /** A folder URI or path in one form, so the extension's two spellings (file:///c:/… and file:///c%3A/…) and a path compare equal. */
 export function normalFolder(folder: string, platform: NodeJS.Platform = process.platform): string {
@@ -131,24 +142,78 @@ export function normalFolder(folder: string, platform: NodeJS.Platform = process
   return platform === "win32" ? s.toLowerCase() : s;
 }
 
-/** GetAllCascadeTrajectories' answer as conversations. Anything that is not plainly idle counts as running (see the file comment). */
+type AgyRawSummary = {
+  status?: unknown; killed?: unknown; notFullyIdle?: unknown; hasActiveChildren?: unknown; hasRunningSubagents?: unknown; backgroundTaskCount?: unknown;
+  waitingSteps?: unknown;
+  createdTime?: unknown; lastUserInputTime?: unknown; latestExecutorTerminationReason?: unknown;
+  workspaces?: unknown;
+  trajectoryMetadata?: { workspaceUris?: unknown; projectId?: string; parentConversationId?: unknown; rootConversationId?: unknown };
+};
+
+/** Whether an Antigravity trajectory summary has at least one step paused waiting for user input or approval. */
+const agySummaryWaiting = (s: AgyRawSummary): boolean =>
+  s.killed !== true && Array.isArray(s.waitingSteps) && s.waitingSteps.length > 0;
+
+/** Whether an Antigravity trajectory summary itself reports active work (own turn, subagents, swarm children, or background tasks). */
+const agySummaryRunning = (s: AgyRawSummary): boolean =>
+  s.killed !== true && (
+    s.status !== "CASCADE_RUN_STATUS_IDLE"
+    || s.notFullyIdle === true
+    || s.hasActiveChildren === true
+    || s.hasRunningSubagents === true
+    || (typeof s.backgroundTaskCount === "number" && s.backgroundTaskCount > 0)
+    || agySummaryWaiting(s)
+  );
+
+/** GetAllCascadeTrajectories' answer as conversations. Anything not plainly idle, or with a running descendant (subagent/swarm), counts as running. */
 export function antigravityConversations(answer: unknown, platform: NodeJS.Platform = process.platform): Map<string, PanelConversation> {
   const out = new Map<string, PanelConversation>();
   const all = (answer as { trajectorySummaries?: unknown })?.trajectorySummaries;
   if (!all || typeof all !== "object") return out;
   const time = (v: unknown) => { const t = typeof v === "string" ? Date.parse(v) : NaN; return Number.isFinite(t) ? t : undefined; };
+  const parents = new Map<string, string>(), roots = new Map<string, string>();
+  const activeChildren: string[] = [];
+  const waitingChildren: string[] = [];
   for (const [id, raw] of Object.entries(all as Record<string, unknown>)) {
     if (!raw || typeof raw !== "object") continue;
-    const s = raw as { status?: unknown; createdTime?: unknown; lastUserInputTime?: unknown; latestExecutorTerminationReason?: unknown;
-      stepCount?: unknown; lastModifiedTime?: unknown; workspaces?: unknown; trajectoryMetadata?: { workspaceUris?: unknown; projectId?: string } };
+    const s = raw as AgyRawSummary;
     const listed = [...(Array.isArray(s.workspaces) ? s.workspaces.map((w) => (w as { workspaceFolderAbsoluteUri?: unknown })?.workspaceFolderAbsoluteUri) : []),
       ...(Array.isArray(s.trajectoryMetadata?.workspaceUris) ? s.trajectoryMetadata.workspaceUris : [])];
     const reason = typeof s.latestExecutorTerminationReason === "string" ? s.latestExecutorTerminationReason : "";
-    out.set(id, { running: s.status !== "CASCADE_RUN_STATUS_IDLE",
+    const waiting = agySummaryWaiting(s);
+    const running = agySummaryRunning(s);
+    const parent = typeof s.trajectoryMetadata?.parentConversationId === "string" && s.trajectoryMetadata.parentConversationId && s.trajectoryMetadata.parentConversationId !== id
+      ? s.trajectoryMetadata.parentConversationId : undefined;
+    const root = typeof s.trajectoryMetadata?.rootConversationId === "string" && s.trajectoryMetadata.rootConversationId && s.trajectoryMetadata.rootConversationId !== id
+      ? s.trajectoryMetadata.rootConversationId : undefined;
+    if (parent) parents.set(id, parent);
+    if (root) roots.set(id, root);
+    if (running && (parent || root)) activeChildren.push(id);
+    if (waiting && (parent || root)) waitingChildren.push(id);
+    out.set(id, { running, ...(waiting ? { waiting: true } : {}),
       folders: [...new Set(listed.filter((u): u is string => typeof u === "string" && !!u).map((u) => normalFolder(u, platform)))],
       projectId: s.trajectoryMetadata?.projectId, created: time(s.createdTime), lastInput: time(s.lastUserInputTime),
-      steps: typeof s.stepCount === "number" ? s.stepCount : undefined, modified: time(s.lastModifiedTime),
       cancelled: reason.endsWith("_USER_CANCELED") || undefined, failed: reason.endsWith("_ERROR") || undefined });
+  }
+  for (const childId of activeChildren) {
+    const root = roots.get(childId);
+    if (root) { const entry = out.get(root); if (entry) entry.running = true; }
+    const seen = new Set<string>([childId]);
+    for (let cur = parents.get(childId); cur && !seen.has(cur); cur = parents.get(cur)) {
+      seen.add(cur);
+      const entry = out.get(cur);
+      if (entry) entry.running = true;
+    }
+  }
+  for (const childId of waitingChildren) {
+    const root = roots.get(childId);
+    if (root) { const entry = out.get(root); if (entry) { entry.waiting = true; entry.running = true; } }
+    const seen = new Set<string>([childId]);
+    for (let cur = parents.get(childId); cur && !seen.has(cur); cur = parents.get(cur)) {
+      seen.add(cur);
+      const entry = out.get(cur);
+      if (entry) { entry.waiting = true; entry.running = true; }
+    }
   }
   return out;
 }
@@ -156,11 +221,12 @@ export function antigravityConversations(answer: unknown, platform: NodeJS.Platf
 /** The Antigravity extension's panel, driven through its commands and its window's local server. */
 export function antigravityPanel(host: PanelHost): ProviderPanel {
   const sleep = host.sleep ?? pause, platform = host.platform ?? process.platform;
-  /** patient: a start waits up to 10 s for the server of a window that has just opened; the board's regular question does not. */
-  const hub = async (method: string, body: object, patient = false): Promise<unknown> => {
-    const named = (a: { port?: unknown; csrfToken?: unknown } | undefined): a is { port: number; csrfToken: string } => !!a && typeof a.port === "number" && !!a.port && typeof a.csrfToken === "string";
-    let api = await host.activate(ANTIGRAVITY_EXTENSION) as { port?: unknown; csrfToken?: unknown } | undefined;
-    for (let i = 0; patient && !named(api) && i < 20; i++) { await sleep(500); api = await host.activate(ANTIGRAVITY_EXTENSION) as typeof api; }
+  const named = (a: { port?: unknown; csrfToken?: unknown } | undefined): a is { port: number; csrfToken: string } => !!a && typeof a.port === "number" && !!a.port && typeof a.csrfToken === "string";
+  /** patient: a start waits up to 10 s for the server of a window that has just opened; passive: background polling does not force activation. */
+  const hub = async (method: string, body: object, patient = false, passive = false): Promise<unknown> => {
+    const readApi = () => (passive && host.exportsIfActive ? Promise.resolve(host.exportsIfActive(ANTIGRAVITY_EXTENSION)) : host.activate(ANTIGRAVITY_EXTENSION)) as Promise<{ port?: unknown; csrfToken?: unknown } | undefined>;
+    let api = await readApi();
+    for (let i = 0; patient && !named(api) && i < 20; i++) { await sleep(500); api = await readApi(); }
     if (!named(api))
       throw new Error("The Antigravity extension named no local server to ask (it may still be starting).");
     const r = await host.post(`http://127.0.0.1:${api.port}/${HUB_SERVICE}/${method}`,
@@ -168,7 +234,7 @@ export function antigravityPanel(host: PanelHost): ProviderPanel {
     if (r.status !== 200) throw Object.assign(new Error(`Antigravity's server answered ${r.status} to ${method}.`), { status: r.status });
     try { return JSON.parse(r.text || "{}"); } catch { throw new Error(`Antigravity's server answered ${method} with text that is not JSON.`); }
   };
-  const conversations = async () => antigravityConversations(await hub("GetAllCascadeTrajectories", {}), platform);
+  const conversations = async (passive = false) => antigravityConversations(await hub("GetAllCascadeTrajectories", {}, false, passive), platform);
   const panelModel = async (model: string, effort?: string) => {
     type Configs = { clientModelConfigs?: { modelId: string; modelOrAlias?: { model?: string } }[] };
     let { clientModelConfigs = [] } = await hub("GetCascadeModelConfigData", {}, true) as Configs;
@@ -176,12 +242,24 @@ export function antigravityPanel(host: PanelHost): ProviderPanel {
     // twenty 1 s later). An empty list is "not yet", so it is asked again for 10 s before a model is called not offered.
     for (let i = 0; !clientModelConfigs.length && i < 20; i++) { await sleep(500); ({ clientModelConfigs = [] } = await hub("GetCascadeModelConfigData", {}) as Configs); }
     const ids = clientModelConfigs.map(c => c.modelId).filter(Boolean);
-    // Older cards store a family and a separate effort. Current cards store the exact picker ID.
+    // Older cards store a family and a separate effort; current cards store a base id + effort or an exact picker ID.
     let id = model;
+    const stripEffort = (s: string) => s.replace(/-(low|medium|high|xhigh|max)$/, "");
+    const hasEffortSuffix = (s: string) => /-(low|medium|high|xhigh|max)$/.test(s);
+    const pickVariant = (base: string) => {
+      const want = effort ? `${base}-${effort}` : `${base}-high`;
+      return ids.includes(want) ? want : effort ? want : ids.find(c => stripEffort(c) === base) ?? want;
+    };
     if (ANTIGRAVITY_FAMILIES.includes(model)) {
       const newest = newestOf("antigravity", model, ids);
-      if (newest) id = newest.replace(/-(low|medium|high)$/, "") + "-" + (effort || "high");
-    } else if (antigravityTakesEffort(model) && (effort || !ids.includes(model))) id = model + "-" + (effort || "high");
+      if (newest) id = pickVariant(stripEffort(newest));
+    } else if (effort && !hasEffortSuffix(model) && ids.includes(`${model}-${effort}`)) {
+      id = `${model}-${effort}`;
+    } else if (effort && ids.includes(model) && !hasEffortSuffix(model)) {
+      throw new Error(`The Antigravity panel does not offer ${model} at ${effort} effort.`);
+    } else if (!ids.includes(model) && (effort || antigravityTakesEffort(model) || ids.some(c => stripEffort(c) === model))) {
+      id = pickVariant(model);
+    }
     const selected = clientModelConfigs.find(c => c.modelId === id)?.modelOrAlias?.model;
     if (!selected) throw new Error(`The Antigravity panel does not offer ${model}${effort ? ` at ${effort} effort` : ""}.`);
     return selected;
@@ -231,29 +309,129 @@ export function antigravityPanel(host: PanelHost): ProviderPanel {
     }
     return false;
   };
+  const commandTimeoutMs = host.commandTimeoutMs ?? 10_000;
+  let tabMove: Promise<boolean> | undefined;
+  let openSeq = 0;
+  const runCommand = async (id: string, args: unknown[], timeoutMs: number, label: string): Promise<void> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        host.command(id, ...args),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error(`${label} did not respond in ${Math.round(timeoutMs / 1000)} s.`)), timeoutMs);
+          timer.unref?.();
+        }),
+      ]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  };
   /**
    * The chat in an editor tab, as Claude's and Codex's conversations are, in every window (29 November 2026). The extension
    * has one chat per window and its own command to move it between the side bar and a tab; the command is not in its manifest (read
-   * from 1.13.0) and moves it back when the tab is open, so it runs only while there is no tab. A build without the command keeps
-   * the side bar.
+   * from 1.13.0 and 1.14.0) and moves it back when the tab is open, so concurrent callers share one move and it runs only while there
+   * is no tab. Returns true when a fresh editor tab was created. A build without the command keeps the side bar.
    */
-  const tab = async () => {
-    if (!host.webviewTab || host.webviewTab(ANTIGRAVITY_TAB)) return;
+  const tab = async (): Promise<boolean> => {
+    if (!host.webviewTab || host.webviewTab(ANTIGRAVITY_TAB)) return false;
+    if (tabMove) return tabMove;
+    const run = (async () => {
+      try {
+        await host.activate(ANTIGRAVITY_EXTENSION); // its commands exist only once it is active
+        if (host.webviewTab!(ANTIGRAVITY_TAB)) return false; // appeared while activating
+        await runCommand("antigravity.moveBetweenEditorAndSidebar", [], commandTimeoutMs, "Moving the Antigravity panel to an editor tab");
+        for (let i = 0; !host.webviewTab!(ANTIGRAVITY_TAB) && i < 10; i++) await sleep(50);
+        return host.webviewTab!(ANTIGRAVITY_TAB);
+      } catch {
+        return false; // no such command, or move failed: the side bar view, as before
+      }
+    })();
+    tabMove = run;
+    try { return await run; } finally { if (tabMove === run) tabMove = undefined; }
+  };
+  const waitTabActive = async (): Promise<boolean> => {
+    if (!host.webviewTabActive) return true;
+    for (let i = 0; i < 6; i++) {
+      if (host.webviewTabActive(ANTIGRAVITY_TAB)) return true;
+      await sleep(50);
+    }
+    return host.webviewTabActive(ANTIGRAVITY_TAB);
+  };
+  const recreateTab = async (): Promise<boolean> => {
+    if (!host.closeWebviewTab || !host.webviewTab) return false;
+    await host.closeWebviewTab(ANTIGRAVITY_TAB);
+    // Let Antigravity's editorPanel.onDidDispose reset its isSidebarVisible flag before toggling back to an editor tab.
+    for (let i = 0; host.webviewTab(ANTIGRAVITY_TAB) && i < 10; i++) await sleep(50);
+    await sleep(100);
+    return tab();
+  };
+  /**
+   * Brings the Antigravity editor tab forward and opens `conversation` (or focuses the chat when omitted). Recovers once from a
+   * wedged or sidebar-hijacked editor tab by closing and recreating it, re-asserts `openConversation` on a freshly created tab whose
+   * startup route can otherwise overwrite the target, and (on interactive Focus) calls `toggleChatFocus("focus")` afterwards because
+   * Antigravity's own `openConversation` focuses the input before navigating.
+   */
+  const openInPanel = async (conversation?: string, { focusAfter = false, supersede = false } = {}): Promise<void> => {
+    const seq = ++openSeq;
+    const stale = () => supersede && seq !== openSeq;
+    await host.activate(ANTIGRAVITY_EXTENSION);
+    if (stale()) return;
+    let freshTab = await tab();
+    if (stale()) return;
+
+    const invoke = (timeoutMs: number) => conversation
+      ? runCommand("antigravity.openConversation", [conversation], timeoutMs, "The Antigravity panel")
+      : runCommand("antigravity.toggleChatFocus", ["focus"], timeoutMs, "The Antigravity panel");
+
+    const hadTab = !!host.webviewTab?.(ANTIGRAVITY_TAB);
+    const wasSidebar = host.boardSidebarVisible?.() === true;
+    let recovered = false;
+
     try {
-      await host.activate(ANTIGRAVITY_EXTENSION); // its commands exist only once it is active
-      await host.command("antigravity.moveBetweenEditorAndSidebar");
-    } catch { /* no such command: the side bar view, as before */ }
+      await invoke(freshTab ? commandTimeoutMs * 2 : commandTimeoutMs);
+    } catch (err) {
+      if (stale()) return;
+      if (!hadTab || !host.closeWebviewTab) throw err;
+      freshTab = await recreateTab();
+      recovered = true;
+      if (stale()) return;
+      await invoke(freshTab ? commandTimeoutMs * 2 : commandTimeoutMs);
+    }
+    if (stale()) return;
+
+    // A zombie editor tab (left open after Antigravity's sidebar view took over as the main instance) stays inactive or causes
+    // Antigravity to hijack the board's sidebar instead of revealing the editor tab. Close and recreate it once.
+    if (!recovered && hadTab && host.closeWebviewTab) {
+      const tabActive = await waitTabActive();
+      const stoleSidebar = wasSidebar && host.boardSidebarVisible?.() === false;
+      if (stale()) return;
+      if (!tabActive || stoleSidebar) {
+        freshTab = await recreateTab();
+        if (stale()) return;
+        await invoke(freshTab ? commandTimeoutMs * 2 : commandTimeoutMs);
+        if (stale()) return;
+      }
+    }
+
+    if (conversation && freshTab) {
+      await sleep(250);
+      if (stale()) return;
+      await invoke(commandTimeoutMs);
+      if (stale()) return;
+    }
+
+    if (conversation && focusAfter) {
+      await runCommand("antigravity.toggleChatFocus", ["focus"], commandTimeoutMs, "The Antigravity panel").catch(() => undefined);
+    }
   };
   const sendDirect = async (conversation: string, text: string, requestedModel: string) => {
-    await tab();
-    await host.command("antigravity.openConversation", conversation);
+    await openInPanel(conversation);
     await hub("SendUserCascadeMessage", { cascadeId: conversation, items: [{ text }],
       cascadeConfig: { plannerConfig: { planModel: requestedModel } } });
   };
   const send = async (conversation: string, text: string, _cwd?: string, model?: string, effort?: string) => {
     if (platform === "linux") return sendDirect(conversation, text, await panelModel(model || antigravityChoices()[0][0], effort));
-    await tab();
-    await host.command("antigravity.openConversation", conversation); // loads it too: a reloaded window's server has not read it yet
+    await openInPanel(conversation); // loads it too: a reloaded window's server has not read it yet
     await sleep(500);
     const was = (await conversations()).get(conversation)?.lastInput ?? 0;
     await host.command("antigravity.addContext", text);
@@ -264,7 +442,19 @@ export function antigravityPanel(host: PanelHost): ProviderPanel {
       throw new Error("The message is in the Antigravity panel's box, but the panel did not send it. Press Enter there.");
   };
   return {
-    extension: ANTIGRAVITY_EXTENSION, name: ANTIGRAVITY_PANEL_NAME, drives: true, conversations: () => conversations(),
+    extension: ANTIGRAVITY_EXTENSION, name: ANTIGRAVITY_PANEL_NAME, drives: true, conversations: () => conversations(true),
+    async recoverStaleTab(isDisposed = () => false) {
+      if (openSeq !== 0 || isDisposed() || !host.installed(ANTIGRAVITY_EXTENSION) || !host.webviewTab?.(ANTIGRAVITY_TAB) || !host.closeWebviewTab) return false;
+      const readApi = () => (host.exportsIfActive ? Promise.resolve(host.exportsIfActive(ANTIGRAVITY_EXTENSION)) : host.activate(ANTIGRAVITY_EXTENSION)) as Promise<{ port?: unknown; csrfToken?: unknown } | undefined>;
+      let api = await readApi();
+      for (let i = 0; !named(api) && i < 60; i++) {
+        await sleep(500);
+        if (openSeq !== 0 || isDisposed() || !host.webviewTab(ANTIGRAVITY_TAB)) return false;
+        api = await readApi();
+      }
+      if (!named(api) || openSeq !== 0 || isDisposed() || !host.webviewTab(ANTIGRAVITY_TAB)) return false;
+      try { return await recreateTab(); } catch { return false; }
+    },
     async start(cwd, prompt, _title, repo, model, effort) {
       // Older cards can lack a saved model. On Linux the hub requires one, so use the board menu's default.
       const pick = model || (platform === "linux" ? antigravityChoices()[0][0] : undefined);
@@ -282,12 +472,39 @@ export function antigravityPanel(host: PanelHost): ProviderPanel {
       return cascadeId;
     },
     async open(conversation) {
-      await tab();
-      if (conversation) await host.command("antigravity.openConversation", conversation);
-      else await host.command("antigravity.toggleChatFocus");
+      await openInPanel(conversation, { focusAfter: true, supersede: true });
     },
     send,
-    async stop(conversation) { await hub("CancelCascadeInvocation", { cascadeId: conversation }); },
+    async stop(conversation) {
+      // Cancel any running child/swarm trajectories of this conversation as well, so Stop ends the whole swarm.
+      try {
+        const answer = await hub("GetAllCascadeTrajectories", {}) as { trajectorySummaries?: Record<string, AgyRawSummary> };
+        const summaries = answer?.trajectorySummaries;
+        if (summaries && typeof summaries === "object") {
+          const parents = new Map<string, string>();
+          for (const [id, s] of Object.entries(summaries)) {
+            const p = s?.trajectoryMetadata?.parentConversationId;
+            if (typeof p === "string" && p && p !== id) parents.set(id, p);
+          }
+          const isDescendant = (id: string, root: unknown): boolean => {
+            if (root === conversation) return true;
+            const seen = new Set<string>([id]);
+            for (let cur = parents.get(id); cur && !seen.has(cur); cur = parents.get(cur)) {
+              if (cur === conversation) return true;
+              seen.add(cur);
+            }
+            return false;
+          };
+          for (const [id, s] of Object.entries(summaries)) {
+            if (id === conversation || !s || !agySummaryRunning(s)) continue;
+            if (isDescendant(id, s.trajectoryMetadata?.rootConversationId)) {
+              await hub("CancelCascadeInvocation", { cascadeId: id }).catch(() => undefined);
+            }
+          }
+        }
+      } catch { /* best effort; still cancel the main conversation below */ }
+      await hub("CancelCascadeInvocation", { cascadeId: conversation });
+    },
   };
 }
 
@@ -315,24 +532,30 @@ function relayCommand(sock: string, command: object): Promise<void> {
 }
 
 /** One carried session's state file, as the Grok relay writes it (wrapper/entomatical-grok.js). */
-export type GrokRelayState = { pid?: unknown; cwd?: unknown; running?: unknown; cancelled?: unknown; failed?: unknown; launch?: unknown; updated?: unknown };
-const alive = (pid: unknown) => {
-  if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) return false;
-  try { process.kill(pid, 0); return true; } catch (e) { return (e as NodeJS.ErrnoException).code === "EPERM"; }
-};
+export type GrokRelayState = { pid?: unknown; cwd?: unknown; running?: unknown; waiting?: unknown; cancelled?: unknown; failed?: unknown; launch?: unknown; updated?: unknown };
+const alive = (pid: unknown) => typeof pid === "number" && pidAlive(pid);
 const RELAY_STATE_CACHE_LIMIT = 256;
 const DEAD_STATE_GRACE_MS = 5_000;
 const relayStateCache = new Map<string, { stamp: string; state?: GrokRelayState }>();
+const procStartCache = new Map<number, number>();
 const launchQueues = new Map<string, Promise<void>>();
 
 function relayStateLive(pid: unknown, state: GrokRelayState, fileMtimeMs: number, id: string, nameSet: Set<string>, now: number): boolean {
-  if (!alive(pid)) return false;
-  if (process.platform === "linux") {
+  if (!alive(pid)) {
+    if (typeof pid === "number") procStartCache.delete(pid);
+    return false;
+  }
+  if (process.platform === "linux" && typeof pid === "number") {
     // Detect PID reuse: a process that started well after the state file was written cannot be the relay that wrote it.
-    try {
-      const procSt = fs.statSync(`/proc/${pid}`);
-      if (procSt.ctimeMs > fileMtimeMs + 2_000) return false;
-    } catch { /* unreadable proc entry; fall through */ }
+    let ctimeMs = procStartCache.get(pid);
+    if (ctimeMs === undefined) {
+      try {
+        ctimeMs = fs.statSync(`/proc/${pid}`).ctimeMs;
+        if (procStartCache.size >= RELAY_STATE_CACHE_LIMIT) procStartCache.clear();
+        procStartCache.set(pid, ctimeMs);
+      } catch { /* unreadable proc entry; fall through */ }
+    }
+    if (ctimeMs !== undefined && ctimeMs > fileMtimeMs + 2_000) return false;
   }
   // A real relay writes `updated` and listens on `<id>.sock` immediately in carry(); missing socket past grace means the relay is gone.
   if (typeof state.updated === "string" && now - fileMtimeMs > DEAD_STATE_GRACE_MS && !nameSet.has(`${id}.sock`)) return false;
@@ -344,13 +567,35 @@ export function grokRelayStates(dir = GROK_RELAY_DIR): Map<string, GrokRelayStat
   const out = new Map<string, GrokRelayState>();
   let names: string[];
   try { names = fs.readdirSync(dir); } catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") return out; throw e; }
-  const nameSet = new Set(names);
-  const now = Date.now();
-  for (const key of [...relayStateCache.keys()]) {
-    if (path.dirname(key) === dir && !nameSet.has(path.basename(key))) relayStateCache.delete(key);
+  if (!names.length) {
+    if (relayStateCache.size) {
+      for (const key of [...relayStateCache.keys()]) {
+        if (path.dirname(key) === dir) relayStateCache.delete(key);
+      }
+    }
+    return out;
   }
+  let candidates: string[] | undefined;
   for (const name of names) {
     if (!name.endsWith(".json") || name === "pending.json" || name.startsWith("taken-") || name.startsWith("failed-")) continue;
+    (candidates ??= []).push(name);
+  }
+  if (!candidates) {
+    if (relayStateCache.size) {
+      for (const key of [...relayStateCache.keys()]) {
+        if (path.dirname(key) === dir) relayStateCache.delete(key);
+      }
+    }
+    return out;
+  }
+  const nameSet = new Set(names);
+  const now = Date.now();
+  if (relayStateCache.size) {
+    for (const key of [...relayStateCache.keys()]) {
+      if (path.dirname(key) === dir && !nameSet.has(path.basename(key))) relayStateCache.delete(key);
+    }
+  }
+  for (const name of candidates) {
     const file = path.join(dir, name);
     let st: fs.Stats;
     try { st = fs.statSync(file); } catch { relayStateCache.delete(file); continue; }
@@ -392,7 +637,8 @@ export function grokPanel(host: PanelHost, extension = GROK_EXTENSION, dir = GRO
   const states = () => grokRelayStates(dir);
   const conversations = async () => {
     const out = new Map<string, PanelConversation>();
-    for (const [id, s] of states()) out.set(id, { running: s.running === true, folders: typeof s.cwd === "string" ? [normalFolder(s.cwd, platform)] : [],
+    for (const [id, s] of states()) out.set(id, { running: s.running === true, ...(s.waiting === true ? { waiting: true } : {}),
+      folders: typeof s.cwd === "string" ? [normalFolder(s.cwd, platform)] : [],
       cancelled: s.cancelled === true || undefined, failed: s.failed === true || undefined });
     return out;
   };
@@ -448,7 +694,7 @@ export function grokPanel(host: PanelHost, extension = GROK_EXTENSION, dir = GRO
           if (why !== undefined) {
             fs.rmSync(failed, { force: true });
             const message = (why as { message?: unknown })?.message;
-            throw new Error(`Grok could not load this card's conversation${typeof message === "string" && message ? ` (${message})` : ""}. Start terminal starts it over in the card's terminal.`);
+            throw new Error(`Grok could not load this card's conversation${typeof message === "string" && message ? ` (${message})` : ""}.`);
           }
           await sleep(250);
         }

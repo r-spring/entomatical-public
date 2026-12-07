@@ -16,9 +16,37 @@ let snapshotReady = false;
 
 const el = (tag, props = {}, ...kids) => {
   const e = Object.assign(document.createElement(tag), props);
-  e.append(...kids.filter((k) => k != null));
+  if (kids.length) e.append(...kids.filter((k) => k != null));
   return e;
 };
+// Cached ISO timestamp parsing and per-task structural hashing (reused across columnsKey, summarySig, and openCardSig).
+const TS_CACHE_LIMIT = 4096;
+const tsCache = new Map();
+function parseTs(iso) {
+  if (!iso) return NaN;
+  if (typeof iso === "number") return iso;
+  let ms = tsCache.get(iso);
+  if (ms !== undefined) return ms;
+  ms = Date.parse(iso);
+  if (tsCache.size >= TS_CACHE_LIMIT) tsCache.delete(tsCache.keys().next().value);
+  tsCache.set(iso, ms);
+  return ms;
+}
+const taskHashCache = new WeakMap();
+function taskSig(t) {
+  if (!t || typeof t !== "object") return "";
+  let h = taskHashCache.get(t);
+  if (h === undefined) {
+    h = stateHash(t);
+    taskHashCache.set(t, h);
+  }
+  return h;
+}
+function sameRefs(a, b) {
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
 const send = (type, extra = {}) => vscode.postMessage({ type, ...extra });
 const cardTerminals = window.createCardTerminals?.(send);
 // F142 copy on select (media/copy-select.js): a selection goes to the clipboard, and a host update waits while one is being made, then draws.

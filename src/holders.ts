@@ -125,12 +125,23 @@ export async function scanHolders(folder: string, end: readonly Holder[] = [], t
  * board itself runs there (it reads each card's folder every few seconds) is left to end by itself: ended, it could leave a lock.
  * One of these that only watches folders there (Holder.watching) does not keep the folder: Finish deletes it under them.
  */
+const GIT_NAME = /^git(\.exe)?$/i;
+const CHROME_TYPE = /(^|\s)--type=/;
+const CODEX_NAME = /^codex(\.exe)?$/i;
+const APP_SERVER_CMD = /(^|\s)app-server(\s|$)/;
+const GROK_NAME = /^grok(\.exe)?$/i;
+const GROK_SERVER_CMD = /(^|\s)agent\s+stdio(\s|$)/;
+const ANTIGRAVITY_NAME = /^(antigravity|agy)(\.exe)?$/i;
+const ANTIGRAVITY_SERVER_CMD = /(^|\s)(--server|acp)(\s|$)/;
+
 export function spared(h: Holder, self: { pid: number; ancestors: readonly number[] }): string | undefined {
   if (h.pid === self.pid || self.ancestors.includes(h.pid)) return "the VS Code window this board runs in";
-  if (h.parent === self.pid && /^git(\.exe)?$/i.test(h.name)) return "a git command of the board's own";
+  if (h.parent === self.pid && GIT_NAME.test(h.name)) return "a git command of the board's own";
   if (h.window) return "an app with a window";
-  if (h.image && h.image.toLowerCase() === h.parentImage.toLowerCase() && /(^|\s)--type=/.test(h.command)) return "part of an app with a window";
-  if (/^codex(\.exe)?$/i.test(h.name) && /(^|\s)app-server(\s|$)/.test(h.command) && !h.paths.includes(".")) return "Codex's server for this window's conversations";
+  if (h.image && h.image.toLowerCase() === h.parentImage.toLowerCase() && CHROME_TYPE.test(h.command)) return "part of an app with a window";
+  if (CODEX_NAME.test(h.name) && APP_SERVER_CMD.test(h.command) && !h.paths.includes(".")) return "Codex's server for this window's conversations";
+  if (GROK_NAME.test(h.name) && GROK_SERVER_CMD.test(h.command) && !h.paths.includes(".")) return "Grok's shared server";
+  if (ANTIGRAVITY_NAME.test(h.name) && ANTIGRAVITY_SERVER_CMD.test(h.command) && !h.paths.includes(".")) return "Antigravity's shared server";
   return undefined;
 }
 

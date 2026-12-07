@@ -4,20 +4,21 @@
 
 /* Refinement and compilation */
 .vs .cmp-help > div { flex: 1 1 100%; }
-.vs .refinement { display: flex; flex-direction: column; gap: 8px; margin: 0; font-size: 12px; line-height: 1.45; color: var(--muted); }
+.vs .refinement { display: flex; flex-direction: column; gap: 6px; margin: 0; font-size: 12px; line-height: 1.45; color: var(--muted); }
 .vs .refinement :is(p, ol, ul) { margin: 0; }
 .vs .refinement [role="status"] { color: var(--fg); }
 .vs .refinement .muted { margin: 0; font-size: inherit; color: var(--muted); }
 /* An alert (a changed draft, a refused Apply, an error) is marked by a bar, so a long one stays easy to read. */
 .vs .refinement [role="alert"] { padding-left: 8px; border-left: 2px solid var(--needs); color: var(--fg); }
-.vs .refinement .row { gap: 8px; }
+.vs .refinement .row { gap: 6px; }
 /* A long label ("Improve prompt: Astra 6·high") wraps inside its button instead of pushing past the panel's edge at 180 px. */
-.vs .refinement .b { height: auto; min-height: 28px; max-width: 100%; padding-block: 3px; white-space: normal; }
+.vs .refinement .b { height: auto; min-height: 28px; max-width: 100%; padding: 3px 10px; white-space: normal; }
+.vs .refinement .split > .b.split-arrow { padding: 0; }
 .vs .refinement .split { flex: 0 1 auto; max-width: 100%; }
 .vs .refinement .split > .b:first-child { flex: 0 1 auto; }
 
 /* One bordered box per result. Text and rows take a whole line; buttons next to each other share one. */
-.vs .refinement :is(.refine-result, .compilation) { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 12px;
+.vs .refinement :is(.refine-result, .compilation) { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 8px 10px;
   border: 1px solid var(--hair2); border-radius: 6px; }
 .vs .refinement :is(.refine-result, .compilation) > :not(.b) { flex: 1 1 100%; }
 /* A result's button row (Apply and Show changes, Use answers and Improve with these answers) shares its line with the buttons after it

@@ -78,8 +78,16 @@ export function setSink(fn: ((line: string) => void) | undefined) { sink = fn; }
  */
 export function redact(text: string): string {
   return text
+    .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----|[\r\n]+[A-Za-z0-9+/=\r\n]{16,})/g, "[redacted]")
+    .replace(/\b(https?:\/\/)([^\s/@:]+:[^\s/@]+)@/gi, "$1[redacted]@")
     .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi, "$1 [redacted]")
-    .replace(/\b([A-Za-z0-9_.-]*(?:token|secret|passw(?:or)?d|api[_-]?key|access[_-]?key|private[_-]?key|auth|credential|cookie)[A-Za-z0-9_.-]*)(["']?\s*[=:]\s*)("[^"]*"|'[^']*'|[^\s,;]+)/gi, "$1$2[redacted]")
+    .replace(/(\bAuthorization\s*:\s*Token\s+)[A-Za-z0-9._~+/=-]{8,}/gi, "$1[redacted]")
+    .replace(/\b(Token)\s+(?=[A-Za-z0-9._~+/=-]*[0-9_~+/=-])[A-Za-z0-9._~+/=-]{8,}/gi, "$1 [redacted]")
+    .replace(/\b(Token)\s+[A-Za-z0-9._~+/=-]{16,}/g, "$1 [redacted]")
+    .replace(/\b([a-z][a-z0-9+.-]*):\/\/([^:/@\s]*):([^/@\s]+)@/gi, "$1://$2:[redacted]@")
+    .replace(/\b([A-Za-z0-9_.-]{0,64}(?:token|secret|passw(?:or)?d|api[_-]?key|access[_-]?key|private[_-]?key|auth|credential|cookie)[A-Za-z0-9_.-]{0,64})(["']?\s*[=:]\s*)("[^"]*"|'[^']*'|[^\s,;]+)/gi, "$1$2[redacted]")
+    .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, "[redacted]")
+    .replace(/(?<![A-Za-z0-9_/:])(?:[12]\/\d{6,}(?:\/\d{6,})?:[A-Za-z0-9_-]{16,}|0\/[0-9a-f]{32})\b/gi, "[redacted]")
     .replace(/\b(sk-[A-Za-z0-9_-]{8,}|xai-[A-Za-z0-9_-]{8,}|gsk_[A-Za-z0-9]{8,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|xox[abprs]-[A-Za-z0-9-]{8,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,})/g, "[redacted]");
 }
 const REDACT_PAD = 512;
@@ -92,6 +100,13 @@ function redactAndClip(s: string, max: number, end = false): string {
   return redacted.length <= max ? (end ? `…${redacted}` : `${redacted}…`) : clip(redacted, max, end);
 }
 const str = (v: unknown, max = 300) => (typeof v === "string" && v ? redactAndClip(v, max) : undefined);
+const META_KEYS = ["provider", "account", "model", "effort", "permission", "receipt", "file"] as const;
+function sanitizeMeta(raw: Partial<RunMeta>): RunMeta {
+  return Object.fromEntries(META_KEYS.flatMap((k) => { const v = str(raw[k]); return v ? [[k, v]] : []; }));
+}
+function sanitizeCard(card: { id?: unknown; title?: unknown } | undefined): { id: string; title: string } {
+  return { id: String(card?.id ?? ""), title: str(card?.title, 200) ?? "" };
+}
 
 /** One line for the Output channel. */
 export function summary(e: LogEntry): string {
@@ -132,8 +147,8 @@ function rotate(file: string) {
 export function appendEntry(boardDir: string, raw: Partial<LogEntry> & Pick<LogEntry, "action" | "card" | "message">, cap = settings.maxBytes): LogEntry {
   const e: LogEntry = {
     at: typeof raw.at === "string" ? raw.at : new Date().toISOString(), level: raw.level ?? "error", action: raw.action, outcome: raw.outcome ?? "failed",
-    stage: str(raw.stage, 200) ?? "(unknown)", card: { id: String(raw.card?.id ?? ""), title: str(raw.card?.title, 200) ?? "" },
-    ...Object.fromEntries((["provider", "account", "model", "effort", "permission", "receipt", "file"] as const).flatMap((k) => (str(raw[k]) ? [[k, str(raw[k])]] : []))),
+    stage: str(raw.stage, 200) ?? "(unknown)", card: sanitizeCard(raw.card),
+    ...sanitizeMeta(raw),
     ...(typeof raw.durationMs === "number" ? { durationMs: Math.round(raw.durationMs) } : {}),
     message: redactAndClip(String(raw.message ?? ""), MESSAGE_MAX),
     ...(raw.exitCode !== undefined ? { exitCode: typeof raw.exitCode === "number" ? raw.exitCode : null } : {}),
@@ -142,9 +157,9 @@ export function appendEntry(boardDir: string, raw: Partial<LogEntry> & Pick<LogE
   };
   const line = JSON.stringify(e) + "\n", file = logFile(boardDir);
   if (settings.enabled) try {
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    let size = 0;
+    let size = -1;
     try { size = fs.statSync(file).size; } catch { /* no log yet */ }
+    if (size < 0) { fs.mkdirSync(path.dirname(file), { recursive: true }); size = 0; }
     const now = Date.now();
     const backoffUntil = rotateBackoffUntil.get(file) ?? 0;
     if (settings.whenFull === "rotate" && size > 0 && size + Buffer.byteLength(line) > cap && now >= backoffUntil) {
@@ -216,7 +231,7 @@ export function errorDetail(err: unknown): { message: string; exitCode?: number 
 const TIMEOUT = /timed out|time ?out|fifteen minutes|still running after|aborted due to timeout/i;
 const LIMIT = /usage limit|Fable limit|rate limit|hit its .* limit/i;
 const INVALID = /returned (an invalid|no) |said (Done|Not done|Unsure) but|no structured answer|no result record|was not accepted|ended its turn with/i;
-const REFUSED = /already being finished|already running|still working|started working while|Another VS Code window|no worktree|look like secrets|unresolved merge conflicts|uncommitted changes|is not on a branch|no longer exists|not Done or cancelled|cannot be reviewed|Review works on|reviews this card|judges this card|worktree is gone|Only a run's master/i;
+const REFUSED = /already being finished|already running|still working|started working while|Another VS Code window|no worktree|look like secrets|unresolved merge conflicts|uncommitted changes|is not on a branch|not the expected target branch|no longer exists|not Done or cancelled|cannot be reviewed|Review works on|reviews this card|judges this card|worktree is gone|Only a run's master/i;
 
 /** The outcome an error stands for. RemoteRefused and refusals by text; the rest by the runner's own words. */
 export function outcomeOf(err: unknown, stage = ""): Outcome {
@@ -247,15 +262,16 @@ interface RunRecord extends RunMeta { action: Action; card: { id: string; title:
 
 /** Starts a run's record (a review or a Finish) and returns its logger. */
 export function startRun(boardDir: string, action: Action, card: { id: string; title: string }, meta: RunMeta = {}, firstStage = "Starting"): RunLog {
-  const startedAt = Date.now(), file = path.join(runsDir(boardDir), `${action}-${card.id.replace(/[^\w-]/g, "_")}-${startedAt}-${process.pid}.json`);
-  let stage = firstStage, m: RunMeta = { ...meta }, ended = false;
+  const startedAt = Date.now(), safeCard = sanitizeCard(card);
+  const file = path.join(runsDir(boardDir), `${action}-${safeCard.id.replace(/[^\w-]/g, "_")}-${startedAt}-${process.pid}.json`);
+  let stage = str(firstStage, 200) ?? "(unknown)", m: RunMeta = sanitizeMeta(meta), ended = false;
   const write = () => {
     if (ended) return;
     const tmp = `${file}.${process.pid}.${++tmpSeq}.tmp`;
     let renamed = false;
     try {
       fs.mkdirSync(path.dirname(file), { recursive: true });
-      const record: RunRecord = { action, card: { id: card.id, title: card.title }, pid: process.pid, startedAt: new Date(startedAt).toISOString(), stage, ...m };
+      const record: RunRecord = { action, card: safeCard, pid: process.pid, startedAt: new Date(startedAt).toISOString(), stage, ...m };
       fs.writeFileSync(tmp, JSON.stringify(record));
       fs.renameSync(tmp, file);
       renamed = true;
@@ -267,13 +283,13 @@ export function startRun(boardDir: string, action: Action, card: { id: string; t
   write();
   const entry = (level: Level, outcome: Outcome, message: string, err?: unknown, detail?: string) => {
     const d = err === undefined ? undefined : errorDetail(err);
-    return appendEntry(boardDir, { level, action, outcome, stage, card, ...m, durationMs: Date.now() - startedAt, message,
+    return appendEntry(boardDir, { level, action, outcome, stage, card: safeCard, ...m, durationMs: Date.now() - startedAt, message,
       ...(d?.exitCode !== undefined ? { exitCode: d.exitCode } : {}), ...(d?.stderr ? { stderr: d.stderr } : {}), ...(detail ? { detail } : {}) });
   };
   const log: RunLog = {
     startedAt,
-    stage(name) { stage = name; write(); },
-    set(meta) { m = { ...m, ...meta }; write(); },
+    stage(name) { stage = str(name, 200) ?? "(unknown)"; write(); },
+    set(meta) { m = { ...m, ...sanitizeMeta(meta) }; write(); },
     failed(err, opts = {}) {
       const outcome = opts.outcome ?? outcomeOf(err, stage);
       const verbose = action === "finish" && outcome !== "cancelled";

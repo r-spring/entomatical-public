@@ -54,8 +54,6 @@
     return {
       /** True while a redraw would wipe a selection being made or just made. */
       holding: () => down || (held && Date.now() - since < HOLD_MS && !!(selected() || readOnlyBox())),
-      /** For the card terminals: text selected in xterm. */
-      copy: (text) => { if (typeof text === "string" && text) post(text.length > MAX ? text.slice(0, MAX) : text); },
     };
   };
 })();

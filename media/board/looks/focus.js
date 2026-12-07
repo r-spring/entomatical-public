@@ -6,9 +6,24 @@ const FOCUS_COUNT_WORDS = { "needs-input": { textContent: "need you" }, review: 
 // The groups listed beside the hero, in this order. Needs you and Review are the queue the hero and Up next show.
 const FOCUS_SIDE_GROUPS = ["running", "queued", "done"];
 
-function focusCounts(model) {
-  return Object.entries(FOCUS_COUNT_WORDS).map(([key, word]) =>
-    el("span", { className: `f-ct ${STATUS_INFO[key].cls}${model.counts[key] ? "" : " zero"}` }, el("b", { textContent: String(model.counts[key]) }), el("span", word)));
+function syncFocusCounts(slots, model) {
+  if (!slots.countMap) {
+    slots.countMap = new Map();
+    const items = [];
+    for (const [key, word] of Object.entries(FOCUS_COUNT_WORDS)) {
+      const b = el("b", { textContent: "0" });
+      const span = el("span", { className: `f-ct ${STATUS_INFO[key].cls} zero` }, b, el("span", word));
+      slots.countMap.set(key, { span, b, baseCls: `f-ct ${STATUS_INFO[key].cls}` });
+      items.push(span);
+    }
+    slots.counts.replaceChildren(...items);
+  }
+  for (const [key, rec] of slots.countMap) {
+    const n = model.counts[key];
+    rec.span.classList.toggle("zero", !n);
+    const text = String(n);
+    if (rec.b.textContent !== text) rec.b.textContent = text;
+  }
 }
 
 // The hero's card: the open card, else the waiting card at boardUi.idx (wrapping both ways), else none.
@@ -28,39 +43,129 @@ function focusPager(model, at) {
   return el("span", { className: "pager" }, prev, el("span", { textContent: at >= 0 ? `${at + 1} of ${q} waiting on you` : "Not waiting on you" }), next);
 }
 
-function focusRows(model, tasks) {
-  return el("ul", { className: "srows rows" }, ...tasks.map((t) => summaryRow(summaryOf(t), { narrow: true, kid: model.kidOf.has(t.id) })));
+function ensureFocusState(slots) {
+  if (slots.fState) return slots.fState;
+  const firstCol = el("div", { className: "f-col" });
+  const secondCol = el("div", { className: "f-col" });
+  const grid = el("div", { className: "f-grid" }, firstCol, secondCol);
+  const idle = el("div", { className: "f-idle" }, el("h3", { textContent: "Nothing waits on you" }), el("p", { textContent: "Open a card from the lists to see it here." }));
+  const upNextBadge = countBadge(0);
+  const upNextHead = el("h3", { className: "grp" }, el("span", { textContent: "Up next" }), upNextBadge);
+  const upNextUl = el("ul", { className: "srows rows" });
+  const side = new Map();
+  for (const key of FOCUS_SIDE_GROUPS) {
+    const ul = el("ul", { className: "srows rows" });
+    let head, badge, btn = null, chev = null;
+    if (key === "done") {
+      head = groupHead("done", 0, () => setUi({ doneOpen: !boardUi.doneOpen }), false);
+      btn = head.querySelector("button");
+      badge = head.querySelector(".count");
+      chev = btn.lastElementChild;
+    } else {
+      head = groupHead(key, 0);
+      badge = head.querySelector(".count");
+    }
+    side.set(key, { head, badge, btn, chev, open: false, ul, archEl: null, archSig: "" });
+  }
+  slots.fState = { grid, firstCol, secondCol, idle, upNextHead, upNextBadge, upNextUl, side, heroCache: null };
+  return slots.fState;
 }
 
-// First column: the hero, or a note when nothing waits and no card is open; then the rest of the queue as Up next.
-function focusQueueColumn(model, cur) {
-  const lead = cur
-    ? el("article", { className: "hero" }, card(cur, { brief: true, pager: focusPager(model, model.queue.indexOf(cur)) }))
-    : el("div", { className: "f-idle" }, el("h3", { textContent: "Nothing waits on you" }), el("p", { textContent: "Open a card from the lists to see it here." }));
-  const rest = model.queue.filter((t) => t !== cur);
-  if (!rest.length) return [lead];
-  return [lead, el("h3", { className: "grp" }, el("span", { textContent: "Up next" }), countBadge(rest.length)), focusRows(model, rest)];
+function syncFocusRows(ul, model, tasks) {
+  reconcileKeyed(ul, tasks,
+    (t) => t.id,
+    (t) => summarySig(t, { narrow: true, kid: model.kidOf.has(t.id) }),
+    (t) => summaryRow(summaryOf(t), { narrow: true, kid: model.kidOf.has(t.id) }));
 }
 
-// Second column: Running, Queued and Done without the hero. A count still includes the hero. Done builds its rows, then the
-// archived runs, only while it is open.
-function focusSideGroups(model, cur) {
-  return FOCUS_SIDE_GROUPS.flatMap((key) => {
-    const group = model.groups.find((g) => g.key === key);
-    const rest = group.cards.filter((t) => t !== cur);
-    if (key !== "done") return [groupHead(key, group.cards.length), rest.length ? focusRows(model, rest) : null];
-    const open = boardUi.doneOpen;
-    return [groupHead(key, group.cards.length, () => setUi({ doneOpen: !boardUi.doneOpen }), open),
-      open && rest.length ? focusRows(model, rest) : null, open ? archivedRuns() : null];
-  }).filter(Boolean);
-}
-
-function focusBody(model, mode) {
+function updateFocusBody(model, mode, slots) {
   // No tasks: the empty state once the first state has come; before it, the frame alone (contract A1).
-  if (!model.tasks.length) return model.empty && !model.setup ? [emptyState()] : [];
-  const cur = focusCurrent(model), first = focusQueueColumn(model, cur), second = focusSideGroups(model, cur);
-  if (mode === "narrow") return [...first, ...second];
-  return [el("div", { className: "f-grid" }, el("div", { className: "f-col" }, ...first), el("div", { className: "f-col" }, ...second))];
+  if (!model.tasks.length) {
+    if (model.empty && !model.setup) {
+      const emptyEl = slots.emptyEl || (slots.emptyEl = emptyState());
+      syncChildren(slots.body, [emptyEl]);
+    } else {
+      syncChildren(slots.body, []);
+    }
+    return;
+  }
+  const f = ensureFocusState(slots);
+  const cur = focusCurrent(model);
+  let lead;
+  if (cur) {
+    const at = model.queue.indexOf(cur);
+    const pagerSig = `${at}/${model.queue.length}`;
+    const sig = openCardSig(cur, { brief: true, pagerSig });
+    const prev = f.heroCache;
+    if (prev && prev.id === cur.id && prev.sig === sig) {
+      lead = prev.node;
+      if (cardShowsTerminal(cur) && activeVisibleCards) activeVisibleCards.add(cur.id);
+    } else {
+      lead = el("article", { className: "hero" }, card(cur, { brief: true, pager: focusPager(model, at) }));
+      f.heroCache = { id: cur.id, sig, node: lead };
+    }
+  } else {
+    f.heroCache = null;
+    lead = f.idle;
+  }
+
+  const first = [lead];
+  const restQueue = model.queue.filter((t) => t !== cur);
+  if (restQueue.length) {
+    const countText = String(restQueue.length);
+    if (f.upNextBadge.textContent !== countText) f.upNextBadge.textContent = countText;
+    syncFocusRows(f.upNextUl, model, restQueue);
+    first.push(f.upNextHead, f.upNextUl);
+  }
+
+  // Second column: Running, Queued and Done without the hero. A count still includes the hero. Done builds its rows, then the
+  // archived runs, only while it is open.
+  const second = [];
+  for (const key of FOCUS_SIDE_GROUPS) {
+    const group = model.byKey[key];
+    const rec = f.side.get(key);
+    const countText = String(group.cards.length);
+    if (rec.badge.textContent !== countText) rec.badge.textContent = countText;
+    const rest = group.cards.filter((t) => t !== cur);
+    if (key !== "done") {
+      second.push(rec.head);
+      if (rest.length) {
+        syncFocusRows(rec.ul, model, rest);
+        second.push(rec.ul);
+      }
+      continue;
+    }
+    const open = !!boardUi.doneOpen;
+    if (rec.open !== open) {
+      rec.open = open;
+      rec.btn.setAttribute("aria-expanded", String(open));
+      const nextIcon = icon(open ? "down" : "right");
+      rec.chev.replaceWith(nextIcon);
+      rec.chev = nextIcon;
+    }
+    second.push(rec.head);
+    if (open) {
+      if (rest.length) {
+        syncFocusRows(rec.ul, model, rest);
+        second.push(rec.ul);
+      }
+      if (renderArchivedSig) {
+        if (rec.archSig !== renderArchivedSig || !rec.archEl) {
+          rec.archEl = archivedRuns();
+          rec.archSig = renderArchivedSig;
+        }
+        if (rec.archEl) second.push(rec.archEl);
+      }
+    }
+  }
+
+  if (mode === "narrow") {
+    syncChildren(slots.body, [...first, ...second]);
+  } else {
+    syncChildren(f.firstCol, first);
+    syncChildren(f.secondCol, second);
+    syncChildren(slots.body, [f.grid]);
+  }
 }
 
 // The dock shows the New task bar while the composer is shut and the composer itself while it is open.
@@ -74,7 +179,11 @@ function paintFocusDock(slots) {
 function paintDockSettings(slots) {
   const picks = [accountBox, modelBox, effortBox, permissionBox].filter((box) => box.selectedIndex >= 0);
   const words = picks.map((box) => box.options[box.selectedIndex].textContent);
-  slots.settings.title = words.join(" · ");
+  const title = words.join(" · ");
+  const sig = `${title}|${permissionBox.value === "bypass" ? 1 : 0}`;
+  if (slots.lastDockSettingsSig === sig) return;
+  slots.lastDockSettingsSig = sig;
+  slots.settings.title = title;
   slots.settingsText.replaceChildren(...picks.flatMap((box, i) => {
     const part = box === permissionBox && box.value === "bypass" ? el("span", { className: "warn", textContent: words[i] }) : words[i];
     return i ? [" · ", part] : [part];
@@ -86,14 +195,13 @@ registerLook("focus", {
     const wide = mode === "wide";
     const counts = el("div", { className: "f-counts" }), body = el("div", { className: "f-body" });
     const head = wide
-      ? [el("div", { className: "f-sum" }, counts, el("span", { className: "sp" }), usageButton, settingsButton(false))]
-      : [el("div", { className: "l-top" }, usageButton, el("span", { className: "sp" }), settingsButton(true)), el("div", { className: "f-sum" }, counts)];
-    const main = attrs(el("div", { className: "scroll f-main" }, ...head, noticeBox, body), { "data-scroll": "main" });
-    const newbar = attrs(el("button", { className: "newbar", onclick: () => openComposer() },
-      icon("plus"), el("span", { textContent: wide ? "New task: describe the work…" : "New task…" })), { "data-focus-key": "new" });
+      ? [el("div", { className: "f-sum" }, counts, el("span", { className: "sp" }), themeButton(false), settingsButton(false))]
+      : [el("div", { className: "l-top" }, counts, el("span", { className: "sp" }), themeButton(true), settingsButton(true))];
+    const main = attrs(el("div", { className: "scroll f-main" }, ...head, usageStrip, noticeBox, digestBox, body), { "data-scroll": "main" });
+    const newbar = attrs(el("button", { className: "newbar", onclick: () => openComposer() }, el("span", { textContent: "New task" })), { "data-focus-key": "new" });
     const settingsText = wide ? el("span") : null;
     const settings = wide ? el("button", { className: "dock-set", ariaLabel: "Task settings", onclick: () => openComposer() }, settingsText, icon("up")) : null;
-    const mini = el("div", { className: "dock-mini" }, newbar, settings);
+    const mini = el("div", { className: "dock-mini" }, newbar, settings ? el("span", { className: "sp" }) : null, settings);
     const panel = el("div", { className: "dock-panel" }, composerBox);
     const dock = attrs(el("div", { className: "dock" }, mini, panel), { "data-scroll": "dock" });
     root.append(main, dock);
@@ -102,8 +210,8 @@ registerLook("focus", {
     return slots;
   },
   update(model, mode, slots) {
-    slots.counts.replaceChildren(...focusCounts(model));
-    slots.body.replaceChildren(...focusBody(model, mode));
+    syncFocusCounts(slots, model);
+    updateFocusBody(model, mode, slots);
     paintFocusDock(slots);
   },
   sync(mode, slots) {

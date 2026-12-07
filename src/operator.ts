@@ -3,28 +3,57 @@
 // ENTOMATICAL_OPERATOR_TOKEN (or --operator, which reads the file) and no ENTOMATICAL_TASK signs its request with an HMAC of the token,
 // so the token itself never lands in the inbox or its answers. This keeps honest agents out, not a hostile process running as the user:
 // such a process can read the file. Briefs never mention it. Pure apart from the token file.
+import { execFileSync } from "child_process";
 import * as crypto from "crypto";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import { withLock } from "./jobs";
+import { programPath } from "./program";
 
 export const OPERATOR_TOKEN_FILE = () => path.join(os.homedir(), ".entomatical", "operator-token");
 /** What the operator may do from a terminal: what the card's own buttons do, plus answering a takeover request. Never Discard or Finish. */
-export const OPERATOR_OPS = ["stop", "resume", "done", "cancel", "send", "transfer", "approve", "deny"] as const;
-export type OperatorOp = typeof OPERATOR_OPS[number];
-export interface OperatorRequest { op: OperatorOp; id: string; text?: string; to?: string; reason?: string }
+const OPERATOR_OPS = ["stop", "resume", "done", "cancel", "send", "transfer", "approve", "deny"] as const;
+type OperatorOp = typeof OPERATOR_OPS[number];
+interface OperatorRequest { op: OperatorOp; id: string; text?: string; to?: string; reason?: string }
 /** How far a request's `at` may be from the board's clock. */
-export const OPERATOR_SKEW_MS = 5 * 60_000;
+const OPERATOR_SKEW_MS = 5 * 60_000;
+const MAX_SEEN_NONCES = 4096;
+const seenNonces = new Map<string, number>();
+const hardenedTokenPaths = new Set<string>();
+
+/** Clears the in-memory operator nonce replay cache (for tests). */
+export function resetOperatorNonces(): void { seenNonces.clear(); }
+
+function hardenTokenPermissions(file: string, force = false): void {
+  if (process.platform !== "win32") {
+    try { fs.chmodSync(file, 0o600); } catch { /* not ours to fix */ }
+    return;
+  }
+  const key = path.resolve(file).toLowerCase();
+  if (!force && hardenedTokenPaths.has(key)) return;
+  try {
+    const user = os.userInfo().username;
+    if (!user || /[\r\n\0]/.test(user)) return;
+    const principal = process.env.USERDOMAIN ? `${process.env.USERDOMAIN}\\${user}` : user;
+    execFileSync(programPath("icacls.exe"), [file, "/inheritance:r", "/grant:r", `${principal}:(F)`], {
+      windowsHide: true,
+      stdio: "ignore",
+      timeout: 5_000,
+    });
+    hardenedTokenPaths.add(key);
+  } catch { /* best effort on Windows */ }
+}
 
 /** Makes the token once; a token already there is kept (two windows starting together: the first write wins). */
 export function ensureOperatorToken(file = OPERATOR_TOKEN_FILE()): void {
-  if (readOperatorToken(file)) { if (process.platform !== "win32") try { fs.chmodSync(file, 0o600); } catch { /* not ours to fix */ } return; }
+  if (readOperatorToken(file)) { hardenTokenPermissions(file); return; }
   fs.mkdirSync(path.dirname(file), { recursive: true });
   withLock(file, () => {
     const token = crypto.randomBytes(32).toString("hex") + "\n";
     try {
       fs.writeFileSync(file, token, { mode: 0o600, flag: "wx" });
+      hardenTokenPermissions(file, true);
       return;
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
@@ -34,14 +63,16 @@ export function ensureOperatorToken(file = OPERATOR_TOKEN_FILE()): void {
       raw = fs.readFileSync(file, "utf8");
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code === "ENOENT") {
-        try { fs.writeFileSync(file, token, { mode: 0o600, flag: "wx" }); }
-        catch (we) { if ((we as NodeJS.ErrnoException).code !== "EEXIST") throw we; }
+        try {
+          fs.writeFileSync(file, token, { mode: 0o600, flag: "wx" });
+          hardenTokenPermissions(file, true);
+        } catch (we) { if ((we as NodeJS.ErrnoException).code !== "EEXIST") throw we; }
       }
       // On transient read failures (e.g. Windows EBUSY/EPERM), never delete a potentially valid token.
       return;
     }
     if (/^[0-9a-f]{64}$/.test(raw.trim())) {
-      if (process.platform !== "win32") try { fs.chmodSync(file, 0o600); } catch { /* not ours to fix */ }
+      hardenTokenPermissions(file);
       return;
     }
     // Confirmed readable and malformed: replace atomically while holding the lock.
@@ -49,6 +80,7 @@ export function ensureOperatorToken(file = OPERATOR_TOKEN_FILE()): void {
     try {
       fs.writeFileSync(tmp, token, { mode: 0o600 });
       fs.renameSync(tmp, file);
+      hardenTokenPermissions(file, true);
     } catch (e) {
       try { fs.rmSync(tmp, { force: true }); } catch { /* best effort */ }
       throw e;
@@ -61,14 +93,21 @@ export function readOperatorToken(file = OPERATOR_TOKEN_FILE()): string | undefi
 /** The request's signature: HMAC-SHA256 of the nonce and the request without `mac`, as board.js wrote it (tools/board.js operatorMac). */
 export const operatorMac = (token: string, nonce: string, body: object) => crypto.createHmac("sha256", token).update(`${nonce}\n${JSON.stringify(body)}`).digest("hex");
 
-/** Whether a request signed as the operator carries a valid signature from this machine's token, made in the last few minutes. */
+/** Whether a request signed as the operator carries a valid signature from this machine's token, made in the last few minutes, and has not been replayed. */
 export function verifyOperator(raw: Record<string, unknown>, nonce: string, token: string | undefined, now = Date.now()): boolean {
-  if (!token || typeof raw.mac !== "string" || !/^[0-9a-f]{64}$/.test(raw.mac)) return false;
+  if (!token || !nonce || typeof raw.mac !== "string" || !/^[0-9a-f]{64}$/.test(raw.mac)) return false;
   const at = typeof raw.at === "string" ? Date.parse(raw.at) : NaN;
   if (!Number.isFinite(at) || Math.abs(now - at) > OPERATOR_SKEW_MS) return false;
   const { mac, ...rest } = raw;
   const want = Buffer.from(operatorMac(token, nonce, rest), "hex"), got = Buffer.from(mac as string, "hex");
-  return want.length === got.length && crypto.timingSafeEqual(want, got);
+  if (want.length !== got.length || !crypto.timingSafeEqual(want, got)) return false;
+  for (const [k, seenAt] of seenNonces) {
+    if (Math.abs(now - seenAt) > OPERATOR_SKEW_MS) seenNonces.delete(k);
+  }
+  if (seenNonces.has(nonce)) return false;
+  seenNonces.set(nonce, now);
+  while (seenNonces.size > MAX_SEEN_NONCES) seenNonces.delete(seenNonces.keys().next().value!);
+  return true;
 }
 
 const ID = /^[0-9a-f]{6}$/;

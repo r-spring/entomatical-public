@@ -5,9 +5,12 @@ import { appendResult, createNote, listNotes, noteContext } from "./obsidian";
 import type { Board, Task } from "./board";
 
 interface ObsidianSnapshot { folder: string; notes: string[]; truncated?: boolean; error?: string }
+const REFRESH_MS = 5 * 60_000;
 let snapshot: ObsidianSnapshot | undefined;
 let changed: () => void = () => undefined;
 let refreshId = 0;
+let lastRefreshAt = 0;
+let hasBoard = false;
 /** These settings are resource-scoped: read them for the board's folder (without one VS Code logs a warning on every read). */
 export const settingsFor = () => vscode.workspace.getConfiguration("entomatical", vscode.workspace.workspaceFolders?.[0]?.uri);
 const folder = () => settingsFor().get<string>("obsidian.folder", "").trim();
@@ -26,6 +29,7 @@ export const obsidianSnapshot = () => {
 
 export async function refreshObsidian(): Promise<void> {
   const current = folder(), id = ++refreshId;
+  lastRefreshAt = Date.now();
   if (!current) { snapshot = undefined; changed(); return; }
   try {
     const listed = await listNotes(current);
@@ -38,12 +42,24 @@ export async function refreshObsidian(): Promise<void> {
   changed();
 }
 
-export function registerObsidian(context: vscode.ExtensionContext, board: Board | undefined, onChange: () => void) {
+export function refreshObsidianIfStale(): void {
+  if (!hasBoard || contextSource() !== "obsidian" || !folder()) return;
+  if (!lastRefreshAt || Date.now() - lastRefreshAt >= REFRESH_MS) void refreshObsidian();
+}
+
+export function registerObsidian(context: vscode.ExtensionContext, board: Board | undefined, onChange: () => void, isVisible: () => boolean = () => true) {
   changed = onChange;
+  hasBoard = !!board;
+  lastRefreshAt = 0;
   const report = (p: Promise<unknown>) => p.catch((e) => vscode.window.showErrorMessage(`Entomatical: ${e instanceof Error ? e.message : String(e)}`));
-  const timer = setInterval(() => { if (contextSource() === "obsidian") void refreshObsidian(); }, 5 * 60_000);
-  context.subscriptions.push({ dispose: () => { clearInterval(timer); changed = () => undefined; snapshot = undefined; refreshId++; } },
+  let timer: ReturnType<typeof setInterval> | undefined;
+  if (board) {
+    timer = setInterval(() => { if (isVisible() && contextSource() === "obsidian") void refreshObsidian(); }, REFRESH_MS);
+    timer.unref?.();
+  }
+  context.subscriptions.push({ dispose: () => { if (timer !== undefined) clearInterval(timer); changed = () => undefined; snapshot = undefined; lastRefreshAt = 0; hasBoard = false; refreshId++; } },
     vscode.workspace.onDidChangeConfiguration((e) => {
+      if (!board) return;
       if (e.affectsConfiguration("entomatical.obsidian")) {
         if (contextSource() === "obsidian") void refreshObsidian();
         else { snapshot = undefined; changed(); }
@@ -69,8 +85,8 @@ export function registerObsidian(context: vscode.ExtensionContext, board: Board 
       }
       catch (e) { void vscode.window.showWarningMessage(`Entomatical: "${task.title}" starts without its Obsidian note. ${e instanceof Error ? e.message : String(e)}`); }
     };
+    if (isVisible() && contextSource() === "obsidian") void refreshObsidian();
   }
-  if (contextSource() === "obsidian") void refreshObsidian();
 }
 
 async function chooseSource() {

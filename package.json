@@ -3,7 +3,7 @@
   "displayName": "Entomatical",
   "description": "Manage Claude Code, Codex, Grok and Antigravity tasks in Git worktrees, with checks, orchestration and optional dictation.",
   "publisher": "r-spring",
-  "version": "0.9.1",
+  "version": "0.10.0",
   "license": "SEE LICENSE IN LICENSE",
   "repository": {
     "type": "git",
@@ -60,27 +60,33 @@
     "commands": [
       {
         "command": "entomatical.setUpWorkspace",
-        "title": "Entomatical: Set Up This Workspace"
+        "category": "Entomatical",
+        "title": "Set Up This Workspace"
       },
       {
         "command": "entomatical.switchAccount",
-        "title": "Entomatical: Switch Claude Account"
+        "category": "Entomatical",
+        "title": "Switch Claude Account"
       },
       {
         "command": "entomatical.login",
-        "title": "Entomatical: Add Account"
+        "category": "Entomatical",
+        "title": "Add Account"
       },
       {
         "command": "entomatical.loginCodex",
-        "title": "Entomatical: Add Codex Account"
+        "category": "Entomatical",
+        "title": "Add Codex Account"
       },
       {
         "command": "entomatical.usePanel",
-        "title": "Entomatical: Open Tasks in Claude Code Panel"
+        "category": "Entomatical",
+        "title": "Open Tasks in Claude Code Panel"
       },
       {
         "command": "entomatical.restorePanelSettings",
-        "title": "Entomatical: Put Claude Code, Codex and Grok Settings Back"
+        "category": "Entomatical",
+        "title": "Put Claude Code, Codex and Grok Settings Back"
       },
       {
         "command": "entomatical.task.rename",
@@ -156,93 +162,131 @@
       },
       {
         "command": "entomatical.speechSettings",
-        "title": "Entomatical: Speech Settings"
+        "category": "Entomatical",
+        "title": "Speech Settings"
       },
       {
         "command": "entomatical.setSpeechApiKey",
-        "title": "Entomatical: Set Speech API Key"
+        "category": "Entomatical",
+        "title": "Set Speech API Key"
       },
       {
         "command": "entomatical.clearSpeechApiKey",
-        "title": "Entomatical: Remove Speech API Key"
+        "category": "Entomatical",
+        "title": "Remove Speech API Key"
       },
       {
         "command": "entomatical.cancelDictation",
-        "title": "Entomatical: Cancel Dictation"
+        "category": "Entomatical",
+        "title": "Cancel Dictation"
       },
       {
         "command": "entomatical.dictateTerminal",
-        "title": "Entomatical: Dictate into Terminal"
+        "category": "Entomatical",
+        "title": "Dictate into Terminal"
       },
       {
         "command": "entomatical.configureLocalSpeech",
-        "title": "Entomatical: Choose Local Speech Folder"
+        "category": "Entomatical",
+        "title": "Choose Local Speech Folder"
       },
       {
         "command": "entomatical.chooseWhisperModel",
-        "title": "Entomatical: Choose Local Speech Model"
+        "category": "Entomatical",
+        "title": "Choose Local Speech Model"
       },
       {
         "command": "entomatical.parakeetTools",
-        "title": "Entomatical: Parakeet Tools"
+        "category": "Entomatical",
+        "title": "Parakeet Tools"
       },
       {
         "command": "entomatical.parakeetSettings",
-        "title": "Entomatical: Parakeet Settings"
+        "category": "Entomatical",
+        "title": "Parakeet Settings"
       },
       {
         "command": "entomatical.parakeetFiles",
-        "title": "Entomatical: Parakeet: Transcribe Audio Files"
+        "category": "Entomatical",
+        "title": "Parakeet: Transcribe Audio Files"
       },
       {
         "command": "entomatical.parakeetDetails",
-        "title": "Entomatical: Parakeet: Last Transcription Details"
+        "category": "Entomatical",
+        "title": "Parakeet: Last Transcription Details"
       },
       {
         "command": "entomatical.parakeetHelp",
-        "title": "Entomatical: Parakeet: Show Installed CLI Help"
+        "category": "Entomatical",
+        "title": "Parakeet: Show Installed CLI Help"
       },
       {
         "command": "entomatical.contextSource",
-        "title": "Entomatical: Choose Context Source"
+        "category": "Entomatical",
+        "title": "Choose Context Source"
       },
       {
         "command": "entomatical.obsidianFolder",
-        "title": "Entomatical: Choose Obsidian Folder"
+        "category": "Entomatical",
+        "title": "Choose Obsidian Folder"
       },
       {
         "command": "entomatical.obsidianRefresh",
-        "title": "Entomatical: Refresh Obsidian Notes"
+        "category": "Entomatical",
+        "title": "Refresh Obsidian Notes"
       },
       {
         "command": "entomatical.asanaProject",
-        "title": "Entomatical: Choose Asana Project"
+        "category": "Entomatical",
+        "title": "Choose Asana Project"
       },
       {
         "command": "entomatical.asanaToken",
-        "title": "Entomatical: Set Asana Token"
+        "category": "Entomatical",
+        "title": "Set Asana Token"
       },
       {
         "command": "entomatical.asanaRefresh",
-        "title": "Entomatical: Refresh Asana Tasks"
+        "category": "Entomatical",
+        "title": "Refresh Asana Tasks"
+      },
+      {
+        "command": "entomatical.githubRefresh",
+        "category": "Entomatical",
+        "title": "Refresh GitHub Issues"
+      },
+      {
+        "command": "entomatical.githubCreatePr",
+        "category": "Entomatical",
+        "title": "Create Pull Request"
       },
       {
         "command": "entomatical.openBoardTab",
-        "title": "Entomatical: Open Board in Editor Tab",
+        "category": "Entomatical",
+        "title": "Open Board in Editor Tab",
         "icon": "$(link-external)"
       },
       {
+        "command": "entomatical.chooseTheme",
+        "category": "Entomatical",
+        "title": "Choose Theme",
+        "icon": "$(layout)"
+      },
+      {
         "command": "entomatical.openSettings",
-        "title": "Entomatical: Settings",
+        "category": "Entomatical",
+        "title": "Settings",
         "icon": "$(gear)"
       },
       {
         "command": "entomatical.openErrorLog",
-        "title": "Entomatical: Open error log"
+        "category": "Entomatical",
+        "title": "Open Error Log"
       },
       {
         "command": "entomatical.uploadVault",
-        "title": "Entomatical: Upload to Vault"
+        "category": "Entomatical",
+        "title": "Upload to Vault"
       }
     ],
     "views": {
@@ -273,26 +317,6 @@
             "default": "",
             "scope": "machine",
             "description": "The Codex CLI that runs Codex tasks, sign-in and usage reads. Empty: in WSL when chatgpt.runCodexInWindowsSubsystemForLinux is on (the `codex` on the Ubuntu distro's PATH), else chatgpt.cliExecutable, else the `codex` installed on PATH (for example `npm i -g @openai/codex`). Never the Codex extension's bundled copy. Takes effect after a window reload."
-          },
-          "entomatical.antigravity.terminal.shellPath": {
-            "type": "string",
-            "default": "",
-            "scope": "machine",
-            "description": "Shell executable for Antigravity tasks opened with Terminal. Leave empty to use VS Code's default terminal profile. The shell needs Node.js on PATH."
-          },
-          "entomatical.antigravity.terminal.shellArgs": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            },
-            "default": [],
-            "scope": "machine",
-            "description": "Arguments for the Antigravity terminal shell override, such as -NoProfile for PowerShell. Applies when Shell Path is set."
-          },
-          "entomatical.antigravity.terminal.preserveFocus": {
-            "type": "boolean",
-            "default": false,
-            "description": "Reveal the VS Code Terminal panel when Antigravity starts and keep keyboard focus where it was."
           },
           "entomatical.autoStart": {
             "type": "boolean",
@@ -345,7 +369,14 @@
             "enum": [
               "asana",
               "obsidian",
+              "github",
               "none"
+            ],
+            "enumDescriptions": [
+              "Link cards to Asana tasks from the configured project.",
+              "Link cards to Markdown notes in the configured local Obsidian vault or folder.",
+              "Link cards to open GitHub issues in this repository using the GitHub CLI (gh).",
+              "Hide the new-card context selector while keeping existing card links active."
             ],
             "default": "asana",
             "scope": "resource",
@@ -442,72 +473,41 @@
             "default": 30,
             "minimum": 0,
             "description": "board.js claim (F95): how long a card's holder must sit in Review, Queued or Needs input with no live session before an orchestrator may take its cards without asking. A holder that is Done or cancelled needs no wait, nor one from an earlier run of the same plan file."
-          },
-          "entomatical.battleRoyale.enabled": {
-            "type": "boolean",
-            "default": false,
-            "markdownDescription": "Show the **Battle Royale** button on the new-task form. Off (the default) hides it and refuses every battle.\n\nBattle Royale gives one prompt to several models at once: each contestant gets its own card, running in its card terminal with every permission (Bypass) and nobody to answer its questions or approve its plan. You then compare the results and keep the best one. The board's Haiku title, Done when, parent and Allow delegation setting apply to every contestant; the form's account, model, effort and permission do not. Contestants are set in `#entomatical.battleRoyale.contestants#`. By default the arena is cleared first (see `#entomatical.battleRoyale.clearArena#`). It costs as much as every contestant together."
-          },
-          "entomatical.battleRoyale.contestants": {
-            "type": "array",
-            "minItems": 2,
-            "maxItems": 8,
-            "items": {
-              "type": "object",
-              "required": [
-                "provider"
-              ],
-              "additionalProperties": false,
-              "properties": {
-                "provider": {
-                  "type": "string",
-                  "enum": [
-                    "claude",
-                    "codex",
-                    "grok",
-                    "antigravity"
-                  ],
-                  "description": "Which CLI this contestant runs on."
-                },
-                "model": {
-                  "type": "string",
-                  "description": "Model short name or id, for example fable, opus, sol or carbon. Empty: the provider's default (Sol for Codex). Ignored for Grok."
-                },
-                "effort": {
-                  "type": "string",
-                  "description": "Effort, for example max, high or ultra. Empty: the provider's default (for Codex, the model's top effort). Ignored for Grok."
-                },
-                "account": {
-                  "type": "string",
-                  "description": "Account name as the board's account list shows it. Empty: the form's account when it is this provider's, else this provider's first signed-in account."
-                }
-              }
-            },
-            "default": [
-              {
-                "provider": "claude",
-                "model": "fable",
-                "effort": "max"
-              },
-              {
-                "provider": "codex",
-                "model": "sol"
-              },
-              {
-                "provider": "grok"
-              },
-              {
-                "provider": "antigravity",
-                "model": "carbon",
-                "effort": "high"
-              }
-            ],
-            "markdownDescription": "Battle Royale's contestants, one card each, in this order: how many fight (2 to 8) and on which provider, model, effort and account. A provider may appear more than once (its cards are then titled Claude 1, Claude 2 and so on). A contestant whose account is not signed in is skipped with a warning; fewer than two left refuses the battle."
-          },
-          "entomatical.battleRoyale.clearArena": {
+          }
+        }
+      },
+      {
+        "title": "Terminal",
+        "properties": {
+          "entomatical.terminal.autoTrustFolder": {
             "type": "boolean",
             "default": true,
-            "markdownDescription": "Before a battle, clear the arena: every running card and run on this window's boards is warned, given 30 seconds to save its work, then stopped and parked in Review, and leftover agent processes are ended. Off: nothing is stopped, and the contestants run beside the cards already running."
+            "scope": "application",
+            "markdownDescription": "Automatically trust the card's folder in each provider's own configuration before opening a terminal (Claude Code's `.claude.json`, Codex's `config.toml`, Grok's `trusted_folders.toml`, and Antigravity's `settings.json`), so the provider opens straight into the session without stopping at a folder-trust prompt. Turn off to answer each provider's folder-trust prompt yourself.",
+            "order": 1
+          },
+          "entomatical.antigravity.terminal.shellPath": {
+            "type": "string",
+            "default": "",
+            "scope": "machine",
+            "description": "Shell executable for Antigravity tasks opened with Terminal. Leave empty to use VS Code's default terminal profile. The shell needs Node.js on PATH.",
+            "order": 2
+          },
+          "entomatical.antigravity.terminal.shellArgs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "default": [],
+            "scope": "machine",
+            "description": "Arguments for the Antigravity terminal shell override, such as -NoProfile for PowerShell. Applies when Shell Path is set.",
+            "order": 3
+          },
+          "entomatical.antigravity.terminal.preserveFocus": {
+            "type": "boolean",
+            "default": false,
+            "description": "Reveal the VS Code Terminal panel when Antigravity starts and keep keyboard focus where it was.",
+            "order": 4
           }
         }
       },
@@ -531,6 +531,64 @@
             "default": "lanes",
             "description": "How the board lays out its cards. The side bar and the editor tab use the same look.",
             "order": 1
+          },
+          "entomatical.agentColors.claude": {
+            "type": "string",
+            "default": "#d97757",
+            "description": "Color for Claude cards, badges and the agent color key (any CSS color such as #d97757 or orange). Reset or leave empty for the built-in orange (darker on light themes).",
+            "order": 2
+          },
+          "entomatical.agentColors.codex": {
+            "type": "string",
+            "default": "#4fa8ff",
+            "description": "Color for Codex cards, badges and the agent color key (any CSS color such as #4fa8ff or blue). Reset or leave empty for the built-in blue (darker on light themes).",
+            "order": 3
+          },
+          "entomatical.agentColors.grok": {
+            "type": "string",
+            "default": "#3fa95a",
+            "description": "Color for Grok cards, badges and the agent color key (any CSS color such as #3fa95a or green). Reset or leave empty for the built-in green (darker on light themes).",
+            "order": 4
+          },
+          "entomatical.agentColors.antigravity": {
+            "type": "string",
+            "default": "#b392f0",
+            "description": "Color for Antigravity cards, badges and the agent color key (any CSS color such as #b392f0 or purple). Reset or leave empty for the built-in purple (darker on light themes).",
+            "order": 5
+          },
+          "entomatical.usageMeter.warningThreshold": {
+            "type": "number",
+            "default": 75,
+            "minimum": 1,
+            "maximum": 99,
+            "description": "Usage percentage at which quota bars turn yellow (warning).",
+            "order": 6
+          },
+          "entomatical.usageMeter.criticalThreshold": {
+            "type": "number",
+            "default": 85,
+            "minimum": 1,
+            "maximum": 100,
+            "description": "Usage percentage at which quota bars turn red (critical).",
+            "order": 7
+          },
+          "entomatical.usageMeter.okColor": {
+            "type": "string",
+            "default": "",
+            "description": "Color for usage bars below the warning threshold (any CSS color such as #3fa95a or green). Leave empty for the built-in theme green.",
+            "order": 8
+          },
+          "entomatical.usageMeter.warningColor": {
+            "type": "string",
+            "default": "",
+            "description": "Color for usage bars at or above the warning threshold (any CSS color such as #cca700 or gold). Leave empty for the built-in theme yellow.",
+            "order": 9
+          },
+          "entomatical.usageMeter.criticalColor": {
+            "type": "string",
+            "default": "",
+            "description": "Color for usage bars at or above the critical threshold (any CSS color such as #f14c4c or red). Leave empty for the built-in theme red.",
+            "order": 10
           }
         }
       },
@@ -570,12 +628,14 @@
           "entomatical.cards.review": {
             "type": "boolean",
             "default": true,
+            "deprecationMessage": "Deprecated: Done When and automated Review were retired in 0.9.1 (kept for backwards compatibility with older cards).",
             "description": "Show the Review panel in the open card's Review section: the findings, the prompt for the session and the reviewer's questions. Off: the card keeps the verdict chip, Accept prompt and Open findings. Answering an Unsure review's questions in the card needs this on.",
             "order": 7
           },
           "entomatical.cards.ruleComparison": {
             "type": "boolean",
             "default": true,
+            "deprecationMessage": "Deprecated: Done When completion rules and rule comparisons were retired in 0.9.1 (kept for backwards compatibility with older cards).",
             "description": "Show Previous completion-rule comparison in the open card's Done when section, for a card made before single-model Done when rules.",
             "order": 8
           },
@@ -733,7 +793,7 @@
           "entomatical.errorLog.enabled": {
             "type": "boolean",
             "default": true,
-            "description": "Write each Start, Review or Finish that does not complete to the error log: the card, the step it reached and the error. Off: no file is written; the Entomatical Output channel still shows each failure. Open the log with Entomatical: Open error log.",
+            "description": "Write each Start, Review or Finish that does not complete to the error log: the card, the step it reached and the error. Off: no file is written; the Entomatical Output channel still shows each failure. Open the log with Entomatical: Open Error Log.",
             "order": 1
           },
           "entomatical.errorLog.folder": {
@@ -828,6 +888,11 @@
         {
           "command": "entomatical.task.finish",
           "when": "webviewId =~ /^entomatical\\.board/ && webviewSection == 'entomaticalTask' && entomaticalCanFinish",
+          "group": "entomatical@6"
+        },
+        {
+          "command": "entomatical.githubCreatePr",
+          "when": "webviewId =~ /^entomatical\\.board/ && webviewSection == 'entomaticalTask' && entomaticalCanCreatePr",
           "group": "entomatical@6"
         },
         {
@@ -943,6 +1008,58 @@
         {
           "command": "entomatical.task.makeOrchestrator",
           "when": "false"
+        },
+        {
+          "command": "entomatical.cancelDictation",
+          "when": "entomatical.dictating"
+        },
+        {
+          "command": "entomatical.parakeetFiles",
+          "when": "false"
+        },
+        {
+          "command": "entomatical.parakeetDetails",
+          "when": "false"
+        },
+        {
+          "command": "entomatical.parakeetHelp",
+          "when": "false"
+        },
+        {
+          "command": "entomatical.speechSettings",
+          "when": "false"
+        },
+        {
+          "command": "entomatical.parakeetSettings",
+          "when": "false"
+        },
+        {
+          "command": "entomatical.loginCodex",
+          "when": "false"
+        },
+        {
+          "command": "entomatical.asanaProject",
+          "when": "config.entomatical.contextSource == 'asana'"
+        },
+        {
+          "command": "entomatical.asanaToken",
+          "when": "config.entomatical.contextSource == 'asana'"
+        },
+        {
+          "command": "entomatical.asanaRefresh",
+          "when": "config.entomatical.contextSource == 'asana'"
+        },
+        {
+          "command": "entomatical.obsidianFolder",
+          "when": "config.entomatical.contextSource == 'obsidian'"
+        },
+        {
+          "command": "entomatical.obsidianRefresh",
+          "when": "config.entomatical.contextSource == 'obsidian'"
+        },
+        {
+          "command": "entomatical.githubRefresh",
+          "when": "config.entomatical.contextSource == 'github'"
         }
       ],
       "view/title": [
@@ -952,16 +1069,26 @@
           "group": "navigation@1"
         },
         {
-          "command": "entomatical.openSettings",
+          "command": "entomatical.chooseTheme",
           "when": "view == 'entomatical.board'",
           "group": "navigation@2"
+        },
+        {
+          "command": "entomatical.openSettings",
+          "when": "view == 'entomatical.board'",
+          "group": "navigation@3"
         }
       ],
       "editor/title": [
         {
+          "command": "entomatical.chooseTheme",
+          "when": "activeWebviewPanelId == 'entomatical.boardTab'",
+          "group": "navigation@1"
+        },
+        {
           "command": "entomatical.openSettings",
           "when": "activeWebviewPanelId == 'entomatical.boardTab'",
-          "group": "navigation"
+          "group": "navigation@2"
         }
       ]
     }

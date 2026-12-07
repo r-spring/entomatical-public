@@ -86,16 +86,31 @@ function paintLive() {
   }));
   const structureKey = groups.map((g) => `${g.source}\0${g.items.map((x) => `${x.key}\x01${x.s.stream}`).join("\x02")}`).join("\x03");
   if (structureKey === liveStructureKey) {
+    // Split into read -> write -> scroll phases to avoid interleaved layout thrashing across segments.
+    const updates = [];
     for (const g of groups) {
       for (const { s, key } of g.items) {
         const entry = livePres.get(key);
         if (!entry || entry.text === s.text) continue;
-        const atEnd = entry.pre.scrollTop + entry.pre.clientHeight >= entry.pre.scrollHeight - 4;
-        const prevTop = entry.pre.scrollTop;
-        entry.pre.textContent = s.text;
-        entry.text = s.text;
-        entry.pre.scrollTop = atEnd ? entry.pre.scrollHeight : prevTop;
+        updates.push({
+          entry,
+          text: s.text,
+          atEnd: entry.pre.scrollTop + entry.pre.clientHeight >= entry.pre.scrollHeight - 4,
+          prevTop: entry.pre.scrollTop,
+        });
       }
+    }
+    if (!updates.length) return;
+    for (let i = 0; i < updates.length; i++) {
+      updates[i].entry.pre.textContent = updates[i].text;
+      updates[i].entry.text = updates[i].text;
+    }
+    const scrollTargets = new Array(updates.length);
+    for (let i = 0; i < updates.length; i++) {
+      scrollTargets[i] = updates[i].atEnd ? updates[i].entry.pre.scrollHeight : updates[i].prevTop;
+    }
+    for (let i = 0; i < updates.length; i++) {
+      updates[i].entry.pre.scrollTop = scrollTargets[i];
     }
     return;
   }
@@ -155,19 +170,27 @@ function paintResult() {
   result.replaceChildren(el("pre", { className: "helper-text", textContent: run.result.text }), ...(done ? [done] : []),
     ...run.result.notes.filter((n) => !d?.lines.includes(n)).map((n) => el("p", { className: "muted", textContent: n })));
 }
+let lastLogRef, lastLogClockRef, lastSentRef;
 function paint() {
   if (!run) { syncStatusTimer(); return; }
-  head.textContent = run.title;
-  document.title = run.title;
+  if (head.textContent !== run.title) head.textContent = run.title;
+  if (document.title !== run.title) document.title = run.title;
   paintStatus();
   paintLive();
   paintResult();
-  const atBottom = log.scrollTop + log.clientHeight >= log.scrollHeight - 4;
-  // Unchanged text is not rewritten: a batch arrives every 150 ms and the sent packet can be 30 KB.
-  const logText = run.log.length ? run.log.map((l) => `${time(l.at)}  ${l.text}`).join("\n") : "Starting…";
-  if (log.textContent !== logText) log.textContent = logText;
-  if (atBottom) log.scrollTop = log.scrollHeight;
-  if (sentText.textContent !== run.sent) sentText.textContent = run.sent;
+  // Unchanged log array reference is not re-formatted every 150 ms.
+  if (run.log !== lastLogRef || logClock !== lastLogClockRef) {
+    lastLogRef = run.log;
+    lastLogClockRef = logClock;
+    const atBottom = log.scrollTop + log.clientHeight >= log.scrollHeight - 4;
+    const logText = run.log.length ? run.log.map((l) => `${time(l.at)}  ${l.text}`).join("\n") : "Starting…";
+    if (log.textContent !== logText) log.textContent = logText;
+    if (atBottom) log.scrollTop = log.scrollHeight;
+  }
+  if (run.sent !== lastSentRef) {
+    lastSentRef = run.sent;
+    if (sentText.textContent !== run.sent) sentText.textContent = run.sent;
+  }
 }
 // A batched post carries only what streams (status, stage, log, segments): merged into the run the last full post gave.
 window.addEventListener("message", (e) => {
@@ -182,6 +205,7 @@ window.addEventListener("message", (e) => {
     if (run && run.requestId !== e.data.run.requestId) {
       liveEmptyState = null; liveStructureKey = ""; livePres.clear();
       lastResultStatus = lastResultError = lastResultRef = undefined;
+      lastLogRef = lastSentRef = undefined;
     }
     run = e.data.run;
   }

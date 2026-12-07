@@ -10,7 +10,7 @@ import type { AcpProvider } from "./acp";
  * advertised (board.ts acpCatalog); without a model the session's current model answers, selected by its exact id (acpModelChoice, 17
  * November 2026), and without an effort the agent's own. There is no fixed Grok or Antigravity model list.
  */
-export interface AcpHelperAccount { name: string; provider: AcpProvider; model?: string; effort?: string }
+interface AcpHelperAccount { name: string; provider: AcpProvider; model?: string; effort?: string }
 const acpChoice = (account: string, acp: AcpHelperAccount[], model?: unknown, effort?: unknown) => {
   const a = acp.find((x) => x.name === account)!;
   const pick = (v: unknown, fallback?: string) => (typeof v === "string" && v.trim() ? v.trim() : fallback ?? "");
@@ -32,9 +32,10 @@ export { HELPER_EFFORT_ORDER };
  *  provider they were picked for. The caller has already put the pick's account, if any, in account. Unset: the maximum policy above. */
 export function helperPolicy(account: unknown, accountNames: string[], codex: { accounts: string[]; models: CodexModel[] } = { accounts: [], models: [] }, acp: AcpHelperAccount[] = [], pick?: ActionPick) {
   // Grok and Antigravity: no model list to rank, so the account's chosen model and effort, else the agent's own default.
-  if (typeof account === "string" && acp.some((a) => a.name === account)) {
-    const a = acp.find((x) => x.name === account)!, mine = pick?.provider === a.provider ? pick : undefined;
-    const c = acpChoice(account, acp, mine?.model, mine?.effort);
+  const acpAcc = typeof account === "string" ? acp.find((a) => a.name === account) : undefined;
+  if (acpAcc) {
+    const mine = pick?.provider === acpAcc.provider ? pick : undefined;
+    const c = acpChoice(acpAcc.name, acp, mine?.model, mine?.effort);
     return { ...c, source: `${mine ? "your pick, " : ""}${c.provider === "grok" ? "Grok" : "Antigravity"}: ${c.model || "the agent's default model"} at ${c.effort || "its default"} effort` };
   }
   if (typeof account !== "string" || !account || !(accountNames.includes(account) || codex.accounts.includes(account))) throw new Error("Select an available account before refining or improving a draft.");
@@ -58,8 +59,8 @@ function refinementModel(model: unknown, effort: unknown) {
   return { model: model as TextModel, effort: effort as TextEffort };
 }
 
-export const TITLE_SCHEMA = { type: "object", additionalProperties: false, properties: { title: { type: "string" } }, required: ["title"] };
-export const REFINE_SCHEMA = { type: "object", additionalProperties: false,
+const TITLE_SCHEMA = { type: "object", additionalProperties: false, properties: { title: { type: "string" } }, required: ["title"] };
+const REFINE_SCHEMA = { type: "object", additionalProperties: false,
   properties: { kind: { type: "string", enum: ["questions", "revision", "unchanged"], description: "Choose one outcome. After clarification answers, return revision incorporating the confirmed decisions and any unresolved matters." },
     revision: { type: "string", description: "The complete replacement draft for kind=revision. Otherwise return an empty string." },
     questions: { type: "array", maxItems: 3, description: "Only kind=questions carries questions. Otherwise return an empty array.", items: { type: "object", additionalProperties: false,
@@ -68,8 +69,13 @@ export const REFINE_SCHEMA = { type: "object", additionalProperties: false,
       required: ["question", "reason", "suggested"] } }, assumptions: { type: "array", items: { type: "string" } } },
   required: ["kind", "revision", "questions", "assumptions"] };
 
+const CTRL_ANY = /[\x00-\x1f\x7f]/;
+const CTRL_TEXT = /[\x00-\x08\x0b-\x1f\x7f]/;
+const SQUASH_WS = /\s+/g;
+const SENTENCE_END = /[.!?]$/;
+
 export function validTitle(value: unknown): string {
-  if (typeof value !== "string" || !value.trim() || value.trim().length > 80 || /[\x00-\x1f\x7f]/.test(value)) throw new Error("The generated title must be one line of at most 80 characters.");
+  if (typeof value !== "string" || !value.trim() || value.trim().length > 80 || CTRL_ANY.test(value)) throw new Error("The generated title must be one line of at most 80 characters.");
   return value.trim();
 }
 /** Every substantive field must survive the view for its selected outcome. */
@@ -135,7 +141,7 @@ Before returning, compare the prompt with the handoff and any clarification chan
 
 Return only kind, revision, questions, and assumptions. Use kind=revision for the task prompt and kind=questions for consequential missing answers. Do not use kind=unchanged: the handoff document is not itself the task prompt. Each question has question, reason and suggested. Assumptions contain only explicit provisional choices. Keep questions empty for a revision. Put unresolved conditions in the revision, not only in assumptions, because only the revision becomes the task prompt when applied.`;
 /** The doc a handoff-mode Refine distills: its absolute path (as the marker line names it) and its text without the marker line. */
-export interface HandoffSource { path: string; text: string }
+interface HandoffSource { path: string; text: string }
 /** The local date as yyyy-mm-dd, for the handoff packet's TODAY line. */
 export const localDay = (d = new Date()) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 /** The exact packet handoff mode sends: the research document's layout (section 5), with the RECEIVING SESSION line Refine already sends,
@@ -168,23 +174,23 @@ export function validHandoffRefinement(value: any, handoffPath: string, input?: 
 /** Change it in the same commit as any change to DONE_INSTRUCTION, DONE_SCHEMA or the material blocks. */
 export const DONE_PROPOSAL_VERSION = "done-proposal-2026-11-29";
 /** A catalogue entry as the helper sees it (checks.ts CatalogueEntry; that module is not imported here, it loads the board). */
-export interface DoneCatalogueEntry { run: string; what?: string }
+interface DoneCatalogueEntry { run: string; what?: string }
 /** A condition the user already accepted: kept word for word, with its evidence and check. */
-export interface AcceptedCondition { text: string; evidence: string; check: string }
-export interface AcceptedDone { goal: string; conditions: AcceptedCondition[] }
+interface AcceptedCondition { text: string; evidence: string; check: string }
+interface AcceptedDone { goal: string; conditions: AcceptedCondition[] }
 /**
  * What the host gives the block. catalogue: workflows/checks.json, or undefined when the repository has none (then no check may be named);
  * catalogueError: why it could not be read. accepted: the Done when the user already accepted for this draft (step 2 sends it from Apply).
  */
 export interface DoneInput { catalogue?: Record<string, DoneCatalogueEntry>; catalogueError?: string; accepted?: AcceptedDone }
 /** stated: the request or an answer sets it; accepted: the user approved it earlier; proposed: the helper's own proposal. */
-export type DoneBasis = "stated" | "accepted" | "proposed";
+type DoneBasis = "stated" | "accepted" | "proposed";
 /**
  * One validated condition. check: a catalogue name, or "" (proof is "collect": the evidence must be gathered, by a person or the reviewer).
  * note: the helper's flag on an accepted condition the changed request no longer fits; it is kept, never removed. criterion: on Improve, the
  * executor's acceptance id (A1..) this condition restates.
  */
-export interface DoneCondition { text: string; evidence: string; check: string; basis: DoneBasis; proof: "check" | "collect"; note: string; criterion?: string }
+interface DoneCondition { text: string; evidence: string; check: string; basis: DoneBasis; proof: "check" | "collect"; note: string; criterion?: string }
 export interface DoneProposal {
   version: string; goal: string; conditions: DoneCondition[];
   /** The catalogue names the conditions suggest, once each, in order. Suggestions only: not started. */
@@ -244,8 +250,8 @@ export function doneMaterial(input: DoneInput): string[] {
   return [`CHECK CATALOGUE:\n${fenced("check_catalogue", catalogue)}`,
     `ACCEPTED DONE WHEN:\n${fenced("accepted_done_when", a?.conditions.length || a?.goal ? JSON.stringify(a) : "None")}`];
 }
-const squash = (s: string) => s.replace(/\s+/g, " ").trim().toLowerCase();
-const doneText = (s: unknown, limit = DONE_LIMITS.text) => typeof s === "string" && s.length <= limit && !/[\x00-\x08\x0b-\x1f\x7f]/.test(s);
+const squash = (s: string) => s.replace(SQUASH_WS, " ").trim().toLowerCase();
+const doneText = (s: unknown, limit = DONE_LIMITS.text) => typeof s === "string" && s.length <= limit && !CTRL_TEXT.test(s);
 /**
  * The accepted Done when a message carries, cleaned; undefined when it has none. A malformed one throws before any call, since dropping
  * criteria the user approved would be silent (a stale or hostile webview).
@@ -278,8 +284,17 @@ export function checkDoneCarryLimit(value: { goal?: string; conditions?: Accepte
 /** The host's DoneInput with its accepted Done when cleaned (acceptedDone); generateText and compileDraft call it before the packet is built. */
 export const cleanDoneInput = (input?: DoneInput): DoneInput | undefined => input && { ...input, accepted: acceptedDone(input.accepted) };
 /** A check's catalogue name, by name or by its run command (checks.ts inCatalogue's rule); undefined when the catalogue lacks it. */
-const catalogueName = (check: string, catalogue?: Record<string, DoneCatalogueEntry>) =>
-  catalogue && Object.keys(catalogue).find((name) => squash(name) === squash(check) || squash(catalogue[name].run) === squash(check));
+function buildCatalogueIndex(catalogue?: Record<string, DoneCatalogueEntry>): Map<string, string> | undefined {
+  if (!catalogue) return undefined;
+  const index = new Map<string, string>();
+  for (const name of Object.keys(catalogue)) {
+    const key = squash(name);
+    if (!index.has(key)) index.set(key, name);
+    const runKey = squash(catalogue[name].run);
+    if (!index.has(runKey)) index.set(runKey, name);
+  }
+  return index;
+}
 /**
  * The model's done, checked. Throws for a malformed one (the caller keeps the paid revision and reports why). Accepted conditions are put
  * back word for word when the helper changed or left them out; a condition cannot claim acceptance it does not have; a check outside the
@@ -290,10 +305,12 @@ export function validDone(value: any, input: DoneInput): DoneProposal {
     || !value.conditions.every((c: any) => c && typeof c === "object" && doneText(c.text) && doneText(c.evidence) && doneText(c.check, DONE_LIMITS.check) && doneText(c.note)
       && ["stated", "accepted", "proposed"].includes(c.basis))) throw new Error("The helper returned an invalid Done when.");
   const accepted = input.accepted?.conditions ?? [], matched = new Set<number>();
+  const acceptedKeys = accepted.map((a) => squash(a.text));
+  const catalogueIndex = buildCatalogueIndex(input.catalogue);
   const refusedChecks: string[] = [], restored: string[] = [], seen = new Set<string>();
   const resolve = (check: string, condition: string) => {
     if (!check.trim()) return "";
-    const name = catalogueName(check, input.catalogue);
+    const name = catalogueIndex?.get(squash(check));
     if (!name) refusedChecks.push(`${check.trim()} (for "${condition}")`);
     return name ?? "";
   };
@@ -302,7 +319,8 @@ export function validDone(value: any, input: DoneInput): DoneProposal {
     const text = c.text.trim(), key = squash(text);
     if (!text || seen.has(key)) continue;
     seen.add(key);
-    const index = accepted.findIndex((a, i) => squash(a.text) === key && !matched.has(i));
+    let index = -1;
+    for (let i = 0; i < acceptedKeys.length; i++) if (acceptedKeys[i] === key && !matched.has(i)) { index = i; break; }
     if (index >= 0) matched.add(index);
     const a = accepted[index];
     const check = a ? a.check : resolve(c.check, text);
@@ -319,7 +337,7 @@ export function validDone(value: any, input: DoneInput): DoneProposal {
   if (!goal && conditions.length) throw new Error("The helper's Done when has conditions but no goal.");
   return { version: DONE_PROPOSAL_VERSION, goal, conditions, checks: [...new Set(conditions.map((c) => c.check).filter(Boolean))], refusedChecks, restored,
     ...(kept && proposed && squash(proposed) !== squash(kept) ? { proposedGoal: proposed } : {}),
-    completion: { commands: [], goal, doneWhen: conditions.map((c) => (/[.!?]$/.test(c.text) ? c.text : `${c.text}.`)).join(" "), promptVersion: DONE_PROPOSAL_VERSION } };
+    completion: { commands: [], goal, doneWhen: conditions.map((c) => (SENTENCE_END.test(c.text) ? c.text : `${c.text}.`)).join(" "), promptVersion: DONE_PROPOSAL_VERSION } };
 }
 /** The result's done: validated when the call should carry one, else nothing. A malformed or empty one is reported, not fatal. */
 export function settleDone(value: any, input: DoneInput | undefined, withheld: boolean, finalize = (done: DoneProposal) => done): { done?: DoneProposal; doneError?: string } {
@@ -456,8 +474,8 @@ ${fenced("rejected_done", JSON.stringify(rawDone).slice(0, 24000))}`;
   } catch (e) { receipt?.failed(e, signal.aborted); throw e; }
 }
 
-export interface CompletionRule { goal: string; doneWhen: string; commands: string[]; promptVersion?: string }
-export const RULE_SCHEMA = { type: "object", additionalProperties: false,
+interface CompletionRule { goal: string; doneWhen: string; commands: string[]; promptVersion?: string }
+const RULE_SCHEMA = { type: "object", additionalProperties: false,
   properties: { goalFound: { type: "boolean" }, goal: { type: "string" }, doneWhen: { type: "string" }, commands: { type: "array", maxItems: 5, items: { type: "string" } } },
   required: ["goalFound", "goal", "doneWhen", "commands"] };
 // Acceptance checks run unattended in the task worktree, so a command that changes things is dropped whatever the model was told.
@@ -484,7 +502,7 @@ commands are at most five shell commands, one per entry, that exit 0 only when t
 ${GUARD}`;
 const WRITE_RULE = `Write the task's completion rule. If the task prompt states a checkable goal, use it: set goal to that end state in one sentence in the prompt's own terms and names. If it states none, write one in one or two sentences in the prompt's own terms, keeping the task's scope exactly: add no work the prompt does not ask for and drop none it does. Either way set goalFound true and fill doneWhen and commands.\n${RULE_TERMS}`;
 // Ordinary cards: no commands. Change DONE_WHEN_PROMPT_VERSION in the same commit as any change to this text.
-export const DONE_WHEN_PROMPT_VERSION = "done-when-2026-11-08";
+const DONE_WHEN_PROMPT_VERSION = "done-when-2026-11-08";
 const WRITE_DONE_WHEN = `Write the task's goal and when it is done. If the task prompt states a checkable goal, use it: set goal to that end state in one sentence in the prompt's own terms and names. If it states none, write one in one or two sentences in the prompt's own terms, keeping the task's scope exactly: add no work the prompt does not ask for and drop none it does.
 ${GOAL_TERM}
 doneWhen is one to three sentences. Each states one fact that will be true when the task is finished, in the prompt's own words, and names what it concerns: a file, function, command, behaviour or value. Each must be checkable by someone who can read the task's diff and files but cannot run anything; for a result only a run can show, state what the code must contain instead (for example, a test for X in test/x.test.js). Do not add conditions the prompt does not set, do not use quality words such as clean, robust or good as a condition, and do not combine two facts in one sentence. Set goalFound true and leave commands empty.
@@ -496,7 +514,7 @@ const rulePrompt = (instruction: string, prompt: string, project: unknown) => `$
  * advertised model and effort or the agent's own default; Claude's rule is Fable at high effort unless model and effort name another
  * (the Done when drop-down on the add-task form, the user, 13 November 2026).
  */
-export interface RuleModels { configDir: string; fallbackConfigDirs: string[]; via?: AcpVia; model?: string; effort?: string }
+interface RuleModels { configDir: string; fallbackConfigDirs: string[]; via?: AcpVia; model?: string; effort?: string }
 /** On Claude the given model and effort, else Fable at high effort; on an ACP account its chosen model and effort, else its defaults. */
 const ruleModel = (models: RuleModels) => {
   if (models.via) return { model: models.model ?? "", effort: models.effort ?? "", name: models.via.acp === "grok" ? "Grok" : "Antigravity", dir: models.via.acp };
@@ -507,7 +525,7 @@ const ruleModel = (models: RuleModels) => {
 export type RuleEntry = (CompletionRule & { model: string; dropped: string[] }) | { error: string };
 /** Fable's verdict: which rule the task uses, and whether Haiku's was good enough next to Opus's. */
 export interface RuleJudgment { pick: "haiku" | "opus"; haikuGoodEnough: boolean; verdict: string; model?: string; error?: string }
-export const REVIEW_SCHEMA = { type: "object", additionalProperties: false,
+const REVIEW_SCHEMA = { type: "object", additionalProperties: false,
   properties: { haikuGoodEnough: { type: "boolean" }, verdict: { type: "string" } }, required: ["haikuGoodEnough", "verdict"] };
 const showRule = (name: string, r?: RuleEntry) => !r ? `${name}: no rule.` : "error" in r ? `${name} could not write a rule: ${r.error}`
   : `${name} (${r.model}):\nGoal: ${r.goal}\nDone when: ${r.doneWhen}\nChecks:${r.commands.length ? r.commands.map((c) => `\n- ${c}`).join("") : " none"}`;

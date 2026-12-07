@@ -2,7 +2,7 @@
    and the Inbox rail's usage block. Where the popover sits is shell.css's; everything here fits a 180 px side bar. */
 /* Accounts */
 .vs .accounts { display: flex; flex-direction: column; }
-.vs .accounts header, .vs .accounts footer { display: flex; align-items: center; gap: 8px; padding: 8px 8px 8px 12px; }
+.vs .accounts header, .vs .accounts footer { display: flex; align-items: center; gap: 6px; padding: 6px 8px 6px 10px; }
 .vs .accounts header h3 { flex: 0 1 auto; font-size: 14px; color: var(--strong); white-space: nowrap; }
 /* The age takes the room left beside the title and gives it up first, so the buttons never leave a narrow popover. */
 .vs .accounts header .age { flex: 1 1 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: right; }
@@ -11,7 +11,8 @@
 .vs .accounts footer select { flex: 0 1 auto; height: 28px; margin: 0; padding: 0 6px; }
 .vs .accounts footer .row { gap: 8px; }
 .vs .accounts .row > label { display: flex; align-items: center; gap: var(--s1); } /* Sync models' "Models" and its provider menu */
-.vs .accounts .account { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border-top: 1px solid var(--hair); }
+.vs .accounts .account { display: flex; flex-direction: column; gap: 4px; padding: 7px 10px; border-top: 1px solid var(--hair); border-left: 3px solid var(--p, transparent); }
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .accounts .account { border-left-color: var(--vscode-contrastBorder); }
 /* Name first, at its own width; the badge or use button and the arrows (.ac-a) follow on the same line while all fit, else they
    move together to the next line, at the right. A name wider than the line stays on one line and ends in an ellipsis. */
 .vs .ac-h { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 8px; }
@@ -33,6 +34,20 @@
 .vs .ac-m .meter { width: auto; }
 .vs .ac-m b { color: var(--c); text-align: right; font-variant-numeric: tabular-nums; }
 .vs .ac-m.lv-ok b { color: var(--fg); }
+.vs .ac-g { margin: 4px 0 0; font-size: 11px; font-weight: 600; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vs .ac-models { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 2px; }
+.vs .ac-mod { display: inline-flex; align-items: center; gap: 4px; padding: 1px 6px; border-radius: 4px; font-size: 11px; line-height: 15px; border: 1px solid var(--hair2); }
+.vs .ac-mod.ok { color: var(--fg); background: var(--sec); }
+.vs .ac-mod.capped { color: var(--meter-hot); background: color-mix(in srgb, var(--meter-hot) 12%, transparent); border-color: color-mix(in srgb, var(--meter-hot) 45%, transparent); }
+.vs .ac-mod.capped .ac-mod-n { text-decoration: line-through; }
+.vs .ac-mod.capped small { font-size: 10px; opacity: 0.9; }
+.vs .ac-tabs { display: flex; flex-wrap: wrap; gap: 4px; padding: 4px 10px 6px; border-top: 1px solid var(--hair); }
+.vs .ac-tab { display: inline-flex; align-items: center; height: 22px; padding: 0 8px; border: 1px solid var(--hair2); border-radius: 11px;
+  background: none; color: var(--muted); font: inherit; font-size: 11px; font-weight: 500; cursor: pointer; }
+.vs .ac-tab:hover { background: var(--sec); color: var(--fg); }
+.vs .ac-tab.on { background: color-mix(in srgb, var(--p, var(--strong)) 16%, transparent); border-color: color-mix(in srgb, var(--p, var(--strong)) 55%, transparent); color: var(--p, var(--strong)); font-weight: 600; }
+.vs .ac-empty { margin: 0; padding: 10px; font-size: 12px; border-top: 1px solid var(--hair); }
+.vs .accounts footer .ac-cfg { font-size: 12px; }
 .provider.claude { color: var(--claude-color); }
 .provider.codex { color: var(--codex-color); }
 .provider.grok { color: var(--grok-color); }
@@ -47,24 +62,65 @@ body.vscode-high-contrast .provider, body.vscode-high-contrast-light .provider {
 .vs .account-login summary { cursor: pointer; }
 .vs .account-login .row { justify-content: flex-end; gap: 8px; margin-top: 8px; }
 
-/* The usage button: the fullest windows at a glance; it opens Accounts. As high as the board's other 28 px controls. */
-.vs .usage-btn { display: inline-flex; align-items: center; gap: 10px; height: 28px; min-height: 0; padding: 0 8px; border: 1px solid var(--hair2);
-  border-radius: 4px; background: none; color: var(--fg); font: inherit; font-size: 13px; flex: none; cursor: pointer; }
-.vs .usage-btn:hover { background: var(--sec); }
-.vs .u { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; white-space: nowrap; }
-.vs .u b { color: var(--c); font-variant-numeric: tabular-nums; }
-.vs .u-n { max-width: 96px; overflow: hidden; text-overflow: ellipsis; } /* a long account name in the wide button */
-.vs .u-w, .vs .u-more { color: var(--muted); font-size: 12px; }
+/* Live Provider Strip: replaces the single-account usage button + static agentLegend across looks.
+   Provider color stays on the dot/name/border; stacked micro-bars inside use traffic-light green/yellow/red tokens. */
+.vs .usage-strip { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; max-width: 100%; }
+.vs .up-pill { display: inline-flex; align-items: center; gap: 6px; height: 24px; min-height: 24px; padding: 0 8px;
+  border: 1px solid color-mix(in srgb, var(--p) 38%, transparent); border-radius: 6px;
+  background: color-mix(in srgb, var(--p) 10%, transparent); color: var(--fg); font: inherit; font-size: 12px; line-height: 16px;
+  cursor: pointer; white-space: nowrap; flex: none; box-sizing: border-box; }
+.vs .up-pill:hover { background: color-mix(in srgb, var(--p) 18%, transparent); border-color: color-mix(in srgb, var(--p) 58%, transparent); }
+.vs .up-pill.selected { background: color-mix(in srgb, var(--p) 20%, transparent); border-color: var(--p); box-shadow: 0 0 0 1px color-mix(in srgb, var(--p) 45%, transparent); }
+.vs .up-pill.idle { opacity: 0.62; background: transparent; border-color: var(--hair2); }
+.vs .up-pill.blocked { border-color: color-mix(in srgb, var(--meter-hot) 55%, transparent); }
+.vs .up-pill.blocked .up-name { opacity: 0.75; }
+.vs .up-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--p); flex: none; }
+.vs .up-name { color: var(--p); font-weight: 600; font-size: 11px; }
+.vs .up-bars { display: inline-flex; flex-direction: column; justify-content: center; gap: 2px; width: 32px; flex: none; }
+.vs .up-bars[data-count="3"] { gap: 1.5px; }
+.vs .up-bar { display: block; width: 100%; height: 4px; border-radius: 2px; background: var(--track); overflow: hidden; }
+.vs .up-bars[data-count="3"] .up-bar { height: 3px; }
+.vs .up-bar > i { display: block; height: 100%; border-radius: 2px; background: var(--c); }
+.vs .up-bar > i[data-zero] { min-width: 3px; }
+.vs .up-bar-empty { opacity: 0.55; }
+.vs .up-ready { width: 7px; height: 7px; border-radius: 50%; background: var(--meter-ok); flex: none; }
+.vs .up-idle { width: 6px; height: 6px; border-radius: 50%; border: 1px solid var(--muted); flex: none; box-sizing: border-box; }
+.vs .up-cap { font-size: 10px; font-weight: 600; color: var(--meter-hot); }
+.vs .up-count { font-size: 10px; font-weight: 600; color: var(--muted); font-variant-numeric: tabular-nums; }
 
-/* The Inbox rail's usage block, at the foot of the rail. */
-.vs .ib-usage { margin-top: auto; display: flex; flex-direction: column; gap: 6px; padding-top: 12px; border-top: 1px solid var(--hair); }
+/* Trailing chevron button on the provider strip: opens All accounts. */
+.vs .usage-btn.up-all { display: inline-flex; align-items: center; justify-content: center; width: 24px; height: 24px; min-height: 24px; padding: 0;
+  border: 1px solid var(--hair2); border-radius: 6px; background: none; color: var(--muted); font: inherit; flex: none; cursor: pointer; }
+.vs .usage-btn.up-all:hover { background: var(--sec); color: var(--fg); }
+.vs .usage-btn.up-all[aria-expanded="true"] { background: var(--sec); color: var(--strong); border-color: var(--hair2); }
+.vs .usage-btn.up-all .ic { width: 14px; height: 14px; }
+
+/* The Inbox rail's availability block, at the foot of the rail. */
+.vs .ib-usage { margin-top: auto; display: flex; flex-direction: column; gap: 4px; padding-top: 8px; border-top: 1px solid var(--hair); }
 .vs .ib-usage h3 { font-size: 12px; font-weight: 600; color: var(--muted); }
-.vs .ib-usage .lnk { align-self: flex-start; font-size: 12px; }
-.vs .ur { display: grid; grid-template-columns: minmax(0, 1fr) 44px 34px; align-items: center; gap: 8px; font-size: 12px; }
-/* Only the name shortens with an ellipsis; the window word after it ("5-hour") keeps its width, so it never leaves the row. */
-.vs .ur .ur-l { display: flex; align-items: baseline; gap: 4px; min-width: 0; white-space: nowrap; }
-.vs .ur .ur-n { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.vs .ur .meter { width: auto; }
-.vs .ur b { color: var(--c); text-align: right; font-variant-numeric: tabular-nums; }
-.vs .ur.lv-ok b { color: var(--fg); }
-.vs .ur small { flex: none; color: var(--muted); }
+.vs .ib-usage .lnk { align-self: flex-start; font-size: 12px; margin-top: 2px; }
+.vs .ib-usage .up-pill.rail-pill { width: 100%; justify-content: flex-start; padding: 0 7px; }
+.vs .ib-usage .up-pill.rail-pill .up-name { flex: 1; text-align: left; overflow: hidden; text-overflow: ellipsis; }
+.vs .ib-usage .up-pill.rail-pill .up-bars { width: 34px; }
+
+/* High contrast overrides for the provider strip and popover chips/tabs. */
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .up-pill { background: transparent; border-color: var(--vscode-contrastBorder); }
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .up-pill.selected { border-color: var(--vscode-contrastActiveBorder); box-shadow: none; }
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .up-dot { background: currentColor; }
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .up-name,
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .ac-tab.on { color: inherit; background: transparent; border-color: var(--vscode-contrastActiveBorder); }
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .up-bar { outline: 1px solid var(--vscode-contrastBorder); }
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .ac-mod.capped { background: transparent; border-color: currentColor; }
+/* FR-19: daily account/task usage rollup inside the Accounts popover. */
+.vs .daily-usage { padding: 8px 12px; border-top: 1px solid var(--hair); font-size: 12px; }
+.vs .daily-usage > summary { cursor: pointer; font-weight: 600; color: var(--strong); }
+.vs .daily-body { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
+.vs .daily-day { display: flex; flex-direction: column; gap: 6px; padding-top: 6px; border-top: 1px solid var(--hair); }
+.vs .daily-day-h { font-size: 11px; font-weight: 600; color: var(--muted); }
+.vs .daily-acc { display: flex; flex-direction: column; gap: 3px; }
+.vs .daily-acc-h { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+.vs .daily-acc-h strong { font-size: 12px; color: var(--fg); }
+.vs .daily-tasks summary { cursor: pointer; font-size: 11px; color: var(--muted); }
+.vs .daily-tasks ul { list-style: none; margin: 4px 0 0; padding: 0 0 0 8px; border-left: 2px solid var(--hair2); display: flex; flex-direction: column; gap: 4px; }
+.vs .daily-task { display: flex; flex-direction: column; gap: 1px; }
+.vs .daily-task-link { align-self: flex-start; font-size: 12px; text-align: left; }

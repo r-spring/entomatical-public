@@ -5,13 +5,326 @@ from functools import lru_cache
 import json
 import os
 from pathlib import Path
+import select
 import shutil
 import signal
 import sqlite3
 import subprocess
 import sys
+import time
 
-import psutil
+
+class ProcError(Exception):
+    pass
+
+
+class NoSuchProcess(ProcError):
+    pass
+
+
+class ZombieProcess(NoSuchProcess):
+    pass
+
+
+class AccessDenied(ProcError):
+    pass
+
+
+def _read_proc_stat(pid, proc_root="/proc"):
+    try:
+        raw = Path(proc_root, str(pid), "stat").read_bytes()
+    except (FileNotFoundError, ProcessLookupError) as exc:
+        raise NoSuchProcess(pid) from exc
+    except PermissionError as exc:
+        raise AccessDenied(pid) from exc
+    lparen = raw.find(b"(")
+    rparen = raw.rfind(b") ")
+    if lparen < 0 or rparen < lparen:
+        raise NoSuchProcess(pid)
+    comm = os.fsdecode(raw[lparen + 1:rparen])
+    fields = raw[rparen + 2:].split()
+    if len(fields) < 20:
+        raise NoSuchProcess(pid)
+    try:
+        return comm, fields[0], int(fields[1]), int(fields[19])
+    except ValueError as exc:
+        raise NoSuchProcess(pid) from exc
+
+
+class LinuxProcess:
+    """Stdlib /proc process wrapper matching the psutil.Process subset used here (no psutil dependency on Linux)."""
+
+    def __init__(self, pid, proc_root="/proc", stat=None):
+        self.pid = int(pid)
+        self._proc_root = str(proc_root)
+        comm, state, _ppid, start_ticks = stat if stat is not None else _read_proc_stat(self.pid, self._proc_root)
+        self._comm = comm
+        self._start_ticks = start_ticks
+        self.info = {"name": comm}
+        if state == b"Z" and stat is None:
+            raise ZombieProcess(self.pid)
+
+    def __eq__(self, other):
+        return isinstance(other, LinuxProcess) and self.pid == other.pid and self._start_ticks == other._start_ticks
+
+    def __hash__(self):
+        return hash((self.pid, self._start_ticks))
+
+    def _verify(self):
+        comm, state, ppid, start_ticks = _read_proc_stat(self.pid, self._proc_root)
+        if start_ticks != self._start_ticks:
+            raise NoSuchProcess(self.pid)
+        if state == b"Z":
+            raise ZombieProcess(self.pid)
+        return comm, state, ppid, start_ticks
+
+    def is_running(self):
+        try:
+            self._verify()
+            return True
+        except NoSuchProcess:
+            return False
+        except AccessDenied:
+            return True
+
+    def cmdline(self):
+        self._verify()
+        try:
+            raw = Path(self._proc_root, str(self.pid), "cmdline").read_bytes()
+        except (FileNotFoundError, ProcessLookupError) as exc:
+            raise NoSuchProcess(self.pid) from exc
+        except PermissionError as exc:
+            raise AccessDenied(self.pid) from exc
+        self._verify()
+        if not raw:
+            return []
+        if raw.endswith(b"\0"):
+            raw = raw[:-1]
+        return [os.fsdecode(part) for part in raw.split(b"\0")]
+
+    def name(self):
+        comm, _, _, _ = self._verify()
+        if len(comm) >= 15:
+            try:
+                argv = self.cmdline()
+                if argv:
+                    base = os.path.basename(argv[0])
+                    if base.startswith(comm):
+                        return base
+            except ProcError:
+                pass
+        return comm
+
+    def cwd(self):
+        self._verify()
+        try:
+            link = os.readlink(os.path.join(self._proc_root, str(self.pid), "cwd"))
+        except (FileNotFoundError, ProcessLookupError) as exc:
+            raise NoSuchProcess(self.pid) from exc
+        except PermissionError as exc:
+            raise AccessDenied(self.pid) from exc
+        self._verify()
+        return link
+
+    def exe(self):
+        self._verify()
+        try:
+            link = os.readlink(os.path.join(self._proc_root, str(self.pid), "exe"))
+        except (FileNotFoundError, ProcessLookupError) as exc:
+            raise NoSuchProcess(self.pid) from exc
+        except PermissionError as exc:
+            raise AccessDenied(self.pid) from exc
+        self._verify()
+        return link
+
+    def username(self):
+        self._verify()
+        try:
+            status = Path(self._proc_root, str(self.pid), "status").read_bytes()
+        except (FileNotFoundError, ProcessLookupError) as exc:
+            raise NoSuchProcess(self.pid) from exc
+        except PermissionError as exc:
+            raise AccessDenied(self.pid) from exc
+        self._verify()
+        for line in status.splitlines():
+            if line.startswith(b"Uid:"):
+                parts = line.split()
+                if len(parts) >= 2:
+                    return int(parts[1])
+        raise AccessDenied(self.pid)
+
+    def parent(self):
+        _, _, ppid, _ = self._verify()
+        if ppid <= 0:
+            return None
+        try:
+            p = LinuxProcess(ppid, self._proc_root)
+        except NoSuchProcess:
+            return None
+        if p._start_ticks > self._start_ticks:
+            return None
+        return p
+
+    def parents(self):
+        out = []
+        seen = {self}
+        cur = self
+        while True:
+            try:
+                p = cur.parent()
+            except ProcError:
+                break
+            if p is None or p in seen:
+                break
+            seen.add(p)
+            out.append(p)
+            cur = p
+        return out
+
+    def children(self, recursive=False):
+        self._verify()
+        by_ppid = {}
+        try:
+            entries = os.listdir(self._proc_root)
+        except OSError:
+            return []
+        for entry in entries:
+            if not entry.isdigit():
+                continue
+            pid = int(entry)
+            try:
+                stat = _read_proc_stat(pid, self._proc_root)
+                if stat[1] == b"Z":
+                    continue
+                by_ppid.setdefault(stat[2], []).append(LinuxProcess(pid, self._proc_root, stat=stat))
+            except ProcError:
+                continue
+        if not recursive:
+            return [c for c in by_ppid.get(self.pid, []) if c._start_ticks >= self._start_ticks]
+        out = []
+        seen = {self.pid}
+        queue = [(self.pid, self._start_ticks)]
+        while queue:
+            parent_pid, parent_start = queue.pop(0)
+            for child in by_ppid.get(parent_pid, []):
+                if child.pid in seen or child._start_ticks < parent_start:
+                    continue
+                seen.add(child.pid)
+                out.append(child)
+                queue.append((child.pid, child._start_ticks))
+        return out
+
+
+def linux_process_iter(proc_root="/proc"):
+    try:
+        entries = os.listdir(proc_root)
+    except OSError:
+        return
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        try:
+            stat = _read_proc_stat(pid, proc_root)
+            if stat[1] == b"Z":
+                continue
+            proc = LinuxProcess(pid, proc_root, stat=stat)
+            proc.info = {"name": proc.name()}
+            yield proc
+        except ProcError:
+            continue
+
+
+def linux_wait_procs(procs, timeout=3):
+    deadline = time.monotonic() + timeout
+    remaining = list(procs)
+    gone = []
+    # Use pidfd polling when available on Linux >= 5.3; fall back to short polling otherwise.
+    pidfds = {}
+    poll = select.poll() if hasattr(select, "poll") else None
+    if poll is not None and hasattr(os, "pidfd_open"):
+        for p in list(remaining):
+            if not p.is_running():
+                remaining.remove(p)
+                gone.append(p)
+                continue
+            try:
+                fd = os.pidfd_open(p.pid)
+            except OSError:
+                continue
+            if not p.is_running():
+                os.close(fd)
+                remaining.remove(p)
+                gone.append(p)
+                continue
+            pidfds[fd] = p
+            poll.register(fd, select.POLLIN)
+    try:
+        while remaining:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break
+            if poll is not None and pidfds:
+                ready = poll.poll(min(left, 0.05) * 1000)
+                for fd, _ev in ready:
+                    p = pidfds.pop(fd, None)
+                    poll.unregister(fd)
+                    os.close(fd)
+                    if p in remaining:
+                        remaining.remove(p)
+                        gone.append(p)
+            else:
+                time.sleep(min(left, 0.05))
+            for p in list(remaining):
+                if not p.is_running():
+                    remaining.remove(p)
+                    gone.append(p)
+                    for fd, proc in list(pidfds.items()):
+                        if proc == p:
+                            pidfds.pop(fd, None)
+                            if poll is not None:
+                                poll.unregister(fd)
+                            os.close(fd)
+    finally:
+        for fd in pidfds:
+            os.close(fd)
+    return gone, remaining
+
+
+if os.name == "nt":
+    try:
+        import psutil
+    except ImportError:
+        psutil = None
+
+    if psutil is not None:
+        ProcError = psutil.Error
+        NoSuchProcess = psutil.NoSuchProcess
+        ZombieProcess = psutil.ZombieProcess
+        AccessDenied = psutil.AccessDenied
+
+    def _require_psutil():
+        if psutil is None:
+            raise ModuleNotFoundError("No module named 'psutil'")
+        return psutil
+
+    def current_user():
+        return _require_psutil().Process().username()
+
+    def process_iter():
+        return _require_psutil().process_iter(["name"])
+
+    def wait_procs(procs, timeout=3):
+        return _require_psutil().wait_procs(procs, timeout=timeout)
+else:
+    def current_user():
+        return os.getuid()
+
+    def process_iter():
+        return linux_process_iter()
+
+    def wait_procs(procs, timeout=3):
+        return linux_wait_procs(procs, timeout=timeout)
 
 
 def canonical(path):
@@ -26,7 +339,7 @@ def canonical(path):
 def at_folder(proc, folder):
     try:
         return canonical(proc.cwd()) == folder
-    except (psutil.Error, OSError):
+    except (ProcError, OSError):
         return False
 
 
@@ -69,7 +382,7 @@ def console_host(p):
     try:
         return os.name == "nt" and p.name().lower() == "conhost.exe" and canonical(p.exe()) == canonical(
             Path(os.environ["SystemRoot"]) / "System32" / "conhost.exe")
-    except (psutil.NoSuchProcess, psutil.ZombieProcess, psutil.AccessDenied):
+    except (NoSuchProcess, ZombieProcess, AccessDenied):
         return False
 
 
@@ -121,7 +434,7 @@ def has_nested_server(proc, members, cli, user):
             if (ancestor.name().lower() in ("codex", "codex.exe") and ancestor.username() == user
                     and "app-server" in ancestor.cmdline()[1:] and codex_server(ancestor, cli)):
                 return True
-        except (psutil.NoSuchProcess, psutil.ZombieProcess, psutil.AccessDenied):
+        except (NoSuchProcess, ZombieProcess, AccessDenied):
             continue
     return False
 
@@ -129,21 +442,21 @@ def has_nested_server(proc, members, cli, user):
 def owned_groups(folder, servers):
     groups = []
     cli = shutil.which("codex.exe" if os.name == "nt" else "codex")
-    user = psutil.Process().username()
-    for parent in psutil.process_iter(["name"]):
+    user = current_user()
+    for parent in process_iter():
         if (parent.info["name"] or "").lower() not in ("codex", "codex.exe"):
             continue
         try:
             if "app-server" not in parent.cmdline()[1:] or parent.username() != user:
                 continue
             children = parent.children()
-        except psutil.Error:
+        except ProcError:
             continue
         for root in children:
             try:
                 try:
                     descendants = root.children(recursive=True)
-                except psutil.AccessDenied:
+                except AccessDenied:
                     descendants = []
                 members = [root, *(p for p in descendants if not console_host(p))]
                 local = [p for p in members if at_folder(p, folder)]
@@ -171,9 +484,9 @@ def owned_groups(folder, servers):
                 if any(p.name().lower() not in wrappers for p in members[1:]):
                     raise RuntimeError("A helper has a child outside its recognized stdio transport.")
                 groups.append((matched[0], parent, root, members, local))
-            except (psutil.NoSuchProcess, psutil.ZombieProcess):
+            except (NoSuchProcess, ZombieProcess):
                 continue
-            except psutil.AccessDenied:
+            except AccessDenied:
                 raise RuntimeError("A process in the worktree could not be verified.")
     configured = [g[0] for g in groups if g[0] is not None]
     if len(set(configured)) != len(configured) or len({g[1] for g in groups}) > 1:
@@ -279,7 +592,7 @@ def main():
                 try:
                     if root.parent() != parent:
                         raise RuntimeError("A helper changed ownership during cleanup.")
-                except (psutil.NoSuchProcess, psutil.ZombieProcess):
+                except (NoSuchProcess, ZombieProcess):
                     root_alive = False
                 if p == root:
                     if not root_alive:
@@ -292,9 +605,9 @@ def main():
                     if (root_alive and root not in p.parents()) or not at_folder(p, folder):
                         raise RuntimeError("A helper changed ownership during cleanup.")
                 end(p)
-            except (psutil.NoSuchProcess, psutil.ZombieProcess, ProcessLookupError):
+            except (NoSuchProcess, ZombieProcess, ProcessLookupError):
                 pass
-        _, alive = psutil.wait_procs(members, timeout=3)
+        _, alive = wait_procs(members, timeout=3)
         if alive:
             raise RuntimeError("A Codex helper is still running.")
     if not a.inspect and owned_groups(folder, servers):
@@ -304,7 +617,7 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (RuntimeError, OSError, sqlite3.Error, psutil.Error, subprocess.SubprocessError, ValueError, KeyError) as error:
+    except (RuntimeError, OSError, sqlite3.Error, ProcError, subprocess.SubprocessError, ValueError, KeyError) as error:
         # CLI output and process command lines may include private settings.
         print(str(error) if isinstance(error, RuntimeError) else "Could not verify or release Codex helpers (" + type(error).__name__ + ").", file=sys.stderr)
         sys.exit(1)

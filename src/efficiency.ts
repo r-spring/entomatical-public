@@ -21,7 +21,7 @@ export function helperReceiptCost(receipt?: { attempts?: { usage?: unknown }[]; 
 
 /** How a finished card ended: its work landed and was checked, it was thrown away or its checks errored, or nobody checked it. */
 export type Outcome = "passed" | "failed" | "unverified";
-export interface OutcomeCard { status: string; ended?: boolean; discarded?: boolean; checks?: { status: string }; doneReview?: { verdict?: string } }
+interface OutcomeCard { status: string; ended?: boolean; discarded?: boolean; checks?: { status: string }; doneReview?: { verdict?: string } }
 
 /**
  * A card's outcome, or undefined when it is not an attempt (not Done, or a found session that only closed). The order matters: a
