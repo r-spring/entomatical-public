@@ -153,7 +153,7 @@ function permissionLabel(provider, permission) {
 const ACP_TERMINAL_DEFAULTS = "A card opened in the provider's own terminal uses the agent's default model and effort; this choice applies to its unattended runs and follow-ups.";
 const ACP_PERMISSION_CHOICES = PERMISSION_CHOICES.filter(([p]) => p === "ask" || p === "bypass");
 const permissionBox = Object.assign(choose("Permission mode for new task", []), { id: "new-permission" });
-// Bypass (Full access on Codex) runs every tool call unasked, so its field turns amber and says so while it is picked.
+// Bypass (Full access on Codex) runs every tool call unasked, so its field turns light red and says so while it is picked.
 const permissionHint = el("span", { className: "hint", textContent: "Skips every check", hidden: true });
 permissionHint.prepend(icon("shield"));
 function syncPermissionHint() {

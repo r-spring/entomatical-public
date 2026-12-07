@@ -2,6 +2,17 @@
 
 Source changes are listed below. Check [GitHub Releases](https://github.com/r-spring/entomatical-public/releases) for published releases and any attached packages.
 
+## 0.10.1
+
+### Changed
+
+- Replaced the extension and Activity Bar icons with the new cerulean **Dimensional Plane** icon (`media/icon.png` at 256×256 and matching monochrome `media/icon.svg`), and set a matching dark cerulean Marketplace `galleryBanner`.
+- Overhauled UI settings and theming, highlighted Claude references in orange, and styled Bypass permissions warnings in light red.
+
+### Removed
+
+- Removed the "What changed" away digest, unread dots, and the Unread-only filter.
+
 ## 0.10.0
 
 ### Added

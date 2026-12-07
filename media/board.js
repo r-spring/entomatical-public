@@ -129,8 +129,6 @@ function render(fromHost = false) {
   drawHelperToggles();
   syncComposerText();
   if (typeof syncAccountHeadroom === "function") syncAccountHeadroom();
-  syncSeenFromSnapshot();
-  syncDigest();
   syncFiltersUi();
 
   // A review card waits in Running while cards under it still work (columnOf reads waitingOn).
@@ -242,8 +240,6 @@ window.addEventListener("message", (e) => {
     } else return;
     syncComposerText();
   if (typeof syncAccountHeadroom === "function") syncAccountHeadroom();
-  syncSeenFromSnapshot();
-  syncDigest();
   syncFiltersUi(); openComposer(); // the refused draft is back in the composer, or listed there to restore
     return;
   }
@@ -254,8 +250,6 @@ window.addEventListener("message", (e) => {
     promptBox.value = e.data.insertPrompt; grow(promptBox); promptBox.focus(); saveDrafts();
     syncComposerText();
   if (typeof syncAccountHeadroom === "function") syncAccountHeadroom();
-  syncSeenFromSnapshot();
-  syncDigest();
   syncFiltersUi();
     return;
   }
@@ -334,8 +328,7 @@ function forgetDeleted() {
   if (state.error) return; // no board: nothing was deleted
   const hasCardState = agentToggle.size || startIn.size || resumeIn.size || approvalDrafts.size
     || openPrompts.size || showAll.size || detailOpen.size || runOpen.size || profileOpen.size || briefOpen.size || openWhy.size;
-  const hasSeen = Object.keys(boardUi.seen).length > 0;
-  const kept = (hasCardState || boardUi.pinned.length || hasSeen) ? new Set() : null;
+  const kept = (hasCardState || boardUi.pinned.length) ? new Set() : null;
   if (kept) for (let i = 0; i < state.tasks.length; i++) kept.add(state.tasks[i].id);
   if (hasCardState) {
     for (const map of [agentToggle, startIn, resumeIn, approvalDrafts]) {
@@ -366,11 +359,7 @@ function forgetDeleted() {
   if (kept) {
     const prevPinned = boardUi.pinned.length;
     if (prevPinned) boardUi.pinned = boardUi.pinned.filter((id) => kept.has(id));
-    let prunedSeen = false;
-    for (const id of Object.keys(boardUi.seen)) {
-      if (!kept.has(id)) { delete boardUi.seen[id]; prunedSeen = true; }
-    }
-    if (prunedSeen || boardUi.pinned.length !== prevPinned) saveBoardUi();
+    if (boardUi.pinned.length !== prevPinned) saveBoardUi();
   }
 }
 // Mount the GitHub issue selector into the composer's context field without touching compose.js.

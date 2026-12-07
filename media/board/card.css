@@ -84,7 +84,8 @@ body.vscode-high-contrast-light .chip:is(.asks, .repeating, .quiet.late, .verdic
 .vs .card .profile-chip[open] { display: block; flex-basis: 100%; border-radius: 4px; padding: 2px 7px; }
 .profile-chip[open] > span { display: block; color: var(--fg); margin-top: 2px; }
 
-.session-label { font-size: var(--fs-small); color: var(--muted); }
+/* "Claude Opus 5.5 Session ID: …" in its provider's colour, orange on Claude (7 December 2026); the card's data-provider sets --p. */
+.session-label { font-size: var(--fs-small); color: var(--p, var(--muted)); }
 .vs .d-sec[data-sec="details"] > details > summary { cursor: pointer; color: var(--muted); }
 .vs .d-sec[data-sec="details"] > details[open] > summary { color: var(--fg); }
 .meta, .refinement .muted { color: var(--muted); }

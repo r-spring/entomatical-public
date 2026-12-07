@@ -58,4 +58,4 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs[data-look="focus
   border: 1px solid var(--hair2); border-radius: 4px; background: none; color: var(--fg); font-size: 12px; white-space: nowrap; }
 .vs[data-look="focus"] .dock-set:hover { background: var(--sec); }
 .vs[data-look="focus"] .dock-set > span { overflow: hidden; text-overflow: ellipsis; }
-.vs[data-look="focus"] .dock-set .warn { color: var(--needs); font-weight: 600; }
+.vs[data-look="focus"] .dock-set .warn { color: var(--bypass); font-weight: 600; } /* only a Bypass pick (focus.js paintDockSettings) */

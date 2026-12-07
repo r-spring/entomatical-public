@@ -197,7 +197,7 @@ registerLook("focus", {
     const head = wide
       ? [el("div", { className: "f-sum" }, counts, el("span", { className: "sp" }), themeButton(false), settingsButton(false))]
       : [el("div", { className: "l-top" }, counts, el("span", { className: "sp" }), themeButton(true), settingsButton(true))];
-    const main = attrs(el("div", { className: "scroll f-main" }, ...head, usageStrip, noticeBox, digestBox, body), { "data-scroll": "main" });
+    const main = attrs(el("div", { className: "scroll f-main" }, ...head, usageStrip, noticeBox, body), { "data-scroll": "main" });
     const newbar = attrs(el("button", { className: "newbar", onclick: () => openComposer() }, el("span", { textContent: "New task" })), { "data-focus-key": "new" });
     const settingsText = wide ? el("span") : null;
     const settings = wide ? el("button", { className: "dock-set", ariaLabel: "Task settings", onclick: () => openComposer() }, settingsText, icon("up")) : null;

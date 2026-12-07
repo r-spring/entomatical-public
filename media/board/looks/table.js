@@ -116,13 +116,13 @@ registerLook("table", {
     const main = attrs(el("div", { className: "scroll tb-main" }), { "data-scroll": "main" });
     let slots;
     if (mode === "wide") {
-      main.append(el("div", { className: "tb-bar" }, searchBox, chips, el("span", { className: "sp" }), themeButton(true), settingsButton(true), tableNewTask()), usageStrip, noticeBox, digestBox, body);
+      main.append(el("div", { className: "tb-bar" }, searchBox, chips, el("span", { className: "sp" }), themeButton(true), settingsButton(true), tableNewTask()), usageStrip, noticeBox, body);
       const modal = layerModal("New task", "cmp", closeComposer);
       modal.box.append(composerBox);
       root.append(main, modal.shade, modal.box);
       slots = { chips, body, layers: [modal.shade, modal.box] };
     } else {
-      main.append(el("div", { className: "l-top" }, tableNewTask(), el("span", { className: "sp" }), themeButton(true), settingsButton(true)), searchBox, chips, usageStrip, noticeBox, digestBox, body);
+      main.append(el("div", { className: "l-top" }, tableNewTask(), el("span", { className: "sp" }), themeButton(true), settingsButton(true)), searchBox, chips, usageStrip, noticeBox, body);
       const sheet = layerSheet("New task", "cmp");
       sheet.append(composerBox);
       root.append(main, sheet);

@@ -262,7 +262,7 @@ function cardActions(t, full) {
     || (inPanel ? pick("focus") : null)
     || pick("focus") || pick("resume") || pick("cancel", "b-sec") || [];
   const rest = !full ? [] : actions.flatMap(({ key, els }) => els.map((e) => e.tagName !== "BUTTON" ? e
-    : key === "resumeBypass" ? dress(e, "b-warn", "shield") : dress(e, "b-sec")));
+    : key === "resumeBypass" ? dress(e, "b-bypass", "shield") : dress(e, "b-sec")));
   return { main, rest, stop };
 }
 
@@ -349,7 +349,7 @@ function summaryOf(t) {
   const line = statusLine(t);
   return { t, id: t.id, status: columnOf(t), title: t.title, age: t.updatedAt, live: renderLiveSet.has(t.id), line,
     chips: summaryChips(t, line), kids: foldedKids(t), main, stop, context: cardContext(t),
-    pinned: typeof isPinned === "function" && isPinned(t.id), unread: typeof isUnread === "function" && isUnread(t) };
+    pinned: typeof isPinned === "function" && isPinned(t.id) };
 }
 
 // Every prompt the session got, newest first, each numbered in the order it was sent.

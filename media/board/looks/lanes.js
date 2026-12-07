@@ -173,7 +173,7 @@ registerLook("lanes", {
       { "data-focus-key": "new" });
     const body = el("div", { className: "l-body" });
     const main = attrs(el("div", { className: "scroll l-main" },
-      el("div", { className: "l-top" }, newbar, el("span", { className: "sp" }), wide ? searchBox : null, themeButton(!wide), settingsButton(!wide)), usageStrip, noticeBox, digestBox, body), { "data-scroll": "main" });
+      el("div", { className: "l-top" }, newbar, el("span", { className: "sp" }), wide ? searchBox : null, themeButton(!wide), settingsButton(!wide)), usageStrip, noticeBox, body), { "data-scroll": "main" });
     const drawer = layerDrawer("Card", "drawer", !wide, () => closeCard());
     const composer = wide ? layerPopover("New task", "cmp") : layerSheet("New task", "cmp");
     if (wide) composer.classList.add("cmp-pop");

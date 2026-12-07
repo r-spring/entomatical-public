@@ -9,14 +9,15 @@ let lookOverride = null, modeOverride = null;
 // is open. All but accounts, filtersOpen and the dismissed notice survive a reload.
 const boardUi = {
   sel: null, compose: false, accounts: false, accountsProvider: "", tab: "needs-input", filter: "all", query: "", idx: 0, doneOpen: false, dismissed: "",
-  pinned: [], seen: {}, seenReady: false, digestDismissed: "",
+  pinned: [],
   provider: "", account: "", stateFilter: "", filtersOpen: false,
 };
+// Saved keys this build no longer has (seen, seenReady, digestDismissed from the removed away digest) are read past.
 for (const [key, value] of Object.entries(savedDrafts.boardUi || {})) {
   if (!(key in boardUi)) continue;
   if (key === "sel" && typeof value === "string") boardUi.sel = value;
   else if (key === "pinned" && Array.isArray(value)) boardUi.pinned = value.filter((x) => typeof x === "string");
-  else if (key === "seen" && value && typeof value === "object" && !Array.isArray(value)) boardUi.seen = { ...value };
+  else if (key === "stateFilter" && value === "unread") boardUi.stateFilter = ""; // the removed Unread only filter
   else if (typeof value === typeof boardUi[key]) boardUi[key] = value;
 }
 let lastMode = "wide", lastWidth = 0; // the mode last measured: a hidden webview measures 0 wide and keeps it
@@ -25,7 +26,7 @@ let composerOpener = null, accountsOpener = null; // what had focus when the lay
 const isShown = (node) => node.getClientRects().length > 0;
 const firstShown = (selector) => [...document.querySelectorAll(selector)].find(isShown);
 
-// FR-04: aria-live="polite" status announcer for keyboard actions, pinning, filters and unread updates.
+// FR-04: aria-live="polite" status announcer for keyboard actions, pinning and filters.
 const liveAnnouncer = attrs(el("div", { className: "vh", role: "status" }), { "aria-live": "polite", "aria-atomic": "true" });
 document.body.append(liveAnnouncer);
 function announce(text) {
@@ -34,45 +35,7 @@ function announce(text) {
   queueMicrotask(() => { liveAnnouncer.textContent = text; });
 }
 
-// FR-03: per-card unread/changed tracking since last viewed; separates real Needs-you permissions/questions from ordinary finished work.
 const STALE_WAIT_MS = 60 * 60_000;
-function cardFingerprint(t) {
-  return [t.status, t.updatedAt || "", t.asks ? "1" : "0", t.refusalStop?.n || 0, t.stepHold || "", t.launchError || "", t.checks?.status || "", t.plan && !t.approved ? "p" : ""].join("|");
-}
-function isRealNeedsYou(t) {
-  return columnOf(t) === "needs-input" || !!(t.asks && t.status === "review") || !!t.refusalStop || !!(t.stepHold && t.status !== "done")
-    || !!(t.plan && !t.approved) || !!t.waiting || !!t.takeoverAsk;
-}
-function isUnread(t) {
-  if (!boardUi.seenReady || !t) return false;
-  if (boardUi.sel === t.id) return false;
-  const prev = boardUi.seen[t.id];
-  return prev !== cardFingerprint(t);
-}
-function markCardSeen(t) {
-  if (!t) return;
-  boardUi.seen[t.id] = cardFingerprint(t);
-}
-function syncSeenFromSnapshot() {
-  const tasks = state.tasks || [];
-  if (!snapshotReady) return;
-  if (!boardUi.seenReady) {
-    for (const t of tasks) boardUi.seen[t.id] = cardFingerprint(t);
-    boardUi.seenReady = true;
-    saveBoardUi();
-    return;
-  }
-  if (boardUi.sel) {
-    const open = tasks.find((t) => t.id === boardUi.sel);
-    if (open) markCardSeen(open);
-  }
-}
-function markAllSeen() {
-  for (const t of state.tasks || []) boardUi.seen[t.id] = cardFingerprint(t);
-  boardUi.digestDismissed = "";
-  saveBoardUi();
-  render();
-}
 
 // FR-04: pinning persisted in boardUi.pinned.
 const isPinned = (id) => boardUi.pinned.includes(id);
@@ -111,8 +74,8 @@ function activeExtraFilterCount() {
 }
 
 function savedBoardUi() {
-  const { sel, compose, tab, filter, query, idx, doneOpen, pinned, seen, seenReady, provider, account, stateFilter } = boardUi;
-  return { sel, compose, tab, filter, query, idx, doneOpen, pinned, seen, seenReady, provider, account, stateFilter, look: currentLook() };
+  const { sel, compose, tab, filter, query, idx, doneOpen, pinned, provider, account, stateFilter } = boardUi;
+  return { sel, compose, tab, filter, query, idx, doneOpen, pinned, provider, account, stateFilter, look: currentLook() };
 }
 function saveBoardUi() {
   vscode.setState({ ...(vscode.getState?.() || {}), boardUi: savedBoardUi() });
@@ -145,7 +108,6 @@ function openCard(id, { toggle, focus } = {}) {
   const t = renderTasksById.get(id) || (state.tasks || []).find((x) => x.id === id);
   if (!t) return false;
   if (toggle && boardUi.sel === id) { closeCard(); return true; }
-  markCardSeen(t);
   setUi({ sel: id, compose: false, accounts: false, filtersOpen: false });
   announce(`Opened ${t.title}`);
   if (focus) focusCard(t);
@@ -227,7 +189,6 @@ function matchesExtraFilters(t) {
   if (boardUi.account && (t.account || "") !== boardUi.account) return false;
   if (boardUi.stateFilter === "waiting" && !isWaitingOrBlocked(t)) return false;
   if (boardUi.stateFilter === "stale" && !isStaleCard(t)) return false;
-  if (boardUi.stateFilter === "unread" && !isUnread(t)) return false;
   if (boardUi.stateFilter === "pinned" && !isPinned(t)) return false;
   return true;
 }
@@ -333,7 +294,7 @@ function prepareRenderSigs() {
 }
 function summarySig(t, { kid = false, narrow = false } = {}) {
   const id = t.id;
-  let sig = `${taskSig(t)}|${boardUi.sel === id ? 1 : 0}${kid ? 1 : 0}${narrow ? 1 : 0}${isPinned(id) ? 1 : 0}${isUnread(t) ? 1 : 0}${isStaleCard(t) ? 1 : 0}${renderLiveSet.has(id) ? 1 : 0}${renderOwnSet.has(id) ? 1 : 0}${renderFirstTurnSet.has(id) ? 1 : 0}${renderPanelFirstTurnSet.has(id) ? 1 : 0}|${waitingOn.get(id) || 0}|${startIn.get(id) || ""}|${resumeIn.get(id) || ""}|${renderGlobalSummarySig}`;
+  let sig = `${taskSig(t)}|${boardUi.sel === id ? 1 : 0}${kid ? 1 : 0}${narrow ? 1 : 0}${isPinned(id) ? 1 : 0}${isStaleCard(t) ? 1 : 0}${renderLiveSet.has(id) ? 1 : 0}${renderOwnSet.has(id) ? 1 : 0}${renderFirstTurnSet.has(id) ? 1 : 0}${renderPanelFirstTurnSet.has(id) ? 1 : 0}|${waitingOn.get(id) || 0}|${startIn.get(id) || ""}|${resumeIn.get(id) || ""}|${renderGlobalSummarySig}`;
   if (t.status === "running") {
     const qm = quietMinutes(t);
     if (qm >= QUIET_FROM) sig += `|q${qm}`;
@@ -535,36 +496,6 @@ function syncNotice() {
   const text = errorBox.textContent.trim();
   noticeBox.hidden = !text || text === boardUi.dismissed;
 }
-// FR-03: away digest banner showing unread changes split into real Needs-you permissions/questions vs ordinary finished work.
-const digestText = el("span", { className: "digest-text" });
-const digestActions = el("span", { className: "digest-acts" });
-const digestBox = el("div", { className: "note digest", role: "status", hidden: true },
-  el("div", { className: "note-body digest-body" }, el("strong", { textContent: "What changed" }), digestText, digestActions),
-  iconButton("Dismiss", "x", () => {
-    const unread = (state.tasks || []).filter(isUnread);
-    boardUi.digestDismissed = unread.map((t) => `${t.id}:${cardFingerprint(t)}`).sort().join(",");
-    render();
-  }));
-function syncDigest() {
-  const unread = (state.tasks || []).filter(isUnread);
-  if (!unread.length) { digestBox.hidden = true; return; }
-  const key = unread.map((t) => `${t.id}:${cardFingerprint(t)}`).sort().join(",");
-  if (key === boardUi.digestDismissed) { digestBox.hidden = true; return; }
-  const needs = unread.filter(isRealNeedsYou);
-  const finished = unread.filter((t) => !isRealNeedsYou(t) && (columnOf(t) === "review" || columnOf(t) === "done"));
-  const other = unread.length - needs.length - finished.length;
-  const parts = [];
-  if (needs.length) parts.push(`${needs.length} needs you`);
-  if (finished.length) parts.push(`${finished.length} finished`);
-  if (other > 0) parts.push(`${other} updated`);
-  digestText.textContent = parts.join(" · ");
-  const jumpTarget = needs[0] || finished[0] || unread[0];
-  digestActions.replaceChildren(
-    jumpTarget ? dress(button("Open next", () => openCard(jumpTarget.id)), "b-sec") : null,
-    dress(button("Mark all read", () => markAllSeen()), "b-ghost"),
-  );
-  digestBox.hidden = false;
-}
 function showLayer(node, on) {
   node.hidden = !on;
 }
@@ -591,7 +522,6 @@ const filterStateBox = el("select", { ariaLabel: "Filter by state" },
   el("option", { value: "", textContent: "All states" }),
   el("option", { value: "waiting", textContent: "Waiting or blocked" }),
   el("option", { value: "stale", textContent: "Stale or long-waiting" }),
-  el("option", { value: "unread", textContent: "Unread only" }),
   el("option", { value: "pinned", textContent: "Pinned only" }));
 filterProviderBox.onchange = () => setUi({ provider: filterProviderBox.value });
 filterAccountBox.onchange = () => setUi({ account: filterAccountBox.value });

@@ -56,12 +56,6 @@ body:has(> .vs) { overflow: hidden; }
 .vs .flt-grid { display: flex; flex-direction: column; gap: 6px; }
 .vs .flt-grid select { height: 28px; padding: 0 6px; border: 1px solid var(--inb); border-radius: 4px; background: var(--input); color: var(--fg); font: inherit; font-size: 12px; }
 .vs .flt-hint { margin: 0; font-size: 11px; color: var(--muted); }
-/* FR-03: away digest banner sits beside the notice banner. */
-.vs .note.digest { --c: var(--running); align-items: flex-start; }
-.vs .digest-body { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; min-width: 0; }
-.vs .digest-text { font-size: 12px; color: var(--fg); overflow-wrap: anywhere; }
-.vs .digest-acts { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; max-width: 100%; }
-.vs .digest-acts .b { min-height: 24px; padding: 2px 8px; font-size: 12px; white-space: normal; }
 
 /* Layers. Each scrolls with the same thin, theme-coloured bar as the frame's regions (not the browser's light default). */
 .vs .pop { position: absolute; z-index: 5; overflow: auto; box-sizing: border-box; background: var(--raise); border: 1px solid var(--hair2);

@@ -49,7 +49,7 @@
 .plan-setup-status { font-weight: 700; }
 .plan-setup-status.is-ready { color: var(--vscode-testing-iconPassed, #73c991); }
 .plan-setup-status.is-error { color: var(--vscode-errorForeground, #e66); }
-.plan-setup-permission-note { color: var(--vscode-editorWarning-foreground, #cca700); font-size: .9em; }
+.plan-setup-permission-note { color: var(--bypass, var(--vscode-editorWarning-foreground, #cca700)); font-size: .9em; }
 .plan-setup-approval { margin: 8px 0; padding: 8px 10px; border: 1px solid var(--plan-line); border-radius: 5px; font-size: .88em; }
 .plan-setup-approval p { margin: 3px 0; font-family: var(--vscode-editor-font-family, monospace); }
 .plan-setup-review { max-height: min(38vh, 260px); overflow-y: auto; }

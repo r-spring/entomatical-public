@@ -72,8 +72,9 @@
 .vs .fld[data-provider] select { border-left: 3px solid var(--p); }
 body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .fld[data-provider] select { border-left-color: var(--vscode-contrastBorder); }
 .vs .fld select option:disabled { color: var(--muted); }
-.vs .fld.warn select { border-color: var(--needs); color: var(--needs); }
-.vs .fld .hint { display: flex; align-items: center; gap: 4px; font-size: 11px; line-height: 14px; color: var(--needs); }
+/* Bypass picked: the Permissions field and its "Skips every check" in light red (7 December 2026; amber before). */
+.vs .fld.warn select { border-color: var(--bypass); color: var(--bypass); }
+.vs .fld .hint { display: flex; align-items: center; gap: 4px; font-size: 11px; line-height: 14px; color: var(--bypass); }
 /* When an Asana task or Obsidian note select is active above the context-source dropdown, keep the switcher compact underneath it. */
 .vs .fld.asana-bar:has(> select:not(.ctx-source):not([hidden])) > .ctx-source { height: 22px; font-size: 11px; color: var(--muted); }
 

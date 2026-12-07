@@ -112,10 +112,11 @@ function agentTag(t, how) {
     tag.dataset.provider = key;
     return tag;
   }
-  const rest = [modelText(t), ...(how === "full" ? [t.effort && `${t.effort} effort`, t.account] : [])].filter(Boolean);
-  const text = [provider, ...rest].join(" · ");
-  // The text is cut with an ellipsis in a narrow tile; the tooltip keeps all of it.
-  const label = el("span", { title: text }, el("span", { className: "provider-name", textContent: provider }), ...(rest.length ? [` · ${rest.join(" · ")}`] : []));
+  const model = modelText(t), rest = (how === "full" ? [t.effort && `${t.effort} effort`, t.account] : []).filter(Boolean);
+  const text = [provider, model, ...rest].filter(Boolean).join(" · ");
+  // The text is cut with an ellipsis in a narrow tile; the tooltip keeps all of it. The model is in the provider's colour too.
+  const label = el("span", { title: text }, el("span", { className: "provider-name", textContent: provider }),
+    ...(model ? [" · ", el("span", { className: "provider-model", textContent: model })] : []), ...(rest.length ? [` · ${rest.join(" · ")}`] : []));
   const tag = el("span", { className: "agent-tag" }, badge, label);
   tag.dataset.provider = key;
   return tag;
@@ -126,7 +127,7 @@ function agentTag(t, how) {
 function chipEl(text, kind, title) {
   const chip = el("span", { className: kind ? `chip ${kind}` : "chip", textContent: text });
   chip.title = title || text;
-  if (text === "Bypass") chip.prepend(icon("shield"));
+  if (text === "Bypass") { chip.classList.add("bypass"); chip.prepend(icon("shield")); } // light red (ui.css .chip.bypass)
   return chip;
 }
 // The same for the card's own chips (card.js cardChips) when a summary shows them.
@@ -307,17 +308,15 @@ function syncFilterChips(container, model, filter, onPick) {
 // What every summary root carries: the shell's click delegation reads data-id, VS Code's card menu reads data-vscode-context.
 function summaryRoot(tag, className, m, ...kids) {
   const on = boardUi.sel === m.id;
-  const extra = `${on ? " on" : ""}${m.pinned ? " pinned" : ""}${m.unread ? " unread" : ""}`;
+  const extra = `${on ? " on" : ""}${m.pinned ? " pinned" : ""}`;
   const root = el(tag, { className: `${className} ${STATUS_INFO[m.status].cls}${extra}` }, ...kids);
   Object.assign(root.dataset, { id: m.id, status: m.status, provider: providerKey(m.t), vscodeContext: m.context });
   if (m.pinned) root.dataset.pinned = "true";
-  if (m.unread) root.dataset.unread = "true";
   if (on) root.setAttribute("aria-current", "true");
   return root;
 }
 function summaryBadges(m) {
   const parts = [];
-  if (m.unread) parts.push(el("span", { className: "unread-dot", ariaLabel: "Unread update", title: "Updated since you last viewed this card" }));
   if (m.pinned) parts.push(el("span", { className: "pin-mark", ariaLabel: "Pinned", title: "Pinned" }, icon("pin")));
   return parts;
 }

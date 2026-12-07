@@ -40,6 +40,8 @@ body {
   --meter-ok: var(--vscode-charts-green, #3fa95a);
   --meter-warn: var(--vscode-charts-yellow, #cca700);
   --meter-hot: var(--vscode-errorForeground, #f14c4c);
+  /* Bypass permissions (7 December 2026): a light red, pinker than Claude's orange and the amber of Needs you, so none is taken for another. */
+  --bypass: #ff7f8a;
   --font-ui: var(--vscode-font-family);
   --font-mono: var(--vscode-editor-font-family);
 }
@@ -49,6 +51,7 @@ body.vscode-light {
   --meter-ok: #1a7f37;
   --meter-warn: #9a6700;
   --meter-hot: var(--vscode-errorForeground, #cf222e);
+  --bypass: #c4314b;
 }
 .vs[data-mode="narrow"] { --bg: var(--side); --card: var(--card-side); --pad: 8px; }
 .vs[data-mode="wide"] { --bg: var(--editor); --card: var(--card-ed); --pad: 10px; }
@@ -88,6 +91,8 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) {
 .vs .b.b-danger:enabled:hover { background: color-mix(in srgb, var(--err) 12%, transparent); }
 .vs .b.b-warn { background: none; border-color: color-mix(in srgb, var(--needs) 55%, transparent); color: var(--needs); }
 .vs .b.b-warn:enabled:hover { background: color-mix(in srgb, var(--needs) 12%, transparent); }
+.vs .b.b-bypass { background: none; border-color: color-mix(in srgb, var(--bypass) 55%, transparent); color: var(--bypass); }
+.vs .b.b-bypass:enabled:hover { background: color-mix(in srgb, var(--bypass) 12%, transparent); }
 .vs .b.b-ico { width: 28px; padding: 0; }
 .vs .b:disabled { opacity: .5; cursor: default; }
 /* A main button and its arrow (helpers.js withArrow): one shape, the arrow 24 px wide, a thin line between them. */
@@ -123,6 +128,7 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) {
   border: 1px solid var(--hair2); border-radius: 4px; background: none; color: var(--fg); font-size: 12px; line-height: 16px; flex: none; }
 .vs .chip.warn { color: var(--needs); border-color: color-mix(in srgb, var(--needs) 50%, transparent); }
 .vs .chip.err { color: var(--err); border-color: color-mix(in srgb, var(--err) 50%, transparent); }
+.vs .chip.bypass { color: var(--bypass); border-color: color-mix(in srgb, var(--bypass) 50%, transparent); background: color-mix(in srgb, var(--bypass) 10%, transparent); }
 .vs .agent-tag { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; font-size: 12px; color: var(--muted); white-space: nowrap; flex: none; }
 .vs .agent-tag > :not(.pb) { overflow: hidden; text-overflow: ellipsis; }
 .vs .pb { display: inline-grid; place-items: center; width: 16px; height: 16px; box-sizing: border-box; border-radius: 3px;
@@ -130,6 +136,8 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) {
   border: 1px solid color-mix(in srgb, var(--p, var(--hair2)) 60%, transparent);
   font-size: 10px; font-weight: 700; color: var(--p, var(--fg)); flex: none; }
 .vs .provider-name { color: var(--p, var(--fg)); font-weight: 600; }
+/* The model in the agent line is the provider's too (7 December 2026: anything that names Claude is orange). */
+.vs .provider-model { color: var(--p, var(--fg)); }
 /* Compact agent colour key (F166): shows all four providers in their configured colours; clicking opens entomatical.agentColors in Settings. */
 .vs .agent-key { display: inline-flex; flex-wrap: wrap; align-items: center; align-self: flex-start; gap: 4px 8px; max-width: 100%; min-height: 22px;
   margin: 0; padding: 2px 4px; border: 1px solid transparent; border-radius: 4px; background: none; color: var(--muted); cursor: pointer; font: inherit; font-size: 11px; line-height: 16px; }
@@ -254,6 +262,8 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) {
 body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs :is(.b-pri, .b-sec) { border-color: var(--vscode-contrastBorder); }
 body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .b-danger { border-color: var(--err); }
 body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .b-warn { border-color: var(--needs); }
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .b-bypass { border-color: var(--bypass); }
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .chip.bypass { background: transparent; }
 body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .chip:is(.warn, .err) { border-color: currentColor; }
 body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .pill { background: none; border: 1px solid var(--c); }
 body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .count { border: 1px solid var(--vscode-contrastBorder); line-height: 16px; }
@@ -263,7 +273,7 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .fc.on .fc-dot {
 body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs :is(.tile, .srow, .card)::before { display: none; }
 body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs :is(.tile, .srow, .card),
 body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .srow.s-needs:is(:hover, .on) { background: transparent; border-color: var(--vscode-contrastBorder); }
-body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs :is(.pb, .provider-name, .ak-item, .ak-name) { color: inherit; background: transparent; border-color: var(--vscode-contrastBorder); }
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs :is(.pb, .provider-name, .provider-model, .session-label, .ak-item, .ak-name) { color: inherit; background: transparent; border-color: var(--vscode-contrastBorder); }
 body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .ak-dot { background: currentColor; }
 body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs :is(.b, .fc, .grp-btn, .k-open, .newbar, .agent-key, .usage-btn, .rail, .dock-set):enabled:hover,
 body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs :is(.tile, .srow):hover { outline: 1px dashed var(--vscode-contrastActiveBorder); outline-offset: -1px; }
@@ -272,9 +282,7 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs :is(.tile, .srow
 @media (prefers-reduced-motion: reduce) {
   .vs .spin { animation: none; }
 }
-/* FR-03 unread dot & FR-04 pin indicator on summaries (without altering F52 status/provider skins). */
-.vs .unread-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--running); flex: none; align-self: center; }
-.vs .s-needs .unread-dot { background: var(--needs); }
+/* FR-04 pin indicator on summaries (without altering F52 status/provider skins). */
 .vs .pin-mark { display: inline-flex; align-items: center; color: var(--muted); flex: none; }
 .vs .pin-mark .ic { width: 13px; height: 13px; }
 .vs .fc-stale { --c: var(--needs); }

@@ -1,6 +1,6 @@
 # Entomatical user guide
 
-This guide covers Entomatical 0.10.0. Availability and native verification vary by provider, editor and operating system. Start with the [README](https://github.com/r-spring/entomatical-public#readme) for prerequisites and VSIX installation.
+This guide covers Entomatical 0.10.1. Availability and native verification vary by provider, editor and operating system. Start with the [README](https://github.com/r-spring/entomatical-public#readme) for prerequisites and VSIX installation.
 
 ## Set up the workspace
 
@@ -28,8 +28,7 @@ The settings under Settings › Entomatical › Cards choose which parts the ope
 ### The top of the board
 
 - **New task** opens the composer (see [Create a task](#create-a-task)). In Focus it is the bar docked at the bottom.
-- **Search cards** keeps the cards whose title, session label, id, account, model, provider or status word holds every word you type. Escape in the box clears it. Beside Search, **Filters** lets you narrow cards by provider, account, and waiting, stale, unread, or pinned state (alongside the **Stale** filter chip). Inbox, Table and the wide Lanes have search; Focus and Lanes in the side bar do not.
-- The **What changed** away digest banner appears when cards updated since you last viewed them, separating **Needs you** items from ordinary finished work with **Open next** and **Mark all read** controls; individual updated summaries also carry an unread dot.
+- **Search cards** keeps the cards whose title, session label, id, account, model, provider or status word holds every word you type. Escape in the box clears it. Beside Search, **Filters** lets you narrow cards by provider, account, and waiting, stale, or pinned state (alongside the **Stale** filter chip). Inbox, Table and the wide Lanes have search; Focus and Lanes in the side bar do not.
 - The **Agent colors** legend shows the color for each provider (Claude, Codex, Grok, Antigravity) and opens Settings › Entomatical › Agent Colors to customize them live.
 - The usage button shows the IDE default account's fullest usage window and opens **Accounts** (see [Accounts and usage](#accounts-and-usage)).
 - **Theme** picks the board's look (**Lanes**, **Inbox**, **Focus** or **Table**) without opening Settings, as the layout icon in the view or tab title bar and **Entomatical: Choose Theme** do.
@@ -37,7 +36,7 @@ The settings under Settings › Entomatical › Cards choose which parts the ope
 
 An error shows in a notice under the top row, for example when the workspace still needs setting up (with its **Set up** link). **Dismiss** hides it until a different error arrives. A board with no cards shows **No cards yet** with **New task** and **Load handoff**.
 
-The open card, the composer, the Lanes tab, filters, search, pinned cards, seen/unread markers, your place in Focus and Done's fold are kept when the board reloads.
+The open card, the composer, the Lanes tab, filters, search, pinned cards, your place in Focus and Done's fold are kept when the board reloads.
 
 ### Choose a look
 
