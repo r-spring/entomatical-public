@@ -291,7 +291,7 @@ function limitAccountRowText(limit, clock, now = Date.now()) {
 const NON_COLUMN_KEYS = new Set([
   "accountRows", "activeAccount", "planningPrompt", "planningPromptCodex",
   "dictation", "autoStart", "lastUsed", "error", "setup",
-  "helperModels", "claudeEfforts", "defaultModels", "limitedModels", "rev", "dailyUsage", "usageMeter",
+  "helperModels", "claudeEfforts", "defaultModels", "limitedModels", "rev", "dailyUsage", "usageMeter", "appearance",
 ]);
 function stateHash(value, skipRootKeys = false, taskHashOf = null) {
   let h1 = 0x811c9dc5, h2 = 0x9e3779b1, n = 0;

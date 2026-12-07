@@ -159,12 +159,12 @@ body.vscode-high-contrast-light .chip:is(.asks, .repeating, .quiet.late, .verdic
 .vs .act-strip { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 2px; height: 10px; }
 .vs .act-sl { border-radius: 2px; background: var(--track); position: relative; }
 .vs .act-sl.st-unknown { background: repeating-linear-gradient(45deg, transparent, transparent 2px, var(--hair2) 2px, var(--hair2) 4px); border: 1px dotted var(--hair2); }
-.vs .act-sl.cat-read { background: color-mix(in srgb, var(--running) 55%, var(--track)); }
-.vs .act-sl.cat-edit { background: var(--review); }
-.vs .act-sl.cat-shell { background: var(--needs); }
-.vs .act-sl.cat-test { background: var(--running); }
-.vs .act-sl.cat-web { background: var(--link); }
-.vs .act-sl.cat-agent { background: var(--strong); }
+.vs .act-sl.cat-read { background: var(--act-read, color-mix(in srgb, var(--running) 55%, var(--track))); } /* --act-*: F178 activityColors.* */
+.vs .act-sl.cat-edit { background: var(--act-edit, var(--review)); }
+.vs .act-sl.cat-shell { background: var(--act-shell, var(--needs)); }
+.vs .act-sl.cat-test { background: var(--act-test, var(--running)); }
+.vs .act-sl.cat-web { background: var(--act-web, var(--link)); }
+.vs .act-sl.cat-agent { background: var(--act-agent, var(--strong)); }
 .vs .act-sl.has-err { outline: 1px solid var(--err); }
 .vs .act-ctx { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; font-size: 12px; }
 .vs .act-ctx .meter { width: 64px; flex: none; }

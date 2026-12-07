@@ -58,7 +58,7 @@ const columnOf = (t) => (waitingOn.get(t.id) ? "running" : t.status);
 
 // Quiet (F80): no observed session or subagent activity for 10 minutes; orange from 20.
 // Not for found sessions (the host sends no lastEventAt for them). The minute timer below redraws it as the minutes go by.
-const QUIET_FROM = 10, QUIET_LATE = 20;
+let QUIET_FROM = 10, QUIET_LATE = 20; // F178: entomatical.cards.quietAfterMinutes and quietWarnMinutes (applyAppearance)
 const quietMinutes = (t) => (t.status === "running" && !t.resuming && typeof t.lastEventAt === "number" ? Math.max(0, Math.floor((Date.now() - t.lastEventAt) / 60000)) : -1);
 // Phase 3: a governed root says its leases and limits; a member says its run, profile, assignment and submission. Text, not colour.
 function governedChip(t) {

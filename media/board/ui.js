@@ -147,6 +147,48 @@ function applyUsageMeterSettings(cfg) {
   }
 }
 const usageLevel = (pct) => pct >= usageCritThreshold ? "lv-hot" : pct >= usageWarnThreshold ? "lv-warm" : "lv-ok";
+
+// F178: the appearance settings (src/appearance.ts resolveAppearance) as custom properties and data-* attributes on body, where the
+// tokens of ui.css and board.css live (inline wins over their theme rules), and the numbers the scripts read. Applied only when the
+// object changed; returns true then, so render() redraws the cards. A colour the browser does not accept is skipped.
+let appearanceSig = "", appearanceVars = [], appearanceData = [];
+function applyAppearance(a) {
+  const sig = JSON.stringify(a || null);
+  if (sig === appearanceSig) return false;
+  appearanceSig = sig;
+  const body = document.body, style = body.style;
+  for (const name of appearanceVars) style.removeProperty(name);
+  for (const name of appearanceData) delete body.dataset[name];
+  appearanceVars = [];
+  appearanceData = [];
+  const okName = (name) => /^--[\w-]+$/.test(name);
+  const setVar = (name, value) => { if (okName(name)) { style.setProperty(name, value); appearanceVars.push(name); } };
+  for (const c of Array.isArray(a?.colors) ? a.colors : []) {
+    const value = typeof c?.value === "string" ? c.value.trim() : "";
+    if (!value || /[;{}]/.test(value) || (window.CSS?.supports && !CSS.supports("color", value))) continue;
+    for (const name of c.vars || []) setVar(name, value);
+    for (const [name, tpl] of Object.entries(c.derive || {})) setVar(name, String(tpl).split("$").join(value));
+  }
+  for (const [name, value] of Object.entries(a?.vars || {})) if (typeof value === "string" && !/[;{}]/.test(value)) setVar(name, value);
+  for (const [name, value] of Object.entries(a?.data || {})) {
+    if (!/^[a-z]\w*$/i.test(name)) continue;
+    body.dataset[name] = String(value);
+    appearanceData.push(name);
+  }
+  const n = a?.numbers || {};
+  const num = (v, d, min) => (Number.isFinite(v) && v >= min ? v : d);
+  NARROW_BELOW = num(n.narrowWidth, 720, 1);
+  STALE_WAIT_MS = num(n.staleMinutes, 60, 1) * 60_000;
+  QUIET_FROM = num(n.quietMinutes, 10, 1);
+  QUIET_LATE = Math.max(QUIET_FROM, num(n.quietWarnMinutes, 20, 1));
+  RECENT = num(n.recentPrompts, 3, 1);
+  return true;
+}
+/** F178: the board's size setting (appearance.scale) as a factor, for the places that turn a measured position into a style. */
+function uiScale() {
+  const s = parseFloat(document.body.style.getPropertyValue("--ui-scale"));
+  return Number.isFinite(s) && s > 0 ? s : 1;
+}
 /** A 0 to 100 bar in its parent's level colour (lv-*). label names what it measures, for screen readers. */
 function meterBar(pct, label) {
   const clamped = Math.min(100, Math.max(0, pct));

@@ -89,14 +89,29 @@
 
   window.createCardTerminals = (send) => {
     const cards = new Map();
-    let cachedTheme, cachedFontFamily;
+    let cachedTheme, cachedFontFamily, cachedOptions;
+    // F178: entomatical.cardTerminal.* reach the page as --term-* properties on body (media/board/ui.js applyAppearance).
+    const termOptions = (style) => {
+      const num = (name, def, min, max) => {
+        const n = parseFloat(style.getPropertyValue(name));
+        return Number.isFinite(n) ? Math.max(min, Math.min(max, n)) : def;
+      };
+      const cursor = style.getPropertyValue("--term-cursor").trim();
+      return {
+        fontSize: num("--term-font-size", 12, 6, 48),
+        lineHeight: num("--term-line-height", 1, 1, 3),
+        scrollback: Math.round(num("--term-scrollback", 1000, 0, 200000)),
+        cursorStyle: ["block", "underline", "bar"].includes(cursor) ? cursor : "block",
+      };
+    };
     const readTheme = () => {
       if (!cachedTheme) {
         const style = getComputedStyle(document.body);
         cachedTheme = terminalTheme(style);
-        cachedFontFamily = style.getPropertyValue("--vscode-editor-font-family").trim() || "monospace";
+        cachedFontFamily = style.getPropertyValue("--term-font-family").trim() || style.getPropertyValue("--vscode-editor-font-family").trim() || "monospace";
+        cachedOptions = termOptions(style);
       }
-      return { theme: cachedTheme, fontFamily: cachedFontFamily };
+      return { theme: cachedTheme, fontFamily: cachedFontFamily, options: cachedOptions };
     };
     const isActive = (card) => card.generation != null && card.state === "running" && !card.replaying;
     const syncBlink = (card) => {
@@ -109,9 +124,21 @@
       new MutationObserver(() => {
         cachedTheme = undefined;
         cachedFontFamily = undefined;
+        cachedOptions = undefined;
         if (!cards.size) return;
-        const { theme } = readTheme();
-        for (const card of cards.values()) if (card.term) card.term.options.theme = theme;
+        const { theme, fontFamily, options } = readTheme();
+        for (const card of cards.values()) {
+          if (!card.term) continue;
+          card.term.options.theme = theme;
+          // F178: only a changed option is set, so a colour change does not re-measure the terminal.
+          let resized = false;
+          for (const [key, value] of [["fontFamily", fontFamily], ...Object.entries(options)]) {
+            if (card.term.options[key] === value) continue;
+            card.term.options[key] = value;
+            if (key !== "cursorStyle" && key !== "scrollback") resized = true;
+          }
+          if (resized) fit(card, true);
+        }
       }).observe(document.body, { attributes: true, attributeFilter: ["class", "style"] });
     } catch { /* no MutationObserver (tests' stand-in): the colours stay as opened */ }
     try {
@@ -218,13 +245,12 @@
     };
     const initTerm = (card) => {
       if (card.disposed || card.term || !hasXtermAssets()) return;
-      const { theme, fontFamily } = readTheme();
+      const { theme, fontFamily, options } = readTheme();
       card.term = new globalThis.Terminal({
         documentOverride: terminalDocument,
         cursorBlink: false,
-        scrollback: 1000,
+        ...options, // F178: fontSize (12), lineHeight (1), scrollback (1000) and cursorStyle (block) unless set
         fontFamily,
-        fontSize: 12,
         theme,
         disableStdin: true,
       });

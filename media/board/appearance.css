@@ -1,0 +1,95 @@
+/* F178 (7 December 2026, card 8564c1): the appearance settings. src/appearance.ts resolves them and applyAppearance (ui.js) puts
+   custom properties and data-* attributes on body. Colours need no rule here: they replace the tokens ui.css and board.css read.
+   Every rule below is keyed on its body attribute, so with every setting at its default nothing here applies. Loaded last. */
+
+/* Board chrome colours that board.css's global rules read straight from VS Code. */
+body[data-accent] .vs button.primary:not(.b) { background: var(--btn); color: var(--btn-fg); }
+body[data-accent] .vs .toggle:has(input:checked) { background: var(--btn); color: var(--btn-fg); border-color: var(--btn); }
+body[data-error] .vs :is(.error, summary.error) { color: var(--err); }
+body[data-link] .vs button.link { color: var(--link); }
+body[data-focus] .vs :is(button, summary, select, input, textarea):focus-visible { outline-color: var(--focus); }
+body[data-text] .vs { color: var(--fg); }
+
+/* Fonts. */
+body[data-font], body[data-font] .vs { font-family: var(--font-ui); }
+
+/* Density: compact and spacious; comfortable is the stylesheets as they are. !important beats the looks' own longer selectors (a tile's or a card's buttons, a run's rows, Focus's hero card). */
+body[data-density="compact"] .vs[data-mode] { --pad: 5px; }
+body[data-density="compact"] .vs .scroll { gap: 5px; }
+body[data-density="compact"] .vs .tile { padding: 5px 8px !important; gap: 3px; }
+body[data-density="compact"] .vs .srow { padding: 3px 8px !important; }
+body[data-density="compact"] .vs .rows > .srow { padding: 3px 6px !important; }
+body[data-density="compact"] .vs .card { padding: 6px 8px !important; }
+body[data-density="compact"] .vs .srow.kid { padding-left: 28px !important; }
+body[data-density="compact"] .vs { --td-pad: 2px 6px; } /* Table cells (table.css) */
+body[data-density="compact"] .vs :is(.d, .d-body) { gap: 6px; }
+body[data-density="compact"] .vs :is(.cols, .l-body) { gap: 6px; }
+body[data-density="compact"] .vs .col { gap: 4px; }
+body[data-density="compact"] .vs .b { min-height: 24px !important; padding: 2px 8px !important; }
+body[data-density="compact"] .vs .b.b-ico { width: 24px; padding: 0 !important; }
+body[data-density="spacious"] .vs[data-mode="narrow"] { --pad: 12px; }
+body[data-density="spacious"] .vs[data-mode="wide"] { --pad: 16px; }
+body[data-density="spacious"] .vs .scroll { gap: 12px; }
+body[data-density="spacious"] .vs .tile { padding: 12px 14px !important; gap: 8px; }
+body[data-density="spacious"] .vs .srow { padding: 10px 12px !important; }
+body[data-density="spacious"] .vs .rows > .srow { padding: 10px 12px !important; }
+body[data-density="spacious"] .vs .card { padding: 14px 16px !important; }
+body[data-density="spacious"] .vs .srow.kid { padding-left: 38px !important; }
+body[data-density="spacious"] .vs { --td-pad: 9px 10px; }
+body[data-density="spacious"] .vs :is(.d, .d-body) { gap: 14px; }
+body[data-density="spacious"] .vs :is(.cols, .l-body) { gap: 14px; }
+body[data-density="spacious"] .vs .col { gap: 10px; }
+body[data-density="spacious"] .vs .b { min-height: 32px !important; padding: 6px 14px !important; }
+body[data-density="spacious"] .vs .b.b-ico { width: 32px; padding: 0 !important; }
+
+/* Corner radius: cards and lists take --r-card, buttons, chips and fields --r-ctl, pop-ups and drawers --r-pop. */
+body[data-radius] .vs :is(.tile, .card, .rows, .srows, .kids, .note, .review-ev, .governed, .ctr, .rail, .quote) { border-radius: var(--r-card) !important; }
+body[data-radius] .vs :is(.b, .chip, .newbar, .find, .badge, .ac-mod, .setup-opt, .setup-url, .dock-set, .up-pill, .usage-btn, select, input, textarea) { border-radius: var(--r-ctl) !important; }
+body[data-radius] .vs .split > .b:not(:last-child) { border-top-right-radius: 0 !important; border-bottom-right-radius: 0 !important; }
+body[data-radius] .vs .split > .b.split-arrow { border-top-left-radius: 0 !important; border-bottom-left-radius: 0 !important; }
+body[data-radius] .vs .pop, body[data-radius] .split-menu { border-radius: var(--r-pop) !important; }
+body[data-radius] .vs[data-mode="wide"] .drawer { border-bottom-left-radius: var(--r-pop); }
+
+/* The status stripe at a card's left and the provider edge along its top (F52). 0 hides either. */
+body[data-stripe] .vs :is(.tile, .srow, .card, .kids > li) { border-left-width: var(--stripe-w); }
+body[data-stripe] .vs .accounts .account { border-left-width: var(--stripe-w); }
+body[data-edge] .vs :is(.tile, .srow, .card)::before { height: var(--edge-h); }
+
+/* How strongly a card that needs you is tinted in its status colour. */
+body[data-tint] .vs .tile.s-needs, body[data-tint] .vs .card[data-status="needs-input"] { background: color-mix(in srgb, var(--needs) var(--needs-tint), var(--card)); }
+body[data-tint] .vs .srow.s-needs { background: color-mix(in srgb, var(--needs) var(--needs-tint), transparent); }
+body[data-tint] .vs .srow.s-needs:hover { background: color-mix(in srgb, var(--needs) calc(var(--needs-tint) + 6%), transparent); }
+body[data-tint] .vs .srow.s-needs.on { background: color-mix(in srgb, var(--needs) calc(var(--needs-tint) + 4%), var(--selbg)); }
+
+/* Lines of a Lanes tile's title before it is cut. */
+body[data-tile-lines] .vs .tile .tt { -webkit-line-clamp: var(--tile-lines); }
+
+/* Layout widths. */
+body[data-drawer] .vs[data-mode="wide"] .drawer { max-width: min(var(--drawer-w), 100%); }
+body[data-drawer] .vs[data-mode="wide"] .drawer:has(.card-terminal) { width: min(var(--drawer-w), 100%); }
+body[data-composer] .vs :is(.cmp-pop, .modal) { width: min(var(--composer-w), calc(100% - 24px)); }
+body[data-composer] .vs .dock-panel { max-width: var(--composer-w); }
+body[data-inbox-list] .vs[data-look="inbox"] .ib { grid-template-columns: 208px min(var(--inbox-list-w), 50%) minmax(0, 1fr); }
+@media (max-width: 1039px) {
+  body[data-inbox-list] .vs[data-look="inbox"] .ib { grid-template-columns: 168px min(var(--inbox-list-w), 50%) minmax(0, 1fr); }
+}
+body[data-focus-side] .vs[data-look="focus"] .f-grid { grid-template-columns: minmax(0, 1fr) min(var(--focus-side-w), 50%); }
+
+/* The in-card terminal's height. */
+body[data-term-height] .card-terminal-screen { height: var(--term-height); max-height: none; }
+
+/* Parts that can be hidden (appearance.show.*). */
+body[data-hide~="ages"] .vs :is(.tile, .srow, .tb, .hero) .age { display: none; }
+body[data-hide~="pinMarks"] .vs .pin-mark { display: none; }
+body[data-hide~="providerBadges"] .vs .agent-tag:has(.provider-name) > .pb { display: none; }
+body[data-hide~="providerStrip"] .vs .usage-strip .up-pill { display: none; }
+body[data-hide~="agentKey"] .vs .agent-key { display: none; }
+
+/* Size (appearance.scale): the whole page, pop-ups included, is zoomed. The scripts turn measured positions back into page pixels
+   (uiScale in ui.js). The in-card terminal is zoomed back to 1, so xterm measures its cells right; it has its own font size. */
+body[data-scale] { zoom: var(--ui-scale); }
+body[data-scale] .card-terminal { zoom: calc(1 / var(--ui-scale)); }
+
+/* Motion off: no spinners, no sliding switches, whatever the system's reduce-motion setting. */
+body[data-motion="off"] .vs .spin { animation: none; }
+body[data-motion="off"] .vs *, body[data-motion="off"] .vs *::after { transition: none !important; }

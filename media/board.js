@@ -31,6 +31,11 @@ function render(fromHost = false) {
   if (fromHost && copyOnSelect?.holding()) { renderHeld = true; return; } // F142: drawn when the selection is let go
   applyAgentColors(state.agentColors);
   applyUsageMeterSettings(state.usageMeter);
+  // F178: a changed appearance redraws the cards (the quiet, stale and prompt numbers) and may move the narrow/wide line.
+  if (applyAppearance(state.appearance)) {
+    drawnKey = "";
+    if (lastWidth) lastMode = lastWidth < NARROW_BELOW ? "narrow" : "wide";
+  }
   const tasks = state.tasks || [];
   renderTasksById = new Map();
   for (let i = 0; i < tasks.length; i++) renderTasksById.set(tasks[i].id, tasks[i]);

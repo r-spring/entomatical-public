@@ -2,6 +2,16 @@
 
 Source changes are listed below. Check [GitHub Releases](https://github.com/r-spring/entomatical-public/releases) for published releases and any attached packages.
 
+## 0.10.2
+
+### Added
+
+- Appearance settings (F178): color presets (Follow VS Code, Vivid, Soft, Color-blind safe, Monochrome), colors for the five statuses, the board itself, Bypass and the activity strip, density, corner radius, stripe and edge widths, Needs you tint (reaching Table rows, Focus's hero and card buttons as well), layout widths, which marks show, board size, fonts, animations, card terminal font, size, cursor, scrollback and height, and the quiet, long-waiting and recent-prompt numbers. The Theme picker offers Color preset, Density, Size, Card terminal settings, and Reset appearance under the looks. Every default leaves the board as it was.
+
+### Changed
+
+- Cleaned up retired internal plans, handoff archives, and legacy check catalogue entries.
+
 ## 0.10.1
 
 ### Changed

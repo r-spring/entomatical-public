@@ -2,7 +2,7 @@
 // the layers, the search box, the notice and the accounts popover, and the clicks, keys and resizes all looks share. Loaded after
 // card-parts.js and before the looks, which register themselves here.
 const LOOK_NAMES = ["lanes", "inbox", "focus", "table"];
-const NARROW_BELOW = 720;
+let NARROW_BELOW = 720; // F178: entomatical.appearance.narrowWidth (applyAppearance)
 const LOOK_IMPLS = {};
 let lookOverride = null, modeOverride = null;
 // Which card is open, the composer and accounts layers, the Lanes tab, the filter, the search, the Focus position and whether Done
@@ -35,7 +35,7 @@ function announce(text) {
   queueMicrotask(() => { liveAnnouncer.textContent = text; });
 }
 
-const STALE_WAIT_MS = 60 * 60_000;
+let STALE_WAIT_MS = 60 * 60_000; // F178: entomatical.cards.staleAfterMinutes (applyAppearance)
 
 // FR-04: pinning persisted in boardUi.pinned.
 const isPinned = (id) => boardUi.pinned.includes(id);
@@ -505,8 +505,9 @@ function placeAccounts() {
   const anchor = [usageStrip, usageButton].find((n) => n && isShown(n));
   if (!anchor) { accountsPop.style.setProperty("--accts-top", ""); return; }
   const opener = anchor.getBoundingClientRect(), frame = boardRoot.getBoundingClientRect();
-  const top = opener.height ? Math.round(opener.bottom - frame.top) + 4 : 0;
-  accountsPop.style.setProperty("--accts-top", top > 36 && top < frame.height / 2 ? `${top}px` : "");
+  // Measured on screen, set in the page's own pixels, which the size setting (F178) scales.
+  const s = uiScale(), top = opener.height ? Math.round((opener.bottom - frame.top) / s) + 4 : 0;
+  accountsPop.style.setProperty("--accts-top", top > 36 && top < frame.height / s / 2 ? `${top}px` : "");
 }
 function themeButton(iconOnly) {
   const open = () => send("chooseTheme");
@@ -558,9 +559,9 @@ function syncFiltersUi() {
   const popShown = boardUi.filtersOpen && isShown(searchBox);
   showLayer(filterPop, popShown);
   if (popShown) {
-    const r = searchBox.getBoundingClientRect(), frame = boardRoot.getBoundingClientRect();
-    const top = Math.max(8, Math.round(r.bottom - frame.top) + 4);
-    const left = Math.max(8, Math.min(Math.round(r.left - frame.left), Math.max(8, frame.width - 288)));
+    const r = searchBox.getBoundingClientRect(), frame = boardRoot.getBoundingClientRect(), s = uiScale(); // F178: screen to page pixels
+    const top = Math.max(8, Math.round((r.bottom - frame.top) / s) + 4);
+    const left = Math.max(8, Math.min(Math.round((r.left - frame.left) / s), Math.max(8, frame.width / s - 288)));
     filterPop.style.top = `${top}px`;
     filterPop.style.left = `${left}px`;
   }

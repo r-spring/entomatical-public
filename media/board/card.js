@@ -3,7 +3,7 @@
 const openPrompts = new Set(); // task ids whose prompt list is expanded
 const showAll = new Set(); // task ids showing every prompt, not just the latest
 const agentToggle = new Map(); // task id -> whether the user opened or closed its subagent list
-const RECENT = 3;
+let RECENT = 3; // F178: entomatical.cards.recentPrompts (applyAppearance)
 const fmtPts = (n) => (Math.round(n * 10) / 10).toString(); // whole points, one decimal when the move was small
 
 // Times on a card: when it started, and how long since it last changed.

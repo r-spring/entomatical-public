@@ -24,20 +24,20 @@
 .vs[data-look="table"] .tb th.c-now { width: 25%; }
 .vs[data-look="table"] .tb th.c-age { width: 58px; }
 .vs[data-look="table"] .tb th.c-act { width: 196px; }
-.vs[data-look="table"] .tb td { padding: 5px 8px; border-bottom: 1px solid var(--hair); vertical-align: middle; overflow: hidden; }
+.vs[data-look="table"] .tb td { padding: var(--td-pad, 5px 8px); border-bottom: 1px solid var(--hair); vertical-align: middle; overflow: hidden; }
 .vs[data-look="table"] .tb tr.r { cursor: pointer; content-visibility: auto; contain-intrinsic-size: auto 44px; }
 /* F52 skin on table rows: 3 px status stripe on left, 2 px provider edge on top, Needs you tint/title, Done muted title. */
-.vs[data-look="table"] .tb tr.r > td { box-shadow: inset 0 2px 0 var(--p); }
-.vs[data-look="table"] .tb tr.r > td:first-child { box-shadow: inset 3px 0 0 var(--c), inset 0 2px 0 var(--p); }
+.vs[data-look="table"] .tb tr.r > td { box-shadow: inset 0 var(--edge-h, 2px) 0 var(--p); } /* --edge-h, --stripe-w, --needs-tint: F178 */
+.vs[data-look="table"] .tb tr.r > td:first-child { box-shadow: inset var(--stripe-w, 3px) 0 0 var(--c), inset 0 var(--edge-h, 2px) 0 var(--p); }
 .vs[data-look="table"] .tb tr.r:hover > td { background: var(--sec); }
 .vs[data-look="table"] .tb tr.r.on > td { background: var(--selbg); }
-.vs[data-look="table"] .tb tr.r.s-needs > td { background: color-mix(in srgb, var(--needs) 8%, transparent); }
-.vs[data-look="table"] .tb tr.r.s-needs:hover > td { background: color-mix(in srgb, var(--needs) 14%, transparent); }
-.vs[data-look="table"] .tb tr.r.s-needs.on > td { background: color-mix(in srgb, var(--needs) 12%, var(--selbg)); }
+.vs[data-look="table"] .tb tr.r.s-needs > td { background: color-mix(in srgb, var(--needs) var(--needs-tint, 8%), transparent); }
+.vs[data-look="table"] .tb tr.r.s-needs:hover > td { background: color-mix(in srgb, var(--needs) calc(var(--needs-tint, 8%) + 6%), transparent); }
+.vs[data-look="table"] .tb tr.r.s-needs.on > td { background: color-mix(in srgb, var(--needs) calc(var(--needs-tint, 8%) + 4%), var(--selbg)); }
 .vs[data-look="table"] .tb tr.r.s-needs .tt { color: var(--needs); }
 .vs[data-look="table"] .tb tr.r.s-done .tt { color: var(--muted); font-weight: 500; }
 /* The open row and its card share an edge in the focus colour, so they read as one even where high contrast drops the fills. */
-.vs[data-look="table"] .tb tr.r.on > td:first-child { box-shadow: inset 3px 0 0 var(--c), inset 0 2px 0 var(--p); }
+.vs[data-look="table"] .tb tr.r.on > td:first-child { box-shadow: inset var(--stripe-w, 3px) 0 0 var(--c), inset 0 var(--edge-h, 2px) 0 var(--p); }
 .vs[data-look="table"] .tb-x > td { box-shadow: inset 2px 0 0 var(--focus); }
 .vs[data-look="table"] .tb .tt { font-size: 13px; -webkit-line-clamp: 1; }
 /* The title gets the room: it takes its whole width (up to the cell's), and chips sit beside it only where they fit, else under it.

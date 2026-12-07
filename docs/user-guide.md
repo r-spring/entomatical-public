@@ -1,6 +1,6 @@
 # Entomatical user guide
 
-This guide covers Entomatical 0.10.1. Availability and native verification vary by provider, editor and operating system. Start with the [README](https://github.com/r-spring/entomatical-public#readme) for prerequisites and VSIX installation.
+This guide covers Entomatical 0.10.2. Availability and native verification vary by provider, editor and operating system. Start with the [README](https://github.com/r-spring/entomatical-public#readme) for prerequisites and VSIX installation.
 
 ## Set up the workspace
 
@@ -40,7 +40,7 @@ The open card, the composer, the Lanes tab, filters, search, pinned cards, your 
 
 ### Choose a look
 
-1. Click **Theme** on the board, click the layout icon in the board's title bar, or run **Entomatical: Choose Theme** from the Command Palette (or change `entomatical.theme` under **Entomatical › Themes** in Settings).
+1. Click **Theme** on the board, click the layout icon in the board's title bar, or run **Entomatical: Choose Theme** from the Command Palette (or change `entomatical.theme` under **Entomatical › Appearance: Layout** in Settings).
 2. Pick **Lanes**, **Inbox**, **Focus** or **Table**. The board redraws in that look. The side bar and the editor tab always use the same one.
 
 | Look | Good for | Layout |
@@ -49,6 +49,18 @@ The open card, the composer, the Lanes tab, filters, search, pinned cards, your 
 | Inbox | Going through cards one at a time | On the left: **New task**, a filter for each status with its count, the Usage block and **Settings**. In the middle: the list, grouped by status. On the right: the open card, the composer while it is open, or **Select a card.** |
 | Focus | Answering the cards that wait on you | The cards that wait on you are a queue: Needs you first, then Review. The first one fills the board. **Previous card** and **Next card** step through them ("1 of 3 waiting on you"), and **Up next** lists the rest. Running, Queued and Done are a short list beside it. Click any row to show that card in the big space. The composer is docked at the bottom, and **Task settings** beside it shows the account, model, effort and permissions it will use. |
 | Table | Many cards at once | One row per card, sorted by status, with Status, Task, Agent, Now and Updated columns and the main action. Filter chips sit beside the search. Click a row to open its card under it. **New task** opens the composer as a dialog. Under 1,040 px the Agent and Updated columns hide. |
+
+### Change how the board looks
+
+**Theme** lists the looks first. Under them:
+
+- **Color preset** sets all status and agent colors at once: **Follow VS Code** (the default), **Vivid**, **Soft**, **Color-blind safe** or **Monochrome**. Each has a dark and a light version. High contrast themes keep their own colors.
+- **Density** makes cards and rows **Compact**, **Comfortable** (the default) or **Spacious**.
+- **Size** makes the whole board larger or smaller, from 80% to 200%.
+- **Customize colors…**, **All appearance settings…** and **Card terminal settings…** open the rest in Settings.
+- **Reset appearance** puts every appearance and color setting back to its default. It asks first, and the look stays.
+
+In Settings, the groups are **Appearance: Layout**, **Appearance: Colors**, **Appearance: Cards**, **Appearance: Text and Motion** and **Card Terminal**. A color setting takes any CSS color, such as `#e69f00` or `orange`; leave it empty for the default. A color you set wins over the preset. Every change shows at once in the side bar and the board tab.
 
 ### In the side bar
 
@@ -270,7 +282,10 @@ Codex reports the usage windows for its plan. For SuperGrok, Accounts shows the 
 | (all) | The gear in the board's title bar, or **Settings** on the board, opens them in VS Code's Settings. |
 | `entomatical.theme` | The board's look: `lanes` (the default), `inbox`, `focus` or `table`. See [Choose a look](#choose-a-look). |
 | `entomatical.agentColors.*` | Customize provider colors (`claude`, `codex`, `grok`, `antigravity`) live across the board legend, composer, accounts and cards; leave empty to use the theme defaults. |
-| `entomatical.cards.*` | Which parts the open card shows: prompts, session details, timeline, run report, agents, check failures, and blocked profile reasons. All on by default. (`entomatical.cards.review` and `entomatical.cards.ruleComparison` are deprecated.) |
+| `entomatical.appearance.*` | Layout widths, color preset, density, corner radius, stripe and edge widths, Needs you tint, tile title lines, which marks show, size, fonts and animations. See [Change how the board looks](#change-how-the-board-looks). |
+| `entomatical.statusColors.*`, `entomatical.uiColors.*`, `entomatical.activityColors.*`, `entomatical.usageMeter.*` | Colors of the five statuses, of the board itself (accent, backgrounds, borders, text, links, focus, errors, Bypass), of the activity strip, and of the usage bars with their thresholds. Empty: the default. |
+| `entomatical.cardTerminal.*` | The terminal in an open card: font size, font, line height, cursor shape, scrollback and height. |
+| `entomatical.cards.*` | Which parts the open card shows: prompts, session details, timeline, run report, agents, check failures, and blocked profile reasons. All on by default. (`entomatical.cards.review` and `entomatical.cards.ruleComparison` are deprecated.) Also how many recent prompts it lists (`recentPrompts`) and when a card counts as quiet or long-waiting (`quietAfterMinutes`, `quietWarnMinutes`, `staleAfterMinutes`). |
 | `entomatical.autoStart`, `entomatical.maxRunning` | Automatic starts and capacity. |
 | `entomatical.terminal.autoTrustFolder` | On by default (`true`). Pre-records folder trust in each provider's persisted config before opening a card's terminal (or Claude/Codex panel) so new worktrees open without a folder-trust gate. Turn off to restore provider trust prompts. |
 | `entomatical.memory` | Linux only. Set `claude`, `codex`, `grok`, or `antigravity` to a size such as `6G` or to `auto` (available memory minus 2 GiB, rounded down to MiB with a 4 GiB minimum). The default is `{}`, which leaves each CLI wrapper's default in effect. Entomatical does not apply the limit itself: it hands the value, as `CLAUDE_SCOPE_MEM_MAX`, to a process wrapper of your own (the `claudeCode.claudeProcessWrapper` you had before Entomatical's, recorded in `~/.entomatical/inner-wrapper` and chained), which must set the limit, for example in a `systemd-run --user --scope -p MemoryMax=…` scope. Without such a wrapper no limit is set, and Entomatical says so once. Applies to new terminal, card-terminal and headless sessions and to Claude panel launches. Codex panels pick up changes when their app-server next starts, and Grok panels (through the Grok relay) when their next session starts. The Antigravity extension panel manages its own processes. |

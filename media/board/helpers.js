@@ -190,10 +190,13 @@ function openActionMenu(action, anchor, own, x, y) {
   menuFor = { action, anchor, own };
   drawActionMenu();
   actionMenu.hidden = false;
-  // At the pointer, moved back inside the panel where it would pass its right or bottom edge.
-  const vw = document.documentElement.clientWidth, vh = document.documentElement.clientHeight;
+  // At the pointer, moved back inside the panel where it would pass its right or bottom edge. x, y and the measured box are on
+  // screen; the menu's style is in the page's own pixels, which the size setting (F178, zoom on body) scales.
+  const s = uiScale();
+  x /= s; y /= s;
+  const vw = document.documentElement.clientWidth / s, vh = document.documentElement.clientHeight / s;
   actionMenu.style.maxWidth = `${Math.min(vw - 16, 420)}px`; actionMenu.style.left = "0px"; actionMenu.style.top = "0px";
-  const r = actionMenu.getBoundingClientRect();
+  const box = actionMenu.getBoundingClientRect(), r = { width: box.width / s, height: box.height / s };
   actionMenu.style.left = `${Math.max(8, Math.min(x, vw - 8 - r.width))}px`;
   actionMenu.style.top = `${Math.max(8, y + r.height > vh - 8 ? y - r.height : y)}px`;
   focusActionMenuItem(actionMenu.querySelector('[aria-checked="true"]:not(:disabled)') || actionMenuItems()[0]);

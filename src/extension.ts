@@ -40,6 +40,7 @@ const textActionsMod = lazy(() => require("./text-actions") as typeof import("./
 const promptLintMod = lazy(() => require("./prompt-lint") as typeof import("./prompt-lint"));
 const refineContextMod = lazy(() => require("./refine-context") as typeof import("./refine-context"));
 const helperTabMod = lazy(() => require("./helper-tab") as typeof import("./helper-tab"));
+const appearanceMod = lazy(() => require("./appearance") as typeof import("./appearance"));
 const helperReceiptMod = lazy(() => require("./helper-receipt") as typeof import("./helper-receipt"));
 const asanaBoardMod = lazy(() => require("./asana-board") as typeof import("./asana-board"));
 const obsidianBoardMod = lazy(() => require("./obsidian-board") as typeof import("./obsidian-board"));
@@ -749,7 +750,7 @@ export async function activate(context: vscode.ExtensionContext) {
     }),
     vscode.window.registerWebviewPanelSerializer(BoardView.tabType, boardView),
     vscode.commands.registerCommand("entomatical.openBoardTab", () => boardView.openTab()),
-    vscode.commands.registerCommand("entomatical.chooseTheme", () => report(chooseTheme())),
+    vscode.commands.registerCommand("entomatical.chooseTheme", () => report(chooseTheme(context.extension?.id ?? "r-spring.entomatical"))),
   );
 
   context.subscriptions.push(accountsMod().onAccountsChanged(() => { boardView.bumpCatalog(); board?.refresh(); }));
@@ -1483,8 +1484,11 @@ class BoardView implements vscode.WebviewViewProvider, vscode.WebviewPanelSerial
       accountsMod().onAccountsChanged?.(() => { this.invalidateProfiles(); this.bumpCatalog(); tick(); }),
       vscode.workspace.onDidChangeConfiguration?.((e) => {
         if (e.affectsConfiguration("claudeCode.environmentVariables")) { this.invalidateProfiles(); this.bumpCatalog(); tick(); return; }
-        if (e.affectsConfiguration("entomatical.autoStart") || e.affectsConfiguration("entomatical.cards") || e.affectsConfiguration("entomatical.theme") || e.affectsConfiguration("entomatical.agentColors") || e.affectsConfiguration("entomatical.usageMeter")) tick();
+        if (e.affectsConfiguration("entomatical.autoStart") || e.affectsConfiguration("entomatical.cards") || e.affectsConfiguration("entomatical.theme") || e.affectsConfiguration("entomatical.agentColors") || e.affectsConfiguration("entomatical.usageMeter")
+          || appearanceMod().APPEARANCE_SECTIONS.some((s) => e.affectsConfiguration(s))) tick();
       }),
+      // F178: a colour preset has a dark and a light palette, and steps aside in high contrast.
+      vscode.window.onDidChangeActiveColorTheme?.(() => tick()),
     ];
   }
 
@@ -1756,8 +1760,10 @@ class BoardView implements vscode.WebviewViewProvider, vscode.WebviewPanelSerial
       autoStart: vscode.workspace.getConfiguration("entomatical").get<boolean>("autoStart", true), // off: the Haiku title tickbox has nothing to do
       cards: parts, // F130: which optional parts each card draws
       look: boardLook(), // entomatical.theme: how the board lays out its cards
-      agentColors: agentColors(), // entomatical.agentColors.*: custom provider colours (empty keys use board.css defaults)
+      // entomatical.agentColors.*: custom provider colours (empty keys use board.css defaults, or the colour preset's, F178)
+      agentColors: { ...appearanceMod().presetAgentColors(readSetting, colorThemeKind()), ...agentColors() },
       usageMeter: usageMeterSettings(), // entomatical.usageMeter.*: traffic-light thresholds (75/85) and optional bar colours
+      appearance: appearanceMod().resolveAppearance(readSetting, colorThemeKind()), // F178: entomatical.appearance.* and the colour groups
       // F140: the new-task menus start on these; with entomatical.newTask.rememberLastUsed off, on the defaults.
       lastUsed: vscode.workspace.getConfiguration("entomatical").get<boolean>("newTask.rememberLastUsed", true) ? workspaceMemo?.get(LAST_USED_KEY) : undefined,
       activeAccount: claudeDefaultName(),
@@ -2640,19 +2646,81 @@ function usageMeterSettings(): { warningThreshold: number; criticalThreshold: nu
     ...(criticalColor ? { criticalColor } : {}),
   };
 }
-/** F155: pick the board's look from a quick pick without opening Settings. Updates the workspace value when set there, else user. */
-async function chooseTheme(): Promise<void> {
-  const current = boardLook();
-  const pick = await vscode.window.showQuickPick(
-    BOARD_LOOK_INFO.map((l) => ({ label: l.label, description: l.id === current ? "current" : undefined, detail: l.detail, id: l.id })),
-    { title: "Choose board theme", placeHolder: "Pick how the board lays out its cards" },
-  );
-  if (!pick || pick.id === current) return;
+/** F178: reads one entomatical.* setting for src/appearance.ts. */
+const readSetting = (key: string): unknown => vscode.workspace.getConfiguration("entomatical").get(key);
+/** F178: the active colour theme's kind, for the colour presets (a dark and a light palette; none in high contrast). */
+function colorThemeKind(): "dark" | "light" | "hc" {
+  const kind = vscode.window.activeColorTheme?.kind;
+  const K = vscode.ColorThemeKind ?? { Light: 1, Dark: 2, HighContrast: 3, HighContrastLight: 4 };
+  if (kind === K.HighContrast || kind === K.HighContrastLight) return "hc";
+  return kind === K.Light ? "light" : "dark";
+}
+/** Writes one entomatical.* setting where it is set now: the workspace when set there, else the user settings. */
+async function updateSetting(key: string, value: unknown): Promise<void> {
   const cfg = vscode.workspace.getConfiguration("entomatical");
-  const target = cfg.inspect<string>("theme")?.workspaceValue !== undefined
-    ? vscode.ConfigurationTarget.Workspace
-    : vscode.ConfigurationTarget.Global;
-  await cfg.update("theme", pick.id, target);
+  const ins = cfg.inspect(key);
+  const target = ins?.workspaceValue !== undefined ? vscode.ConfigurationTarget.Workspace : vscode.ConfigurationTarget.Global;
+  await cfg.update(key, value, target);
+}
+/**
+ * F155, F178: the board's Theme button and Entomatical: Choose Theme. The four layouts come first, as before; under them the
+ * appearance: colour preset, density and size pick in place, and the rest opens Settings or resets every appearance setting.
+ * Updates the workspace value when set there, else user.
+ */
+async function chooseTheme(extensionId: string): Promise<void> {
+  const ap = appearanceMod();
+  const cfg = vscode.workspace.getConfiguration("entomatical");
+  const current = boardLook();
+  const presetId = cfg.get<string>("appearance.colorPreset", "theme");
+  const preset = ap.COLOR_PRESETS.find((p) => p.id === presetId) ?? ap.COLOR_PRESETS[0];
+  const density = cfg.get<string>("appearance.density", "comfortable");
+  const scale = cfg.get<number>("appearance.scale", 100);
+  const openSettings = (query: string) => vscode.commands.executeCommand("workbench.action.openSettings", `@ext:${extensionId} ${query}`);
+  const sep = (label: string) => ({ label, kind: vscode.QuickPickItemKind?.Separator ?? -1 }) as vscode.QuickPickItem;
+  type Item = vscode.QuickPickItem & { run?: () => Thenable<unknown> | Promise<unknown> | undefined };
+  const items: Item[] = [
+    sep("Layout"),
+    ...BOARD_LOOK_INFO.map((l): Item => ({ label: l.label, description: l.id === current ? "current" : undefined, detail: l.detail,
+      run: () => (l.id === current ? undefined : updateSetting("theme", l.id)) })),
+    sep("Appearance"),
+    { label: "$(symbol-color) Color preset", description: preset.label, detail: "Status and agent colors all at once", run: () => pickOne("appearance.colorPreset", "Color preset",
+      ap.COLOR_PRESETS.map((p) => ({ id: p.id, label: p.label, detail: p.detail })), presetId) },
+    { label: "$(list-flat) Density", description: density, detail: "How much room cards and rows take", run: () => pickOne("appearance.density", "Density", [
+      { id: "compact", label: "Compact", detail: "Tighter cards and rows, so more fit" },
+      { id: "comfortable", label: "Comfortable", detail: "The default" },
+      { id: "spacious", label: "Spacious", detail: "More room around cards, rows and buttons" }], density) },
+    { label: "$(zoom-in) Size", description: `${scale}%`, detail: "The board's text and controls, larger or smaller", run: () => pickOne("appearance.scale", "Size",
+      [80, 90, 100, 110, 125, 150, 175, 200].map((n) => ({ id: n, label: `${n}%`, detail: n === 100 ? "The default" : undefined })), scale) },
+    { label: "$(paintcan) Customize colors…", detail: "Status, agent, board, activity and usage bar colors, in Settings", run: () => openSettings("color") },
+    { label: "$(settings-gear) All appearance settings…", detail: "Layout widths, card shape, what is shown, size, fonts and motion", run: () => openSettings("appearance") },
+    { label: "$(terminal) Card terminal settings…", detail: "Font, size, line height, cursor, scrollback and height of the terminal in an open card", run: () => openSettings("cardTerminal") },
+    { label: "$(discard) Reset appearance", detail: "Every appearance and color setting back to its default; the layout stays", run: () => resetAppearance() },
+  ];
+  const pick = await vscode.window.showQuickPick(items, { title: "Board theme and appearance", placeHolder: "Pick a layout, or change how the board looks" });
+  await pick?.run?.();
+}
+/** One choice for one setting, the current one marked. */
+async function pickOne<T extends string | number>(key: string, title: string, choices: Array<{ id: T; label: string; detail?: string }>, current: T): Promise<void> {
+  const pick = await vscode.window.showQuickPick(choices.map((c) => ({ ...c, description: c.id === current ? "current" : undefined })), { title });
+  if (pick && pick.id !== current) await updateSetting(key, pick.id);
+}
+/** F178: clears every appearance and colour setting (user and workspace values) after one confirmation. */
+async function resetAppearance(): Promise<void> {
+  const cfg = vscode.workspace.getConfiguration("entomatical");
+  const set = appearanceMod().APPEARANCE_KEYS.filter((key) => {
+    const ins = cfg.inspect(key);
+    return ins && (ins.globalValue !== undefined || ins.workspaceValue !== undefined);
+  });
+  if (!set.length) { void vscode.window.showInformationMessage("Every appearance setting is already at its default."); return; }
+  const yes = "Reset";
+  const answer = await vscode.window.showWarningMessage(`Reset ${set.length} appearance setting${set.length === 1 ? "" : "s"} to the default?`,
+    { modal: true, detail: set.map((k) => `entomatical.${k}`).join("\n") }, yes);
+  if (answer !== yes) return;
+  for (const key of set) {
+    const ins = cfg.inspect(key);
+    if (ins?.globalValue !== undefined) await cfg.update(key, undefined, vscode.ConfigurationTarget.Global);
+    if (ins?.workspaceValue !== undefined) await cfg.update(key, undefined, vscode.ConfigurationTarget.Workspace);
+  }
 }
 
 /**

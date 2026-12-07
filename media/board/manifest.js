@@ -5,7 +5,8 @@
 // A classic script in a page (it sets the global ENTOMATICAL_BOARD) and a CommonJS module in Node, as media/usage.js is.
 var ENTOMATICAL_BOARD = {
   styles: ["board.css", "board/ui.css", "board/shell.css", "board/form.css", "board/helpers.css", "board/accounts.css", "board/card.css",
-    "board/looks/lanes.css", "board/looks/inbox.css", "board/looks/focus.css", "board/looks/table.css"],
+    "board/looks/lanes.css", "board/looks/inbox.css", "board/looks/focus.css", "board/looks/table.css",
+    "board/appearance.css"],
   scripts: ["board/core.js", "board/ui.js", "board/form.js", "board/accounts.js", "board/drafts.js", "board/helpers.js", "board/compose.js", "board/card.js",
     "board/card-parts.js", "board/shell.js", "board/looks/lanes.js", "board/looks/inbox.js", "board/looks/focus.js", "board/looks/table.js", "board.js"],
 };

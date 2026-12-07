@@ -3,7 +3,7 @@
   "displayName": "Entomatical",
   "description": "Manage Claude Code, Codex, Grok and Antigravity tasks in Git worktrees, with checks, orchestration and optional dictation.",
   "publisher": "r-spring",
-  "version": "0.10.1",
+  "version": "0.10.2",
   "license": "SEE LICENSE IN LICENSE",
   "repository": {
     "type": "git",
@@ -512,7 +512,7 @@
         }
       },
       {
-        "title": "Themes",
+        "title": "Appearance: Layout",
         "properties": {
           "entomatical.theme": {
             "type": "string",
@@ -532,29 +532,245 @@
             "description": "How the board lays out its cards. The side bar and the editor tab use the same look.",
             "order": 1
           },
+          "entomatical.appearance.narrowWidth": {
+            "type": "integer",
+            "default": 720,
+            "minimum": 300,
+            "maximum": 4000,
+            "description": "Below this width, in pixels, the board uses its narrow layout (the one the side bar usually gets); from it up, its wide layout.",
+            "order": 2
+          },
+          "entomatical.appearance.drawerWidth": {
+            "type": "integer",
+            "default": 440,
+            "minimum": 260,
+            "maximum": 2000,
+            "description": "How wide, in pixels, an open card's drawer may grow in the wide Lanes layout.",
+            "order": 3
+          },
+          "entomatical.appearance.composerWidth": {
+            "type": "integer",
+            "default": 740,
+            "minimum": 360,
+            "maximum": 2000,
+            "description": "How wide, in pixels, the New task pop-up is in the wide layouts.",
+            "order": 4
+          },
+          "entomatical.appearance.inboxListWidth": {
+            "type": "integer",
+            "default": 0,
+            "minimum": 0,
+            "maximum": 2000,
+            "description": "Width, in pixels, of the card list in the wide Inbox layout, at most half the board. 0: automatic (380, or 280 in a window under 1040 px).",
+            "order": 5
+          },
+          "entomatical.appearance.focusSideWidth": {
+            "type": "integer",
+            "default": 0,
+            "minimum": 0,
+            "maximum": 2000,
+            "description": "Width, in pixels, of the side list (Running, Queued, Done) in the wide Focus layout, at most half the board. 0: automatic (280, or 340 in a window from 1040 px).",
+            "order": 6
+          }
+        }
+      },
+      {
+        "title": "Appearance: Colors",
+        "properties": {
+          "entomatical.appearance.colorPreset": {
+            "type": "string",
+            "default": "theme",
+            "enum": [
+              "theme",
+              "vivid",
+              "soft",
+              "colorblind",
+              "mono"
+            ],
+            "enumItemLabels": [
+              "Follow VS Code",
+              "Vivid",
+              "Soft",
+              "Color-blind safe",
+              "Monochrome"
+            ],
+            "enumDescriptions": [
+              "The status colors of your VS Code theme and the built-in agent colors.",
+              "Saturated status and agent colors.",
+              "Pastel status and agent colors.",
+              "Okabe-Ito hues, which stay distinct with the common forms of color blindness.",
+              "Shades of gray; Needs you is the brightest (the darkest on light themes)."
+            ],
+            "description": "Status and agent colors all at once. A color you set below wins over the preset. High contrast themes keep their own colors.",
+            "order": 1
+          },
+          "entomatical.statusColors.needsYou": {
+            "type": "string",
+            "default": "",
+            "description": "Color of Needs you: its cards' stripe and tint, its pills, lane head, counter and filter chip. Empty: the theme's orange chart color, or the color preset's. Any CSS color, such as #e69f00, rgb(230 159 0) or orange.",
+            "order": 2
+          },
+          "entomatical.statusColors.review": {
+            "type": "string",
+            "default": "",
+            "description": "Color of Review: stripes, pills, lane head, counter and filter chip. Empty: the theme's green chart color, or the color preset's. Any CSS color, such as #e69f00, rgb(230 159 0) or orange.",
+            "order": 3
+          },
+          "entomatical.statusColors.running": {
+            "type": "string",
+            "default": "",
+            "description": "Color of Running: stripes, pills, lane head, counter, filter chip and unread dots. Empty: the theme's blue chart color, or the color preset's. Any CSS color, such as #e69f00, rgb(230 159 0) or orange.",
+            "order": 4
+          },
+          "entomatical.statusColors.queued": {
+            "type": "string",
+            "default": "",
+            "description": "Color of Queued: stripes, pills, lane head and counter. Empty: the theme's description text color, or the color preset's. Any CSS color, such as #e69f00, rgb(230 159 0) or orange.",
+            "order": 5
+          },
+          "entomatical.statusColors.done": {
+            "type": "string",
+            "default": "",
+            "description": "Color of Done: stripes, pills, lane head and counter. Empty: the theme's disabled text color, or the color preset's. Any CSS color, such as #e69f00, rgb(230 159 0) or orange.",
+            "order": 6
+          },
           "entomatical.agentColors.claude": {
             "type": "string",
             "default": "#d97757",
-            "description": "Color for Claude cards, badges and the agent color key (any CSS color such as #d97757 or orange). Reset or leave empty for the built-in orange (darker on light themes).",
-            "order": 2
+            "description": "Color for Claude cards, badges and the agent color key (any CSS color such as #d97757 or orange). Reset or leave empty for the color preset's, or the built-in orange (darker on light themes).",
+            "order": 7
           },
           "entomatical.agentColors.codex": {
             "type": "string",
             "default": "#4fa8ff",
-            "description": "Color for Codex cards, badges and the agent color key (any CSS color such as #4fa8ff or blue). Reset or leave empty for the built-in blue (darker on light themes).",
-            "order": 3
+            "description": "Color for Codex cards, badges and the agent color key (any CSS color such as #4fa8ff or blue). Reset or leave empty for the color preset's, or the built-in blue (darker on light themes).",
+            "order": 8
           },
           "entomatical.agentColors.grok": {
             "type": "string",
             "default": "#3fa95a",
-            "description": "Color for Grok cards, badges and the agent color key (any CSS color such as #3fa95a or green). Reset or leave empty for the built-in green (darker on light themes).",
-            "order": 4
+            "description": "Color for Grok cards, badges and the agent color key (any CSS color such as #3fa95a or green). Reset or leave empty for the color preset's, or the built-in green (darker on light themes).",
+            "order": 9
           },
           "entomatical.agentColors.antigravity": {
             "type": "string",
             "default": "#b392f0",
-            "description": "Color for Antigravity cards, badges and the agent color key (any CSS color such as #b392f0 or purple). Reset or leave empty for the built-in purple (darker on light themes).",
-            "order": 5
+            "description": "Color for Antigravity cards, badges and the agent color key (any CSS color such as #b392f0 or purple). Reset or leave empty for the color preset's, or the built-in purple (darker on light themes).",
+            "order": 10
+          },
+          "entomatical.uiColors.accent": {
+            "type": "string",
+            "default": "",
+            "description": "Color of primary buttons, switches that are on and the filter count. Empty: the theme's button color. Any CSS color, such as #e69f00, rgb(230 159 0) or orange.",
+            "order": 11
+          },
+          "entomatical.uiColors.accentText": {
+            "type": "string",
+            "default": "",
+            "description": "Text color on primary buttons. Empty: the theme's button text color. Any CSS color, such as #e69f00, rgb(230 159 0) or orange.",
+            "order": 12
+          },
+          "entomatical.uiColors.boardBackground": {
+            "type": "string",
+            "default": "",
+            "description": "Background of the board. Empty: the side bar or editor background. Not used in high contrast themes. Any CSS color, such as #e69f00, rgb(230 159 0) or orange.",
+            "order": 13
+          },
+          "entomatical.uiColors.cardBackground": {
+            "type": "string",
+            "default": "",
+            "description": "Background of cards, tiles and lists. Empty: a light tint of the board background. Not used in high contrast themes. Any CSS color, such as #e69f00, rgb(230 159 0) or orange.",
+            "order": 14
+          },
+          "entomatical.uiColors.popupBackground": {
+            "type": "string",
+            "default": "",
+            "description": "Background of pop-ups, menus and the card drawer. Empty: the theme's widget background. Not used in high contrast themes. Any CSS color, such as #e69f00, rgb(230 159 0) or orange.",
+            "order": 15
+          },
+          "entomatical.uiColors.border": {
+            "type": "string",
+            "default": "",
+            "description": "Color of the thin lines around cards, lists and fields. Empty: a faint tint of the text color. Not used in high contrast themes. Any CSS color, such as #e69f00, rgb(230 159 0) or orange.",
+            "order": 16
+          },
+          "entomatical.uiColors.text": {
+            "type": "string",
+            "default": "",
+            "description": "Text color of the board. Empty: the theme's text color. Any CSS color, such as #e69f00, rgb(230 159 0) or orange.",
+            "order": 17
+          },
+          "entomatical.uiColors.mutedText": {
+            "type": "string",
+            "default": "",
+            "description": "Color of secondary text: ages, counts, hints and section names. Empty: the theme's description color. Any CSS color, such as #e69f00, rgb(230 159 0) or orange.",
+            "order": 18
+          },
+          "entomatical.uiColors.titleText": {
+            "type": "string",
+            "default": "",
+            "description": "Color of card titles and headings. Empty: the editor's text color. Any CSS color, such as #e69f00, rgb(230 159 0) or orange.",
+            "order": 19
+          },
+          "entomatical.uiColors.link": {
+            "type": "string",
+            "default": "",
+            "description": "Color of links. Empty: the theme's link color. Any CSS color, such as #e69f00, rgb(230 159 0) or orange.",
+            "order": 20
+          },
+          "entomatical.uiColors.focus": {
+            "type": "string",
+            "default": "",
+            "description": "Color of the keyboard focus outline and of the open card's highlight. Empty: the theme's focus border color. Any CSS color, such as #e69f00, rgb(230 159 0) or orange.",
+            "order": 21
+          },
+          "entomatical.uiColors.error": {
+            "type": "string",
+            "default": "",
+            "description": "Color of errors and of buttons that end something (Stop, Delete). Empty: the theme's error color. Any CSS color, such as #e69f00, rgb(230 159 0) or orange.",
+            "order": 22
+          },
+          "entomatical.uiColors.bypass": {
+            "type": "string",
+            "default": "",
+            "description": "Color of Bypass permissions: its chip, its Resume button and the Permissions field while Bypass is picked. Empty: the built-in light red. Any CSS color, such as #e69f00, rgb(230 159 0) or orange.",
+            "order": 23
+          },
+          "entomatical.activityColors.read": {
+            "type": "string",
+            "default": "",
+            "description": "Color of reads in the open card's activity strip. Empty: a lighter Running color. Any CSS color, such as #e69f00, rgb(230 159 0) or orange.",
+            "order": 24
+          },
+          "entomatical.activityColors.edit": {
+            "type": "string",
+            "default": "",
+            "description": "Color of edits in the open card's activity strip. Empty: the Review color. Any CSS color, such as #e69f00, rgb(230 159 0) or orange.",
+            "order": 25
+          },
+          "entomatical.activityColors.shell": {
+            "type": "string",
+            "default": "",
+            "description": "Color of shell commands in the open card's activity strip. Empty: the Needs you color. Any CSS color, such as #e69f00, rgb(230 159 0) or orange.",
+            "order": 26
+          },
+          "entomatical.activityColors.test": {
+            "type": "string",
+            "default": "",
+            "description": "Color of test runs in the open card's activity strip. Empty: the Running color. Any CSS color, such as #e69f00, rgb(230 159 0) or orange.",
+            "order": 27
+          },
+          "entomatical.activityColors.web": {
+            "type": "string",
+            "default": "",
+            "description": "Color of web reads in the open card's activity strip. Empty: the link color. Any CSS color, such as #e69f00, rgb(230 159 0) or orange.",
+            "order": 28
+          },
+          "entomatical.activityColors.agent": {
+            "type": "string",
+            "default": "",
+            "description": "Color of subagents in the open card's activity strip. Empty: the title text color. Any CSS color, such as #e69f00, rgb(230 159 0) or orange.",
+            "order": 29
           },
           "entomatical.usageMeter.warningThreshold": {
             "type": "number",
@@ -562,7 +778,7 @@
             "minimum": 1,
             "maximum": 99,
             "description": "Usage percentage at which quota bars turn yellow (warning).",
-            "order": 6
+            "order": 30
           },
           "entomatical.usageMeter.criticalThreshold": {
             "type": "number",
@@ -570,25 +786,201 @@
             "minimum": 1,
             "maximum": 100,
             "description": "Usage percentage at which quota bars turn red (critical).",
-            "order": 7
+            "order": 31
           },
           "entomatical.usageMeter.okColor": {
             "type": "string",
             "default": "",
             "description": "Color for usage bars below the warning threshold (any CSS color such as #3fa95a or green). Leave empty for the built-in theme green.",
-            "order": 8
+            "order": 32
           },
           "entomatical.usageMeter.warningColor": {
             "type": "string",
             "default": "",
             "description": "Color for usage bars at or above the warning threshold (any CSS color such as #cca700 or gold). Leave empty for the built-in theme yellow.",
-            "order": 9
+            "order": 33
           },
           "entomatical.usageMeter.criticalColor": {
             "type": "string",
             "default": "",
             "description": "Color for usage bars at or above the critical threshold (any CSS color such as #f14c4c or red). Leave empty for the built-in theme red.",
+            "order": 34
+          }
+        }
+      },
+      {
+        "title": "Appearance: Cards",
+        "properties": {
+          "entomatical.appearance.density": {
+            "type": "string",
+            "default": "comfortable",
+            "enum": [
+              "compact",
+              "comfortable",
+              "spacious"
+            ],
+            "enumDescriptions": [
+              "Tighter cards, rows and buttons, so more fit.",
+              "The default.",
+              "More room around cards, rows and buttons."
+            ],
+            "description": "How much room cards, rows and buttons take.",
+            "order": 1
+          },
+          "entomatical.appearance.cornerRadius": {
+            "type": "integer",
+            "default": 6,
+            "minimum": 0,
+            "maximum": 24,
+            "description": "Roundness of cards, lists and pop-ups, in pixels; buttons, chips and fields take two thirds of it. 0: square corners.",
+            "order": 2
+          },
+          "entomatical.appearance.statusStripeWidth": {
+            "type": "integer",
+            "default": 3,
+            "minimum": 0,
+            "maximum": 12,
+            "description": "Width, in pixels, of the status-colored stripe at the left of every card and row. 0: none.",
+            "order": 3
+          },
+          "entomatical.appearance.providerEdgeWidth": {
+            "type": "integer",
+            "default": 2,
+            "minimum": 0,
+            "maximum": 8,
+            "description": "Height, in pixels, of the agent-colored edge along the top of every card and row. 0: none.",
+            "order": 4
+          },
+          "entomatical.appearance.needsYouTint": {
+            "type": "integer",
+            "default": 8,
+            "minimum": 0,
+            "maximum": 60,
+            "description": "How strongly, in percent, a card that needs you is tinted in the Needs you color. 0: no tint.",
+            "order": 5
+          },
+          "entomatical.appearance.tileTitleLines": {
+            "type": "integer",
+            "default": 2,
+            "minimum": 1,
+            "maximum": 8,
+            "description": "Lines of a card's title a Lanes tile shows before it cuts the title.",
+            "order": 6
+          },
+          "entomatical.appearance.show.ages": {
+            "type": "boolean",
+            "default": true,
+            "description": "Show how long ago each card changed, on tiles and rows.",
+            "order": 7
+          },
+          "entomatical.appearance.show.pinMarks": {
+            "type": "boolean",
+            "default": true,
+            "description": "Show the pin on pinned cards.",
+            "order": 8
+          },
+          "entomatical.appearance.show.providerBadges": {
+            "type": "boolean",
+            "default": true,
+            "description": "Show the agent's initial in a small colored box before the agent's name on cards.",
+            "order": 9
+          },
+          "entomatical.appearance.show.providerStrip": {
+            "type": "boolean",
+            "default": true,
+            "description": "Show each agent's usage pill in the top bar. Off: only the All accounts button stays there.",
             "order": 10
+          },
+          "entomatical.appearance.show.agentKey": {
+            "type": "boolean",
+            "default": true,
+            "description": "Show the agent color key in the New task pop-up.",
+            "order": 11
+          }
+        }
+      },
+      {
+        "title": "Appearance: Text and Motion",
+        "properties": {
+          "entomatical.appearance.scale": {
+            "type": "integer",
+            "default": 100,
+            "minimum": 50,
+            "maximum": 250,
+            "description": "Size of the whole board, its text and controls, in percent. The card terminal keeps its own font size.",
+            "order": 1
+          },
+          "entomatical.appearance.fontFamily": {
+            "type": "string",
+            "default": "",
+            "description": "Font of the board, as a CSS font list such as 'Segoe UI', sans-serif. Empty: VS Code's font.",
+            "order": 2
+          },
+          "entomatical.appearance.monoFontFamily": {
+            "type": "string",
+            "default": "",
+            "description": "Font of code, paths and logs on the board, as a CSS font list. Empty: the editor's font.",
+            "order": 3
+          },
+          "entomatical.appearance.animations": {
+            "type": "boolean",
+            "default": true,
+            "description": "Animate spinners and switches. Off stops them; with your system's reduce-motion setting on, they stop anyway.",
+            "order": 4
+          }
+        }
+      },
+      {
+        "title": "Card Terminal",
+        "properties": {
+          "entomatical.cardTerminal.fontSize": {
+            "type": "number",
+            "default": 12,
+            "minimum": 6,
+            "maximum": 48,
+            "description": "Font size, in pixels, of the terminal in an open card.",
+            "order": 1
+          },
+          "entomatical.cardTerminal.fontFamily": {
+            "type": "string",
+            "default": "",
+            "description": "Font of the terminal in an open card, as a CSS font list. Empty: the editor's font.",
+            "order": 2
+          },
+          "entomatical.cardTerminal.lineHeight": {
+            "type": "number",
+            "default": 1,
+            "minimum": 1,
+            "maximum": 3,
+            "description": "Line height of the terminal in an open card, as a multiple of the font size.",
+            "order": 3
+          },
+          "entomatical.cardTerminal.cursorStyle": {
+            "type": "string",
+            "default": "block",
+            "enum": [
+              "block",
+              "underline",
+              "bar"
+            ],
+            "description": "Cursor shape of the terminal in an open card.",
+            "order": 4
+          },
+          "entomatical.cardTerminal.scrollback": {
+            "type": "integer",
+            "default": 1000,
+            "minimum": 0,
+            "maximum": 200000,
+            "description": "Lines the terminal in an open card keeps for scrolling back.",
+            "order": 5
+          },
+          "entomatical.cardTerminal.height": {
+            "type": "integer",
+            "default": 400,
+            "minimum": 120,
+            "maximum": 4000,
+            "description": "Height, in pixels, of the terminal in an open card. Dragging its corner changes it until the card is drawn again.",
+            "order": 6
           }
         }
       },
@@ -656,6 +1048,38 @@
             "default": true,
             "description": "Show the collapsible reason under each blocked profile where a card asks you to approve a governed run. Off: the reason is the mouse-over of that profile's box.",
             "order": 11
+          },
+          "entomatical.cards.recentPrompts": {
+            "type": "integer",
+            "default": 3,
+            "minimum": 1,
+            "maximum": 500,
+            "description": "How many of the latest prompts the open card's Prompts section lists before Show all.",
+            "order": 12
+          },
+          "entomatical.cards.quietAfterMinutes": {
+            "type": "integer",
+            "default": 10,
+            "minimum": 1,
+            "maximum": 1440,
+            "description": "Minutes without observed activity before a running card shows Quiet.",
+            "order": 13
+          },
+          "entomatical.cards.quietWarnMinutes": {
+            "type": "integer",
+            "default": 20,
+            "minimum": 1,
+            "maximum": 1440,
+            "description": "Minutes without observed activity before Quiet becomes a warning, in the Needs you color.",
+            "order": 14
+          },
+          "entomatical.cards.staleAfterMinutes": {
+            "type": "integer",
+            "default": 60,
+            "minimum": 1,
+            "maximum": 43200,
+            "description": "Minutes a card may wait in Review or Needs you before it counts as long-waiting (Filters: Stale or long-waiting).",
+            "order": 15
           }
         }
       },
