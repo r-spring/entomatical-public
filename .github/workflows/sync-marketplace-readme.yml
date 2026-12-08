@@ -1,0 +1,60 @@
+name: Sync Marketplace README
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - README.md
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-marketplace-readme
+  cancel-in-progress: false
+
+jobs:
+  dispatch:
+    if: github.repository == 'r-spring/entomatical-public' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check whether README-only sync should run
+        id: guard
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.sha }}
+          COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "push" ]; then
+            if printf "%s" "$COMMIT_MESSAGE" | grep -qF "[skip marketplace]"; then
+              echo "Skipping: commit message contains [skip marketplace]."
+              echo "run=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            if [ -n "$BEFORE" ] && [ "$BEFORE" != "0000000000000000000000000000000000000000" ]; then
+              if gh api "repos/$GITHUB_REPOSITORY/compare/$BEFORE...$AFTER" --jq '.files[].filename' | grep -qxF "package.json"; then
+                echo "Skipping: package.json also changed (full release push)."
+                echo "run=false" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+            fi
+          fi
+          echo "run=true" >> "$GITHUB_OUTPUT"
+
+      - name: Trigger marketplace README repackage and publish
+        if: steps.guard.outputs.run == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.ENTOMATICAL_DISPATCH_TOKEN }}
+          PUBLIC_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "${GH_TOKEN:-}" ]; then
+            echo "::error::Missing repository secret ENTOMATICAL_DISPATCH_TOKEN (fine-grained PAT for r-spring/entomatical with Contents: Read and write)." >&2
+            exit 1
+          fi
+          gh api --method POST repos/r-spring/entomatical/dispatches             -f event_type="sync-marketplace-readme"             -f "client_payload[public_sha]=$PUBLIC_SHA"
