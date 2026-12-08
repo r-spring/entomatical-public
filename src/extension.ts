@@ -5275,6 +5275,14 @@ async function askCard(board: Board, task: Task, prompt: string): Promise<void> 
   if (task.provider === "grok" || task.provider === "antigravity" || ((task.headless || task.openedBy || task.planRun?.review === "model") && !task.takenOver)) { await board.followUpManaged(task, prompt); return; }
   if (board.terminal(task)) { await board.send(task, prompt); return; }
   if (task.panel && !task.cardTerminal && wrapperIsOn() && board.canResumeInPanel(task)) {
+    // An idle session still open in its tab ignores a new initialPrompt, and one conversation must not run twice: end it first, as Resume does.
+    const found = board.external.get(task.sessionId);
+    if (found) {
+      if (found.status === "busy" || found.status === "waiting") throw new Error("its session is busy in its Claude tab");
+      if (!(await ancestors(found)).includes(process.pid)) throw new Error("its session is open in another window");
+      board.killSession(task);
+      if (!await board.ended(task)) throw new Error("its idle session did not close");
+    }
     if (await closeClaudeTab(board, task) > 1) throw new Error("more than one Claude tab matches this card");
     await board.openInPanel(task, panelHistoryDir(), prompt);
     return;

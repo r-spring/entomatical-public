@@ -57,6 +57,12 @@ const usageButton = el("button", {
   onclick: () => toggleAccounts(boardUi.accounts && !boardUi.accountsProvider ? false : true, ""),
 }, icon("down"));
 usageButton.setAttribute("aria-expanded", "false");
+// The Task button leads the strip (the user, 8 December 2026): it left the view's title bar for this row. Inbox, Focus and Table have
+// their own New task button, so only Lanes shows it.
+const taskPill = el("button", { type: "button", className: "task-pill", title: "New task", ariaLabel: "New task", onclick: () => openComposer() },
+  icon("plus"), el("span", { textContent: "Task" }));
+taskPill.dataset.focusKey = "new";
+const showTaskPill = () => !["inbox", "focus", "table"].includes(currentLook());
 const usageStrip = el("div", { className: "usage-strip", role: "group", ariaLabel: "Model availability and usage" }, usageButton);
 const allAccounts = el("button", { className: "lnk", textContent: "All accounts", onclick: () => toggleAccounts(true, "") });
 allAccounts.dataset.focusKey = "all-accounts";
@@ -238,12 +244,12 @@ function paintUsage() {
   const expanded = String(boardUi.accounts);
   if (usageButton.getAttribute("aria-expanded") !== expanded) usageButton.setAttribute("aria-expanded", expanded);
   const sig = entries.map((e) => `${e.key}\0${e.signedCount}\0${e.allBlocked ? 1 : 0}\0${e.cappedText}\0${e.bars.map((b) => `${b.word}:${b.pct ?? ""}:${b.level}`).join(",")}`).join("\x01");
-  const fullSig = `${sig}|${boardUi.accounts ? 1 : 0}|${boardUi.accountsProvider || ""}`;
+  const fullSig = `${sig}|${boardUi.accounts ? 1 : 0}|${boardUi.accountsProvider || ""}|${showTaskPill() ? 1 : 0}`;
   if (fullSig !== lastUsageStripSig) {
     lastUsageStripSig = fullSig;
     const summaryParts = entries.filter((e) => e.signedCount > 0).map((e) => e.tip);
     usageButton.ariaLabel = summaryParts.length ? `Accounts and usage. ${summaryParts.join(". ")}` : "Accounts and usage";
-    usageStrip.replaceChildren(...entries.map((e) => providerPillEl(e, false)), usageButton);
+    usageStrip.replaceChildren(showTaskPill() ? taskPill : "", ...entries.map((e) => providerPillEl(e, false)), usageButton);
   }
   if (fullSig !== lastUsageRailSig) {
     lastUsageRailSig = fullSig;

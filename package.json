@@ -3,7 +3,7 @@
   "displayName": "Entomatical",
   "description": "Manage Claude Code, Codex, Grok and Antigravity tasks in Git worktrees, with checks, orchestration and optional dictation.",
   "publisher": "r-spring",
-  "version": "0.11.0",
+  "version": "0.11.1",
   "license": "GPL-3.0-only",
   "repository": {
     "type": "git",
@@ -1573,11 +1573,6 @@
       ],
       "view/title": [
         {
-          "command": "entomatical.newTask",
-          "when": "view == 'entomatical.board' && config.entomatical.theme != 'inbox' && config.entomatical.theme != 'focus' && config.entomatical.theme != 'table'",
-          "group": "navigation@1"
-        },
-        {
           "command": "entomatical.searchCards",
           "when": "view == 'entomatical.board' && config.entomatical.theme != 'inbox' && config.entomatical.theme != 'focus' && config.entomatical.theme != 'table'",
           "group": "navigation@2"
@@ -1599,11 +1594,6 @@
         }
       ],
       "editor/title": [
-        {
-          "command": "entomatical.newTaskInTab",
-          "when": "activeWebviewPanelId == 'entomatical.boardTab' && config.entomatical.theme != 'inbox' && config.entomatical.theme != 'focus' && config.entomatical.theme != 'table'",
-          "group": "navigation@1"
-        },
         {
           "command": "entomatical.searchCardsInTab",
           "when": "activeWebviewPanelId == 'entomatical.boardTab' && config.entomatical.theme != 'inbox' && config.entomatical.theme != 'focus' && config.entomatical.theme != 'table'",

@@ -74,7 +74,17 @@ function ensureLanesWide(slots) {
   const lanes = new Map();
   for (const key of STATUS_ORDER) {
     if (key === "done") continue;
-    lanes.set(key, { ...makeLanesColumn(key), emptyRail: makeLanesEmptyRail(key), filled: false });
+    // A lane with cards folds by hand, as Done does (the user, 8 December 2026: "I should be able to collapse them whether they
+    // have a card in them or not"): Fold <lane> in its heading, and a rail with its count that opens it again. The two share a
+    // focus key. The choice is kept in boardUi.folded; a lane with no cards is its empty rail either way.
+    const word = STATUS_INFO[key].word;
+    const foldBtn = attrs(iconButton(`Fold ${word}`, "right", () => setUi({ folded: [...new Set([...boardUi.folded, key])] })),
+      { "aria-expanded": "true", "data-focus-key": `grp:${key}` });
+    const foldedBadge = countBadge(0);
+    const foldedRail = attrs(el("button", { className: `rail ${STATUS_INFO[key].cls}`, ariaLabel: `Show ${word}`,
+      onclick: () => setUi({ folded: boardUi.folded.filter((k) => k !== key) }) }, statusIcon(key), el("span", { textContent: word }), foldedBadge),
+      { "aria-expanded": "false", "data-focus-key": `grp:${key}` });
+    lanes.set(key, { ...makeLanesColumn(key, el("span", { className: "sp" }), foldBtn), emptyRail: makeLanesEmptyRail(key), foldedRail, foldedBadge, filled: false });
   }
   const fold = attrs(iconButton("Fold Done", "right", () => setUi({ doneOpen: false })), { "aria-expanded": "true", "data-focus-key": "grp:done" });
   const doneCol = makeLanesColumn("done", el("span", { className: "sp" }), fold);
@@ -158,8 +168,13 @@ function updateLanesBody(model, mode, slots) {
         colEls.push(col.emptyRail);
         continue;
       }
-      col.filled = true;
       const countText = String(g.cards.length);
+      if (boardUi.folded.includes(key)) {
+        if (col.foldedBadge.textContent !== countText) col.foldedBadge.textContent = countText;
+        colEls.push(col.foldedRail);
+        continue;
+      }
+      col.filled = true;
       if (col.badge.textContent !== countText) col.badge.textContent = countText;
       syncLanesContent(col.sec, col.head, model, g);
       colEls.push(col.sec);

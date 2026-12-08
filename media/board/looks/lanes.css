@@ -25,6 +25,9 @@
 .vs[data-look="lanes"] .rail > span:nth-child(2) { writing-mode: vertical-rl; font-weight: 600; }
 /* An empty lane's rail opens nothing (Done's is a button), so its word is muted. */
 .vs[data-look="lanes"] div.rail { color: var(--muted); }
+.vs[data-look="lanes"] button.rail { cursor: pointer; }
+/* Needs you folded by hand still holds cards, so its rail keeps the status colour (F52). */
+.vs[data-look="lanes"] button.rail.s-needs { color: var(--needs); }
 
 /* Tiles narrow with their lane: the title runs to two lines with its age kept at its right, the buttons wrap, and anything
    that still does not fit is cut at the tile's edge rather than widening the lane. */

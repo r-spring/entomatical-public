@@ -19,7 +19,46 @@ export interface ElrondMember {
   provider?: MetaLordProvider;
   model: string;
   effort?: string;
+  /** Seat at the Council (the user, 8 December 2026): a member of Elrond's council in the book, keyed in ELROND_CHARACTERS. */
+  character?: string;
+  /** What this member is charged with, keyed in ELROND_ROLES. */
+  role?: string;
 }
+
+/** The council's seats: the members of the Council of Elrond in The Fellowship of the Ring, each with a default charge. */
+export const ELROND_CHARACTERS: Record<string, { name: string; role: string }> = {
+  gandalf: { name: "Gandalf the Wise", role: "judge" },
+  elrond: { name: "Elrond", role: "prompt" },
+  boromir: { name: "Boromir", role: "skeptic" },
+  aragorn: { name: "Aragorn", role: "scope" },
+  legolas: { name: "Legolas", role: "evidence" },
+  gimli: { name: "Gimli", role: "bloat" },
+  frodo: { name: "Frodo", role: "scope" },
+  bilbo: { name: "Bilbo", role: "prompt" },
+  gloin: { name: "Glóin", role: "evidence" },
+  glorfindel: { name: "Glorfindel", role: "judge" },
+  erestor: { name: "Erestor", role: "skeptic" },
+  galdor: { name: "Galdor", role: "bloat" },
+  /** An Ent, not at the Council in the book; the user seats one sometimes (8 December 2026). */
+  treebeard: { name: "Treebeard", role: "judge" },
+};
+
+/** What a member can be charged with: the label the board shows and the instruction the member is given. */
+export const ELROND_ROLES: Record<string, { label: string; brief: string }> = {
+  judge: { label: "Judge whether it's done", brief: "Decide above all whether the task is genuinely finished against its original goal." },
+  prompt: { label: "Sharpen the next prompt", brief: "Above all, write the sharpest, most specific next prompt for the worker, grounded in its history." },
+  skeptic: { label: "Argue the other side", brief: "Challenge Meta Lord's draft and the likely consensus; argue the strongest case against it." },
+  scope: { label: "Guard the original goal", brief: "Check above all that the worker stayed on the original goal and did not drift or widen scope." },
+  evidence: { label: "Demand evidence", brief: "Check above all that every claim of done is backed by a command, test or file the worker actually showed." },
+  bloat: { label: "Hunt overcomplication", brief: "Look above all for overcomplication, needless code and manufactured busywork." },
+};
+
+export const DEFAULT_ELROND_COUNCIL: ElrondMember[] = [
+  { model: "opus", effort: "high", character: "gandalf", role: "judge" },
+  { model: "opus", effort: "high", character: "elrond", role: "prompt" },
+  { model: "opus", effort: "high", character: "aragorn", role: "scope" },
+  { model: "opus", effort: "high", character: "boromir", role: "skeptic" },
+];
 
 export interface MetaLordConfig {
   enabled: boolean;
@@ -51,7 +90,7 @@ export const DEFAULT_METALORD_CONFIG: MetaLordConfig = {
   finishLatencyWarnMs: 120_000,
   allowDiscard: false,
   includeGoverned: false,
-  council: [],
+  council: DEFAULT_ELROND_COUNCIL,
   directives: "",
 };
 
@@ -116,7 +155,9 @@ function sanitizeMember(raw: unknown): ElrondMember | undefined {
   const provider = typeof r.provider === "string" && PROVIDERS.has(r.provider as MetaLordProvider) ? (r.provider as MetaLordProvider) : undefined;
   const account = typeof r.account === "string" && r.account.trim() ? r.account.trim().slice(0, 200) : undefined;
   const effort = typeof r.effort === "string" && r.effort.trim() ? r.effort.trim().slice(0, 20) : undefined;
-  return { ...(account ? { account } : {}), ...(provider ? { provider } : {}), model, ...(effort ? { effort } : {}) };
+  const character = typeof r.character === "string" && ELROND_CHARACTERS[r.character] ? r.character : undefined;
+  const role = typeof r.role === "string" && ELROND_ROLES[r.role] ? r.role : undefined;
+  return { ...(account ? { account } : {}), ...(provider ? { provider } : {}), model, ...(effort ? { effort } : {}), ...(character ? { character } : {}), ...(role ? { role } : {}) };
 }
 
 /** Merges arbitrary saved/patched JSON with safe defaults. */
@@ -157,7 +198,7 @@ export function readMetaLordConfig(boardDir: string): MetaLordConfig {
     const raw = JSON.parse(fs.readFileSync(metaLordConfigFile(boardDir), "utf8"));
     return normalizeMetaLordConfig(raw, DEFAULT_METALORD_CONFIG);
   } catch {
-    return { ...DEFAULT_METALORD_CONFIG, council: [] };
+    return { ...DEFAULT_METALORD_CONFIG, council: DEFAULT_ELROND_COUNCIL.map((m) => ({ ...m })) };
   }
 }
 
@@ -324,7 +365,24 @@ Whenever the board notifies you that a card stopped in \`Review\` or \`Needs you
    - Read the Council's verdict (\`prompt-again\`, \`simplify-bloat\`, \`genuinely-done\`, or \`needs-human\`) and its sharpened \`refinedPrompt\`.
    - If \`prompt-again\` or \`simplify-bloat\`: send the Council-reviewed hyper-specific prompt to the card via \`${cli} send <id> --text "..."\`.
    - If \`genuinely-done\`: stop poking it and either run \`${cli} finish <id> [--tests-skipped "..."]\`${config.autoFinish ? "" : " (when Auto-Finish is enabled)"} to finish it like the Finish button, or \`${cli} park <id> --note "Verified complete"\`.
-   - If \`needs-human\` (e.g. an unclickable GUI modal or real human decision): run \`${cli} park <id> --note "..."\` and alert the user clearly via \`${cli} note "..."\`.
+   - If \`needs-human\`: first confirm it really needs the user (see "Diagnose before you escalate"). Only a real human decision or something you cannot reach (an unclickable GUI modal, a sign-in that needs his password) justifies \`${cli} park <id> --note "..."\` plus \`${cli} note "..."\`.
+
+## Diagnose Before You Escalate — Never Hand the user a Check You Can Run
+
+- A card that stops with **no reply, no events, no terminal or no diff** is an infrastructure fault, not a prompting problem. Do not push it again, and do not hand it to the user. Investigate it yourself:
+  - \`${cli} show <id>\` (session and launch state), \`${cli} events <id>\`, the git status of its worktree;
+  - the provider process (for example \`agy.exe\`, \`claude\`, \`codex\` command lines) and that provider's logs or conversation files;
+  - the Entomatical output log under \`%APPDATA%/Code/logs/<latest>/window*/exthost/output_logging_*/*Entomatical*\`;
+  - a working sibling card on the same runtime, to compare its account, model and launch state.
+  - Antigravity orchestrator models (\`gemini-pro-orchestrator-*\`) run in \`~/.gemini/antigravity-cli\` (\`log/cli-*.log\`, \`brain/<conv>/\`), which the board does not track. "session: not started" with no events can still mean a live, working card: check that log before you call it dead.
+- Then fix what you can: stop and resume, \`switch\` to another account, or start a replacement card. Escalate only with the root cause and evidence, never with "please check whether X is alive".
+
+## Use Subagents — Up to 4 at Once
+
+- You must stay responsive. Never sit in a long diagnosis or a long wait yourself.
+- Hand each slow job to a background subagent: a stuck-card diagnosis, a diff review, a log search, a check. Run **up to 4 at once**, one per card or job, with \`run_in_background\`.
+- Give each one the card id, its worktree, what you already ruled out, the exact files and commands to start from, a done condition and a report limit of under 150 words.
+- Keep handling new board notices while they run. Act on each report when it arrives.
 
 ## Test-Skip & Token Conservation
 
@@ -395,9 +453,16 @@ function resolveVia(provider?: MetaLordProvider): TextVia | undefined {
   return undefined;
 }
 
-function elrondPrompt(opts: ConveneElrondOptions): string {
+function elrondSeat(m: ElrondMember): string {
+  const who = m.character ? ELROND_CHARACTERS[m.character] : undefined;
+  const role = ELROND_ROLES[m.role ?? who?.role ?? ""];
+  if (!who && !role) return "";
+  return `${who ? `You sit at the Council as ${who.name}; speak plainly, in your own judgment, not in costume.\n` : ""}${role ? `Your charge: ${role.brief}\n` : ""}\n`;
+}
+
+function elrondPrompt(opts: ConveneElrondOptions, m: ElrondMember = { model: "" }): string {
   return `You are a member of the invisible Council of Elrond advising Meta Lord (never visible to the worker session).
-Review the supervised card below, its full session context/history, Meta Lord's question, and Meta Lord's drafted prompt (if provided).
+${elrondSeat(m)}Review the supervised card below, its full session context/history, Meta Lord's question, and Meta Lord's drafted prompt (if provided).
 
 Discern strictly:
 1. Is the task genuinely finished, or did the worker leave work/verification incomplete?
@@ -447,8 +512,7 @@ export async function conveneElrond(opts: ConveneElrondOptions): Promise<ElrondR
   const runDir = path.join(elrondBase, `${opts.cardId}-${stamp}`);
   fs.mkdirSync(runDir, { recursive: true });
 
-  const members = opts.members.length ? opts.members : [{ model: "sonnet", effort: "high" }];
-  const prompt = elrondPrompt(opts);
+  const members = opts.members.length ? opts.members : [{ model: "opus", effort: "high" }];
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), 90_000);
   const onParentAbort = () => ac.abort();
@@ -460,9 +524,10 @@ export async function conveneElrond(opts: ConveneElrondOptions): Promise<ElrondR
       const provider = m.provider ?? acct?.provider;
       const via = resolveVia(provider);
       const configDir = provider === "codex" ? "" : (acct?.configDir ?? "");
-      const label = `${provider ?? "claude"} · ${m.model}${acct?.name ? ` (${acct.name})` : ""}`;
+      const seat = m.character ? ELROND_CHARACTERS[m.character]?.name : undefined;
+      const label = `${seat ? `${seat}: ` : ""}${provider ?? "claude"} · ${m.model}${acct?.name ? ` (${acct.name})` : ""}`;
       const callDir = path.join(runDir, `m-${idx}`);
-      const res = await workerMod().textCall(callDir, m.model, configDir, prompt, ELROND_SCHEMA, ac.signal, m.effort, via);
+      const res = await workerMod().textCall(callDir, m.model, configDir, elrondPrompt(opts, m),ELROND_SCHEMA, ac.signal, m.effort, via);
       const val = (res?.value && typeof res.value === "object" ? res.value : {}) as Record<string, unknown>;
       return {
         member: label,

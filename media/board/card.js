@@ -358,7 +358,8 @@ function cardChips(t) {
     governedChip(t),
     t.metaLordMuted ? el("span", { className: "chip", textContent: "Meta Lord muted", title: "Meta Lord will not nudge or escalate this card" }) : null,
     t.metaLordState?.parkedKey ? el("span", { className: "chip", textContent: "Meta Lord verified", title: "Meta Lord verified this card is legitimately waiting on you" }) : null,
-    t.metaLordState?.rounds > 0 ? el("span", { className: "chip", textContent: `Meta Lord ×${t.metaLordState.rounds}`, title: `Meta Lord intervened on this card ${t.metaLordState.rounds} time(s)` }) : null,
+    // the user, 8 December 2026: the chip shows the round limit too ("×2/5"), so a card about to be given up on is visible.
+    t.metaLordState?.rounds > 0 ? el("span", { className: "chip", textContent: state.metaLord?.config?.maxRoundsPerCard ? `Meta Lord ×${t.metaLordState.rounds}/${state.metaLord.config.maxRoundsPerCard}` : `Meta Lord ×${t.metaLordState.rounds}`, title: `Meta Lord intervened on this card ${t.metaLordState.rounds} time(s)` }) : null,
     // The run's measured budget (F76): points of the 5-hour window its cards moved, against caps.points; unmeasured cards are named, not counted as 0.
     t.run?.budget ? el("span", { className: "chip", textContent: `budget ${t.run.budget.percent}% used`,
       title: `${t.run.budget.used} of ${t.run.budget.cap} points of the 5-hour window, measured from the readings at the start and end of each card's runs; ${t.run.budget.unknown.length} cards have no measurable reading and count as unknown` }) : null,
@@ -840,7 +841,11 @@ function card(t, opts = {}) {
         ? dress(button("Unmute Meta Lord", () => send("metaLordMuteCard", { id: t.id, muted: false }), "Let Meta Lord watch this card again"), "b-sec")
         : dress(button("Mute Meta Lord", () => send("metaLordMuteCard", { id: t.id, muted: true }), "Stop Meta Lord from acting on this card"), "b-sec"))
     : null;
-  const acts = actionRow(main, mlMuteBtn ? [...rest, mlMuteBtn] : rest, stop);
+  // the user, 8 December 2026: ask Meta Lord about this card in its chat.
+  const mlAskBtn = state.metaLord?.config?.enabled && !t.metaLord && t.status !== "done"
+    ? dress(button("Ask Meta Lord", () => send("metaLordSend", { text: `What's going on with card ${t.id} (${t.title}), and what will you do next about it?` }), "Ask Meta Lord about this card in its chat"), "b-sec")
+    : null;
+  const acts = actionRow(main, [...rest, ...[mlAskBtn, mlMuteBtn].filter(Boolean)], stop);
   for (const b of acts.querySelectorAll("button")) b.dataset.focusKey = `act:${t.id}:${b.getAttribute("aria-label") || b.textContent}`;
 
   const showTerminal = cardShowsTerminal(t);

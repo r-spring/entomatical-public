@@ -12416,7 +12416,7 @@ export class Board implements vscode.Disposable {
             ...(orchestratorMod().isOwn(by, target!, this.tasks) ? { followUps: (target!.followUps ?? 0) + 1, deliveryReady: undefined, reported: undefined } : {}),
           });
           this.metaLordNotified.delete(target!.id);
-          await this.deliverMetaLordMessage(target!, req.text!);
+          const delivered = await this.deliverMetaLordMessage(target!, req.text!);
           metalordMod().appendMetaLordLog(this.dir, {
             at: new Date().toISOString(),
             cardId: target!.id,
@@ -12426,7 +12426,9 @@ export class Board implements vscode.Disposable {
             summary: `Sent prompt (round ${rounds})`,
             detail: req.text!.trim().slice(0, 1200),
           });
-          return { ok: true, note: `Delivered to ${target!.id} (round ${rounds}).` };
+          return delivered
+            ? { ok: true, note: `Delivered to ${target!.id} (round ${rounds}).` }
+            : { ok: true, queued: true, note: `Queued for ${target!.id} (round ${rounds}): not delivered yet. It waits in the card's inbox until its session can take a prompt.` };
         }
         // CORE-GOV-01: only the target's holder reopens it; anyone else's message waits in its inbox and leaves Done and delivery as they are.
         if (orchestratorMod().isOwn(by, target!, this.tasks)) {
@@ -12710,6 +12712,10 @@ export class Board implements vscode.Disposable {
           round: prev.rounds,
           summary: req.testsSkipped ? `${note} (tests skipped: ${req.testsSkipped})` : note,
         });
+        // the user, 8 December 2026: a parked card waits on him, so say so in a popup with a way to open it.
+        const parkedId = target!.id;
+        void vscode.window.showInformationMessage(`Meta Lord: "${target!.title}" is waiting on you. ${note}`, "Open card")
+          .then((pick) => { if (pick) this.cardFocus.fire({ id: parkedId, focus: false }); });
         return { ok: true, note: `Parked ${target!.id}: ${note}` };
       }
       // F188: a card that is not Meta Lord answers as itself (refusal() checked its rights) and writes no Meta Lord log line.
@@ -12932,6 +12938,11 @@ export class Board implements vscode.Disposable {
         return { ok: true, note: result === "requested" ? `Stop requested for ${id}.` : `Stopped ${id}.` };
       }
       case "resume": {
+        // An idle Claude panel tab counts as live, yet waits for a prompt: reopen it with what its inbox holds from Meta Lord, or "Resume."
+        if (this.idlePanelSession(task) && this.metaLordDeliverClosed) {
+          await this.promptIdlePanel(task, this.queuedMetaLordMessages(task.id).texts.length ? undefined : "Resume.");
+          return { ok: true, note: `Resumed ${id} in its Claude panel tab.` };
+        }
         if (live()) return { error: "busy: it is running" };
         const result = await this.restartCard(task, true);
         return "error" in result ? result : { ...result, note: `Resumed ${id}.` };
@@ -15244,11 +15255,55 @@ Done when: ${t.completion?.doneWhen ?? "the listed acceptance checks pass"}`;
     return picks.length ? picks : [{ model: "sonnet", effort: "high" }];
   }
 
-  private async deliverMetaLordMessage(target: Task, text: string): Promise<void> {
+  /**
+   * A Claude card whose session sits idle in a Claude Code panel tab (no terminal, no card terminal): it stopped and waits for its
+   * next prompt. Its live process counts in live(), but nothing can type into the tab, so a message reaches it only when the tab is
+   * reopened with that message as its prompt (askCard, through metaLordDeliverClosed). Ab502d, 8 December 2026: Meta Lord's
+   * messages were reported "Delivered" yet sat in its inbox, and Resume was refused as "busy: it is running".
+   */
+  idlePanelSession(task: Task): boolean {
+    if (task.provider || !task.panel || !task.sessionId || task.status !== "review" || task.cancelled) return false;
+    if (task.cardTerminal || task.cardTerminalStarted || this.terminal(task) || this.cardTerminals.has(task.id)) return false;
+    const s = this.external.get(task.sessionId);
+    return s?.status !== "busy" && s?.status !== "waiting";
+  }
+
+  /** Meta Lord messages still in a card's inbox, taken out with `take` once they reach it. */
+  private queuedMetaLordMessages(id: string): { texts: string[]; take: () => void } {
+    this.loadNotifications();
+    const box = this.pendingNotices.get(id);
+    const keys = [...(box?.keys() ?? [])].filter((k) => k.startsWith("metalord-msg:"));
+    return {
+      texts: keys.map((k) => box!.get(k)!),
+      take: () => {
+        if (!keys.length) return;
+        for (const k of keys) box!.delete(k);
+        if (!box!.size) this.pendingNotices.delete(id);
+        this.saveNotifications();
+      },
+    };
+  }
+
+  /** Reopens an idle panel card with its queued Meta Lord messages (and `text`, if any) as its next prompt. False when it cannot. */
+  private async promptIdlePanel(target: Task, text?: string): Promise<boolean> {
+    if (!this.metaLordDeliverClosed || !this.idlePanelSession(target)) return false;
+    const queued = this.queuedMetaLordMessages(target.id);
+    const prompt = [...queued.texts, text].filter((t): t is string => !!t?.trim()).join("\n\n");
+    if (!prompt) return false;
+    await this.metaLordDeliverClosed(target, prompt);
+    queued.take();
+    return true;
+  }
+
+  /** True when the text reached the card's session; false when it waits in the card's inbox. */
+  private async deliverMetaLordMessage(target: Task, text: string): Promise<boolean> {
     text = this.codexAttachments(target, text);
     if (target.providerPanel && !target.cardTerminalStarted) {
       await this.sendToProviderPanel(target, text);
-      return;
+      return true;
+    }
+    if (this.idlePanelSession(target)) {
+      try { if (await this.promptIdlePanel(target, text)) return true; } catch { /* queued below */ }
     }
     if (this.cardTerminals.has(target.id) && !this.terminal(target)) {
       const clean = text.replace(/\u001b/g, "");
@@ -15257,20 +15312,20 @@ Done when: ${t.completion?.doneWhen ?? "the listed acceptance checks pass"}`;
       if (this.cardTerminals.has(target.id)) {
         this.cardTerminals.write(target.id, "\r");
         this.turnTyped(target);
+        return true;
       }
-      return;
     }
-    if (this.panelControlsCard(target) || this.terminal(target)) {
+    else if (this.panelControlsCard(target) || this.terminal(target)) {
       try {
         await this.send(target, text, true);
-        return;
+        return true;
       } catch {
         // Terminal busy or waiting on prompt: queue notice so deliverNotices retries as soon as idle.
       }
     } else if (target.sessionId && (target.headless || target.openedBy || target.watchedBy || target.orchestrator || target.provider === "grok" || target.provider === "antigravity")) {
       try {
         await this.followUpManaged(target, text, true);
-        return;
+        return true;
       } catch {
         // Fall through to closed-card resume or queued delivery.
       }
@@ -15279,11 +15334,11 @@ Done when: ${t.completion?.doneWhen ?? "the listed acceptance checks pass"}`;
       try {
         if (this.metaLordDeliverClosed) {
           await this.metaLordDeliverClosed(target, text);
-          return;
+          return true;
         }
         if (!target.providerPanel) {
           (await this.resume(target, text))?.show(false);
-          return;
+          return true;
         }
       } catch {
         // Fall through to durable inbox notice if reopening/resuming fails.
@@ -15291,6 +15346,7 @@ Done when: ${t.completion?.doneWhen ?? "the listed acceptance checks pass"}`;
     }
     this.queueNotice(target.id, `metalord-msg:${Date.now()}:${crypto.randomUUID().slice(0, 6)}`, text);
     this.deliverNotices(target.id);
+    return false;
   }
 
   async buildCardReadPacket(target: Task, turns = 5): Promise<{ packet: Record<string, unknown>; text: string }> {

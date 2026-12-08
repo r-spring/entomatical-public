@@ -10,6 +10,7 @@ let lookOverride = null, modeOverride = null;
 const boardUi = {
   sel: null, compose: false, accounts: false, accountsProvider: "", tab: "", filter: "all", query: "", idx: 0, doneOpen: false, dismissed: "",
   pinned: [],
+  folded: [], // the lanes folded to a rail by hand in wide Lanes (lanes.js); Done has doneOpen
   provider: "", account: "", stateFilter: "", filtersOpen: false,
   metaLordOpen: false, metaLordTab: "chat", metaLordDockOpen: false,
 };
@@ -17,7 +18,7 @@ const boardUi = {
 for (const [key, value] of Object.entries(savedDrafts.boardUi || {})) {
   if (!(key in boardUi)) continue;
   if (key === "sel" && typeof value === "string") boardUi.sel = value;
-  else if (key === "pinned" && Array.isArray(value)) boardUi.pinned = value.filter((x) => typeof x === "string");
+  else if ((key === "pinned" || key === "folded") && Array.isArray(value)) boardUi[key] = value.filter((x) => typeof x === "string");
   else if (key === "stateFilter" && value === "unread") boardUi.stateFilter = ""; // the removed Unread only filter
   else if (key === "tab" && typeof value === "string") boardUi.tab = savedDrafts.boardUi?.tabFilter ? value : "";
   else if (typeof value === typeof boardUi[key]) boardUi[key] = value;
@@ -76,8 +77,8 @@ function activeExtraFilterCount() {
 }
 
 function savedBoardUi() {
-  const { sel, compose, tab, filter, query, idx, doneOpen, pinned, provider, account, stateFilter, metaLordOpen, metaLordTab, metaLordDockOpen } = boardUi;
-  return { sel, compose, tab, tabFilter: true, filter, query, idx, doneOpen, pinned, provider, account, stateFilter, metaLordOpen, metaLordTab, metaLordDockOpen, look: currentLook() };
+  const { sel, compose, tab, filter, query, idx, doneOpen, pinned, folded, provider, account, stateFilter, metaLordOpen, metaLordTab, metaLordDockOpen } = boardUi;
+  return { sel, compose, tab, tabFilter: true, filter, query, idx, doneOpen, pinned, folded, provider, account, stateFilter, metaLordOpen, metaLordTab, metaLordDockOpen, look: currentLook() };
 }
 function saveBoardUi() {
   vscode.setState({ ...(vscode.getState?.() || {}), boardUi: savedBoardUi() });
