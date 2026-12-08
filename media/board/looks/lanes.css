@@ -1,20 +1,18 @@
-/* Entomatical board, Lanes look (contract 4.1). Every rule is scoped to the look. The shared pieces it places (tiles, the
-   New task bar, search, usage, the drawer and the composer's layers) are styled in ui.css and shell.css; here only their width,
-   wrapping and placement change. */
+/* Entomatical board, Lanes look (contract 4.1). Every rule is scoped to the look. The shared pieces it places (tiles, search,
+   usage, the drawer and the composer's layers) are styled in ui.css and shell.css; here only their width, wrapping and
+   placement change. */
 
 /* The page region scrolls the lanes; a lane never scrolls by itself, and from 180 px up nothing scrolls sideways. */
 .vs[data-look="lanes"] .l-main { overflow-x: hidden; }
 /* The body fills the rest of the region, so the empty state centres in it. */
 .vs[data-look="lanes"] .l-body { flex: 1 0 auto; display: flex; flex-direction: column; gap: 8px; }
 
-/* The top bar wraps instead of widening the page: the New task bar keeps 120 px and takes a line of its own when the rest
-   does not fit beside it. */
-.vs[data-look="lanes"] .l-top { flex-wrap: wrap; }
-.vs[data-look="lanes"] .newbar { flex: 0 0 auto; }
-
-/* Wide: four lanes and Done folded to a rail, or five lanes with Done open, the same at every width from 720 px. */
-.vs[data-look="lanes"] .cols { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)) auto; gap: 10px; align-items: start; }
-.vs[data-look="lanes"] .cols.open { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+/* Wide: Queued, Running, Review, Needs you and Done in a row, the same at every width from 720 px. A lane with cards (and Done
+   while it is open) shares the width with the others, up to 480 px each, so one lane alone does not stretch across the board; an
+   empty lane and the folded Done are rails (the user, 8 December 2026). */
+.vs[data-look="lanes"] .cols { display: flex; gap: 10px; align-items: flex-start; }
+.vs[data-look="lanes"] .cols > .col { flex: 1 1 0; min-width: 0; max-width: 480px; }
+.vs[data-look="lanes"] .cols > .rail { flex: none; }
 .vs[data-look="lanes"] .col { display: flex; flex-direction: column; gap: 6px; contain: layout style; }
 .vs[data-look="lanes"] .col-h { display: flex; align-items: center; gap: 6px; height: 24px; font-size: 13px; font-weight: 600; color: var(--strong); }
 .vs[data-look="lanes"] .col-h > .sti + span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -22,34 +20,41 @@
 .vs[data-look="lanes"] .col-h > .sp { margin-left: -6px; }
 /* The Needs you heading takes its status colour while the lane holds cards (F52). */
 .vs[data-look="lanes"] .col.s-needs:has(.tile) > .col-h { color: var(--c); }
-.vs[data-look="lanes"] .rail { display: flex; flex-direction: column; align-items: center; gap: 6px; width: 30px; padding: 6px 0;
+.vs[data-look="lanes"] .rail { display: flex; flex-direction: column; align-items: center; gap: 6px; box-sizing: border-box; width: 30px; padding: 6px 0;
   border: 1px dashed var(--hair2); border-radius: 6px; background: none; color: var(--fg); font: inherit; }
 .vs[data-look="lanes"] .rail > span:nth-child(2) { writing-mode: vertical-rl; font-weight: 600; }
+/* An empty lane's rail opens nothing (Done's is a button), so its word is muted. */
+.vs[data-look="lanes"] div.rail { color: var(--muted); }
 
 /* Tiles narrow with their lane: the title runs to two lines with its age kept at its right, the buttons wrap, and anything
    that still does not fit is cut at the tile's edge rather than widening the lane. */
 .vs[data-look="lanes"] .tile { overflow: hidden; }
 .vs[data-look="lanes"] .tile .t-h > h3 { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
 .vs[data-look="lanes"] .tile .acts .split { max-width: 100%; }
-.vs[data-look="lanes"] .tile .acts .b { max-width: 100%; height: auto; min-height: 28px; white-space: normal; }
+.vs[data-look="lanes"] .tile .acts .b { max-width: 100%; height: auto; min-height: 24px; white-space: normal; }
 .vs[data-look="lanes"] .tile.kid { margin-left: 12px; }
 /* A run's card keeps room for its title; its status word moves under it, to the right, when the lane is too narrow. */
 .vs[data-look="lanes"] .tile .k-open { flex-wrap: wrap; row-gap: 0; }
 .vs[data-look="lanes"] .tile .k-t { flex: 1 1 48px; }
 .vs[data-look="lanes"] .tile .k-s { margin-left: auto; }
 
-/* Narrow: five counter tabs over the one lane they pick. */
+/* Narrow: five counter toggle buttons over all active lanes stacked by status (or the selected lane when toggled on). */
 .vs[data-look="lanes"] .counters { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 4px; }
 .vs[data-look="lanes"] .ctr { display: flex; flex-direction: column; align-items: center; padding: 6px 0 5px; border: 1px solid var(--hair);
-  border-bottom: 2px solid color-mix(in srgb, var(--c) 70%, transparent); border-radius: 6px; background: var(--card); color: var(--fg); font: inherit; }
+  border-bottom: 2px solid color-mix(in srgb, var(--c) 70%, transparent); border-radius: 6px; background: var(--card); color: var(--fg); font: inherit; cursor: pointer; }
+.vs[data-look="lanes"] .ctr:hover { border-color: var(--hair2); background: var(--sec); }
 .vs[data-look="lanes"] .ctr b { font-size: 16px; line-height: 1.2; color: var(--strong); font-variant-numeric: tabular-nums; }
 /* Each word stays whole: "Needs you" breaks onto two lines when its counter is too narrow for it. */
 .vs[data-look="lanes"] .ctr span { max-width: 100%; font-size: 10.5px; line-height: 1.25; text-align: center; white-space: normal; color: var(--muted); }
 .vs[data-look="lanes"] .ctr:is(.s-needs, .s-review, .s-running) b { color: var(--c); }
-.vs[data-look="lanes"] .ctr[aria-selected="true"] { border-color: var(--c); background: color-mix(in srgb, var(--c) 12%, var(--card)); }
-.vs[data-look="lanes"] .ctr[aria-selected="true"] b, .vs[data-look="lanes"] .ctr[aria-selected="true"] span { color: var(--c); }
-body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs[data-look="lanes"] .ctr[aria-selected="true"] { background: transparent; border-color: var(--vscode-contrastActiveBorder); }
-/* Under 260 px only the numbers fit; each tab's aria-label still names its lane. */
+.vs[data-look="lanes"] .ctr[aria-pressed="true"] { border-color: var(--c); background: color-mix(in srgb, var(--c) 12%, var(--card)); }
+.vs[data-look="lanes"] .ctr[aria-pressed="true"]:hover { background: color-mix(in srgb, var(--c) 18%, var(--card)); }
+.vs[data-look="lanes"] .ctr[aria-pressed="true"] b, .vs[data-look="lanes"] .ctr[aria-pressed="true"] span { color: var(--c); }
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs[data-look="lanes"] .ctr:hover { background: transparent; outline: 1px dashed var(--vscode-contrastActiveBorder); outline-offset: -1px; }
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs[data-look="lanes"] .ctr[aria-pressed="true"] { background: transparent; border-color: var(--vscode-contrastActiveBorder); }
+.vs[data-look="lanes"] .narrow-panel { display: flex; flex-direction: column; }
+.vs[data-look="lanes"] .narrow-lanes { display: flex; flex-direction: column; gap: 10px; }
+/* Under 260 px only the numbers fit; each counter's aria-label still names its lane. */
 @media (max-width: 259px) {
   .vs[data-look="lanes"] .ctr span { display: none; }
 }
@@ -58,5 +63,5 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs[data-look="lanes
 .vs[data-look="lanes"][data-mode="wide"] .drawer { width: fit-content; min-width: min(260px, 100%); max-width: min(440px, 100%); }
 .vs[data-look="lanes"][data-mode="wide"] .drawer:has(.card-terminal) { width: min(440px, 100%); }
 .vs[data-look="lanes"][data-mode="narrow"] .drawer { left: 0; width: auto; min-width: 0; max-width: none; border-left: 0; border-bottom-left-radius: 0; }
-/* New task opens over the board under the top bar, and scrolls inside itself when it is taller than the board. */
-.vs[data-look="lanes"] .cmp-pop { top: 44px; left: var(--pad); width: min(740px, calc(100% - 24px)); max-height: calc(100% - 56px); overflow: auto; padding: 8px 10px; }
+/* New task opens over the board from its top, and scrolls inside itself when it is taller than the board. */
+.vs[data-look="lanes"] .cmp-pop { top: var(--pad); left: var(--pad); width: min(740px, calc(100% - 24px)); max-height: calc(100% - 2 * var(--pad)); overflow: auto; padding: 8px 10px; }

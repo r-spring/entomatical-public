@@ -10,13 +10,13 @@
 .vs[data-look="inbox"] .ib-rail > .b-ghost { justify-content: flex-start; }
 .vs[data-look="inbox"] .ib-rail > .ib-usage { margin-top: auto; }
 /* The filters override board.css's global button look (amendment A15). */
-.vs[data-look="inbox"] .ib-nav button { display: flex; align-items: center; gap: 8px; width: 100%; padding: 4px 7px; border: 1px solid transparent; border-radius: 4px;
+.vs[data-look="inbox"] .ib-nav button { display: flex; align-items: center; gap: 6px; width: 100%; padding: 2px 6px; border: 1px solid transparent; border-radius: 4px;
   background: none; color: var(--fg); font: inherit; text-align: left; white-space: nowrap; }
 .vs[data-look="inbox"] .ib-nav button:hover { background: var(--sec); }
 /* High contrast makes --selbg transparent, so there the border marks the pressed filter; contrastActiveBorder is unset in other themes. */
 .vs[data-look="inbox"] .ib-nav button.on { background: var(--selbg); color: var(--strong); font-weight: 600; border-color: var(--vscode-contrastActiveBorder, transparent); }
 .vs[data-look="inbox"] .ib-nav button.s-needs:not(.on) > span:not(.sti, .count) { color: var(--needs); }
-.vs[data-look="inbox"] .ib-nav button.on:is(.s-needs, .s-review, .s-running, .s-queued, .s-done) { border-left: 3px solid var(--c); padding-left: 5px; }
+.vs[data-look="inbox"] .ib-nav button.on:is(.s-needs, .s-review, .s-running, .s-queued, .s-done) { border-left: 3px solid var(--c); padding-left: 4px; }
 .vs[data-look="inbox"] .ib-nav button > span:not(.sti, .count) { overflow: hidden; text-overflow: ellipsis; }
 .vs[data-look="inbox"] .ib-nav .count { margin-left: auto; }
 /* The rail stays still: Running's icon does not spin here, as in the mock. */

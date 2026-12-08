@@ -19,6 +19,9 @@ export function oversize(text: string): { chars: number; limit: number } | undef
 import * as fs from "fs";
 import * as path from "path";
 import { accountStatuses, readUsage, sameFolder, USAGE_DIR, usageKey, writeFileAtomic, type Usage, type UsageWindow } from "./sessions";
+import { withLock } from "./jobs";
+import { CODEX_DIR, codexStatus } from "./codex";
+import { hostClock } from "./local-time";
 import { familyLabel, parseModel } from "./models";
 import type { GrokWeeklyQuota } from "./acp";
 import { AGY_DIR } from "./providerUsage";
@@ -148,8 +151,12 @@ export function loginOf(account: LimitAccount, allAccounts?: readonly LimitAccou
     return usageKey(dir, "claude");
   }
   if (provider === "codex") {
+    const fromAll = allAccounts?.find((a) => normalizeProvider(a.provider) === "codex" && a.email)?.email;
+    if (fromAll) return fromAll.trim().toLowerCase();
     const stripped = account.name.replace(/^Codex\s*[·:]\s*/i, "").trim().toLowerCase();
     if (/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(stripped)) return stripped;
+    const live = codexStatus();
+    if (live?.loggedIn && live.email) return live.email.trim().toLowerCase();
     return "codex";
   }
   if (provider === "grok") {
@@ -205,6 +212,16 @@ function sanitizeStore(raw: unknown): LimitsStore {
       }))
     : [];
   return { v: 1, refusals, successes };
+}
+
+function readLimitsStoreUnlocked(file: string): LimitsStore {
+  try {
+    const raw = fs.readFileSync(file, "utf8");
+    return sanitizeStore(JSON.parse(raw));
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException)?.code === "ENOENT" || e instanceof SyntaxError) return emptyStore();
+    throw e;
+  }
 }
 
 export function readLimitsStore(dir?: string): LimitsStore {
@@ -286,15 +303,27 @@ export function recordRefusal(input: RecordRefusalInput, dir?: string): RefusalE
     source: input.source,
     message: (input.message ?? "").replace(/\s+/g, " ").trim().slice(0, 200),
   };
-  const current = readLimitsStore(dir);
-  const key = (r: RefusalEntry) => `${r.provider}\0${r.login}\0${r.model ?? ""}\0${r.window}`;
-  const targetKey = key(entry);
-  const kept = current.refusals.filter((r) => r.until > now && key(r) !== targetKey);
-  // If we already had a refusal for the same (provider, login, model) with unknown reset and now have a known reset (or newer), keep the better one.
-  const deduped = kept.filter((r) => !(r.provider === entry.provider && r.login === entry.login && (r.model ?? "") === (entry.model ?? "") && !r.untilKnown && entry.untilKnown));
-  deduped.push(entry);
-  writeLimitsStore({ v: 1, refusals: deduped, successes: current.successes }, dir, now);
-  return entry;
+  fs.mkdirSync(limitsDir(dir), { recursive: true });
+  return withLock(limitsFile(dir), () => {
+    const current = readLimitsStoreUnlocked(limitsFile(dir));
+    const key = (r: RefusalEntry) => `${r.provider}\0${r.login}\0${r.model ?? ""}\0${r.window}`;
+    const targetKey = key(entry);
+    if (!entry.untilKnown) {
+      const covered = current.refusals.find((r) =>
+        r.until > now && r.untilKnown && r.provider === entry.provider && r.login === entry.login &&
+        (r.model ?? "") === (entry.model ?? "") && entry.at <= r.until &&
+        (r.window === entry.window || entry.window === "usage limit") &&
+        !current.successes.some((s) => s.provider === entry.provider && s.login === entry.login && (!entry.model || s.model === entry.model) && s.at > r.at),
+      );
+      if (covered) return covered;
+    }
+    const kept = current.refusals.filter((r) => r.until > now && key(r) !== targetKey);
+    // If we already had a refusal for the same (provider, login, model) with unknown reset and now have a known reset (or newer), keep the better one.
+    const deduped = kept.filter((r) => !(r.provider === entry.provider && r.login === entry.login && (r.model ?? "") === (entry.model ?? "") && !r.untilKnown && entry.untilKnown));
+    deduped.push(entry);
+    writeLimitsStore({ v: 1, refusals: deduped, successes: current.successes }, dir, now);
+    return entry;
+  });
 }
 
 export interface RecordSuccessInput {
@@ -318,25 +347,33 @@ export function recordSuccess(input: RecordSuccessInput, dir?: string): SuccessE
     at,
     kind: input.kind ?? "stop",
   };
-  const current = readLimitsStore(dir);
-  const key = (s: SuccessEntry) => `${s.provider}\0${s.login}\0${s.model ?? ""}`;
-  const targetKey = key(entry);
-  const existing = current.successes.find((s) => key(s) === targetKey);
-  if (existing && existing.at >= entry.at) return existing;
-  const successes = current.successes.filter((s) => key(s) !== targetKey);
-  successes.push(entry);
-  writeLimitsStore({ v: 1, refusals: current.refusals, successes }, dir, now);
-  return entry;
+  fs.mkdirSync(limitsDir(dir), { recursive: true });
+  return withLock(limitsFile(dir), () => {
+    const current = readLimitsStoreUnlocked(limitsFile(dir));
+    const key = (s: SuccessEntry) => `${s.provider}\0${s.login}\0${s.model ?? ""}`;
+    const targetKey = key(entry);
+    const existing = current.successes.find((s) => key(s) === targetKey);
+    if (existing && existing.at >= entry.at) return existing;
+    const successes = current.successes.filter((s) => key(s) !== targetKey);
+    successes.push(entry);
+    writeLimitsStore({ v: 1, refusals: current.refusals, successes }, dir, now);
+    return entry;
+  });
 }
 
 export function clearLimitsForLogin(provider: LimitProvider, login: string, dir?: string): void {
   const low = login.trim().toLowerCase();
-  const current = readLimitsStore(dir);
-  const refusals = current.refusals.filter((r) => !(r.provider === provider && r.login === low));
-  const successes = current.successes.filter((s) => !(s.provider === provider && s.login === low));
-  if (refusals.length !== current.refusals.length || successes.length !== current.successes.length) {
-    writeLimitsStore({ v: 1, refusals, successes }, dir);
-  }
+  const file = limitsFile(dir);
+  if (!fs.existsSync(file)) { if (storeCache?.file === file) storeCache = undefined; return; }
+  fs.mkdirSync(limitsDir(dir), { recursive: true });
+  withLock(file, () => {
+    const current = readLimitsStoreUnlocked(file);
+    const refusals = current.refusals.filter((r) => !(r.provider === provider && r.login === low));
+    const successes = current.successes.filter((s) => !(s.provider === provider && s.login === low));
+    if (refusals.length !== current.refusals.length || successes.length !== current.successes.length) {
+      writeLimitsStore({ v: 1, refusals, successes }, dir);
+    }
+  });
 }
 
 // ---- D6 usage-query throttle (at most once per account per 15 minutes) ----
@@ -457,7 +494,7 @@ export function parseClaudeReset(when: string, timeZone: string | undefined, at:
     if (!month || !tod || day < 1 || day > 31) return undefined;
     for (let dy = 0; dy <= 1; dy++) {
       const candidate = zonedWallClockToUtcMs(ref.year + dy, month, day, tod.hour, tod.minute, timeZone);
-      if (candidate !== undefined && candidate > at) return candidate;
+      if (candidate !== undefined && candidate > at && (dy === 0 || candidate - at <= 60 * 86_400_000)) return candidate;
     }
     return undefined;
   }
@@ -636,7 +673,8 @@ function collectReadings(provider: LimitProvider, login: string, account: LimitA
 
   if (provider === "codex") {
     for (const peer of peers) {
-      const u = peer.usage ?? (peer.configDir !== undefined ? readUsage(peer.configDir, dir) : undefined);
+      const configDir = peer.configDir || CODEX_DIR;
+      const u = peer.usage ?? readUsage(configDir, dir);
       if (!u) continue;
       if (!out.codexUsage || u.at > out.codexUsage.at) {
         out.codexUsage = u;
@@ -785,11 +823,14 @@ function computeLoginLimits(provider: LimitProvider, login: string, account: Lim
       const groupHits: ReadingCandidate[] = [];
       let allGroupsExhausted = groups.length > 0;
       for (const list of groups) {
-        const hit = list.find((w) => typeof w.pct === "number" && w.pct >= 100 && typeof w.resets === "number" && w.resets * 1000 > now);
-        if (!hit) { allGroupsExhausted = false; break; }
+        const exhausted = list.filter((w) => typeof w.pct === "number" && w.pct >= 100 && typeof w.resets === "number" && w.resets * 1000 > now);
+        if (!exhausted.length) { allGroupsExhausted = false; break; }
+        const hit = exhausted.reduce((a, b) => (b.resets! > a.resets! ? b : a));
         groupHits.push({ window: windowNameForMinutes(hit.minutes), until: hit.resets! * 1000, untilKnown: true, source: "reading", at: u.at });
       }
-      if (allGroupsExhausted) accountCandidates.push(...groupHits);
+      if (allGroupsExhausted && groupHits.length) {
+        accountCandidates.push(groupHits.reduce((a, b) => (b.until < a.until ? b : a)));
+      }
     }
   }
 
@@ -943,12 +984,18 @@ export function nextClaudeFamily(
 
 // ---- Section 4 canonical strings (host & CLI) ----
 
+let _formatHostDate: ((at: number, clock: ReturnType<typeof hostClock>, method: "toLocaleString", options: Intl.DateTimeFormatOptions) => string) | undefined;
+const getFormatHostDate = () => (_formatHostDate ??= (require("../media/usage.js") as {
+  formatHostDate(at: number, clock: ReturnType<typeof hostClock>, method: "toLocaleString", options: Intl.DateTimeFormatOptions): string;
+}).formatHostDate);
+
 export function formatLimitTime(until: number, timeZone?: string): string {
   const opts: Intl.DateTimeFormatOptions = Math.abs(until - Date.now()) > 6 * 86_400_000
     ? { weekday: "short", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }
     : { weekday: "short", hour: "2-digit", minute: "2-digit" };
   try {
-    return new Intl.DateTimeFormat([], timeZone ? { ...opts, timeZone } : opts).format(until);
+    if (!timeZone) return getFormatHostDate()(until, hostClock(), "toLocaleString", opts);
+    return new Intl.DateTimeFormat([], { ...opts, timeZone }).format(until);
   } catch {
     return new Intl.DateTimeFormat([], opts).format(until);
   }

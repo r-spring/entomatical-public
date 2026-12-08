@@ -180,10 +180,24 @@ export function startReading(latest: Usage | undefined, at: number): Usage | und
   if (!latest) return undefined;
   // Older cache files can contain a reset timestamp for a window whose percentage was missing.
   const measuredAndExpired = (pct?: number, resets?: number) => Number.isFinite(pct) && typeof resets === "number" && resets * 1000 <= at;
-  if (latest.windows) return { ...latest, windows: latest.windows.map((w) => (measuredAndExpired(w.pct, w.resets) ? { ...w, pct: 0, resets: undefined } : w)) };
-  return { ...latest,
-    ...(measuredAndExpired(latest.fiveHour, latest.fiveHourResets) ? { fiveHour: 0, fiveHourResets: undefined } : {}),
-    ...(measuredAndExpired(latest.week, latest.weekResets) ? { week: 0, weekResets: undefined } : {}) };
+  if (latest.windows) return {
+    ...latest,
+    windows: latest.windows.map((w) => {
+      if (!measuredAndExpired(w.pct, w.resets)) return w;
+      const { resets: _resets, ...rest } = w;
+      return { ...rest, pct: 0 };
+    }),
+  };
+  const next: Usage = { ...latest };
+  if (measuredAndExpired(latest.fiveHour, latest.fiveHourResets)) {
+    next.fiveHour = 0;
+    delete next.fiveHourResets;
+  }
+  if (measuredAndExpired(latest.week, latest.weekResets)) {
+    next.week = 0;
+    delete next.weekResets;
+  }
+  return next;
 }
 
 /** Percentage points each window moved over the task's runs. */
@@ -255,12 +269,13 @@ export interface DailyUsageRollup {
 
 /** Formats a timestamp as YYYY-MM-DD in the supplied UTC offset (seconds) or local time. */
 export function localDayKey(ms: number, offsetSeconds?: number): string {
-  const d = typeof offsetSeconds === "number" && Number.isFinite(offsetSeconds)
+  const hasOffset = typeof offsetSeconds === "number" && Number.isFinite(offsetSeconds);
+  const d = hasOffset
     ? new Date(ms + offsetSeconds * 1000)
     : new Date(ms);
-  const y = typeof offsetSeconds === "number" ? d.getUTCFullYear() : d.getFullYear();
-  const m = (typeof offsetSeconds === "number" ? d.getUTCMonth() : d.getMonth()) + 1;
-  const day = typeof offsetSeconds === "number" ? d.getUTCDate() : d.getDate();
+  const y = hasOffset ? d.getUTCFullYear() : d.getFullYear();
+  const m = (hasOffset ? d.getUTCMonth() : d.getMonth()) + 1;
+  const day = hasOffset ? d.getUTCDate() : d.getDate();
   return `${y}-${String(m).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
 }
 

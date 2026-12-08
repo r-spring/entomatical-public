@@ -159,8 +159,126 @@ export function antigravityModelOk(model?: string): boolean {
   return offered.some((v) => parseModel("antigravity", v)?.family === p.family
     && (ANTIGRAVITY_FAMILIES.includes(v) ? !EFFORT_IN_ID.test(model) : EFFORT_IN_ID.exec(v)?.[1] === EFFORT_IN_ID.exec(model)?.[1]));
 }
+/** Antigravity Orchestrator per-role model and effort overrides (passed to agy via --settings). */
+export interface AgyOrchestratorConfig {
+  planner?: string;
+  plannerEffort?: string;
+  executor?: string;
+  executorEffort?: string;
+}
+export interface AgyOrchestratorOptions {
+  planners: { id: string; label: string; efforts: string[] }[];
+  executors: { id: string; label: string; efforts: string[] }[];
+  defaultPlannerFor: Record<string, string>;
+  defaultExecutor: string;
+}
+const ANTIGRAVITY_ORCHESTRATOR_PLANNERS = ["gemini-4-neon", "gemini-4-carbon", "claude-opus-5-5"];
+const ANTIGRAVITY_ORCHESTRATOR_EXECUTORS = ["gemini-4-hydrogen", "gemini-4-neon", "claude-sonnet-5-5"];
+const EFFORT_DISPLAY_LABELS: Record<string, string> = { low: "Low", medium: "Medium", high: "High", xhigh: "XHigh", max: "Max" };
+const FALLBACK_BASE_LABELS: Record<string, string> = {
+  "gemini-4-neon": "Gemini 4 Neon",
+  "gemini-4-carbon": "Gemini 4 Carbon",
+  "gemini-4-hydrogen": "Gemini 4 Hydrogen",
+  "claude-opus-5-5": "Claude Opus 5.5",
+  "claude-sonnet-5-5": "Claude Sonnet 5.5",
+};
+export const isAntigravityOrchestrator = (model?: string): boolean =>
+  !!model && /^gemini-pro-orchestrator(?:-[a-z0-9-]+)?$/i.test(model.trim());
+export function normalizeAgyOrchestrator(raw: unknown): AgyOrchestratorConfig | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const r = raw as Record<string, unknown>;
+  const pick = (k: keyof AgyOrchestratorConfig) => (typeof r[k] === "string" && r[k].trim() ? r[k].trim() : undefined);
+  const out: AgyOrchestratorConfig = {
+    ...(pick("planner") ? { planner: pick("planner") } : {}),
+    ...(pick("plannerEffort") ? { plannerEffort: pick("plannerEffort") } : {}),
+    ...(pick("executor") ? { executor: pick("executor") } : {}),
+    ...(pick("executorEffort") ? { executorEffort: pick("executorEffort") } : {}),
+  };
+  return Object.keys(out).length ? out : undefined;
+}
+/** Default Planner base id for an Antigravity Orchestrator model when the user leaves Planner on Default. */
+export function antigravityOrchestratorDefaultPlanner(model?: string): string | undefined {
+  const m = model?.trim().toLowerCase();
+  if (m === "gemini-pro-orchestrator-neon") return "gemini-4-neon";
+  if (m === "gemini-pro-orchestrator") return "gemini-4-carbon";
+  if (m === "gemini-pro-orchestrator-argon") {
+    const argon = antigravityGrouped().find((g) => g.id === "gemini-4-argon" && g.efforts.length > 0);
+    return argon?.id;
+  }
+  return undefined;
+}
+/** Planner and Executor choices (and their effort tiers) for Antigravity Orchestrator cards. */
+export function antigravityOrchestratorOptions(): AgyOrchestratorOptions {
+  const grouped = antigravityGrouped();
+  const pickGroup = (ids: string[]) => {
+    if (grouped.length) {
+      return ids
+        .map((id) => grouped.find((g) => g.id === id && g.efforts.length > 0))
+        .filter((g): g is { id: string; label: string; efforts: string[] } => !!g);
+    }
+    return ids.map((id) => ({
+      id,
+      label: FALLBACK_BASE_LABELS[id] ?? id,
+      efforts: id === "gemini-4-neon" || id === "gemini-4-hydrogen" ? ["low", "medium", "high", "xhigh"] : ["low", "medium", "high"],
+    }));
+  };
+  const plannerIds = [...ANTIGRAVITY_ORCHESTRATOR_PLANNERS];
+  if (grouped.some((g) => g.id === "gemini-4-argon" && g.efforts.length > 0)) plannerIds.push("gemini-4-argon");
+  const planners = pickGroup(plannerIds);
+  const executors = pickGroup(ANTIGRAVITY_ORCHESTRATOR_EXECUTORS);
+  const defaultPlannerFor: Record<string, string> = {};
+  for (const orch of ["gemini-pro-orchestrator-neon", "gemini-pro-orchestrator", "gemini-pro-orchestrator-argon"]) {
+    const def = antigravityOrchestratorDefaultPlanner(orch);
+    if (def && planners.some((p) => p.id === def)) defaultPlannerFor[orch] = def;
+  }
+  const defaultExecutor = executors.find((e) => e.id === "gemini-4-hydrogen")?.id ?? executors[0]?.id ?? "gemini-4-hydrogen";
+  return { planners, executors, defaultPlannerFor, defaultExecutor };
+}
+/** Exact agy display label (e.g. "Gemini 4 Neon (XHigh)") for a base model + effort, required by agy --settings. */
+export function antigravityVariantLabel(baseModel: string, effort: string): string | undefined {
+  const base = baseModel.trim(), eff = effort.trim().toLowerCase();
+  if (!base || !eff) return undefined;
+  if (agyListed?.length) {
+    return agyListed.find(([id]) => id === `${base}-${eff}`)?.[1];
+  }
+  const baseLabel = FALLBACK_BASE_LABELS[base];
+  const effLabel = EFFORT_DISPLAY_LABELS[eff];
+  return baseLabel && effLabel ? `${baseLabel} (${effLabel})` : undefined;
+}
+/** Validates and translates Orchestrator Planner/Executor selections into agy's --settings.orchestrator payload. */
+export function antigravityOrchestratorSettings(model: string | undefined, cfg: AgyOrchestratorConfig | undefined): { orchestrator: { planner?: string; executor?: string } } | undefined {
+  const norm = normalizeAgyOrchestrator(cfg);
+  if (!norm) return undefined;
+  if (!isAntigravityOrchestrator(model)) throw new Error("Orchestrator planner/executor settings apply only to Antigravity Orchestrator models.");
+  const opts = antigravityOrchestratorOptions();
+  let plannerLabel: string | undefined;
+  if (norm.planner || norm.plannerEffort) {
+    const plannerBase = norm.planner || antigravityOrchestratorDefaultPlanner(model);
+    if (!plannerBase) throw new Error(`Choose a Planner model for ${model} before setting Planner effort.`);
+    const plannerEntry = opts.planners.find((p) => p.id === plannerBase);
+    if (!plannerEntry) throw new Error(`Unknown Orchestrator planner ${plannerBase}. Valid planners: ${opts.planners.map((p) => p.id).join(", ") || "none"}.`);
+    const allowed = plannerEntry.efforts;
+    const pEffort = norm.plannerEffort || (allowed.includes(ANTIGRAVITY_DEFAULT_EFFORT) ? ANTIGRAVITY_DEFAULT_EFFORT : allowed[0]);
+    if (!pEffort || !allowed.includes(pEffort)) throw new Error(`Unknown planner effort ${norm.plannerEffort} for ${plannerBase}. Valid levels: ${allowed.join(", ")}.`);
+    plannerLabel = antigravityVariantLabel(plannerBase, pEffort);
+    if (!plannerLabel) throw new Error(`Antigravity does not list ${plannerBase} at ${pEffort} effort.`);
+  }
+  let executorLabel: string | undefined;
+  if (norm.executor || norm.executorEffort) {
+    const executorBase = norm.executor || opts.defaultExecutor;
+    const executorEntry = opts.executors.find((e) => e.id === executorBase);
+    if (!executorEntry) throw new Error(`Unknown Orchestrator executor ${executorBase}. Valid executors: ${opts.executors.map((e) => e.id).join(", ") || "none"}.`);
+    const allowed = executorEntry.efforts;
+    const eEffort = norm.executorEffort || (allowed.includes(ANTIGRAVITY_DEFAULT_EFFORT) ? ANTIGRAVITY_DEFAULT_EFFORT : allowed[0]);
+    if (!eEffort || !allowed.includes(eEffort)) throw new Error(`Unknown executor effort ${norm.executorEffort} for ${executorBase}. Valid levels: ${allowed.join(", ")}.`);
+    executorLabel = antigravityVariantLabel(executorBase, eEffort);
+    if (!executorLabel) throw new Error(`Antigravity does not list ${executorBase} at ${eEffort} effort.`);
+  }
+  if (!plannerLabel && !executorLabel) return undefined;
+  return { orchestrator: { ...(plannerLabel ? { planner: plannerLabel } : {}), ...(executorLabel ? { executor: executorLabel } : {}) } };
+}
 /** agy's flags for a task's model, effort and permission; throws on a value the board does not offer. The terminal passes the resolved id. */
-export function antigravityArgs(o: { model?: string; effort?: string; permission?: string }): string[] {
+export function antigravityArgs(o: { model?: string; effort?: string; permission?: string; agyOrchestrator?: AgyOrchestratorConfig }): string[] {
   if (o.model && !antigravityModelOk(o.model)) throw new Error(`Unknown Antigravity model ${o.model}. Valid models: ${antigravityChoices().map(([id]) => id).join(", ")}${!agyListed?.length ? " (each runs its newest version), or a full id of one of them" : ""}.`);
   if (o.effort) {
     const allowed = o.model ? antigravityEffortsFor(o.model) : ANTIGRAVITY_EFFORTS;
@@ -168,7 +286,23 @@ export function antigravityArgs(o: { model?: string; effort?: string; permission
     if (!allowed.includes(o.effort)) throw new Error(`Unknown effort level ${o.effort} for Antigravity${o.model ? ` ${o.model}` : ""}. Valid levels: ${allowed.join(", ")}`);
   }
   if (o.permission && !Object.hasOwn(ANTIGRAVITY_PERMISSIONS, o.permission)) throw new Error(`Unknown permission mode ${o.permission}.`);
-  return [...(o.model ? [`--model=${o.model}`] : []), ...(o.effort ? [`--effort=${o.effort}`] : []), ...(o.permission ? ANTIGRAVITY_PERMISSIONS[o.permission] : [])];
+  const orchSettings = antigravityOrchestratorSettings(o.model, o.agyOrchestrator);
+  return [
+    ...(o.model ? [`--model=${o.model}`] : []),
+    ...(o.effort ? [`--effort=${o.effort}`] : []),
+    ...(orchSettings ? [`--settings=${JSON.stringify(orchSettings)}`] : []),
+    ...(o.permission ? ANTIGRAVITY_PERMISSIONS[o.permission] : []),
+  ];
+}
+/** agy's flags for headless print mode (`agy -p --output-format=stream-json`), used when custom Orchestrator settings must be passed per session. */
+export function antigravityPrintArgs(o: { model: string; permission?: string; agyOrchestrator?: AgyOrchestratorConfig; conversation?: string; prompt: string }): string[] {
+  return [
+    ...antigravityArgs({ model: o.model, permission: o.permission ?? "bypass", agyOrchestrator: o.agyOrchestrator }),
+    ...(o.conversation ? [`--conversation=${o.conversation}`] : []),
+    "--disable-slash-commands",
+    "--output-format=stream-json",
+    `--print=${o.prompt}`,
+  ];
 }
 /**
  * Grok's flags for a task's model, effort and permission; throws on a value the board does not offer. The model is the exact id the board
@@ -220,7 +354,8 @@ const grokSeen = new Map<string, { ids: string[]; default?: string }>();
 export const grokListed = (grokHome: string) => ({ asked: grokSeen.has(grokHome), ids: grokSeen.get(grokHome)?.ids ?? [], default: grokSeen.get(grokHome)?.default });
 /** Keeps a profile's answer for grokListed. A failed read (nothing listed) keeps the ids of the last good one. */
 export function rememberGrokModels(grokHome: string, listed: { ids: string[]; default?: string }) {
-  grokSeen.set(grokHome, listed.ids.length ? listed : { ids: grokSeen.get(grokHome)?.ids ?? [], default: listed.default });
+  const prev = grokSeen.get(grokHome);
+  grokSeen.set(grokHome, listed.ids.length ? listed : { ids: prev?.ids ?? [], default: listed.default ?? prev?.default });
 }
 const grokDiscoverInFlight = new Map<string, Promise<{ ok: boolean; ids: string[]; default?: string; error?: string }>>();
 /** Asks `grok models` (with this profile's GROK_HOME) which models it has and which is its default; a failure keeps the last good list and reports ok: false. */
@@ -338,10 +473,11 @@ export class AcpSession {
     this.reader.on("line", (line) => {
       let message: JsonObject;
       try { message = JSON.parse(line); } catch { return; }
+      if (!message || typeof message !== "object") return;
       if (typeof message.method === "string" && message.id !== undefined) {
         void this.respond(message);
       } else if (typeof message.method === "string") {
-        if (message.method === "session/update" && message.params?.sessionId === this.sessionId) {
+        if (message.method === "session/update" && this.sessionId && message.params?.sessionId === this.sessionId) {
           const update = message.params.update;
           if (update?.sessionUpdate === "config_option_update" && Array.isArray(update.configOptions)) this.configOptions = update.configOptions;
           this.onUpdate(update);

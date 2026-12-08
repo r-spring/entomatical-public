@@ -11,7 +11,7 @@ wrapper/*.exe
 
 .entomatical-speech/
 
-# A card's own scratch files (test logs, notes), in its worktree; see CLAUDE.md rule 11.
+# A card's own scratch files (test logs, notes), in its worktree; see AGENTS.md rule 11.
 .scratch/
 _recovered-from-temp/
 docs/evidence/**/ctl-port
@@ -23,3 +23,4 @@ C;*entomatical-acp-*/
 # Isolated Grok probe profiles must stay out of the repository.
 *entomatical-acp-auth-*/
 *entomatical-acp-probe-*/
+website/.wrangler/

@@ -4,7 +4,7 @@ import { saveJson } from "./jobs";
 import type { HelperAttempt } from "./worker";
 
 /**
- * One helper operation's receipt (4 November 2026 review, item 1.2): Refine draft or Improve prompt, written as "pending" before the
+ * One helper operation's receipt (4 November 2026 review, item 1.2): Refine draft or a card's Review, written as "pending" before the
  * first provider process starts (receiptStatus) and updated with the outcome, so a crash leaves the exact input behind, and the stored runs can be
  * replayed and judged later. Atomic and fsynced (jobs.ts saveJson). A "pending" receipt with no live process is interrupted work: it is
  * shown, never re-run automatically. Never holds environment variables or credentials.

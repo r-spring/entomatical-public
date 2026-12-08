@@ -32,6 +32,13 @@ export function agyConversationFile(store: string, id: string, home?: string): s
   try { return fs.statSync(file).isFile() ? file : undefined; } catch { return undefined; }
 }
 
+/** The Antigravity compact transcript JSONL file (`brain/<id>/.system_generated/logs/transcript.jsonl`), when present. */
+export function agyTranscriptFile(store: string, id: string, home?: string): string | undefined {
+  if (!ID.test(id)) return undefined;
+  const file = path.join(agyStoreDir(store, home), "brain", id, ".system_generated", "logs", "transcript.jsonl");
+  try { return fs.statSync(file).isFile() ? file : undefined; } catch { return undefined; }
+}
+
 /** When the conversation's file, or the journal SQLite keeps beside it, last changed. */
 export function agyConversationChanged(store: string, id: string, home?: string): number | undefined {
   const file = agyConversationFile(store, id, home);
@@ -73,7 +80,7 @@ export function agyConversationFileWaiting(file: string): boolean {
     try {
       waiting = !!db.prepare(`SELECT 1 FROM steps WHERE status = ${AGY_STEP_STATUS_WAITING} LIMIT 1`).get();
     } finally { db.close(); }
-  } catch { waiting = false; }
+  } catch { return false; }
   if (agyWaitCache.has(file)) agyWaitCache.delete(file);
   agyWaitCache.set(file, { stamp, waiting });
   while (agyWaitCache.size > AGY_WAIT_CACHE_LIMIT) agyWaitCache.delete(agyWaitCache.keys().next().value!);
@@ -177,4 +184,127 @@ export function agyLogConversation(log: string): string | undefined {
     return /\b(?:Created|Resuming) conversation ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b/.exec(text)?.[1];
   } catch { return undefined; }
   finally { if (fd !== undefined) fs.closeSync(fd); }
+}
+
+export interface AgyTurnOutput {
+  prompt?: string;
+  output: string;
+  errors: string[];
+  waiting?: string;
+}
+
+const TRANSCRIPT_TAIL_BYTES = 512 * 1024;
+
+/** Reads everything emitted by the model in `transcript.jsonl` since the last `USER_INPUT` prompt. Never throws. */
+export function agySinceLastPrompt(store: string, id: string, home?: string): AgyTurnOutput | undefined {
+  const alt = store === AGY_HUB_STORE ? AGY_CLI_STORE : AGY_HUB_STORE;
+  const file = agyTranscriptFile(store, id, home) ?? agyTranscriptFile(alt, id, home);
+  if (!file) return undefined;
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(file, "r");
+    const size = fs.fstatSync(fd).size;
+    if (!size) return undefined;
+    const start = Math.max(0, size - TRANSCRIPT_TAIL_BYTES);
+    const len = size - start;
+    const buf = Buffer.alloc(len);
+    const read = fs.readSync(fd, buf, 0, len, start);
+    let raw = buf.subarray(0, read).toString("utf8");
+    if (start > 0) {
+      const nl = raw.indexOf("\n");
+      if (nl < 0) return undefined;
+      raw = raw.slice(nl + 1);
+    }
+    const entries: Record<string, unknown>[] = [];
+    for (const line of raw.split("\n")) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (parsed && typeof parsed === "object") entries.push(parsed as Record<string, unknown>);
+      } catch { /* skip malformed line */ }
+    }
+    if (!entries.length) return undefined;
+    let lastUser = -1;
+    for (let i = entries.length - 1; i >= 0; i--) {
+      if (entries[i].type === "USER_INPUT") { lastUser = i; break; }
+    }
+    const prompt = lastUser >= 0 && typeof entries[lastUser].content === "string"
+      ? (entries[lastUser].content as string).trim() || undefined
+      : undefined;
+    const after = entries.slice(lastUser + 1);
+    const texts: string[] = [];
+    const errors: string[] = [];
+    const waitingNotes: string[] = [];
+    for (const e of after) {
+      if (e.type === "PLANNER_RESPONSE" && typeof e.content === "string" && e.content.trim()) {
+        texts.push(e.content.trim());
+      } else if (e.type === "ERROR_MESSAGE" && e.error !== undefined && e.error !== null) {
+        const err = typeof e.error === "string" ? e.error.trim() : JSON.stringify(e.error);
+        if (err) errors.push(err.slice(0, 600));
+      }
+      if (e.status === AGY_STEP_STATUS_WAITING || (typeof e.status === "string" && /WAIT/i.test(e.status))) {
+        const toolText = Array.isArray(e.tool_calls) || (e.tool_calls && typeof e.tool_calls === "object")
+          ? JSON.stringify(e.tool_calls)
+          : "";
+        const body = typeof e.content === "string" && e.content.trim()
+          ? e.content.trim()
+          : toolText || (typeof e.type === "string" ? e.type : "waiting step");
+        if (body) waitingNotes.push(body.slice(0, 800));
+      }
+    }
+    if (!texts.length) {
+      for (let i = entries.length - 1; i >= 0; i--) {
+        const e = entries[i];
+        if (e.type === "PLANNER_RESPONSE" && typeof e.content === "string" && e.content.trim()) {
+          texts.push(e.content.trim());
+          break;
+        }
+      }
+    }
+    const output = texts.join("\n\n").slice(-12_000);
+    const waiting = waitingNotes.length ? waitingNotes.join("; ").slice(0, 800) : undefined;
+    if (!output && !errors.length && !waiting) return undefined;
+    return { ...(prompt ? { prompt } : {}), output, errors, ...(waiting ? { waiting } : {}) };
+  } catch { return undefined; }
+  finally { if (fd !== undefined) fs.closeSync(fd); }
+}
+
+/** Best-effort read of the latest readable assistant/step text from an Antigravity transcript or `conversations/<id>.db`. Never throws. */
+export function agyLastAssistantMessage(store: string, id: string, home?: string): string | undefined {
+  const fromTranscript = agySinceLastPrompt(store, id, home)?.output;
+  if (fromTranscript) return fromTranscript;
+  const file = agyConversationFile(store, id, home);
+  const Db = sqlite()?.DatabaseSync;
+  if (!file || !Db) return undefined;
+  try {
+    const db = new Db(file, { readOnly: true });
+    try {
+      const cols = (db.prepare("PRAGMA table_info(steps)").all() as { name?: string }[])
+        .map((c) => c.name)
+        .filter((n): n is string => typeof n === "string");
+      const textCols = ["response", "assistant_message", "text", "content", "output", "message", "summary", "payload"]
+        .filter((c) => cols.includes(c));
+      if (!textCols.length) return undefined;
+      const orderCol = cols.includes("step_index") ? "step_index DESC, rowid DESC" : "rowid DESC";
+      const rows = db.prepare(`SELECT ${textCols.join(", ")} FROM steps ORDER BY ${orderCol} LIMIT 25`).all() as Record<string, unknown>[];
+      for (const row of rows) {
+        for (const c of textCols) {
+          const val = row[c];
+          if (typeof val === "string" && val.trim()) {
+            const s = val.trim();
+            if (s.startsWith("{")) {
+              try {
+                const j = JSON.parse(s) as Record<string, unknown>;
+                const nested = [j.response, j.text, j.content, j.message].find((x) => typeof x === "string" && x.trim()) as string | undefined;
+                if (nested) return nested.trim().slice(0, 12_000);
+              } catch { /* raw text */ }
+            }
+            return s.slice(0, 12_000);
+          }
+        }
+      }
+      return undefined;
+    } finally { db.close(); }
+  } catch { return undefined; }
 }

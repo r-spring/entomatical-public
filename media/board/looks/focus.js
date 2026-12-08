@@ -2,9 +2,10 @@
 // (below it in the side bar), and New task is docked at the bottom. Loaded after shell.js; at load it only registers itself.
 
 // The word after each count in the summary line, as textContent literals so the parity check (tools/parity.js) reads them.
-const FOCUS_COUNT_WORDS = { "needs-input": { textContent: "need you" }, review: { textContent: "to review" }, running: { textContent: "running" }, queued: { textContent: "queued" } };
+// In the board's status order (STATUS_ORDER in ui.js).
+const FOCUS_COUNT_WORDS = { queued: { textContent: "queued" }, running: { textContent: "running" }, review: { textContent: "to review" }, "needs-input": { textContent: "need you" } };
 // The groups listed beside the hero, in this order. Needs you and Review are the queue the hero and Up next show.
-const FOCUS_SIDE_GROUPS = ["running", "queued", "done"];
+const FOCUS_SIDE_GROUPS = ["queued", "running", "done"];
 
 function syncFocusCounts(slots, model) {
   if (!slots.countMap) {
@@ -83,7 +84,15 @@ function updateFocusBody(model, mode, slots) {
   if (!model.tasks.length) {
     if (model.empty && !model.setup) {
       const emptyEl = slots.emptyEl || (slots.emptyEl = emptyState());
-      syncChildren(slots.body, [emptyEl]);
+      let archEl = null;
+      if (renderArchivedSig) {
+        if (slots.emptyArchSig !== renderArchivedSig || !slots.emptyArchEl) {
+          slots.emptyArchEl = archivedRuns();
+          slots.emptyArchSig = renderArchivedSig;
+        }
+        archEl = slots.emptyArchEl;
+      }
+      syncChildren(slots.body, archEl ? [emptyEl, archEl] : [emptyEl]);
     } else {
       syncChildren(slots.body, []);
     }
@@ -195,9 +204,9 @@ registerLook("focus", {
     const wide = mode === "wide";
     const counts = el("div", { className: "f-counts" }), body = el("div", { className: "f-body" });
     const head = wide
-      ? [el("div", { className: "f-sum" }, counts, el("span", { className: "sp" }), themeButton(false), settingsButton(false))]
-      : [el("div", { className: "l-top" }, counts, el("span", { className: "sp" }), themeButton(true), settingsButton(true))];
-    const main = attrs(el("div", { className: "scroll f-main" }, ...head, usageStrip, noticeBox, body), { "data-scroll": "main" });
+      ? [el("div", { className: "f-sum" }, counts, el("span", { className: "sp" }), typeof metaLordTopControl === "function" ? metaLordTopControl() : null, themeButton(false), settingsButton(false))]
+      : [el("div", { className: "l-top" }, counts, el("span", { className: "sp" }), typeof metaLordTopControl === "function" ? metaLordTopControl() : null, themeButton(true), settingsButton(true))];
+    const main = attrs(el("div", { className: "scroll f-main" }, ...head, usageStrip, noticeBox, typeof metaLordCrownControl === "function" ? metaLordCrownControl() : null, body), { "data-scroll": "main" });
     const newbar = attrs(el("button", { className: "newbar", onclick: () => openComposer() }, el("span", { textContent: "New task" })), { "data-focus-key": "new" });
     const settingsText = wide ? el("span") : null;
     const settings = wide ? el("button", { className: "dock-set", ariaLabel: "Task settings", onclick: () => openComposer() }, settingsText, icon("up")) : null;

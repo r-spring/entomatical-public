@@ -33,7 +33,7 @@ export function rerootBoardPath(saved: string, boardDir: string, earlier: string
   const home = segments(path.resolve(boardDir)), names = [home[home.length - 1], ...earlier];
   const board = (s: string) => names.some((n) => same(s, n));
   const depth = home.filter(board).length;
-  const parts = segments(saved);
+  const parts = segments(path.resolve(saved));
   let at = -1;
   for (let i = 0, seen = 0; i < parts.length; i++) if (board(parts[i]) && ++seen === depth) { at = i; break; }
   if (at < 0 || at === parts.length - 1) return saved; // in no board folder, or a board folder itself
@@ -42,13 +42,13 @@ export function rerootBoardPath(saved: string, boardDir: string, earlier: string
 }
 
 /** The card fields that hold a path into the board's folder (plus adopted root worktrees, CORE-STATE-04). `ranIn` is never modified: Grok and Antigravity file their usage under the folder as it was named then. */
-interface Movable { adopted?: boolean; repoRoot?: string; ranIn?: string; worktree?: string; checks?: { run?: string; failure?: { log?: string } }; doneReview?: { file?: string; receipt?: string } }
+interface Movable { adopted?: boolean; repoRoot?: string; ranIn?: string; worktree?: string; checks?: { run?: string; failure?: { log?: string } }; doneReview?: { file?: string; receipt?: string }; selfFinish?: { report?: string } }
 
 /** Extracts the previous repository root segments from a board-folder path that still points at an older folder. */
 function oldRepoSegmentsFrom(saved: unknown, home: string[], names: string[], depth: number): string[] | undefined {
   if (typeof saved !== "string" || !path.isAbsolute(saved)) return undefined;
   const isBoard = (s: string) => names.some((n) => same(s, n));
-  const parts = segments(saved);
+  const parts = segments(path.resolve(saved));
   let at = -1;
   for (let i = 0, seen = 0; i < parts.length; i++) if (isBoard(parts[i]) && ++seen === depth) { at = i; break; }
   if (at <= 0) return undefined;
@@ -78,7 +78,7 @@ export function rerootTasks(tasks: Movable[], boardDir: string, earlier: string[
   for (const t of tasks) {
     if (!t || typeof t !== "object") continue;
     if (typeof t.repoRoot === "string" && path.isAbsolute(t.repoRoot)) addOldRoot(trimSegments(t.repoRoot));
-    for (const candidate of [t.worktree, t.ranIn, t.checks?.run, t.checks?.failure?.log, t.doneReview?.file, t.doneReview?.receipt]) {
+    for (const candidate of [t.worktree, t.ranIn, t.checks?.run, t.checks?.failure?.log, t.doneReview?.file, t.doneReview?.receipt, t.selfFinish?.report]) {
       addOldRoot(oldRepoSegmentsFrom(candidate, home, names, depth));
     }
   }
@@ -97,13 +97,11 @@ export function rerootTasks(tasks: Movable[], boardDir: string, earlier: string[
     const movedWorktree = fix(t, "worktree");
     if (!movedWorktree && t.adopted && typeof t.worktree === "string" && path.isAbsolute(t.worktree) && oldRoots.length) {
       const wtSegs = trimSegments(t.worktree);
-      if (!startsWithSegs(wtSegs, currentRepoSegs)) {
-        const matched = oldRoots.find((r) => startsWithSegs(wtSegs, r));
-        if (matched) {
-          const rest = wtSegs.slice(matched.length);
-          const relocated = rest.length ? path.join(currentRepo, ...rest) : currentRepo;
-          if (relocated !== t.worktree) { t.worktree = relocated; changed++; }
-        }
+      const matched = oldRoots.find((r) => startsWithSegs(wtSegs, r));
+      if (matched && (!startsWithSegs(wtSegs, currentRepoSegs) || currentRepoSegs.length < matched.length)) {
+        const rest = wtSegs.slice(matched.length);
+        const relocated = rest.length ? path.join(currentRepo, ...rest) : currentRepo;
+        if (relocated !== t.worktree) { t.worktree = relocated; changed++; }
       }
     }
     if (typeof t.repoRoot === "string" && path.isAbsolute(t.repoRoot) && !sameSegs(trimSegments(t.repoRoot), currentRepoSegs)) {
@@ -114,6 +112,7 @@ export function rerootTasks(tasks: Movable[], boardDir: string, earlier: string[
     fix(t.checks?.failure, "log");
     fix(t.doneReview, "file");
     fix(t.doneReview, "receipt");
+    fix(t.selfFinish, "report");
   }
   return changed;
 }

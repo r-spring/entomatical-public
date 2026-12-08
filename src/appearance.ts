@@ -14,7 +14,7 @@ export type ThemeKind = "dark" | "light" | "hc";
 /** Reads one setting under "entomatical." (vscode.WorkspaceConfiguration.get, or a stand-in in tests). */
 export type Read = (key: string) => unknown;
 
-export interface ColorEntry { value: string; vars: string[]; derive?: Record<string, string> }
+export interface ColorEntry { value: string; vars: string[]; derive?: Record<string, string>; flag?: string }
 export interface Appearance {
   colors: ColorEntry[];
   vars: Record<string, string>;
@@ -31,7 +31,7 @@ const COLORS: ReadonlyArray<{ key: string; vars: string[]; surface?: boolean; de
   { key: "statusColors.queued", vars: ["--queued", "--status-queued"] },
   { key: "statusColors.done", vars: ["--done", "--status-done"] },
   { key: "uiColors.accent", vars: ["--btn", "--accent"], derive: { "--btn-hover": "color-mix(in srgb, $ 85%, var(--strong))" }, flag: "accent" },
-  { key: "uiColors.accentText", vars: ["--btn-fg"], flag: "accent" },
+  { key: "uiColors.accentText", vars: ["--btn-fg"], flag: "accentText" },
   { key: "uiColors.boardBackground", vars: ["--side", "--editor"], surface: true },
   { key: "uiColors.cardBackground", vars: ["--card-side", "--card-ed"], surface: true },
   { key: "uiColors.popupBackground", vars: ["--raise"], surface: true },
@@ -150,17 +150,18 @@ export function resolveAppearance(read: Read, kind: ThemeKind): Appearance {
     const own = text(read(row.key));
     const value = own || (palette && PRESET_STATUS[row.key] ? palette[PRESET_STATUS[row.key]] : "");
     if (!value) continue;
-    colors.push({ value, vars: row.vars, ...(row.derive ? { derive: row.derive } : {}) });
-    if (row.flag) data[row.flag] = "1";
+    const derive = kind === "hc" && row.key === "uiColors.focus" ? undefined : row.derive;
+    colors.push({ value, vars: row.vars, ...(derive ? { derive } : {}), ...(row.flag ? { flag: row.flag } : {}) });
   }
   const numbers: Appearance["numbers"] = { narrowWidth: 720, staleMinutes: 60, quietMinutes: 10, quietWarnMinutes: 20, recentPrompts: 3 };
   for (const row of NUMBERS) {
     const n = clamp(read(row.key), row);
     if (row.num) numbers[row.num] = n;
+    if (row.key === "appearance.needsYouTint" && kind === "hc") continue;
     if (n === row.def) continue;
     if (row.key === "appearance.scale") vars["--ui-scale"] = String(n / 100);
     else if (row.var) vars[row.var] = `${n}${row.unit ?? ""}`;
-    if (row.data) data[row.data] = "1";
+    if (row.data) data[row.data] = row.key === "appearance.needsYouTint" && n === 0 ? "0" : "1";
   }
   numbers.quietWarnMinutes = Math.max(numbers.quietMinutes, numbers.quietWarnMinutes);
   if (vars["--r-card"]) {

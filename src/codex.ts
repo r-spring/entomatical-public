@@ -121,7 +121,7 @@ export function codexCommand(args: string[], cwd?: string, env: NodeJS.ProcessEn
   const run = !wsl
     ? (nativeAllowed(), { file: codexBinary(), args, env: codexShellEnv(clean) })
     // TMPDIR: the card's temporary folder in the workspace (workspace.ts), as its /mnt path, so WSL Codex does not use the distro's /tmp.
-    : { ...wslCommand(wsl, args, cwd), env: wslEnv(clean, ["ENTOMATICAL_EVENTS", "ENTOMATICAL_REPO", "TMPDIR"], ["ENTOMATICAL_TASK", "ENTOMATICAL_RUNTIME", "ENTOMATICAL_SESSION", "ENTOMATICAL_NO_SYNC", "ENTOMATICAL_PARENT", "ENTOMATICAL_ROOT", "ENTOMATICAL_TERMINAL_LAUNCH"]) };
+    : { ...wslCommand(wsl, args, cwd), env: wslEnv(clean, ["ENTOMATICAL_EVENTS", "ENTOMATICAL_REPO", "TMPDIR"], ["ENTOMATICAL_TASK", "ENTOMATICAL_RUNTIME", "ENTOMATICAL_SESSION", "ENTOMATICAL_NO_SYNC", "ENTOMATICAL_PARENT", "ENTOMATICAL_ROOT", "ENTOMATICAL_TERMINAL_LAUNCH", "ENTOMATICAL_BYPASS_GUARD"]) };
   if (!argvFits(run.file, run.args)) {
     throw new Error("The Codex prompt or follow-up is too long for this system's command line (Windows: 32,767 characters in all; Linux: 128 KiB). Shorten the prompt or put large reference text in a file in the worktree.");
   }
@@ -498,7 +498,7 @@ export function placeCodexHook(bundled: string, target = CODEX_HOOK) {
   const data = fs.readFileSync(bundled);
   if (fs.existsSync(target) && fs.readFileSync(target).equals(data)) return;
   fs.mkdirSync(path.dirname(target), { recursive: true });
-  fs.writeFileSync(target, data);
+  writeFileAtomic(target, data);
 }
 
 /**

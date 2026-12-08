@@ -289,7 +289,7 @@ function limitAccountRowText(limit, clock, now = Date.now()) {
 // the columns are left as they are, so a follow-up being typed keeps its undo history, selection and scroll.
 // Hash structurally without allocating or retaining a multi-MB JSON string, and ignore fields that only affect the form or Accounts.
 const NON_COLUMN_KEYS = new Set([
-  "accountRows", "activeAccount", "planningPrompt", "planningPromptCodex",
+  "accountRows", "activeAccount", "planningPrompt",
   "dictation", "autoStart", "lastUsed", "error", "setup",
   "helperModels", "claudeEfforts", "defaultModels", "limitedModels", "rev", "dailyUsage", "usageMeter", "appearance",
 ]);

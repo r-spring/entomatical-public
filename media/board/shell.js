@@ -5,12 +5,13 @@ const LOOK_NAMES = ["lanes", "inbox", "focus", "table"];
 let NARROW_BELOW = 720; // F178: entomatical.appearance.narrowWidth (applyAppearance)
 const LOOK_IMPLS = {};
 let lookOverride = null, modeOverride = null;
-// Which card is open, the composer and accounts layers, the Lanes tab, the filter, the search, the Focus position and whether Done
+// Which card is open, the composer and accounts layers, the narrow Lanes filter, the filter, the search, the Focus position and whether Done
 // is open. All but accounts, filtersOpen and the dismissed notice survive a reload.
 const boardUi = {
-  sel: null, compose: false, accounts: false, accountsProvider: "", tab: "needs-input", filter: "all", query: "", idx: 0, doneOpen: false, dismissed: "",
+  sel: null, compose: false, accounts: false, accountsProvider: "", tab: "", filter: "all", query: "", idx: 0, doneOpen: false, dismissed: "",
   pinned: [],
   provider: "", account: "", stateFilter: "", filtersOpen: false,
+  metaLordOpen: false, metaLordTab: "chat", metaLordDockOpen: false,
 };
 // Saved keys this build no longer has (seen, seenReady, digestDismissed from the removed away digest) are read past.
 for (const [key, value] of Object.entries(savedDrafts.boardUi || {})) {
@@ -18,10 +19,11 @@ for (const [key, value] of Object.entries(savedDrafts.boardUi || {})) {
   if (key === "sel" && typeof value === "string") boardUi.sel = value;
   else if (key === "pinned" && Array.isArray(value)) boardUi.pinned = value.filter((x) => typeof x === "string");
   else if (key === "stateFilter" && value === "unread") boardUi.stateFilter = ""; // the removed Unread only filter
+  else if (key === "tab" && typeof value === "string") boardUi.tab = savedDrafts.boardUi?.tabFilter ? value : "";
   else if (typeof value === typeof boardUi[key]) boardUi[key] = value;
 }
 let lastMode = "wide", lastWidth = 0; // the mode last measured: a hidden webview measures 0 wide and keeps it
-let composerOpener = null, accountsOpener = null; // what had focus when the layer opened; it gets focus back when the layer shuts
+let composerOpener = null, accountsOpener = null, accountsOpenerKey = ""; // what had focus when the layer opened; it gets focus back when the layer shuts
 
 const isShown = (node) => node.getClientRects().length > 0;
 const firstShown = (selector) => [...document.querySelectorAll(selector)].find(isShown);
@@ -74,8 +76,8 @@ function activeExtraFilterCount() {
 }
 
 function savedBoardUi() {
-  const { sel, compose, tab, filter, query, idx, doneOpen, pinned, provider, account, stateFilter } = boardUi;
-  return { sel, compose, tab, filter, query, idx, doneOpen, pinned, provider, account, stateFilter, look: currentLook() };
+  const { sel, compose, tab, filter, query, idx, doneOpen, pinned, provider, account, stateFilter, metaLordOpen, metaLordTab, metaLordDockOpen } = boardUi;
+  return { sel, compose, tab, tabFilter: true, filter, query, idx, doneOpen, pinned, provider, account, stateFilter, metaLordOpen, metaLordTab, metaLordDockOpen, look: currentLook() };
 }
 function saveBoardUi() {
   vscode.setState({ ...(vscode.getState?.() || {}), boardUi: savedBoardUi() });
@@ -91,7 +93,7 @@ function focusCard(t) {
   const live = renderLiveSet.has(t.id);
   const firstTurn = renderFirstTurnSet.has(t.id);
   const panelFirstTurn = renderPanelFirstTurnSet.has(t.id);
-  const review = columnOf(t) === "review";
+  const review = turnEnded(t);
   const inPanel = inProviderPanel(t);
   if (review || live && (!firstTurn || panelFirstTurn)) {
     if (t.cliEditorTab || t.vscodeTerminal || inPanel) send("open", { id: t.id, sentAt: Date.now(), quiet: true });
@@ -143,10 +145,17 @@ function toggleAccounts(open = !boardUi.accounts, provider = undefined) {
     }
   }
   const nextProvider = open ? (provider !== undefined ? provider : boardUi.accountsProvider) : "";
-  if (open && !boardUi.accounts) accountsOpener = document.activeElement;
+  if (open && !boardUi.accounts) {
+    accountsOpener = document.activeElement;
+    accountsOpenerKey = accountsOpener?.dataset?.focusKey || "";
+  }
   setUi({ accounts: open, accountsProvider: nextProvider, ...(open ? { filtersOpen: false } : {}) });
   if (open) accountsBox.querySelector("button:not(:disabled)")?.focus(); // while usage refreshes, its button is disabled
-  else [accountsOpener, usageButton].find((b) => b && isShown(b))?.focus();
+  else {
+    const opener = accountsOpener, openerKey = accountsOpenerKey;
+    accountsOpener = null; accountsOpenerKey = "";
+    [opener, openerKey && firstShown(`[data-focus-key="${CSS.escape(openerKey)}"]`), usageButton, allAccounts].find((b) => b && isShown(b))?.focus();
+  }
 }
 
 // A look whose file did not load is never chosen, so the board falls back to Lanes.
@@ -179,7 +188,7 @@ function registerLook(name, impl) {
 function matchesQuery(t, q) {
   const words = Array.isArray(q) ? q : String(q || "").toLowerCase().split(/\s+/).filter(Boolean);
   if (!words.length) return true;
-  const text = [t.title, sessionShort(t), t.id, t.account, modelText(t), STATUS_INFO[columnOf(t)]?.word, providerLabel(t)]
+  const text = [t.title, sessionShort(t), t.id, t.account, modelText(t), t.sessionModelLabel, STATUS_INFO[columnOf(t)]?.word, providerLabel(t)]
     .filter(Boolean).join("\n").toLowerCase();
   for (let i = 0; i < words.length; i++) if (!text.includes(words[i])) return false;
   return true;
@@ -189,16 +198,21 @@ function matchesExtraFilters(t) {
   if (boardUi.account && (t.account || "") !== boardUi.account) return false;
   if (boardUi.stateFilter === "waiting" && !isWaitingOrBlocked(t)) return false;
   if (boardUi.stateFilter === "stale" && !isStaleCard(t)) return false;
-  if (boardUi.stateFilter === "pinned" && !isPinned(t)) return false;
+  if (boardUi.stateFilter === "pinned" && !isPinned(t.id)) return false;
   return true;
 }
 // Pinned first, then newest first, one group at a time: a child sits right after its parent only when both are in the group,
 // otherwise it is ranked on its own. The ids drawn after their parent go into kidOf.
-function groupOrder(here, kidOf) {
+// Review and Needs you are the exception (the user, 8 December 2026): the card that has sat there longest comes first, by the
+// clock its "In Review" or "Waiting" age reads (waitingAgeMs); the older card wins a tie.
+function groupOrder(here, kidOf, key) {
   if (here.length <= 1) return here.slice();
+  const longestFirst = key === "review" || key === "needs-input";
+  const since = (t) => parseTs(t.statusAt || t.updatedAt || t.createdAt) || 0;
   const byPinThenNewest = (a, b) => {
     const ap = isPinned(a.id) ? 1 : 0, bp = isPinned(b.id) ? 1 : 0;
     if (ap !== bp) return bp - ap;
+    if (longestFirst) return since(a) - since(b) || (parseTs(a.createdAt) || 0) - (parseTs(b.createdAt) || 0);
     return parseTs(b.updatedAt) - parseTs(a.updatedAt);
   };
   const hereIds = new Set();
@@ -233,7 +247,8 @@ function groupOrder(here, kidOf) {
 // What every look draws from (contract 2.9). Run children folded into their master's run row are in no group.
 function boardModel(look, mode) {
   const tasks = state.tasks || [];
-  const hasSearch = !!LOOK_IMPLS[look]?.search?.(mode);
+  const impl = LOOK_IMPLS[look];
+  const hasSearch = !!impl?.search?.(mode) && (!impl.searchOnRequest || hostSearch); // Lanes: only while the host's box is open
   const query = hasSearch ? boardUi.query : "";
   const words = query ? String(query).toLowerCase().split(/\s+/).filter(Boolean) : null;
   const hasWords = !!(words && words.length);
@@ -246,6 +261,7 @@ function boardModel(look, mode) {
   for (let i = 0; i < tasks.length; i++) {
     const t = tasks[i];
     if (folded.has(t.id)) continue;
+    if (t.metaLord) continue;
     const b = buckets[columnOf(t)];
     if (b) b.push(t);
     if ((!hasWords || matchesQuery(t, words))
@@ -261,7 +277,7 @@ function boardModel(look, mode) {
     const matched = (hasWords || hasExtra)
       ? here.filter((t) => (!hasWords || matchesQuery(t, words)) && (!hasExtra || matchesExtraFilters(t)))
       : here;
-    const g = { key, word: STATUS_INFO[key].word, cards: groupOrder(matched, kidOf), total: here.length };
+    const g = { key, word: STATUS_INFO[key].word, cards: groupOrder(matched, kidOf, key), total: here.length };
     byKey[key] = g;
     return g;
   });
@@ -280,13 +296,15 @@ function groupsFor(model, filter) {
 let renderGlobalSummarySig = "", renderGlobalCardSig = "", renderArchivedSig = "";
 function prepareRenderSigs() {
   renderGlobalSummarySig = stateHash([
-    !!state.asana, !!state.obsidian, state.contextSource || "", state.orchestratorEnabled !== false,
+    !!state.asana, !!state.obsidian, !!state.github?.available, state.contextSource || "", state.orchestratorEnabled !== false,
     state.providerPanels || null, state.nativePanels || null, state.actionPicks || null,
     state.hostTimezone || "", state.hostTimeOffsets || null,
+    typeof activeLimitsKey === "function" ? activeLimitsKey() : "",
+    QUIET_FROM, QUIET_LATE, STALE_WAIT_MS,
   ]);
   renderGlobalCardSig = stateHash([
     renderGlobalSummarySig, state.cards || null, state.deliverEveryTurns ?? 3,
-    state.profiles || null, state.councils || null,
+    state.profiles || null, state.councils || null, RECENT,
   ]);
   renderArchivedSig = state.archived?.length
     ? stateHash([state.archived, state.hostTimezone || "", state.hostTimeOffsets || null])
@@ -547,6 +565,10 @@ function syncFiltersUi() {
       ...accounts.map((a) => el("option", { value: a, textContent: a })));
     filterAccountBox.dataset.list = key;
   }
+  if (snapshotReady && boardUi.account && !accounts.includes(boardUi.account)) {
+    boardUi.account = "";
+    saveBoardUi();
+  }
   filterProviderBox.value = boardUi.provider || "";
   filterAccountBox.value = accounts.includes(boardUi.account) ? boardUi.account : "";
   filterStateBox.value = boardUi.stateFilter || "";
@@ -556,12 +578,19 @@ function syncFiltersUi() {
   filterToggle.classList.toggle("on", activeCount > 0 || boardUi.filtersOpen);
   filterToggle.setAttribute("aria-expanded", String(boardUi.filtersOpen));
   clearFiltersBtn.disabled = activeCount === 0 && !boardUi.query && boardUi.filter === "all";
-  const popShown = boardUi.filtersOpen && isShown(searchBox);
+}
+function placeFilters() {
+  const boxShown = isShown(searchBox);
+  const popShown = boardUi.filtersOpen && (boxShown || hostSearch);
   showLayer(filterPop, popShown);
   if (popShown) {
-    const r = searchBox.getBoundingClientRect(), frame = boardRoot.getBoundingClientRect(), s = uiScale(); // F178: screen to page pixels
-    const top = Math.max(8, Math.round((r.bottom - frame.top) / s) + 4);
-    const left = Math.max(8, Math.min(Math.round((r.left - frame.left) / s), Math.max(8, frame.width / s - 288)));
+    const frame = boardRoot.getBoundingClientRect(), s = uiScale(); // F178: screen to page pixels
+    let top = 8, left = Math.max(8, Math.round((frame.width / s - 280) / 2)); // Lanes: at the top, centred, under the host's box
+    if (boxShown) {
+      const r = searchBox.getBoundingClientRect();
+      top = Math.max(8, Math.round((r.bottom - frame.top) / s) + 4);
+      left = Math.max(8, Math.min(Math.round((r.left - frame.left) / s), Math.max(8, frame.width / s - 288)));
+    }
     filterPop.style.top = `${top}px`;
     filterPop.style.left = `${left}px`;
   }
@@ -602,6 +631,49 @@ searchInput.addEventListener("keydown", (e) => {
   setUi({ query: "" });
 });
 const searchBox = el("div", { className: "find" }, el("label", { className: "vh", htmlFor: "board-search", textContent: "Search cards" }), icon("search"), searchInput, filterToggle);
+// Lanes has no search box on the board (searchOnRequest). Its Search cards button is on the title bar of the view or tab, and a
+// title bar takes buttons only, so the box is VS Code's own input box, which the host opens at the top of the window. hostSearch is
+// set while that box is open: only then do the query and the filters apply, so a board with no box in sight is never filtered. The
+// host sends each change (boardSearch), the board sends back what it changed itself (searchState), and closing the box clears both.
+let hostSearch = false, hostSearchSent = "";
+const hostSearchKey = () => `${activeExtraFilterCount()}\0${boardUi.query}`;
+// The host's Search cards button. Lanes shuts what covers the lanes and asks the host for its box, giving the text it holds; a
+// look with a search box of its own puts the cursor in it.
+function openSearch() {
+  const impl = LOOK_IMPLS[currentLook()];
+  if (!impl?.search?.(currentMode())) return; // Focus has no search
+  if (!impl.searchOnRequest) {
+    if (isShown(searchBox)) { searchInput.focus(); searchInput.select(); }
+    return;
+  }
+  setUi({ compose: false, accounts: false, sel: null });
+  send("searchCards", { query: boardUi.query, filters: activeExtraFilterCount() });
+}
+// boardSearch from the host: { query } while its box is open, on every change; { open: false } when the box closed.
+function hostSearchChanged(m) {
+  if (m.open === false) {
+    hostSearch = false;
+    searchInput.value = "";
+    setUi({ query: "", provider: "", account: "", stateFilter: "", filtersOpen: false });
+    return;
+  }
+  const query = typeof m.query === "string" ? m.query : "";
+  hostSearch = true;
+  searchInput.value = query;
+  boardUi.query = query;
+  hostSearchSent = hostSearchKey();
+  setUi({});
+}
+// Run at every draw. While the host's box is open it is told what the board changed by itself (a filter picked in the Filters
+// popover, Clear filters), and it is closed when the look changed to one with a search box of its own.
+function reportHostSearch() {
+  if (!hostSearch) return;
+  if (!LOOK_IMPLS[currentLook()]?.searchOnRequest) { hostSearch = false; send("searchClose"); return; }
+  const key = hostSearchKey();
+  if (key === hostSearchSent) return;
+  hostSearchSent = key;
+  send("searchState", { query: boardUi.query, filters: activeExtraFilterCount() });
+}
 // F126: Single-row Repository visibility chooser (Local | Private | Public) + Host / Network pills when Private or Public is chosen.
 const SETUP_VIS_OPTIONS = [
   { id: "local", label: "Local", sub: "Local only", desc: "Local git repository only. Stay local or add any remote later." },
@@ -686,6 +758,8 @@ const accountsPop = el("div", { className: "pop accts", role: "dialog", ariaLabe
 
 /** The topmost floating dialog over the board, in the same order Escape shuts them. */
 function topPopup() {
+  const mlTop = typeof metaLordPopup === "function" && metaLordPopup();
+  if (mlTop) return mlTop;
   if (boardUi.filtersOpen && !filterPop.hidden) return { el: filterPop, close: () => setUi({ filtersOpen: false }) };
   if (boardUi.accounts && !accountsPop.hidden) return { el: accountsPop, close: () => toggleAccounts(false) };
   if (boardUi.compose) {
@@ -703,6 +777,7 @@ function topPopup() {
 // Tracking mousedown against the dialog container keeps a text selection that starts inside a pop-up and ends outside it
 // from closing the pop-up, even if a host redraw replaces inner nodes mid-drag.
 let popupDownEl = null;
+const isAccountsTrigger = (top, target) => top?.el === accountsPop && !!target.closest?.(".usage-strip .up-pill, .usage-btn, .ib-usage .up-pill, .ib-usage .lnk");
 boardRoot.addEventListener("mousedown", (e) => {
   if (e.button !== 0) { popupDownEl = null; return; }
   if (typeof actionMenu !== "undefined" && !actionMenu.hidden) {
@@ -712,7 +787,7 @@ boardRoot.addEventListener("mousedown", (e) => {
   }
   const top = topPopup();
   popupDownEl = top && top.el.contains(e.target) ? top.el : null;
-  if (top && !popupDownEl) e.preventDefault();
+  if (top && !popupDownEl && !isAccountsTrigger(top, e.target)) e.preventDefault();
 }, true);
 window.addEventListener("blur", () => { popupDownEl = null; });
 window.addEventListener("pointercancel", () => { popupDownEl = null; });
@@ -728,7 +803,7 @@ boardRoot.addEventListener("click", (e) => {
     return;
   }
   const top = topPopup();
-  if (!top || top.el.contains(e.target) || downEl === top.el) return;
+  if (!top || top.el.contains(e.target) || downEl === top.el || isAccountsTrigger(top, e.target)) return;
   e.preventDefault();
   e.stopPropagation();
   top.close();
@@ -747,17 +822,20 @@ document.addEventListener("keydown", (e) => {
   if (e.defaultPrevented || e.target.closest?.(".xterm")) return;
   if (typeof actionMenu !== "undefined" && !actionMenu.hidden) return;
   if (e.key === "Escape") {
-    if (boardUi.filtersOpen) setUi({ filtersOpen: false });
+    const mlTop = typeof metaLordPopup === "function" && metaLordPopup();
+    if (mlTop) mlTop.close();
+    else if (boardUi.filtersOpen) setUi({ filtersOpen: false });
     else if (boardUi.accounts) toggleAccounts(false);
     else if (boardUi.compose) closeComposer();
     else if (boardUi.sel && LOOK_IMPLS[currentLook()]?.cardOverlay?.(currentMode())) closeCard();
+    else if (hostSearch) send("searchClose"); // Lanes: nothing else is open, so Escape ends the search in the host's box
     else return;
     e.preventDefault();
     return;
   }
   if (e.ctrlKey || e.metaKey || e.altKey) return;
   if (e.target.closest?.("input, textarea, select, [contenteditable]")) return;
-  if (boardUi.accounts || boardUi.compose || boardUi.filtersOpen) return;
+  if (boardUi.accounts || boardUi.compose || boardUi.filtersOpen || (typeof metaLordPopup === "function" && metaLordPopup()) || (boardUi.sel && LOOK_IMPLS[currentLook()]?.cardOverlay?.(currentMode()))) return;
   if (e.key === "j" || e.key === "k" || e.key === "ArrowDown" || e.key === "ArrowUp") {
     const titles = [...boardRoot.querySelectorAll("[data-id] > * button.tt, [data-id] button.tt")].filter(isShown);
     if (!titles.length) return;

@@ -199,11 +199,7 @@ export function grokEventStatus(eventsFile: string, now = Date.now()): { status:
   } finally { if (fd !== undefined) fs.closeSync(fd); }
 }
 
-/**
- * Latest turn status for a Grok interactive terminal running in `cwd` under `grokHome`, from its newest `events.jsonl`.
- * Returns `undefined` when no matching session with turn lifecycle events exists yet.
- */
-export function grokTerminalStatus(grokHome: string, cwd: string, platform: NodeJS.Platform = process.platform, now = Date.now()): { status: Status; interrupted?: boolean } | undefined {
+function grokSessionDirs(grokHome: string, cwd: string, platform: NodeJS.Platform = process.platform): string[] {
   const sessionsRoot = path.join(grokHome, "sessions");
   const want = normalFolder(cwd, platform);
   const dirs: string[] = [];
@@ -213,7 +209,7 @@ export function grokTerminalStatus(grokHome: string, cwd: string, platform: Node
   } catch { /* check case-folded/normalized variants below */ }
   if (!dirs.length) {
     let entries: fs.Dirent[];
-    try { entries = fs.readdirSync(sessionsRoot, { withFileTypes: true }); } catch { return undefined; }
+    try { entries = fs.readdirSync(sessionsRoot, { withFileTypes: true }); } catch { return []; }
     for (const e of entries) {
       if (!e.isDirectory()) continue;
       let decoded: string;
@@ -221,20 +217,62 @@ export function grokTerminalStatus(grokHome: string, cwd: string, platform: Node
       if (normalFolder(decoded, platform) === want) dirs.push(path.join(sessionsRoot, e.name));
     }
   }
+  return dirs;
+}
+
+function newestGrokSessionFile(grokHome: string, cwd: string, fileName: string, platform: NodeJS.Platform = process.platform): string | undefined {
+  const dirs = grokSessionDirs(grokHome, cwd, platform);
   let newestFile: string | undefined, newestMtime = -1;
   for (const dir of dirs) {
     let sessions: fs.Dirent[];
     try { sessions = fs.readdirSync(dir, { withFileTypes: true }); } catch { continue; }
     for (const s of sessions) {
       if (!s.isDirectory()) continue;
-      const ev = path.join(dir, s.name, "events.jsonl");
+      const candidate = path.join(dir, s.name, fileName);
       try {
-        const st = fs.statSync(ev);
-        if (st.isFile() && st.size > 0 && st.mtimeMs > newestMtime) { newestMtime = st.mtimeMs; newestFile = ev; }
-      } catch { /* no events.jsonl */ }
+        const st = fs.statSync(candidate);
+        if (st.isFile() && st.size > 0 && st.mtimeMs > newestMtime) { newestMtime = st.mtimeMs; newestFile = candidate; }
+      } catch { /* missing file */ }
     }
   }
+  return newestFile;
+}
+
+/**
+ * Latest turn status for a Grok interactive terminal running in `cwd` under `grokHome`, from its newest `events.jsonl`.
+ * Returns `undefined` when no matching session with turn lifecycle events exists yet.
+ */
+export function grokTerminalStatus(grokHome: string, cwd: string, platform: NodeJS.Platform = process.platform, now = Date.now()): { status: Status; interrupted?: boolean } | undefined {
+  const newestFile = newestGrokSessionFile(grokHome, cwd, "events.jsonl", platform);
   return newestFile ? grokEventStatus(newestFile, now) : undefined;
+}
+
+/** Latest assistant reply text from a Grok session's `chat_history.jsonl` for `cwd`. Returns `undefined` if unavailable. */
+export function grokLastAssistantMessage(grokHome: string, cwd: string, platform: NodeJS.Platform = process.platform): string | undefined {
+  const history = newestGrokSessionFile(grokHome, cwd, "chat_history.jsonl", platform);
+  if (!history) return undefined;
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(history, "r");
+    const size = fs.fstatSync(fd).size;
+    if (!size) return undefined;
+    const n = Math.min(size, 1 << 20), buf = Buffer.alloc(n);
+    const count = fs.readSync(fd, buf, 0, n, size - n);
+    const lines = buf.subarray(0, count).toString("utf8").trimEnd().split("\n");
+    const start = n < size ? 1 : 0;
+    for (let i = lines.length - 1; i >= start; i--) {
+      if (!lines[i]) continue;
+      let j: any;
+      try { j = JSON.parse(lines[i]); } catch { continue; }
+      if (j?.type !== "assistant") continue;
+      const parts = typeof j.content === "string" ? [j.content]
+        : Array.isArray(j.content) ? j.content.map((c: any) => (typeof c?.text === "string" ? c.text : "")) : [];
+      const text = parts.join("\n").trim();
+      if (text) return text.slice(0, 12_000);
+    }
+    return undefined;
+  } catch { return undefined; }
+  finally { if (fd !== undefined) fs.closeSync(fd); }
 }
 
 /**

@@ -172,7 +172,7 @@ if (!args.includes("app-server")) { // --version, login and the like: straight t
       line.includes('"item/tool/requestSetupCodexContextPicker"') ||
       line.includes('"item/plan/requestImplementation"') ||
       line.includes('"mcpServer/elicitation/request"') ||
-      line.includes('"requestApproval"') ||
+      line.includes('/requestApproval"') ||
       line.includes('"execCommandApproval"') ||
       line.includes('"applyPatchApproval"')
     );
@@ -248,9 +248,16 @@ if (!args.includes("app-server")) { // --version, login and the like: straight t
   const cleanup = () => {
     if (cleaned) return;
     cleaned = true;
-    try { server?.close(); } catch { /* closing */ }
+    let ownsSocket = false;
     try {
-      if (proof ? fs.readFileSync(endpoint, "utf8") === proof : ino !== undefined && fs.statSync(endpoint).ino === ino) fs.rmSync(endpoint);
+      ownsSocket = !!(proof || (ino !== undefined && fs.statSync(endpoint).ino === ino));
+    } catch { /* gone */ }
+    try {
+      if (ownsSocket) server?.close();
+      else server?.unref();
+    } catch { /* closing */ }
+    try {
+      if (proof ? fs.readFileSync(endpoint, "utf8") === proof : ownsSocket && ino !== undefined && fs.statSync(endpoint).ino === ino) fs.rmSync(endpoint);
     } catch { /* gone */ }
   };
   process.on("exit", cleanup);

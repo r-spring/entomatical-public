@@ -22,4 +22,4 @@ If an integrated change breaks a required check, keep working in the plan worktr
 
 Only after the required reviewer checks pass on the current commit, run `node ~/.entomatical/board.js ready`, reply with one line per step (merged, or stopped and why) and end your turn; the user presses Finish on the plan card.
 
-Never push, merge into `main`, change settings or `CLAUDE.md`, or read a step's transcript. Keep nothing in your context you do not need for the next message: a diff you have judged is finished.
+Never push, merge into `main`, change settings, `AGENTS.md` or `CLAUDE.md`, or read a step's transcript. Keep nothing in your context you do not need for the next message: a diff you have judged is finished.

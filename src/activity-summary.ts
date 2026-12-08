@@ -349,7 +349,7 @@ function summarizeChild(child: ChildActivityInput): ChildActivityLane {
   let lastAt: number | undefined;
   for (const e of child.events) {
     if (Number.isFinite(e.t)) lastAt = Math.max(lastAt ?? 0, e.t);
-    if (e.hook_event_name === "PostToolUse" || e.tool_name) {
+    if (e.hook_event_name === "PostToolUse" || (e.tool_name && e.hook_event_name !== "PermissionRequest")) {
       const cat = classifyTool(e.tool_name, e.desc, e.kind);
       if (cat !== "other") counts[cat]++;
       total++;

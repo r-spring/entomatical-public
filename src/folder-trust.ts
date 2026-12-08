@@ -17,6 +17,8 @@ import { writeFileAtomic } from "./sessions";
 const isPlainObject = (v: unknown): v is Record<string, unknown> =>
   !!v && typeof v === "object" && !Array.isArray(v);
 
+const defaultTrustHome = (): string => process.env.ENTOMATICAL_TRUST_HOME || os.homedir();
+
 const realPath = (p: string): string => {
   try { return fs.realpathSync.native(p); } catch { return path.resolve(p); }
 };
@@ -41,7 +43,7 @@ const sameDir = (a: string, b: string, platform = process.platform): boolean => 
 };
 
 /** Claude Code's state file: `~/.claude.json` for the default `~/.claude` account, `<configDir>/.claude.json` otherwise. */
-export function claudeTrustFile(configDir = "", home = os.homedir(), platform = process.platform): string {
+export function claudeTrustFile(configDir = "", home = defaultTrustHome(), platform = process.platform): string {
   if (!configDir || sameDir(configDir, path.join(home, ".claude"), platform)) return path.join(home, ".claude.json");
   return path.join(configDir, ".claude.json");
 }
@@ -52,7 +54,7 @@ export function claudeTrustFile(configDir = "", home = os.homedir(), platform = 
  */
 export function trustClaudeFolder(cwd: string, configDir = "", opts?: { home?: string; platform?: NodeJS.Platform }): boolean {
   if (!cwd) return false;
-  const home = opts?.home ?? os.homedir();
+  const home = opts?.home ?? defaultTrustHome();
   const platform = opts?.platform ?? process.platform;
   const file = claudeTrustFile(configDir, home, platform);
   const keys = [...new Set(uniquePaths(cwd).map((p) => trimTrailingSep(p.replace(/\\/g, "/"))))];
@@ -84,7 +86,7 @@ export function trustClaudeFolder(cwd: string, configDir = "", opts?: { home?: s
 }
 
 /** Grok's trusted-folders file under `GROK_HOME` (default `~/.grok`). */
-export function grokTrustFile(configDir = "", home = os.homedir()): string {
+export function grokTrustFile(configDir = "", home = defaultTrustHome()): string {
   return path.join(configDir || path.join(home, ".grok"), "trusted_folders.toml");
 }
 
@@ -149,7 +151,7 @@ const formatTomlKey = (key: string): string =>
  */
 export function trustGrokFolder(cwd: string, configDir = "", opts?: { home?: string; nowSec?: number }): boolean {
   if (!cwd) return false;
-  const home = opts?.home ?? os.homedir();
+  const home = opts?.home ?? defaultTrustHome();
   const nowSec = Math.floor(opts?.nowSec ?? Date.now() / 1000);
   const file = grokTrustFile(configDir, home);
   const target = trimTrailingSep(realPath(cwd));
@@ -209,7 +211,7 @@ export function trustGrokFolder(cwd: string, configDir = "", opts?: { home?: str
 }
 
 /** Antigravity's settings file for a store (`antigravity-cli` or `antigravity`). */
-export function antigravityTrustFile(store = AGY_CLI_STORE, home = os.homedir()): string {
+export function antigravityTrustFile(store = AGY_CLI_STORE, home = defaultTrustHome()): string {
   return path.join(agyStoreDir(store, home), "settings.json");
 }
 
@@ -219,7 +221,7 @@ export function antigravityTrustFile(store = AGY_CLI_STORE, home = os.homedir())
  */
 export function trustAntigravityFolder(cwd: string, store = AGY_CLI_STORE, opts?: { home?: string }): boolean {
   if (!cwd) return false;
-  const home = opts?.home ?? os.homedir();
+  const home = opts?.home ?? defaultTrustHome();
   const file = antigravityTrustFile(store, home);
   const candidates = uniquePaths(cwd);
 

@@ -25,7 +25,7 @@ export function executionProblems(raw: unknown): string[] {
   return [];
 }
 export const safePath = (s: string) => !!s && !path.isAbsolute(s) && !/[:\\\x00-\x1f\x7f*?\[\]{}]/.test(s) &&
-  !s.split("/").some((p) => !p || p === "." || p === ".." || p === ".git" || p === ".entomatical");
+  !s.split("/").some((p) => { const low = p.toLowerCase(); return !p || p === "." || p === ".." || low === ".git" || low === ".entomatical"; });
 export const within = (file: string, root: string) => file === root || file.startsWith(`${root}/`);
 const plain = (s: unknown, cap = 200): s is string => typeof s === "string" && !!s.trim() && s.length <= cap && !/[\x00-\x1f\x7f]/.test(s);
 const object = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
@@ -73,17 +73,22 @@ class InputSizeError extends Error {}
 function resolveSourceFile(repo: string, rel: string): string {
   if (!safePath(rel)) throw new Error(`Unsafe plan source: ${rel}`);
   const root = fs.realpathSync(repo), real = fs.realpathSync(path.join(repo, rel));
-  if (!real.startsWith(root + path.sep) || !fs.statSync(real).isFile()) throw new Error(`Plan source is not a file in the repository: ${rel}`);
+  if (!real.startsWith(root + path.sep) || !fs.statSync(real).isFile() ||
+      path.relative(root, real).split(path.sep).some((p) => { const low = p.toLowerCase(); return low === ".git" || low === ".entomatical"; })) {
+    throw new Error(`Plan source is not a file in the repository: ${rel}`);
+  }
   return real;
 }
-/** Hashes by file identity: the same path with the same size, mtime, ctime and inode is not read again (launch checks re-verify every input). */
+/** Hashes by file identity: the same path with the same device, inode, size, mtime and ctime is not read again (launch checks re-verify every input). */
 const HASH_CACHE_MAX = 256;
 const hashCache = new Map<string, { stamp: string; hash: string }>();
 function hashFile(file: string): string {
   const fd = fs.openSync(file, "r");
   try {
-    const st = fs.fstatSync(fd), stamp = `${st.size}:${st.mtimeMs}:${st.ctimeMs}:${st.ino}`;
-    const hit = hashCache.get(file);
+    const st = fs.fstatSync(fd, { bigint: true });
+    const stamp = `${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`;
+    const cacheable = Math.abs(Date.now() - Number(st.mtimeNs / 1_000_000n)) >= 100;
+    const hit = cacheable ? hashCache.get(file) : undefined;
     if (hit?.stamp === stamp) return hit.hash;
     const h = crypto.createHash("sha256");
     const buf = Buffer.allocUnsafe(HASH_CHUNK);
@@ -93,9 +98,11 @@ function hashFile(file: string): string {
       h.update(n === buf.length ? buf : buf.subarray(0, n));
     }
     const hash = h.digest("hex");
-    hashCache.delete(file);
-    if (hashCache.size >= HASH_CACHE_MAX) hashCache.delete(hashCache.keys().next().value!);
-    hashCache.set(file, { stamp, hash });
+    if (cacheable) {
+      hashCache.delete(file);
+      if (hashCache.size >= HASH_CACHE_MAX) hashCache.delete(hashCache.keys().next().value!);
+      hashCache.set(file, { stamp, hash });
+    }
     return hash;
   } finally { fs.closeSync(fd); }
 }

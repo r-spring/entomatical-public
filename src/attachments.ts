@@ -76,3 +76,22 @@ export const ATTACHED_LINE = /^\[attached (?:image|file): (.+)\]$/;
 export function attachmentText(files: string[]): string {
   return files.map((f) => `[attached ${IMAGE.test(f) ? "image" : "file"}: ${f}]`).join("\n");
 }
+
+/**
+ * Rewrites the path in each standalone `[attached image|file: ...]` line using `toPath`.
+ * Unmappable paths (where `toPath` throws) and non-attachment lines are left intact.
+ */
+export function translateAttachmentText(text: string, toPath: (p: string) => string): string {
+  return text.split(/(\r?\n)/).map((part, i) => {
+    if (i % 2 === 1) return part;
+    const m = ATTACHED_LINE.exec(part);
+    if (!m) return part;
+    try {
+      const mapped = toPath(m[1]);
+      if (typeof mapped !== "string" || !mapped) return part;
+      return `${part.slice(0, part.length - m[1].length - 1)}${mapped}]`;
+    } catch {
+      return part;
+    }
+  }).join("");
+}

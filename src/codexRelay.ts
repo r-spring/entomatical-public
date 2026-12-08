@@ -36,7 +36,7 @@ const PROOF_RE = /^[a-f0-9]{64}$/;
 export function relayConnection(socket = relaySocket(process.pid)): RelayConnection {
   const providers = new Set<RelayHandlers>();
   const watchers = new Set<{ threadId: string; done: (v: boolean) => void }>();
-  let sock: net.Socket | undefined, ready = false, disposed = false, connecting: Promise<boolean> | undefined;
+  let sock: net.Socket | undefined, ready = false, disposed = false, connecting: Promise<boolean> | undefined, connectEnd = 0;
   const each = (fn: (h: RelayHandlers) => void) => {
     if (!providers.size) return;
     for (const h of [...providers]) try { fn(h); } catch { /* one provider's fault */ }
@@ -139,24 +139,32 @@ export function relayConnection(socket = relaySocket(process.pid)): RelayConnect
     connect(waitMs) {
       if (disposed) return Promise.resolve(false);
       if (sock && !sock.destroyed && sock.writable) return Promise.resolve(true);
-      return connecting ??= (async () => {
-        const end = Date.now() + waitMs;
+      connectEnd = Math.max(connectEnd, Date.now() + waitMs);
+      const loop = connecting ??= (async () => {
         let pollMs = 20;
         try {
           for (;;) {
             if (disposed) return false;
-            const remaining = Math.max(1, end - Date.now());
+            const remaining = Math.max(1, connectEnd - Date.now());
             if (fs.existsSync(socket) && await once(remaining)) return true;
-            if (disposed || Date.now() >= end) return false;
-            const wait = Math.min(pollMs, Math.max(1, end - Date.now()));
+            if (disposed || Date.now() >= connectEnd) return false;
+            const wait = Math.min(pollMs, Math.max(1, connectEnd - Date.now()));
             pollMs = Math.min(200, Math.round(pollMs * 1.5));
             await new Promise((r) => {
               const t = setTimeout(r, wait);
               t.unref?.();
             });
           }
-        } finally { connecting = undefined; }
+        } finally { connecting = undefined; connectEnd = 0; }
       })();
+      if (waitMs <= 0) return loop;
+      return new Promise<boolean>((resolve) => {
+        let settled = false;
+        const finish = (v: boolean) => { if (!settled) { settled = true; clearTimeout(timer); resolve(v); } };
+        const timer = setTimeout(() => finish(false), waitMs);
+        timer.unref?.();
+        loop.then(finish, () => finish(false));
+      });
     },
     seen(threadId, ms) {
       if (disposed) return Promise.resolve(false);

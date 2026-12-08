@@ -160,15 +160,24 @@ async function briefAsync(event, side = process.platform === "win32" ? "windows"
 }
 
 function readStdin(cb) {
+  const chunks = [], buf = Buffer.allocUnsafe(8192);
   try {
-    cb(fs.readFileSync(0, "utf8"));
-    return;
+    for (;;) {
+      let n = 0;
+      try { n = fs.readSync(0, buf, 0, buf.length, null); } catch (e) { if (e && e.code === "EOF") break; throw e; }
+      if (n === 0) break;
+      chunks.push(Buffer.from(buf.subarray(0, n)));
+    }
   } catch (e) {
-    if (e && e.code !== "EAGAIN") { cb(""); return; }
+    if (e && e.code === "EAGAIN") {
+      process.stdin.on("error", () => {}).on("data", (c) => chunks.push(typeof c === "string" ? Buffer.from(c) : c))
+        .on("end", () => cb(Buffer.concat(chunks).toString("utf8")));
+      return;
+    }
+    cb("");
+    return;
   }
-  const chunks = [];
-  process.stdin.setEncoding("utf8");
-  process.stdin.on("error", () => {}).on("data", (c) => chunks.push(c)).on("end", () => cb(chunks.join("")));
+  cb(Buffer.concat(chunks).toString("utf8"));
 }
 
 if (require.main === module) {

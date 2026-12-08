@@ -1,7 +1,7 @@
-import { spawn } from "child_process";
+import { execFile, spawn } from "child_process";
 import { createInterface } from "readline";
 import * as os from "os";
-import type { Usage } from "./sessions";
+import { claudeCommand, type Usage } from "./sessions";
 import { programPath } from "./program";
 
 type NamedWindow = { utilization?: unknown; resets_at?: unknown };
@@ -61,8 +61,9 @@ export function queryUsage(configDir: string, signal: AbortSignal, binary = "cla
     const strip = new Set(["CLAUDE_CONFIG_DIR", "CLAUDECODE", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"]);
     for (const key of Object.keys(env)) if (strip.has(key.toUpperCase())) delete env[key];
     if (configDir) env.CLAUDE_CONFIG_DIR = configDir;
-    const child = spawn(programPath(binary), ["--print", "--input-format", "stream-json", "--output-format", "stream-json",
-      "--verbose", "--safe-mode", "--no-session-persistence"], { cwd: os.homedir(), env, windowsHide: true });
+    const run = claudeCommand(binary, ["--print", "--input-format", "stream-json", "--output-format", "stream-json",
+      "--verbose", "--safe-mode", "--no-session-persistence"], env);
+    const child = spawn(run.file, run.args, { cwd: os.homedir(), env, windowsHide: true, ...(run.verbatim ? { windowsVerbatimArguments: true } : {}) });
     let done = false;
     const reader = createInterface({ input: child.stdout });
     const finish = (error?: Error, usage?: Usage) => {
@@ -74,7 +75,13 @@ export function queryUsage(configDir: string, signal: AbortSignal, binary = "cla
       try { child.stdin.destroy(); } catch { /* closed */ }
       try { child.stdout.destroy(); } catch { /* closed */ }
       try { child.stderr.destroy(); } catch { /* closed */ }
-      try { child.kill(); } catch { /* already gone */ }
+      if (process.platform === "win32" && typeof execFile === "function" && child.pid && child.exitCode === null && child.signalCode === null) {
+        execFile(programPath("taskkill"), ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true }, (err) => {
+          if (err && child.exitCode === null && child.signalCode === null) try { child.kill(); } catch { /* already gone */ }
+        });
+      } else {
+        try { child.kill(); } catch { /* already gone */ }
+      }
       if (error) reject(error); else resolve(usage!);
     };
     const cancel = () => finish(new Error("Usage refresh cancelled."));

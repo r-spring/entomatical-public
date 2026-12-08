@@ -1,6 +1,6 @@
 /**
  * How a finished card ended (outcomeOf: the run record and tools/prompt-outcomes.js) and what a helper receipt measured
- * (helperReceiptCost: eval/compile-format/compare.js). The card's efficiency line (F77) and the call ledger it folded were removed
+ * (helperReceiptCost: eval/refine-quality/compare.js). The card's efficiency line (F77) and the call ledger it folded were removed
  * on 4 December 2026 with the rest of the token counting.
  */
 

@@ -33,10 +33,10 @@ export async function refreshObsidian(): Promise<void> {
   if (!current) { snapshot = undefined; changed(); return; }
   try {
     const listed = await listNotes(current);
-    if (id !== refreshId) return;
+    if (id !== refreshId || current !== folder()) return;
     snapshot = { folder: current, ...listed };
   } catch (e) {
-    if (id !== refreshId) return;
+    if (id !== refreshId || current !== folder()) return;
     snapshot = { folder: current, notes: [], error: e instanceof Error ? e.message : String(e) };
   }
   changed();
@@ -62,7 +62,7 @@ export function registerObsidian(context: vscode.ExtensionContext, board: Board 
       if (!board) return;
       if (e.affectsConfiguration("entomatical.obsidian")) {
         if (contextSource() === "obsidian") void refreshObsidian();
-        else { snapshot = undefined; changed(); }
+        else { refreshId++; snapshot = undefined; changed(); }
       } else if (e.affectsConfiguration("entomatical.contextSource")) {
         if (contextSource() === "obsidian") void refreshObsidian();
         else changed();
@@ -93,11 +93,13 @@ async function chooseSource() {
   const pick = await vscode.window.showQuickPick([
     { label: "Asana project", description: "Link cards to Asana tasks", source: "asana" },
     { label: "Obsidian vault or folder", description: "Send note text to the session; append its result on Finish or Merge", source: "obsidian" },
+    { label: "GitHub issues", description: "Link cards to open GitHub issues in this repository", source: "github" },
     { label: "No context source", description: "Keep existing card links, but hide the new-card selector", source: "none" },
   ], { title: "Entomatical: Choose context source" });
   if (!pick) return;
   if (pick.source === "asana") await vscode.commands.executeCommand("entomatical.asanaProject");
   else if (pick.source === "obsidian") await chooseFolder();
+  else if (pick.source === "github") await settingsFor().update("contextSource", "github", vscode.ConfigurationTarget.Workspace);
   else await settingsFor().update("contextSource", "none", vscode.ConfigurationTarget.Workspace);
 }
 
@@ -112,43 +114,61 @@ async function chooseFolder() {
 }
 
 /** A new card's choice, or the same choice from More on an existing card. */
-export async function linkObsidian(board: Board, task: Task, choice: string): Promise<void> {
+export async function linkObsidian(board: Board, task: Task, choice: string, expectedFolder?: string, expectedId?: number): Promise<void> {
   if (!choice) return;
   board.mustOwn();
-  const current = folder();
-  if (!current) throw new Error("No Obsidian folder is set. Run Entomatical: Choose Obsidian Folder.");
+  const previous = task.obsidian;
+  const current = expectedFolder ?? folder();
+  if (!current || current !== folder() || (expectedId !== undefined && expectedId !== refreshId)) {
+    throw new Error("That Obsidian note list expired. Refresh and pick again.");
+  }
   if (choice === "new") {
     // Store the folder as the setting names it, as an existing note's link does; createNote returns its realpath.
     const link = { folder: current, note: (await createNote(current, task.title, task.prompt)).note };
-    try { board.update(task, { obsidian: link }); }
+    if (current !== folder() || (expectedId !== undefined && expectedId !== refreshId)) {
+      throw new Error(`The new note "${link.note}" was created, but the Obsidian folder changed before it could be linked.`);
+    }
+    const live = cardWithLink(board, task, previous);
+    if (!live) throw new Error("The card changed before the Obsidian link could be saved.");
+    try { board.update(live, { obsidian: link }); }
     catch (e) { throw new Error(`The new note "${link.note}" was created but could not be linked. ${e instanceof Error ? e.message : String(e)}`); }
     void refreshObsidian();
     return;
   }
-  if (snapshot?.folder !== current || !snapshot.notes.includes(choice)) throw new Error("That Obsidian note is not in the current folder list. Refresh and pick again.");
+  const snap = obsidianSnapshot();
+  if (!snap || snap.folder !== current || !snap.notes.includes(choice)) throw new Error("That Obsidian note is not in the current folder list. Refresh and pick again.");
   // Re-check the file, including its resolved location, before saving its link.
   await noteContext({ folder: current, note: choice });
   board.mustOwn();
-  board.update(task, { obsidian: { folder: current, note: choice } });
+  if (current !== folder() || (expectedId !== undefined && expectedId !== refreshId)) {
+    throw new Error("The Obsidian folder changed before the link could be saved. Refresh and pick again.");
+  }
+  const live = cardWithLink(board, task, previous);
+  if (!live) throw new Error("The card changed before the Obsidian link could be saved.");
+  board.update(live, { obsidian: { folder: current, note: choice } });
 }
 
 export async function pickObsidianLink(board: Board, task: Task): Promise<void> {
   board.mustOwn();
   const linked = task.obsidian;
   await refreshObsidian();
+  const shownFolder = folder();
+  const shownId = refreshId;
+  const shown = obsidianSnapshot();
   const afterRefresh = cardWithLink(board, task, linked);
   if (!afterRefresh) throw new Error("The card's Obsidian link changed. Open Obsidian note again.");
   task = afterRefresh;
-  if (snapshot?.error && !task.obsidian) throw new Error(snapshot.error);
+  if (shown?.error && !task.obsidian) throw new Error(shown.error);
   const items = [
-    ...(folder() && !snapshot?.error ? [{ label: "$(add) New Obsidian note from this card", note: "new" }] : []),
+    ...(shownFolder && !shown?.error ? [{ label: "$(add) New Obsidian note from this card", note: "new" }] : []),
     ...(task.obsidian ? [{ label: "$(close) Unlink", description: task.obsidian.note, note: "unlink" }] : []),
-    ...(snapshot?.notes ?? []).map((note) => ({ label: note, description: note === task.obsidian?.note && samePath(folder(), task.obsidian.folder) ? "linked" : "", note })),
+    ...(shown?.notes ?? []).map((note) => ({ label: note, description: note === task.obsidian?.note && samePath(shownFolder, task.obsidian.folder) ? "linked" : "", note })),
   ];
   if (!items.length) throw new Error("No Obsidian folder is set. Run Entomatical: Choose Obsidian Folder.");
-  const pick = await vscode.window.showQuickPick(items, { title: `Obsidian note for "${task.title}"`, placeHolder: snapshot?.truncated ? "Only the first 500 notes are listed; choose a smaller folder" : snapshot?.folder });
+  const pick = await vscode.window.showQuickPick(items, { title: `Obsidian note for "${task.title}"`, placeHolder: shown?.truncated ? "Only the first 500 notes are listed; choose a smaller folder" : shown?.folder });
   if (!pick) return;
   board.mustOwn();
+  if (refreshId !== shownId || folder() !== shownFolder) throw new Error("The Obsidian selection expired. Refresh and pick again.");
   const current = cardWithLink(board, task, linked);
   if (!current) throw new Error("The card's Obsidian link changed. Open Obsidian note again.");
   if (pick.note === "unlink") {
@@ -156,8 +176,9 @@ export async function pickObsidianLink(board: Board, task: Task): Promise<void> 
     board.noteStartContext.delete(current.id);
     return;
   }
-  await linkObsidian(board, current, pick.note);
-  if (current.sessionId) void vscode.window.showInformationMessage(`Entomatical: linked to "${current.obsidian?.note}". This session already started, so its context was not sent; Finish still appends the result.`);
+  await linkObsidian(board, current, pick.note, shownFolder, shownId);
+  const updated = (typeof board.get === "function" ? board.get(current.id) : current) ?? current;
+  if (updated.sessionId) void vscode.window.showInformationMessage(`Entomatical: linked to "${updated.obsidian?.note}". This session already started, so its context was not sent; Finish still appends the result.`);
 }
 
 /** After Finish or Merge: warn on failure but do not undo the completed task. */

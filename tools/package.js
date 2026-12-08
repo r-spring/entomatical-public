@@ -30,8 +30,10 @@ const VSCE = "@vscode/vsce@4.0.0";
 function parseArgs(argv) {
   const o = { os: undefined, skipBuild: false };
   for (let i = 0; i < argv.length; i++) {
-    if (argv[i] === "--os") o.os = argv[++i];
-    else if (argv[i] === "--skip-build") o.skipBuild = true;
+    if (argv[i] === "--os") {
+      if (i + 1 >= argv.length) throw new Error("--os must be windows or linux");
+      o.os = argv[++i];
+    } else if (argv[i] === "--skip-build") o.skipBuild = true;
     else throw new Error(`unknown argument ${argv[i]}`);
   }
   if (o.os === undefined) o.os = process.platform === "win32" ? "windows" : "linux";

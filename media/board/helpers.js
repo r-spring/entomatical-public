@@ -1,5 +1,5 @@
-// Entomatical board, helpers: Refine draft, Improve prompt, the action menu, the Done when list, spec chips and the helper chain. Loaded after drafts.js.
-// the user, 4 November 2026 (Q2): Refine draft and Improve prompt always use the most capable model at its highest effort; the account picks
+// Entomatical board, helpers: Refine draft, the action menu, the Done when list and the helper chain. Loaded after drafts.js.
+// the user, 4 November 2026 (Q2): Refine draft always uses the most capable model at its highest effort; the account picks
 // Claude, Codex, Grok or Antigravity. The model and effort menus are for the task only. The host says which model that is (state.helperModels).
 // A Grok or Antigravity account's helpers run on that same account through its agent (one headless ACP prompt). It has no fixed
 // most-capable model, so they use the agent's default model (orchestrator run 0db6d1).
@@ -81,7 +81,7 @@ function pickHint(action, own) {
   const words = pickWords(action, own);
   return `${fallback}${words ? `Your pick: ${words}. Right-click to change it.` : action === "finish" ? FINISH_PICK_HINT : PICK_HINT}`;
 }
-/** Refine draft's or Improve prompt's model for its button, short as Title's ("Title: Haiku"; the user, 3 December 2026: no line under them
+/** Refine draft's model for its button, short as Title's ("Title: Haiku"; the user, 3 December 2026: no line under them
  *  naming model, effort and account): the pick's model, else the most capable one (helperModel: Fable on Claude, the newest Astra on
  *  Codex, the agent's own on Grok or Antigravity); "·effort" only for a picked effort that is not Claude's default max. */
 function helperUses(action, own) {
@@ -127,6 +127,7 @@ function drawActionMenu() {
     set(next, label);
   };
   const finishPick = action === "finish" ? finishAccount() : undefined;
+  const savedAcc = rawPickedAccount(action);
   const BYPASS = PERMISSION_CHOICES.find(([v]) => v === "bypass")[1];
   const models = pickModels(provider, account), efforts = pickEfforts(provider, account, p.model);
   const fixedAgyEffort = provider === "antigravity" && !!p.model && !efforts.length && agyModelHasFixedEffort(account, p.model);
@@ -146,8 +147,8 @@ function drawActionMenu() {
   actionMenu.replaceChildren(
     action === "finish" ? group("Provider", [item("account", "", providerOf(own) === "claude" ? "Card's Claude account" : "A Claude account", !finishPick, (l) => onFinishAccount("", l)),
         ...state.accounts.filter((a) => providerOf(a) !== "claude").map((a) => accountItem(a, finishPick === a, (l) => onFinishAccount(a, l)))])
-      : group("Provider", [item("account", "", "Selected account", account === own, (l) => onAccount("", l)),
-        ...state.accounts.map((a) => accountItem(a, !!pick.account && account === a, (l) => onAccount(a, l)))]),
+      : group("Provider", [item("account", "", "Selected account", !savedAcc, (l) => onAccount("", l)),
+        ...state.accounts.map((a) => accountItem(a, savedAcc === a, (l) => onAccount(a, l)))]),
     group("Model", [item("model", "", defModelLabel, !p.model, (l) => onModel("", l), false, defFallback ? defModelLabel : ""), ...models.map(([v, label]) => {
       const mLim = typeof modelLimit === "function" ? modelLimit(state, account, v, label, now) : undefined;
       const text = mLim && typeof limitModelOptionText === "function" ? limitModelOptionText(label, mLim, state, now) : label;
@@ -166,7 +167,7 @@ function drawActionMenu() {
   const first = actionMenu.querySelector('[aria-checked="true"]:not(:disabled)') || actionMenu.querySelector('button:not(:disabled)');
   if (first) first.tabIndex = 0;
 }
-const ACTION_NAMES = { refine: "Refine draft", improve: "Improve prompt", finish: "Finish", title: "Title" };
+const ACTION_NAMES = { refine: "Refine draft", finish: "Finish", title: "Title", plan: "Plan first" };
 function actionMenuItems() {
   return [...actionMenu.querySelectorAll('[role="menuitemradio"]:not(:disabled), [role="menuitem"]:not(:disabled)')];
 }
@@ -195,7 +196,7 @@ function openActionMenu(action, anchor, own, x, y) {
   const s = uiScale();
   x /= s; y /= s;
   const vw = document.documentElement.clientWidth / s, vh = document.documentElement.clientHeight / s;
-  actionMenu.style.maxWidth = `${Math.min(vw - 16, 420)}px`; actionMenu.style.left = "0px"; actionMenu.style.top = "0px";
+  actionMenu.style.maxWidth = `${Math.min(vw - 16, 420)}px`; actionMenu.style.maxHeight = `${Math.max(80, vh - 16)}px`; actionMenu.style.left = "0px"; actionMenu.style.top = "0px";
   const box = actionMenu.getBoundingClientRect(), r = { width: box.width / s, height: box.height / s };
   actionMenu.style.left = `${Math.max(8, Math.min(x, vw - 8 - r.width))}px`;
   actionMenu.style.top = `${Math.max(8, y + r.height > vh - 8 ? y - r.height : y)}px`;
@@ -219,7 +220,7 @@ function pickable(b, action, own, tip) {
   b.addEventListener("contextmenu", (e) => { e.preventDefault(); e.stopPropagation(); openActionMenu(action, b, own(), e.clientX, e.clientY); });
   return b;
 }
-/** Refine draft and Improve prompt as split buttons like Title (the user, 14 November 2026): ▾ opens the same menu as a right-click, under it.
+/** Refine draft as a split button like Title (the user, 14 November 2026): ▾ opens the same menu as a right-click, under it.
  *  The arrow takes b's kind (b-pri or b-sec), so dress b before passing it here. */
 function withArrow(b, action, own) {
   const kind = b.classList.contains("b-pri") ? "b-pri" : "b-sec";
@@ -237,23 +238,21 @@ function validRefinementSelection(s, action = "refine") {
   return !!(s && s.account && state.accounts.includes(s.account) && (helperModel(account) || pickedModel(action, providerOf(account))?.model));
 }
 function updateRefinementControl(controls) {
-  const r = refinements.get(controls.dataset.refineTarget), c = compilations.get(controls.dataset.refineTarget);
-  const selection = refinementSelection(), ok = validRefinementSelection(selection), okImprove = validRefinementSelection(selection, "improve");
-  const start = controls.querySelector('[data-refine-start]'), compile = controls.querySelector('[data-compile-start]');
+  const r = refinements.get(controls.dataset.refineTarget);
+  const selection = refinementSelection(), ok = validRefinementSelection(selection);
+  const start = controls.querySelector('[data-refine-start]');
   start.disabled = !!r?.pending || !ok;
-  // A refinement running in its tab no longer holds Improve back (the user, 4 November 2026: the board stays usable meanwhile).
-  compile.disabled = !!c?.pending || !okImprove;
-  // F102: each button names its model as Title does; a picked account is on its mouse-over. The line under them only says why neither runs.
+  // F102: the button names its model as Title does; a picked account is on its mouse-over. The line under it only says why it cannot run.
   const startText = `Refine draft: ${helperUses("refine", selection.account)}`;
   if (start.textContent !== startText) start.textContent = startText;
-  const compileText = `Improve prompt: ${helperUses("improve", selection.account)}`;
-  if (compile.textContent !== compileText) compile.textContent = compileText;
   const line = controls.querySelector('[data-refine-selection]');
-  const lineText = ok || okImprove ? "" : selection.account && isCodex(selection.account) ? "The Codex CLI lists no Astra model, so Refine and Improve cannot run on Codex." : "Select an account above.";
+  const lineText = ok ? "" : selection.account && isCodex(selection.account) ? "The Codex CLI lists no Astra model, so Refine cannot run on Codex." : "Select an account above.";
   if (line.textContent !== lineText) line.textContent = lineText;
   line.hidden = !lineText;
   for (const b of controls.querySelectorAll('[data-pick-action]')) b.title = `${b.dataset.tip} ${pickHint(b.dataset.pickAction, selection.account)}`;
-  for (const b of controls.querySelectorAll('[data-refine-answers]')) b.disabled = !validRefinementSelection(r?.selection, b.dataset.pickAction);
+  for (const b of controls.querySelectorAll('[data-refine-answers]')) {
+    b.disabled = !validRefinementSelection(r?.selection, b.dataset.pickAction);
+  }
 }
 let lastRefineRefs = null;
 function updateRefinementControls() {
@@ -262,7 +261,7 @@ function updateRefinementControls() {
     root.firstElementChild, accountBox.value, state.accounts, state.actionPicks, state.codex,
     state.claudeModels, state.externalProviders, state.acpCatalogs, state.grokModels,
     state.antigravityModels, state.antigravityEfforts, state.antigravityListed, state.helperModels,
-    refinements.get("new"), compilations.get("new"),
+    refinements.get("new"),
     typeof activeLimitsKey === "function" ? activeLimitsKey() : "",
   ];
   if (sameRefs(rRefs, lastRefineRefs)) return;
@@ -277,7 +276,8 @@ function clearRefinement(target) {
   if (target === "new") refreshRefinement(target);
 }
 function refreshRefinement() {
-  newRefinement.replaceChildren(refinementControls("new"));
+  const draw = () => newRefinement.replaceChildren(refinementControls("new"));
+  if (typeof keepFocus === "function") keepFocus(draw); else draw();
 }
 function setDraft(target, value) {
   promptBox.value = value; grow(promptBox);
@@ -305,31 +305,25 @@ function requestRefinement(target, answers = "", boxes) {
   send("refine", { requestId, ...selection, draft: original, answers });
 }
 function refinementControls(target) {
-  const controls = refinementSection(target);
-  controls.append(...compilationView(target));
-  return controls;
+  return refinementSection(target);
 }
 /** Opens the proposal next to the text it would replace in VS Code's diff editor (item 2.5). */
 const showChanges = (before, after, title) => dress(button("Show changes", () => send("showDiff", { before, after, title }), "Compare the proposal with your draft in VS Code's diff editor"), "b-sec");
 const REFINE_TIP = "Use project context to clarify this draft only where it needs it, on the most capable model at its highest effort for the selected account's provider. May ask up to three questions or leave a clear draft unchanged. Runs in its own editor tab beside the board, which stays usable meanwhile. Review before applying. Uses account usage.";
-const IMPROVE_TIP = "For a long draft or one with pasted material: turn it into a structured execution prompt, on the most capable model at its highest effort. Obligations the model assumed are held back and listed. Flags unresolved contradictions. Review before applying. Uses account usage.";
-const IMPROVE_WITH_TIP = "Send this draft and the answers shown, suggested ones included, straight to Improve prompt";
 const USE_ANSWERS_TIP = "Refine the draft again with the answers shown, suggested ones included";
 function refinementSection(target) {
   const r = refinements.get(target);
   const start = pickable(dress(button("Refine draft", () => requestRefinement(target)), "b-sec"), "refine", () => accountBox.value, REFINE_TIP);
   start.dataset.refineStart = "";
-  const compile = pickable(dress(button("Improve prompt", () => requestCompilation(target)), "b-sec"), "improve", () => accountBox.value, IMPROVE_TIP);
-  compile.dataset.compileStart = "";
   const selection = el("p", { className: "muted", role: "status" }); selection.dataset.refineSelection = "";
-  const actions = el("div", { className: "row cmp-actions" }, withArrow(start, "refine", () => accountBox.value), withArrow(compile, "improve", () => accountBox.value),
+  const actions = el("div", { className: "row cmp-actions" }, withArrow(start, "refine", () => accountBox.value),
     ...(target === "new" && typeof addGroup !== "undefined" ? [addGroup] : []));
   const controls = el("section", { className: "refinement" }, actions, selection);
   controls.dataset.refineTarget = target;
   controls.setAttribute("data-vscode-context", JSON.stringify({ webviewSection: "draft", draftTarget: target, preventDefaultContextMenuItems: false }));
   updateRefinementControl(controls);
   if (!r) return controls;
-  // Refine's run, error, questions or proposal sit in one bordered box under the buttons, as Improve's do in div.compilation.
+  // Refine's run, error, questions or proposal sit in one bordered box under the buttons.
   const out = el("div", { className: "refine-result" });
   controls.append(out);
   if (r.pending) {
@@ -359,14 +353,7 @@ function refinementSection(target) {
     });
     const useAnswers = pickable(dress(button("Use answers", () => requestRefinement(target, answerText(r, boxes), boxes)), "b-pri"), "refine", () => accountBox.value, USE_ANSWERS_TIP);
     useAnswers.dataset.refineAnswers = "";
-    // Straight to Improve with the answers as shown: no second Refine call (item 2.1). The draft they answered must still be in the box.
-    const improveWith = dress(button("Improve with these answers", () => {
-      if (draftValue(target) !== r.original) { r.notice = "Your draft changed after these questions were asked. Refine it again, or improve it without these answers."; saveDrafts(); refreshRefinement(target); return; }
-      requestCompilation(target, answerText(r, boxes));
-    }), "b-sec");
-    pickable(improveWith, "improve", () => accountBox.value, IMPROVE_WITH_TIP);
-    improveWith.dataset.refineAnswers = "";
-    out.append(el("p", { className: "muted", textContent: "Both buttons send the answers as shown, including suggested answers you left in place." }), el("div", { className: "row" }, useAnswers, improveWith));
+    out.append(el("p", { className: "muted", textContent: "Use answers sends the answers as shown, including suggested answers you left in place." }), el("div", { className: "row" }, useAnswers));
     updateRefinementControl(controls);
   } else {
     out.append(el("p", { role: "status", textContent: r.kind === "unchanged" ? "Your draft is already clear." : `Proposal from ${r.model}${r.effort ? ` · ${r.effort} effort` : ""}` }));
@@ -401,150 +388,13 @@ function refinementSection(target) {
   out.append(dress(button("Dismiss", () => { clearRefinement(target); saveDrafts(); refreshRefinement(target); }), "b-sec"));
   return controls;
 }
-// Refine, Improve and Review each run in their own tab (src/helper-tab.ts); this brings a running one's tab back if it was closed.
+// Refine and Review each run in their own tab (src/helper-tab.ts); this brings a running one's tab back if it was closed.
 const showProgress = (requestId) => button("Show progress", () => send("showHelper", { requestId }), "Bring back the tab that shows this run's progress: each model's thinking and answer as they stream in");
-// Compile: the current box text (the user's edit is authoritative) plus the latest clarification answers become one execution prompt.
-function clearCompilation(target) {
-  const c = compilations.get(target);
-  if (c?.pending) send("cancelHelper", { requestId: c.requestId });
-  compilations.delete(target);
-}
-/** The form settings an Improve result is bound to. */
-function currentControls() {
-  return { account: accountBox.value, model: modelBox.value, effort: effortBox.value, permission: permissionBox.value };
-}
-const controlDrift = (was, now) => !was ? [] : ["account", "model", "effort", "permission"].filter((k) => (was[k] || "") !== (now[k] || "")).map((k) => `${k}: ${was[k] || "default"} → ${now[k] || "default"}`);
-const controlWords = (c) => [c.account || "default account", c.model || "default model", c.effort ? `${c.effort} effort` : "default effort",
-  permissionLabel(providerOf(c.account), c.permission) || "account's default permissions"].join(" · ");
-/** What the form's own options will change on a new task after Improve, so the preview names the settings it really runs with. */
-function formOverrides(target) {
-  if (target !== "new") return [];
-  const out = [];
-  if (planFirst.box.checked && !planFirst.box.disabled && isCodex(accountBox.value)) out.push("Plan first on Codex runs Astra at ultra effort.");
-  if (orchestrator.box.checked && !orchestrator.box.disabled && !permissionBox.value) out.push("Delegation defaults to Bypass permissions.");
-  return out;
-}
-/** Capabilities preview line for Improve: reflects the selected profile (new task) or pinned profile (follow-up). */
-function capabilitiesPreview(target) {
-  if (target === "new") {
-    const ref = !profileBox.hidden ? profileBox.value : "";
-    if (ref && ref !== "provider-defaults") {
-      const e = state.profiles?.entries?.find((x) => x.ref === ref);
-      const why = e?.blocked?.[accountBox.value];
-      if (e) return why ? `Capabilities: ${e.name} r${e.revision} · blocked (${why}). Improve does not change these settings.`
-        : `Capabilities: ${e.name} r${e.revision} (strict manifest). Improve does not change these settings.`;
-      return `Capabilities: profile ${ref}. Improve does not change these settings.`;
-    }
-  } else {
-    const task = state.tasks?.find((x) => x.id === target);
-    if (task?.profile?.mode === "strict" && task.profile.snapshot) {
-      const s = task.profile.snapshot;
-      return task.profileBlocked
-        ? `Capabilities: ${s.name} r${s.revision} · blocked (${task.profileBlocked}). Improve does not change these settings.`
-        : `Capabilities: ${s.name} r${s.revision} (strict manifest). Improve does not change these settings.`;
-    }
-  }
-  return "Capabilities: Provider defaults (the account's own MCP servers, skills and plugins, as the provider is set up). Improve does not change these settings.";
-}
-/** Redraws an Improve result when its binding changes (settings or text edited after Apply), not on every keystroke. */
-const bindingKeys = new Map();
-const bindingKey = (target) => { const c = compilations.get(target);
-  return !c || c.pending || c.error || !c.rendered ? "" : JSON.stringify([controlDrift(c.controls, currentControls(target)), !!c.applied && draftValue(target) !== c.rendered.text, formOverrides(target), capabilitiesPreview(target)]); };
-function updateBindingNotes() {
-  for (const target of [...compilations.keys()]) if ((bindingKeys.get(target) ?? "") !== bindingKey(target)) refreshRefinement(target);
-}
-profileBox.addEventListener("change", updateBindingNotes);
-/** The card's accepted specification (phase 1): its revision, the stable ids, and what its last start or resume found.
- *  A chip that asks for attention also carries warn, the class the card and its summary colour by. */
-function specChips(t) {
-  const s = t.specSummary;
-  if (!s) return [];
-  if (s.error) return [el("span", { className: "chip asks warn",textContent: "Specification unreadable", title: s.error })];
-  const ids = [...s.requirements, ...s.acceptance].join(", ") || "no requirement or check ids";
-  const out = [el("span", { className: "chip", textContent: `Improved spec r${s.revision}`, title: `Accepted from Improve prompt: ${ids}${s.superseded.length ? `; replaced ${s.superseded.join(", ")}` : ""}. Settings: ${controlWords(s.execution)}.${s.execution.configured?.length ? ` Set by the form's options: ${s.execution.configured.join("; ")}.` : ""} Capabilities: ${s.execution.capabilities === "provider-defaults" || !s.execution.capabilities ? "Provider defaults" : `profile ${s.execution.capabilities}`}.` })];
-  if (s.last?.drift?.length) out.push(el("span", { className: "chip asks warn",textContent: "Settings changed since Improve", title: s.last.drift.join("; ") }));
-  if (s.last?.replay === "mismatch" || s.last?.carried === false) out.push(el("span", { className: "chip asks warn",textContent: "Prompt differs from the improved specification", title: s.last.replay === "mismatch" ? "The saved specification no longer renders to the text that was accepted." : "The first prompt no longer contains the accepted text." }));
-  return out;
-}
-/** answers given: "Improve with these answers". Otherwise submitted answers go only with the draft they answered (item 2.1). */
-function requestCompilation(target, explicitAnswers) {
-  const draft = draftValue(target), selection = refinementSelection();
-  if (!draft.trim() || !validRefinementSelection(selection, "improve")) return;
-  const requestId = newRequestId();
-  const r = refinements.get(target);
-  // Answers already folded into an applied revision are not sent again; answers to another version of the draft are not sent at all.
-  const bound = r && !r.applied && r.answers && r.answersFor === draft;
-  const answers = explicitAnswers ?? (bound ? r.answers : "");
-  const answersDropped = explicitAnswers === undefined && !!r?.answers && !r.applied && !bound;
-  // Re-running on an applied improvement keeps the hand-written draft as the restore point (base).
-  const prev = compilations.get(target);
-  const base = prev?.applied && prev.rendered && draft === prev.rendered.text ? (prev.base ?? prev.original) : draft;
-  clearCompilation(target);
-  compilations.set(target, { requestId, original: draft, base, pending: true, selection, controls: currentControls(target), answersSent: !!answers, answersDropped }); saveDrafts(); refreshRefinement(target);
-  send("compile", { requestId, ...selection, permission: permissionBox.value, draft, answers });
-}
-const firstOf = (list, n = 20) => list.slice(0, n).join(", ") + (list.length > n ? `, and ${list.length - n} more` : "");
-const KIND = { requirement: "Requirement", acceptance: "Check", authorized: "Authorized", confirm: "Requires confirmation", prohibited: "Not authorized" };
-function compilationView(target) {
-  const c = compilations.get(target);
-  if (!c) return [];
-  const view = el("div", { className: "compilation" });
-  const dismiss = (label) => dress(button(label, () => { if (label === "Keep original" && !c.pending && !c.error) decide(c.requestId, "keep"); clearCompilation(target); saveDrafts(); refreshRefinement(target); }), "b-sec");
-  if (c.pending) { view.append(el("p", { role: "status", textContent: "Improving your prompt in its own tab. The board stays usable meanwhile." }), dress(showProgress(c.requestId), "b-sec"), dismiss("Cancel improvement")); return [view]; }
-  if (c.error) { view.append(el("p", { role: "alert", textContent: c.error }), dismiss("Dismiss")); return [view]; }
-  if (c.status === "unfinished") {
-    view.append(el("p", { role: "alert", textContent: "Clarification is unfinished: a consequential contradiction remains. Edit the draft to resolve it, then improve it again." }),
-      el("ul", { className: "conflicts" }, ...(c.conflicts || []).map((k) => el("li", {}, el("div", { textContent: `Earlier: ${k.earlier}` }), el("div", { textContent: `Later: ${k.later}` }), el("div", { className: "muted", textContent: `Why: ${k.why}` })))),
-      dismiss("Dismiss"));
-    return [view];
-  }
-  view.append(el("p", { role: "status", textContent: `Improved with ${c.model} · ${c.effort} effort · ${c.rendered.format} format` }));
-  // the user, 11 November 2026: the options sit above the returned text, so they are in view without scrolling past it.
-  if (c.oversize) view.append(el("p", { role: "alert", textContent: `This prompt is ${c.oversize.chars.toLocaleString()} characters, over the ${c.oversize.limit.toLocaleString()}-character limit: applied, it could not be refined, improved or given a completion rule. Copy what you need instead.` }));
-  const changed = controlDrift(c.controls, currentControls(target));
-  bindingKeys.set(target, bindingKey(target));
-  const apply = dress(button("Apply improved prompt", () => {
-    if (draftValue(target) !== c.original) { c.applyConflict = true; saveDrafts(); refreshRefinement(target); return; }
-    if (controlDrift(c.controls, currentControls(target)).length) { refreshRefinement(target); return; }
-    c.applied = true; decide(c.requestId, "apply"); setDraft(target, c.rendered.text);
-  }), "b-pri"); apply.disabled = !!c.applied || !!c.oversize || changed.length > 0;
-  // Phase 1 (master plan): the settings the task runs with, which Improve never changes, and why the result would not be kept.
-  view.append(el("p", { className: "muted", textContent: `Runs with your settings: ${controlWords(currentControls(target))}` }),
-    el("p", { className: "muted", textContent: capabilitiesPreview(target) }));
-  for (const note of formOverrides(target)) view.append(el("p", { className: "muted", textContent: note }));
-  if (changed.length) view.append(el("p", { role: "alert", textContent: `Settings changed after Improve (${changed.join("; ")}). Improve again to keep the improved specification, or send the text as written without it.` }));
-  else if (c.applied && draftValue(target) !== c.rendered.text) view.append(el("p", { role: "alert", textContent: "Your draft changed after Apply, so it will be sent as written, without the improved specification. Improve again to keep it." }));
-  else if (c.bindable === false && !c.oversize) view.append(el("p", { role: "alert", textContent: "The improved specification could not be saved, so the text will be sent as written, without it." }));
-  view.append(el("div", { className: "row" }, apply, showChanges(c.base ?? c.original, c.rendered.text, "Improve prompt: your draft ↔ improved prompt")));
-  // The compiled text stays visible after a refused Apply so it can be copied; a fresh compile replaces the entry.
-  if (c.applyConflict) view.append(el("p", { role: "alert", textContent: "Your draft changed. Improve it again to avoid overwriting your edits." }));
-  if (c.applied) view.append(dress(button("Restore original", () => {
-    if (draftValue(target) !== c.rendered.text) { c.restoreConflict = true; saveDrafts(); refreshRefinement(target); return; }
-    const original = c.base ?? c.original;
-    c.applied = false; c.restoreConflict = false; decide(c.requestId, "restore"); setDraft(target, original);
-  }), "b-sec"));
-  if (c.restoreConflict) view.append(el("p", { role: "alert", textContent: "Your draft changed after applying. Your edits were preserved. Copy from the original below if needed." }), el("textarea", { readOnly: true, rows: 6, value: c.base ?? c.original, ariaLabel: "Original draft" }));
-  view.append(dismiss(c.applied ? "Keep improved draft" : "Keep original"));
-  // What the model added on its own is what to check before applying: obligations it assumed are held back (item 2.5, consensus 46).
-  if (c.tally) view.append(el("p", { className: "muted", textContent: `${c.tally.requirements} requirements · ${c.tally.criteria} checks · ${c.tally.quarantined ?? 0} held back because the model assumed them · ${c.tally.assumed} assumed facts sent as unconfirmed · ${c.tally.mustAsk} questions to ask first` }));
-  if (c.answersSent) view.append(el("p", { className: "muted", textContent: "Sent with your clarification answers from Refine draft." }));
-  if (c.answersDropped) view.append(el("p", { className: "muted", textContent: "Your clarification answers were not sent: the draft changed after you answered." }));
-  view.append(el("textarea", { readOnly: true, rows: 8, value: c.rendered.text, ariaLabel: "Improved prompt" }));
-  if (c.quarantined?.length) view.append(el("details", {}, el("summary", { textContent: "The model assumed these; not sent" }),
-    ...c.quarantined.map((q) => el("p", { className: "muted", textContent: `${KIND[q.kind] || q.kind}: ${q.text}` }))));
-  // One line per list: a pasted log gave hundreds of anchors, one paragraph each (Linux machine, 4 November 2026).
-  // At most 20 anchors per line: a pasted log once gave 628 (the receipt keeps the whole list).
-  if (c.dropped?.length) view.append(el("p", { className: "muted", textContent: `Possibly not carried into the prompt: ${firstOf(c.dropped)}` }));
-  if (c.sourceOnly?.length) view.append(el("p", { className: "muted", textContent: `Only in pasted material, not as an instruction: ${firstOf(c.sourceOnly)}` }));
-  for (const f of c.lint || []) view.append(el("p", { className: "muted", textContent: `Check: ${f.message} (${f.text})` }));
-  return [view];
-}
-/** What helpers shaped the draft, sent with Add task so the host can record provenance: applied runs, and whether
- *  the text was edited after the last one. */
+/** What helpers shaped the draft, sent with Add task so the host can record provenance: an applied Refine revision, and whether
+ *  the text was edited after it. */
 function helperChain(target) {
   const text = draftValue(target), chain = [];
-  const r = refinements.get(target), c = compilations.get(target);
-  if (r?.applied && r.kind === "revision") chain.push({ requestId: r.requestId, kind: "refine", edited: r.revision !== text && !(c?.applied && c.rendered?.text === text) });
-  if (c?.applied) chain.push({ requestId: c.requestId, kind: "improve", edited: c.rendered.text !== text });
+  const r = refinements.get(target);
+  if (r?.applied && r.kind === "revision") chain.push({ requestId: r.requestId, kind: "refine", edited: r.revision !== text });
   return chain;
 }

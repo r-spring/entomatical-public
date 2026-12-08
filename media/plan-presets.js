@@ -5,7 +5,7 @@
   function capture(plan) {
     const settings = { ...pick(plan, fields), steps: Object.fromEntries((plan.steps || []).map((step) => [step.id, pick(step, fields)]).filter(([, values]) => Object.keys(values).length)) };
     if (plan.reviewer) settings.reviewer = pick(plan.reviewer, ["account", "model", "effort"]);
-    if (typeof plan.judge === "string") settings.judge = plan.judge;
+    if (typeof plan.judge === "string" && plan.judge) settings.judge = plan.judge;
     if (typeof plan.scribe?.model === "string") settings.scribe = { model: plan.scribe.model };
     return settings;
   }
@@ -21,7 +21,7 @@
     if (next.review === "model" && plan.reviewer?.permission !== undefined)
       next.reviewer = { ...next.reviewer, permission: plan.reviewer.permission };
     // A preset changes an existing standing role's model; it never creates/removes a role or its scope.
-    if (next.judge && safe.judge !== undefined) next.judge = safe.judge;
+    if (typeof next.judge === "string" && safe.judge !== undefined) next.judge = safe.judge;
     if (next.scribe) { delete next.scribe.model; if (safe.scribe) next.scribe.model = safe.scribe.model; }
     for (const step of next.steps) {
       for (const key of fields) { delete step[key]; if (safe.steps[step.id] && key in safe.steps[step.id]) step[key] = safe.steps[step.id][key]; }
@@ -30,7 +30,7 @@
   }
   function replacementSummary(plan, settings) {
     const after = apply(plan, settings), removed = [];
-    const compare = (before, next, prefix, keys) => { for (const key of keys) if (typeof before?.[key] === "string" && before[key] !== next?.[key]) removed.push(`${prefix}${key}: ${before[key]} → ${next?.[key] ?? "inherit/default"}`); };
+    const compare = (before, next, prefix, keys) => { for (const key of keys) if (typeof before?.[key] === "string" && before[key] && before[key] !== next?.[key]) removed.push(`${prefix}${key}: ${before[key]} → ${next?.[key] ?? "inherit/default"}`); };
     compare(plan, after, "defaults.", fields);
     compare(plan.reviewer, after.reviewer, "reviewer.", ["account", "model", "effort"]);
     compare(plan, after, "", ["judge"]); compare(plan.scribe, after.scribe, "scribe.", ["model"]);

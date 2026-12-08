@@ -15,6 +15,7 @@ import type { Authorization, EffectConfirmation, FixFinish, Readiness, VaultQues
 import type { HeadlessActivity } from "./headless-activity";
 import type { HelperKind, HelperTabs } from "./helper-tab";
 import type { FoundPlan } from "./plan";
+import type { PlanAnswered, PlanHelp } from "./plan-helper";
 import type { Provider } from "./profiles";
 import type { DoneInput, DoneProposal } from "./text-actions";
 import type { Voice } from "./voice";
@@ -29,15 +30,17 @@ function lazy<T>(load: () => T): () => T {
 const selftestMod = lazy(() => require("./selftest") as typeof import("./selftest"));
 const voiceMod = lazy(() => require("./voice") as typeof import("./voice"));
 const speechSettingsMod = lazy(() => require("./speech-settings") as typeof import("./speech-settings"));
-const compileMod = lazy(() => require("./compile") as typeof import("./compile"));
 const doneReviewMod = lazy(() => require("./done-review") as typeof import("./done-review"));
 const finishMod = lazy(() => require("./finish") as typeof import("./finish"));
 const autoFinishMod = lazy(() => require("./auto-finish") as typeof import("./auto-finish"));
 const councilMod = lazy(() => require("./council") as typeof import("./council"));
 const planMod = lazy(() => require("./plan") as typeof import("./plan"));
+const planHelperMod = lazy(() => require("./plan-helper") as typeof import("./plan-helper"));
 const planSetupMod = lazy(() => require("./plan-setup") as typeof import("./plan-setup"));
 const textActionsMod = lazy(() => require("./text-actions") as typeof import("./text-actions"));
+const workerMod = lazy(() => require("./worker") as typeof import("./worker"));
 const promptLintMod = lazy(() => require("./prompt-lint") as typeof import("./prompt-lint"));
+const mcpHealthMod = lazy(() => require("./mcp-health") as typeof import("./mcp-health"));
 const refineContextMod = lazy(() => require("./refine-context") as typeof import("./refine-context"));
 const helperTabMod = lazy(() => require("./helper-tab") as typeof import("./helper-tab"));
 const appearanceMod = lazy(() => require("./appearance") as typeof import("./appearance"));
@@ -49,6 +52,8 @@ const workspaceSetupMod = lazy(() => require("./workspace-setup") as typeof impo
 const readonlyDocsMod = lazy(() => require("./readonly-docs") as typeof import("./readonly-docs"));
 const jobsMod = lazy(() => require("./jobs") as typeof import("./jobs"));
 const handoffsMod = lazy(() => require("./handoffs") as typeof import("./handoffs"));
+const handoffContinueMod = lazy(() => require("./handoff-continue") as typeof import("./handoff-continue"));
+const promptButtonsMod = lazy(() => require("./prompt-buttons") as typeof import("./prompt-buttons"));
 const attachmentsMod = lazy(() => require("./attachments") as typeof import("./attachments"));
 const runRecordMod = lazy(() => require("./run-record") as typeof import("./run-record"));
 const checksMod = lazy(() => require("./checks") as typeof import("./checks"));
@@ -259,6 +264,8 @@ function registerLazySpeechCommands(context: vscode.ExtensionContext) {
 
 let asanaRegistered = false;
 let obsidianRegistered = false;
+let activateAsanaStore: () => void = () => undefined;
+let activateObsidianStore: () => void = () => undefined;
 let githubBoard: import("./github-board").GithubBoard | undefined;
 let githubRefreshAt = 0;
 const GITHUB_REFRESH_MS = 5 * 60_000;
@@ -336,16 +343,39 @@ function registerLazyContextStores(context: vscode.ExtensionContext, board: Boar
   const hasAsanaCard = !!board?.tasks.some((t) => !!t.asana?.gid);
   const hasObsidianCard = !!board?.tasks.some((t) => !!t.obsidian);
 
+  let baseBeforeStart = board?.beforeStart;
+  let asanaHook: Board["beforeStart"] | undefined;
+  let obsidianHook: Board["beforeStart"] | undefined;
+  const captureBeforeStart = (register: () => void): Board["beforeStart"] | undefined => {
+    if (!board) { register(); return undefined; }
+    const saved = board.beforeStart;
+    const noop: Board["beforeStart"] = async () => {};
+    board.beforeStart = noop;
+    try {
+      register();
+      return board.beforeStart !== noop ? board.beforeStart : undefined;
+    } finally {
+      board.beforeStart = saved;
+    }
+  };
   const asanaProxies: vscode.Disposable[] = [];
   const obsidianProxies: vscode.Disposable[] = [];
   const activateAsana = () => {
     for (const p of asanaProxies.splice(0)) p.dispose();
-    ensureAsanaRegistered(context, board, onChange, isVisible);
+    if (!asanaRegistered) {
+      const hook = captureBeforeStart(() => ensureAsanaRegistered(context, board, onChange, isVisible));
+      if (hook) asanaHook = hook;
+    }
   };
   const activateObsidian = () => {
     for (const p of obsidianProxies.splice(0)) p.dispose();
-    ensureObsidianRegistered(context, board, onChange, isVisible);
+    if (!obsidianRegistered) {
+      const hook = captureBeforeStart(() => ensureObsidianRegistered(context, board, onChange, isVisible));
+      if (hook) obsidianHook = hook;
+    }
   };
+  activateAsanaStore = activateAsana;
+  activateObsidianStore = activateObsidian;
 
   if (board && ((src !== "obsidian" && src !== "github" && src !== "none" && hasAsanaProject) || hasAsanaCard)) {
     activateAsana();
@@ -373,15 +403,16 @@ function registerLazyContextStores(context: vscode.ExtensionContext, board: Boar
     }
   }
 
-  if (board && (!asanaRegistered || !obsidianRegistered)) {
-    const prevBeforeStart = board.beforeStart;
+  if (board) {
     board.beforeStart = async (task) => {
       if (task.asana?.gid && !asanaRegistered) activateAsana();
       if (task.obsidian && !obsidianRegistered) activateObsidian();
-      if (board.beforeStart !== lazyBeforeStart) return board.beforeStart(task);
-      return prevBeforeStart?.(task);
+      await baseBeforeStart?.(task);
+      await asanaHook?.(task);
+      await obsidianHook?.(task);
     };
-    const lazyBeforeStart = board.beforeStart;
+  }
+  if (board && (!asanaRegistered || !obsidianRegistered)) {
     context.subscriptions.push(vscode.workspace.onDidChangeConfiguration((e) => {
       if (!asanaRegistered && (e.affectsConfiguration("entomatical.asana") || e.affectsConfiguration("entomatical.contextSource"))) {
         const s = vscode.workspace.getConfiguration("entomatical", vscode.workspace.workspaceFolders?.[0]?.uri);
@@ -395,19 +426,20 @@ function registerLazyContextStores(context: vscode.ExtensionContext, board: Boar
   }
 }
 
-interface PlacedStamp { version: string; extPath: string; mtime: number }
-async function currentPlacementStamp(extensionPath: string, version: string): Promise<PlacedStamp> {
+interface PlacedStamp { version: string; extPath: string; mtime: number; boardPlaced?: boolean }
+async function currentPlacementStamp(extensionPath: string, version: string, boardPlaced?: boolean): Promise<PlacedStamp> {
   let mtime = 0;
   try { mtime = (await fs.promises.stat(path.join(extensionPath, "package.json"))).mtimeMs; } catch { /* ignore */ }
-  return { version, extPath: extensionPath, mtime };
+  return { version, extPath: extensionPath, mtime, ...(boardPlaced !== undefined ? { boardPlaced } : {}) };
 }
-async function stampMatches(stamp: PlacedStamp, requiredTargets: string[]): Promise<boolean> {
+async function readMatchingStamp(stamp: PlacedStamp, requiredTargets: string[], requireBoard = false): Promise<{ matched: boolean; boardPlaced?: boolean }> {
   try {
     const raw = JSON.parse(await fs.promises.readFile(PLACED_STAMP_FILE, "utf8")) as Partial<PlacedStamp>;
-    if (raw.version !== stamp.version || raw.extPath !== stamp.extPath || raw.mtime !== stamp.mtime) return false;
+    if (raw.version !== stamp.version || raw.extPath !== stamp.extPath || raw.mtime !== stamp.mtime) return { matched: false };
+    if (requireBoard && raw.boardPlaced !== true) return { matched: false, boardPlaced: raw.boardPlaced };
     await Promise.all(requiredTargets.map((f) => fs.promises.access(f)));
-    return true;
-  } catch { return false; }
+    return { matched: true, boardPlaced: raw.boardPlaced };
+  } catch { return { matched: false }; }
 }
 async function writePlacementStamp(stamp: PlacedStamp): Promise<void> {
   try {
@@ -421,6 +453,8 @@ export async function activate(context: vscode.ExtensionContext) {
   readOnlyDocsRegistered = false;
   asanaRegistered = false;
   obsidianRegistered = false;
+  activateAsanaStore = () => undefined;
+  activateObsidianStore = () => undefined;
   githubBoard = undefined;
   githubRefreshAt = 0;
   panelsDirty = true;
@@ -514,13 +548,14 @@ export async function activate(context: vscode.ExtensionContext) {
   if (placeFiles) {
     const extVersion = String(context.extension?.packageJSON?.version ?? "");
     const requiredTargets = [
-      WRAPPER,
+      ...wrapperFiles().map(([, target]) => target),
       ...(board ? [codexMod().CODEX_HOOK, path.join(os.homedir(), ".entomatical", "board.js"), board.briefPath, board.watcherPath, board.handoffGuidePath] : []),
     ];
     void (async () => {
       const stamp = await currentPlacementStamp(context.extensionPath, extVersion);
-      if (!(await stampMatches(stamp, requiredTargets))) {
-        placeWrapper(context.extensionPath);
+      const existing = await readMatchingStamp(stamp, requiredTargets, !!board);
+      if (!existing.matched) {
+        const placedOk = placeWrapper(context.extensionPath);
         if (board) {
           codexMod().placeCodexHook(path.join(context.extensionPath, "hook", "hook.js"));
           codexMod().placeCodexHook(path.join(context.extensionPath, "tools", "board.js"), path.join(os.homedir(), ".entomatical", "board.js"));
@@ -528,7 +563,7 @@ export async function activate(context: vscode.ExtensionContext) {
           codexMod().placeCodexHook(path.join(context.extensionPath, "docs", "orchestrator", "WATCHER.md"), board.watcherPath);
           codexMod().placeCodexHook(path.join(context.extensionPath, "docs", "agents", "HANDOFF-FORMAT.md"), board.handoffGuidePath);
         }
-        await writePlacementStamp(stamp);
+        if (placedOk) await writePlacementStamp({ ...stamp, boardPlaced: !!board || existing.boardPlaced === true });
       }
       if (LINUX) {
         warnMemoryWithoutWrapper();
@@ -610,6 +645,8 @@ export async function activate(context: vscode.ExtensionContext) {
     board.orchestratorEnabled = () => vscode.workspace.getConfiguration("entomatical").get<boolean>("orchestrator.enabled", true);
     board.autoTrustFolder = () => vscode.workspace.getConfiguration("entomatical").get<boolean>("terminal.autoTrustFolder", true);
     board.deliverEveryTurns = () => count(vscode.workspace.getConfiguration("entomatical").get<number>("deliver.everyTurns", 3), 3);
+    board.bypassGuardrail = () => vscode.workspace.getConfiguration("entomatical").get<boolean>("terminal.bypassGuardrail", true);
+    board.repeatStopAfter = () => count(vscode.workspace.getConfiguration("entomatical").get<number>("cards.repeatStopAfter", 10), 10);
     // FR2: the vault helpers, from the user's own user settings only. A value a workspace or folder sets (a file in a repo) is not read:
     // it names a program Finish runs.
     board.vaultOf = () => readUserVaultsSetting();
@@ -623,6 +660,7 @@ export async function activate(context: vscode.ExtensionContext) {
     board.maxRunning = maxRunning;
     board.ruleWriter = (prompt, account) => prepareRule(board, prompt, account ?? "", true);
     board.reviewIsLive = id => reviews.has(id);
+    board.planIsLive = id => plans.has(id);
     const applyLimits = () => {
       const config = vscode.workspace.getConfiguration("entomatical");
       const slots = config.get<number>("workflow.localBudget", 3);
@@ -633,13 +671,64 @@ export async function activate(context: vscode.ExtensionContext) {
     };
     applyLimits();
     context.subscriptions.push(vscode.workspace.onDidChangeConfiguration((e) => {
-      if (e.affectsConfiguration("entomatical.workflow.localBudget") || e.affectsConfiguration("entomatical.orchestrator.claimAfterMinutes")) {
+      if (e.affectsConfiguration("entomatical.workflow.localBudget") || e.affectsConfiguration("entomatical.orchestrator.claimAfterMinutes") || e.affectsConfiguration("entomatical.maxRunning")) {
         applyLimits();
         board.refresh();
       }
     }));
     // F95 item 5: the per-machine operator token the user's terminal signs with (~/.entomatical/operator-token, mode 600).
     try { operatorMod().ensureOperatorToken(board.operatorTokenFile); } catch (e) { console.error("Entomatical: operator token", e); }
+    board.metaLordDeliverClosed = async (task, prompt) => { await askCard(board, task, prompt); };
+    board.metaLordFinishRunner = async (task, onProgress) => {
+      const branch = task.branch, reply = board.finalReply(task);
+      const reportStep = (text: string) => {
+        onProgress(text);
+        const liveTask = board.get(task.id);
+        if (liveTask && liveTask.status !== "done") board.update(liveTask, { selfFinish: { step: text } });
+      };
+      try {
+        const notes = await board.complete(
+          task,
+          async () => true,
+          reportStep,
+          async (t) => { await closeClaudeTab(board, t); },
+          undefined,
+          { pick: currentActionPicks().finish },
+        );
+        if (notes === false) throw new Error("Finish was cancelled.");
+        const latest = board.get(task.id) ?? task;
+        if (latest.asana) { activateAsanaStore(); await asanaBoardMod().commentOnFinish(latest, branch, reply); }
+        if (latest.obsidian) { activateObsidianStore(); await obsidianBoardMod().appendOnFinish(latest, branch, reply); }
+        return notes;
+      } finally {
+        const still = board.get(task.id);
+        if (still?.selfFinish) board.update(still, { selfFinish: undefined });
+      }
+    };
+    context.subscriptions.push(board.metaLordEvents.event(async (ev) => {
+      try {
+        if (ev.kind === "e2eSuggested") {
+          const pick = await vscode.window.showWarningMessage(
+            `Entomatical Meta Lord: ${ev.count} completed cards noted skipped tests (limit ${ev.threshold}). Time for a full end-to-end test?`,
+            "Start E2E test card",
+            "Reset counter",
+            "Dismiss",
+          );
+          if (pick === "Start E2E test card") await startMetaLordE2eCard(board, ev.entries);
+          else if (pick === "Reset counter") board.clearMetaLordDeferredTests();
+        } else if (ev.kind === "finishFailedNeedsHuman") {
+          const pick = await vscode.window.showErrorMessage(
+            `Entomatical Meta Lord: Finish of "${ev.title}" needs you — ${ev.error}`,
+            "Open card",
+            SHOW_OUTPUT,
+          );
+          if (pick === "Open card") await report(handle(board, { type: "open", id: ev.taskId }));
+          else if (pick === SHOW_OUTPUT) showErrorLog();
+        }
+      } catch (e) {
+        void vscode.window.showErrorMessage(`Entomatical: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    }));
     context.subscriptions.push(board.onRun(async ({ kind, master, task, text, by, review, failed }) => {
       // F95 item 3: a card asks to take another over; Approve moves it to the asker, Deny tells the asker no.
       if (kind === "takeoverAsked" && task && by) return showTakeoverRequest(board, task, by);
@@ -673,6 +762,9 @@ export async function activate(context: vscode.ExtensionContext) {
     }));
     // F95: a takeover request still waiting from before this window opened gets its Approve and Deny again (the old notification is gone).
     try { board.announceTakeoverAsks(); } catch (e) { console.error("Entomatical: takeover requests", e instanceof Error ? e.message : e); }
+    scheduleBoardTimer(board, () => {
+      if (!disposedBoards.has(board)) void board.bootMetaLordOnStartup().catch((e) => console.error("Entomatical: Meta Lord startup", e));
+    }, 2500);
     board.checks.onResult = (task, passed, error) => {
       if (passed) return void vscode.window.showInformationMessage(`Entomatical: "${task.title}" passed its acceptance checks.`);
       const fix = task.checks?.failure ? ["Fix it"] : [];
@@ -699,6 +791,20 @@ export async function activate(context: vscode.ExtensionContext) {
     context.subscriptions.push(board.onChange(() => { if (!disposedBoards.has(board)) warmAncestry(board); }));
     context.subscriptions.push(
       board.onStatus(async ({ task, from, to, quiet, error }) => {
+        if (task.pendingHandoff && to === "review") {
+          const statusAtMs = Date.parse(task.statusAt ?? task.updatedAt ?? "");
+          if (!Number.isFinite(statusAtMs) || statusAtMs >= task.pendingHandoff.requestedAt - 2000) {
+            if (!quiet && !error && !task.interrupted) {
+              void completePendingHandoffOnReview(board, task).catch((e) => {
+                void vscode.window.showErrorMessage(`Entomatical: ${e instanceof Error ? e.message : e}`);
+              });
+              return;
+            }
+            // Interrupted or API error ended the Write handoff turn: clear pendingHandoff so the card does not stay stuck handing off.
+            const cur = board.get(task.id);
+            if (cur?.pendingHandoff) board.update(cur, { pendingHandoff: undefined });
+          }
+        }
         if (quiet) return; // the scan found the process gone (stopped, killed, VS Code closed) or the turn interrupted at the terminal: not "finished"
         if (task.openedBy && !vscode.workspace.getConfiguration("entomatical").get<boolean>("orchestrator.childNotifications", false)) return; // the run notifies instead (13.2 item 7)
         if (task.finishAsked && to === "needs-input") return; // the self-finish's own needsYou (or the checks' Fix it toast) says it; a second "needs your input" did too (5 November 2026)
@@ -719,6 +825,15 @@ export async function activate(context: vscode.ExtensionContext) {
   context.subscriptions.push(boardView);
   if (typeof localTimeMod().warmHostClock === "function") localTimeMod().warmHostClock(() => boardView.repost());
   if (board) board.sessionsInEditor = () => boardView.hasTab();
+  if (board) {
+    // F187: a card's board.js verbs (focus, rename, mark-done, finish, ...) run its Focus button and menu items as the user's click does.
+    board.uiAction = (m) => runUiAction(board, boardView, m);
+    board.uiMenu = () => {
+      const source = obsidianRegistered ? obsidianBoardMod().contextSource() : activeContextSource();
+      return { asana: asanaRegistered && !!asanaBoardMod().asanaSnapshot(), obsidian: obsidianRegistered && !!obsidianBoardMod().obsidianSnapshot() && source === "obsidian",
+        github: !!githubBoard?.viewState?.()?.available || source === "github" };
+    };
+  }
   // Replace 3 eager FileSystemWatchers on non-existent files with at most 1 watcher when workflows/ exists (saves Linux inotify instances).
   if (board?.repo) {
     const workflowsDir = path.join(board.repo, "workflows");
@@ -726,7 +841,7 @@ export async function activate(context: vscode.ExtensionContext) {
       boardView.markProfilesWatched();
       boardView.markCouncilsWatched();
       const onWorkflowJson = () => { boardView.invalidateProfiles(); boardView.invalidateCouncils(); boardView.bumpCatalog(); boardView.repost(); };
-      const w = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(vscode.Uri.file(workflowsDir), "{profiles,councils}.json"));
+      const w = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(vscode.Uri.file(workflowsDir), `{${PROFILE_FILE},${COUNCIL_FILE}}`));
       context.subscriptions.push(w, w.onDidCreate(onWorkflowJson), w.onDidChange(onWorkflowJson), w.onDidDelete(onWorkflowJson));
     }
     if (personalProfiles && fs.existsSync(personalProfiles)) {
@@ -737,7 +852,7 @@ export async function activate(context: vscode.ExtensionContext) {
   }
   registerLazyContextStores(context, board, () => { boardView.bumpCatalog(); boardView.repost(); }, () => boardView.isVisible());
   registerGithub(context, board, () => { boardView.bumpCatalog(); boardView.repost(); }, () => boardView.isVisible());
-  for (const type of ["rename", "generateTitle", "subtask", "writeHandoff", "switchAccount", "asana", "obsidian", "done", "reopen", "finish", "merge", "discard", "delete", "pauseRun", "resumeRun", "stopRun", "archiveRun", "makeOrchestrator"]) {
+  for (const type of ["rename", "generateTitle", "subtask", "writeHandoff", "handoffContinue", "switchAccount", "asana", "obsidian", "done", "reopen", "finish", "merge", "discard", "delete", "pauseRun", "resumeRun", "stopRun", "archiveRun", "makeOrchestrator"]) {
     context.subscriptions.push(vscode.commands.registerCommand(`entomatical.task.${type}`, (data: { taskId?: string; webview?: string } | undefined) => {
       if (!data?.taskId || !board?.get(data.taskId)) return;
       if (type === "subtask") boardView.cardAction(type, data.taskId, data.webview);
@@ -751,6 +866,10 @@ export async function activate(context: vscode.ExtensionContext) {
     vscode.window.registerWebviewPanelSerializer(BoardView.tabType, boardView),
     vscode.commands.registerCommand("entomatical.openBoardTab", () => boardView.openTab()),
     vscode.commands.registerCommand("entomatical.chooseTheme", () => report(chooseTheme(context.extension?.id ?? "r-spring.entomatical"))),
+    vscode.commands.registerCommand("entomatical.newTask", () => boardView.boardAction("newTask")),
+    vscode.commands.registerCommand("entomatical.searchCards", () => boardView.boardAction("search")),
+    vscode.commands.registerCommand("entomatical.newTaskInTab", () => boardView.boardAction("newTask", true)),
+    vscode.commands.registerCommand("entomatical.searchCardsInTab", () => boardView.boardAction("search", true)),
   );
 
   context.subscriptions.push(accountsMod().onAccountsChanged(() => { boardView.bumpCatalog(); board?.refresh(); }));
@@ -999,6 +1118,12 @@ export function deactivate() {
     for (const c of reviews.values()) c.abort(reason);
     reviews.clear();
   }
+  if (plans.size) {
+    // Each planner's card says it was interrupted and offers Plan again (planCard's own catch writes it).
+    const reason = planHelperMod().PLAN_INTERRUPTED;
+    for (const c of plans.values()) c.abort(reason);
+    plans.clear();
+  }
   clearSettingRelay();
   codexRelayMod().relay?.dispose?.();
   // Dispose any tracked agyTerminal watchers/timers without eagerly loading agyTerminal if never used.
@@ -1016,7 +1141,8 @@ export function deactivate() {
   githubBoard?.reset();
   githubBoard = undefined;
   githubRefreshAt = 0;
-  plannerTemplates.clear();
+  plannerMethodText = undefined;
+  plannerPreviews.clear();
   helpersPrunedAt.clear();
   ancestry.clear();
   ancestryTried.clear();
@@ -1024,13 +1150,13 @@ export function deactivate() {
   for (const b of boards) disposeBoardLifecycle(b);
   return Promise.allSettled([...boards.map((b) => b.shutdown?.()), Promise.resolve(endDictation())]).then(() => undefined);
 }
-// Refine draft, Improve prompt and Review (F97) each show in their own editor tab (src/helper-tab.ts). Made on first use;
+// Refine draft and Review (F97) each show in their own editor tab (src/helper-tab.ts). Made on first use;
 // the board view sets the extension's folder it needs.
 let helperTabs: HelperTabs | undefined, helperTabsUri: vscode.Uri | undefined;
 let headlessActivity: HeadlessActivity | undefined;
-const tabs = () => (helperTabs ??= new (helperTabMod().HelperTabs)(helperTabsUri!));
+const tabs = () => (helperTabs ??= new (helperTabMod().HelperTabs)(helperTabsUri!, ensureReadOnlyDocs));
 
-type HelperReceipt = { kind: "improve" | "refine"; file: string };
+type HelperReceipt = { kind: "refine"; file: string };
 
 // Refine has no saved candidate. Key its run folder by request so another view can recover the finished receipt.
 const refineDir = (boardDir: string, requestId: string) =>
@@ -1044,7 +1170,7 @@ const HELPER_MAX_DIRS = 200;
 const HELPER_RUN_DIR = /^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|refine-[0-9a-f]{64})$/i;
 const helpersPrunedAt = new Map<string, number>();
 
-/** Periodically prunes old per-call `helpers/<uuid>` and `helpers/refine-*` run folders asynchronously without touching `done-bindings` or `improve-candidates`. */
+/** Periodically prunes old per-call `helpers/<uuid>` and `helpers/refine-*` run folders asynchronously without touching `done-bindings`. */
 function pruneHelpers(boardDir: string) {
   const now = Date.now();
   if (now - (helpersPrunedAt.get(boardDir) ?? 0) < HELPER_PRUNE_INTERVAL_MS) return;
@@ -1053,6 +1179,7 @@ function pruneHelpers(boardDir: string) {
 }
 async function pruneHelpersAsync(boardDir: string, now: number) {
   const root = path.join(boardDir, "helpers");
+  await fs.promises.rm(path.join(root, "improve-candidates"), { recursive: true, force: true }).catch(() => undefined); // Improve prompt's store, removed 8 Dec 2026
   let entries: fs.Dirent[];
   try { entries = await fs.promises.readdir(root, { withFileTypes: true }); } catch { return; }
   const kept: { full: string; mtimeMs: number }[] = [];
@@ -1087,17 +1214,6 @@ function recordProvenance(board: Board, m: Record<string, unknown>, task: string
   const helpers = (Array.isArray(m.helpers) ? m.helpers : []).map((h) => {
     const known = receipts.get(h?.requestId);
     if (known && known.kind === h.kind) return { kind: known.kind, edited: h.edited === true, receipt: path.relative(board.dir, known.file) };
-    // A restored draft carries its request ID. Improve already saves the output and its receipt under that ID.
-    if (!known && h?.kind === "improve") {
-      const candidate = compileMod().loadCandidate(board.dir, h.requestId);
-      if (candidate?.version === 1 && typeof candidate.text === "string" && typeof candidate.receipt === "string") {
-        const receipt = path.normalize(candidate.receipt);
-        const parts = receipt.split(path.sep);
-        const inHelpers = parts.length === 3 && parts[0] === "helpers" && parts[2] === "compile-receipt.json";
-        return { kind: "improve", edited: h.edited === true || candidate.text !== text,
-          receipt: inHelpers && fs.existsSync(path.join(board.dir, receipt)) ? receipt : null };
-      }
-    }
     if (!known && h?.kind === "refine" && typeof h.requestId === "string") {
       const file = path.join(refineDir(board.dir, h.requestId), "refine-receipt.json");
       try {
@@ -1213,6 +1329,7 @@ class BoardView implements vscode.WebviewViewProvider, vscode.WebviewPanelSerial
   private watchedCouncils = false;
   private cachedProfiles?: { accountsKey: string; at: number; value: ReturnType<typeof profileView> };
   private cachedCouncils?: { at: number; value: ReturnType<typeof councilView> };
+  private cachedInstructionWarnings?: { repo: string; at: number; value: ReturnType<ReturnType<typeof mcpHealthMod>["checkInstructionFileSizes"]> };
   private cachedDailyUsage?: { sig: string; value: ReturnType<ReturnType<typeof usageHistoryMod>["dailyUsageRollup"]> };
   private readonly planReadyCache = new Map<string, { at: number; ready: boolean }>();
   private catalogRev = 0;
@@ -1226,6 +1343,62 @@ class BoardView implements vscode.WebviewViewProvider, vscode.WebviewPanelSerial
   cardAction(type: string, id: string, source?: string) {
     const tab = source ? source === BoardView.tabType : this.panel?.active;
     void (tab && this.panel ? this.panel.webview : this.view?.webview ?? this.panel?.webview)?.postMessage({ cardAction: { type, id } });
+  }
+  // New task and Search cards on a title bar (Lanes has no row of them on the board). `inTab`: the board tab's title bar. Otherwise
+  // the board view's title bar or the Command Palette: the view, or the tab while the view is not showing. Focus goes to the
+  // board first, so that what is typed next reaches the composer.
+  /** F187: bring the board up (the view, or the tab while the view is not showing), for a card's `board.js focus` of an in-card terminal. */
+  showBoard() {
+    const tab = !this.view?.visible ? this.panel : undefined;
+    if (tab) tab.reveal(); else if (this.view) this.view.show?.(false); else void vscode.commands.executeCommand("entomatical.board.focus");
+  }
+  boardAction(type: "newTask" | "search", inTab = false) {
+    const tab = inTab || !this.view?.visible ? this.panel : undefined;
+    const target = tab ?? this.view;
+    if (!target) { void vscode.commands.executeCommand("entomatical.board.focus"); return; } // the board was never opened in this window: show it
+    if (type === "search" && this.search?.webview === target.webview) { this.search.box.hide(); return; } // a second press ends the search
+    if (tab) tab.reveal(); else this.view?.show?.(false);
+    void target.webview.postMessage({ boardAction: type });
+  }
+
+  // Lanes's search box (F156). A title bar takes buttons only, so Search cards opens VS Code's own input box at the top of the
+  // window: the one text box the host can show up there. The board answers the press with what it holds (searchCards); the box sends
+  // every change back (boardSearch) and stays open while cards are used. Closing it (Escape, or another quick input) clears the search
+  // and the filters, so the board is filtered only while the box says so.
+  private search?: { webview: vscode.Webview; box: vscode.InputBox };
+  private openSearch(webview: vscode.Webview, m: { query?: unknown; filters?: unknown }) {
+    const box = vscode.window.createInputBox();
+    const query = typeof m.query === "string" ? m.query : "";
+    box.title = "Search cards";
+    box.placeholder = "Title, session label, id, account, model, provider or status";
+    box.value = query;
+    box.valueSelection = [0, query.length];
+    box.ignoreFocusOut = true;
+    box.buttons = [{ iconPath: new vscode.ThemeIcon("filter"), tooltip: "Filters" }];
+    const search = { webview, box };
+    this.search = search; // showing this box hides an earlier one, whose onDidHide ends that board's search
+    this.syncSearch(webview, m);
+    const post = (message: object) => { try { void webview.postMessage(message); } catch { /* the board was closed */ } };
+    box.onDidChangeValue((value) => post({ boardSearch: { query: value } }));
+    box.onDidTriggerButton(() => post({ boardAction: "filters" }));
+    // Enter: on to the cards. The box stays, since it is what says the board is filtered.
+    box.onDidAccept(() => { if (this.panel?.webview === webview) this.panel.reveal(); else this.view?.show?.(false); });
+    box.onDidHide(() => {
+      if (this.search === search) this.search = undefined;
+      if (this.search?.webview !== webview) post({ boardSearch: { open: false } });
+      box.dispose();
+    });
+    box.show();
+    post({ boardSearch: { query } }); // the board filters from here on
+  }
+  private syncSearch(webview: vscode.Webview, m: { query?: unknown; filters?: unknown }) {
+    const s = this.search;
+    if (s?.webview !== webview) return;
+    const filters = typeof m.filters === "number" && m.filters > 0 ? Math.floor(m.filters) : 0;
+    s.box.prompt = filters
+      ? `${filters} ${filters === 1 ? "filter is" : "filters are"} on. Escape clears the search and the filters.`
+      : "Escape clears the search.";
+    if (typeof m.query === "string" && m.query !== s.box.value) s.box.value = m.query;
   }
   hasTab() { return !!this.panel; }
   sidebarVisible() { return !!this.view?.visible; }
@@ -1450,10 +1623,9 @@ class BoardView implements vscode.WebviewViewProvider, vscode.WebviewPanelSerial
     if (this.disposed || !client.visible()) return;
     if (client.missedFull) {
       this.refresh.now();
-    } else if (client.missedAccounts) {
-      this.repostAccounts();
     } else {
       this.refresh.shown();
+      if (client.missedAccounts) this.repostAccounts();
     }
     client.resyncTerminals?.();
     if (asanaRegistered) asanaBoardMod().refreshAsanaIfStale?.();
@@ -1485,7 +1657,9 @@ class BoardView implements vscode.WebviewViewProvider, vscode.WebviewPanelSerial
       vscode.workspace.onDidChangeConfiguration?.((e) => {
         if (e.affectsConfiguration("claudeCode.environmentVariables")) { this.invalidateProfiles(); this.bumpCatalog(); tick(); return; }
         if (e.affectsConfiguration("entomatical.autoStart") || e.affectsConfiguration("entomatical.cards") || e.affectsConfiguration("entomatical.theme") || e.affectsConfiguration("entomatical.agentColors") || e.affectsConfiguration("entomatical.usageMeter")
-          || appearanceMod().APPEARANCE_SECTIONS.some((s) => e.affectsConfiguration(s))) tick();
+          || e.affectsConfiguration("entomatical.orchestrator.enabled") || e.affectsConfiguration("entomatical.deliver.everyTurns")
+          || e.affectsConfiguration("entomatical.metaLord")
+          || appearanceMod().APPEARANCE_SECTIONS?.some((s) => e.affectsConfiguration(s))) tick();
       }),
       // F178: a colour preset has a dark and a light palette, and steps aside in high contrast.
       vscode.window.onDidChangeActiveColorTheme?.(() => tick()),
@@ -1549,7 +1723,7 @@ class BoardView implements vscode.WebviewViewProvider, vscode.WebviewPanelSerial
 
   private profilesFor(board: Board, accountsKey: string) {
     const now = Date.now();
-    if (this.cachedProfiles && this.cachedProfiles.accountsKey === accountsKey && (this.watchedProfiles || now - this.cachedProfiles.at < 2_000)) {
+    if (this.cachedProfiles && this.cachedProfiles.accountsKey === accountsKey && now - this.cachedProfiles.at < 2_000) {
       return this.cachedProfiles.value;
     }
     const value = profileView(board);
@@ -1564,6 +1738,16 @@ class BoardView implements vscode.WebviewViewProvider, vscode.WebviewPanelSerial
     }
     const value = councilView(board);
     this.cachedCouncils = { at: now, value };
+    return value;
+  }
+
+  private instructionWarningsFor(board: Board) {
+    const now = Date.now();
+    if (this.cachedInstructionWarnings && this.cachedInstructionWarnings.repo === board.repo && now - this.cachedInstructionWarnings.at < 2_000) {
+      return this.cachedInstructionWarnings.value;
+    }
+    const value = mcpHealthMod().checkInstructionFileSizes(board.repo);
+    this.cachedInstructionWarnings = { repo: board.repo, at: now, value };
     return value;
   }
 
@@ -1637,6 +1821,7 @@ class BoardView implements vscode.WebviewViewProvider, vscode.WebviewPanelSerial
       const slimChecks = t.checks
         ? (showCheckFailure || !t.checks.failure ? t.checks : { ...t.checks, failure: { lines: [], tail: "" } })
         : undefined;
+      const checkReceipt = t.checks?.run ? checksMod().summarizeCheckRun(t) : undefined;
 
       const slimPlan = t.plan && !t.approved ? t.plan : undefined;
       const doing = board.doingOf(t);
@@ -1659,10 +1844,10 @@ class BoardView implements vscode.WebviewViewProvider, vscode.WebviewPanelSerial
         plan: slimPlan,
         completion: slimCompletion,
         checks: slimChecks,
+        checkReceipt,
         doneReview: undefined,
         doneReviewRun: undefined,
-        spec: undefined,
-        specSummary: t.spec ? compileMod().specSummary(t.spec) : undefined,
+        spec: undefined, // an old card's Improve specification is not sent
         profileBlocked: t.profile ? board.profileProblem?.(t) : undefined,
         governed: undefined,
         governedView: board.governedViewOf?.(t),
@@ -1695,10 +1880,21 @@ class BoardView implements vscode.WebviewViewProvider, vscode.WebviewPanelSerial
         codexPanelControls,
         codexEditorTurn,
         planReady,
+        mcpHealth: board.mcpHealthOf?.(t),
       };
 
       const bRev = typeof boardCardRevFn === "function" ? boardCardRevFn.call(board, t.id) : undefined;
-      const sigExtra = `${partsKey}|${isResuming ? 1 : 0}|${planReady ? 1 : 0}|${codexPanelControls ? 1 : 0}|${codexEditorTurn ? 1 : 0}|${doing?.at ?? ""}|${doing?.text ?? ""}|${lastEventAt ?? ""}|${partialReply ?? ""}|${activity?.total ?? ""}|${activity?.windowEnd ?? ""}|${activity?.context?.tokens ?? ""}|${activity?.context?.percent ?? ""}|${activity?.todos.length ?? ""}|${activity?.touchedFiles.length ?? ""}|${activity?.children.length ?? ""}|${vaultStatus ?? ""}`;
+      const sigExtra = bRev !== undefined ? JSON.stringify({
+        partsKey, resuming: dto.resuming, planReady: dto.planReady, codexPanelControls: dto.codexPanelControls,
+        codexEditorTurn: dto.codexEditorTurn, doing: dto.doing, lastEventAt: dto.lastEventAt, partialReply: dto.partialReply,
+        replyStatus: dto.replyStatus, reply: dto.reply, prompts: dto.prompts, subagents: dto.subagents,
+        timeline: dto.timeline, finalReply: dto.finalReply, activity: dto.activity, vaultStatus: dto.vaultStatus,
+        run: dto.run, governedView: dto.governedView, profileBlocked: dto.profileBlocked, waiting: dto.waiting,
+        readiness: dto.readiness, queueWait: dto.queueWait, controllerTitle: dto.controllerTitle,
+        repeating: dto.repeating, runModel: dto.runModel, sessionModelLabel: dto.sessionModelLabel,
+        notInMain: dto.notInMain, countsWork: dto.countsWork, delivers: dto.delivers,
+        idleBackground: dto.idleBackground, cost: dto.cost, mcpHealth: dto.mcpHealth, checkReceipt: dto.checkReceipt,
+      }) : "";
       dto._rev = this.revForCard(t.id, bRev, dto, sigExtra);
       return dto;
     }) : [];
@@ -1721,6 +1917,9 @@ class BoardView implements vscode.WebviewViewProvider, vscode.WebviewPanelSerial
     const agyListed = board && typeof acpMod().antigravityListed === "function" ? acpMod().antigravityListed() : undefined;
     const agyEfforts = board && typeof acpMod().antigravityGrouped === "function"
       ? Object.fromEntries(acpMod().antigravityGrouped().map((m) => [m.id, m.efforts]))
+      : undefined;
+    const agyOrchestrator = board && typeof acpMod().antigravityOrchestratorOptions === "function"
+      ? acpMod().antigravityOrchestratorOptions()
       : undefined;
     const asanaOut = asana && { project: asana.project, generation: asana.generation, projectName: asana.projectName, error: asana.error, truncated: asana.truncated,
       tasks: asana.tasks.map((t) => ({ gid: t.gid, name: t.name })) };
@@ -1760,10 +1959,11 @@ class BoardView implements vscode.WebviewViewProvider, vscode.WebviewPanelSerial
       autoStart: vscode.workspace.getConfiguration("entomatical").get<boolean>("autoStart", true), // off: the Haiku title tickbox has nothing to do
       cards: parts, // F130: which optional parts each card draws
       look: boardLook(), // entomatical.theme: how the board lays out its cards
+      metaLordLook: metaLordLook(), // entomatical.metaLord.look: crown | drawer | dock
       // entomatical.agentColors.*: custom provider colours (empty keys use board.css defaults, or the colour preset's, F178)
-      agentColors: { ...appearanceMod().presetAgentColors(readSetting, colorThemeKind()), ...agentColors() },
+      agentColors: { ...(appearanceMod().presetAgentColors?.(readSetting, colorThemeKind()) ?? {}), ...agentColors() },
       usageMeter: usageMeterSettings(), // entomatical.usageMeter.*: traffic-light thresholds (75/85) and optional bar colours
-      appearance: appearanceMod().resolveAppearance(readSetting, colorThemeKind()), // F178: entomatical.appearance.* and the colour groups
+      appearance: appearanceMod().resolveAppearance?.(readSetting, colorThemeKind()), // F178: entomatical.appearance.* and the colour groups
       // F140: the new-task menus start on these; with entomatical.newTask.rememberLastUsed off, on the defaults.
       lastUsed: vscode.workspace.getConfiguration("entomatical").get<boolean>("newTask.rememberLastUsed", true) ? workspaceMemo?.get(LAST_USED_KEY) : undefined,
       activeAccount: claudeDefaultName(),
@@ -1779,8 +1979,7 @@ class BoardView implements vscode.WebviewViewProvider, vscode.WebviewPanelSerial
             orchestratorEnabled: board.orchestratorEnabled(),
             deliverEveryTurns: board.deliverEveryTurns(), // the card's "Not in main folder yet" mouse-over counts down to it
             archived, // the Done footer's Archived runs (F75)
-            planningPrompt: plannerPrompt(board.repo), // Plan first's preview (F99); the webview fills {{task}} as the user types
-            planningPromptCodex: plannerPrompt(board.repo, undefined, true), // the same for a Codex account (Astra at ultra effort)
+            planningPrompt: plannerPrompt(board), // Plan first's preview (F99); the webview fills {{task}} as the user types
             live: board.live(),
             own: board.own(),
             firstTurn: board.firstTurn(), // Codex first turns in the background expose Stop.
@@ -1788,6 +1987,7 @@ class BoardView implements vscode.WebviewViewProvider, vscode.WebviewPanelSerial
             accounts: boardAccounts.map((a) => a.name),
             profiles, // phase 2: absent until a profile file exists
             councils, // phase 5: absent until workflows/councils.json exists
+            instructionWarnings: this.instructionWarningsFor(board),
             externalProviders: Object.fromEntries(accountsMod().externalProviderAccounts().map((a) => [a.name, a.provider])),
             // F131: the providers whose ordinary cards open in an extension panel in this window, each with that panel's name; the
             // form then leaves Card terminal free for them.
@@ -1810,9 +2010,29 @@ class BoardView implements vscode.WebviewViewProvider, vscode.WebviewPanelSerial
             antigravityModels: agyModels,
             antigravityEfforts: agyEfforts,
             antigravityListed: agyListed,
+            antigravityOrchestrator: agyOrchestrator,
             helperModels: helperModels(),
             // F102: each helper button's right-click pick; an action left out runs on its defaults.
             actionPicks: currentActionPicks(),
+            metaLord: (() => {
+              const cfg = board.metaLordConfig();
+              const card = board.metaLordCard();
+              const liveIds = new Set(board.live());
+              const watchedCount = board.tasks.filter((t) => !t.metaLord && !t.metaLordMuted && !t.cancelled && t.status !== "done").length;
+              const dt = board.metaLordDeferredTests();
+              return {
+                config: cfg,
+                cardId: card?.id ?? null,
+                cardStatus: card?.status ?? null,
+                live: !!(card && liveIds.has(card.id)),
+                starting: !!(card && board.isStarting(card.id)),
+                brainLimit: !!(card && board.taskLimit?.(card)),
+                watchedCount,
+                log: board.metaLordLog(30),
+                deferredTests: { count: dt.entries.length, threshold: cfg.deferredTestThreshold, entries: dt.entries },
+                activeFinishes: [...board.completing.entries()].map(([id, verb]) => ({ id, title: board.get(id)?.title ?? id, verb })),
+              };
+            })(),
           }
         : { tasks: [], live: [], own: [], accounts: [], codex: { accounts: [], models: [] }, setup: true, error: `Entomatical needs a saved workspace with a git repository folder. ${setupMissing.join(" ")} Set up does it and reopens the window.` }),
     };
@@ -1855,7 +2075,7 @@ ${own.styles.map((f) => `<link rel="stylesheet" href="${uri(f)}">`).join("")}<li
     const post = () => this.refresh.now();
     const terminals = (board as unknown as { cardTerminals?: {
       onData: (listener: (event: { id: string; generation: string; data: string }) => void) => vscode.Disposable;
-      onState: (listener: (event: object) => void) => vscode.Disposable;
+      onState: (listener: (event: { id: string; retired?: boolean }) => void) => vscode.Disposable;
       attach: (id: string) => object | undefined;
       input: (id: string, generation: string, data: string, user?: boolean) => void;
       resize: (id: string, generation: string, cols: number, rows: number) => void;
@@ -1878,7 +2098,7 @@ ${own.styles.map((f) => `<link rel="stylesheet" href="${uri(f)}">`).join("")}<li
           if (!board?.get(id)) continue;
           try {
             const snap = terminals.attach(id);
-            if (snap) void webview.postMessage({ type: "terminalState", ...snap });
+            void webview.postMessage({ type: "terminalState", ...(snap ?? { id, state: "unavailable" }) });
           } catch { /* board ownership or terminal ended */ }
         }
       },
@@ -1896,7 +2116,10 @@ ${own.styles.map((f) => `<link rel="stylesheet" href="${uri(f)}">`).join("")}<li
         void webview.postMessage({ type: "terminalData", ...event });
       }),
       terminals?.onState((event) => {
-        if (!share.visible()) return;
+        if (!share.visible()) {
+          if (!event.retired) share.terminalDirty.add(event.id);
+          return;
+        }
         void webview.postMessage({ type: "terminalState", ...event });
       }),
       board?.onCardFocus?.((event) => void webview.postMessage({ type: "terminalFocus", ...event })),
@@ -1916,6 +2139,7 @@ ${own.styles.map((f) => `<link rel="stylesheet" href="${uri(f)}">`).join("")}<li
       for (const s of subs) s?.dispose?.();
       subs.length = 0;
       endDictation(webview);
+      if (this.search?.webview === webview) this.search.box.hide(); // its board is gone
     };
     this.attachments.add(cleanup);
     subs.push(host.onDidDispose(cleanup));
@@ -1939,6 +2163,10 @@ ${own.styles.map((f) => `<link rel="stylesheet" href="${uri(f)}">`).join("")}<li
         return void vscode.commands.executeCommand("entomatical.setUpWorkspace", opts); // F126
       }
       if (m.type === "chooseTheme") { void vscode.commands.executeCommand("entomatical.chooseTheme"); return; } // the board's Theme button
+      // Lanes's search box, VS Code's own (openSearch): the board's answer to Search cards, what the board changed, and its Escape.
+      if (m.type === "searchCards") { this.openSearch(webview, m); return; }
+      if (m.type === "searchState") { this.syncSearch(webview, m); return; }
+      if (m.type === "searchClose") { if (this.search?.webview === webview) this.search.box.hide(); return; }
       if (m.type === "openSettings") {
         if (typeof m.topic === "string" && /^[\w.-]+$/.test(m.topic)) void vscode.commands.executeCommand("workbench.action.openSettings", `entomatical.${m.topic}`);
         else void vscode.commands.executeCommand("entomatical.openSettings");
@@ -1965,6 +2193,29 @@ ${own.styles.map((f) => `<link rel="stylesheet" href="${uri(f)}">`).join("")}<li
         void webview.postMessage({ insertPrompt: handoffsMod().handoffPrompt(file, text) });
         return;
       }
+      if (m.type === "promptButton") {
+        // F180: Fix, Build, Review or Investigate. The box's words, or a pick from this workspace when it is empty, become a full prompt
+        // with the context the board can read without a model (src/prompt-buttons.ts). It lands in the box; nothing starts.
+        // What was only found by matching words is held back until one small model call has said which of it bears on the request
+        // (checkPromptLeads); with entomatical.prompts.checkLeads off it goes in at once, unchecked.
+        const pb = promptButtonsMod(), kind = pb.promptKind(m.kind);
+        if (!board || !kind) return;
+        try {
+          const ctx = { repo: board.repo, dir: board.dir, tasks: board.tasks, cli: path.join(os.homedir(), ".entomatical", "board.js") };
+          const draft = typeof m.draft === "string" ? m.draft : "";
+          let subject: import("./prompt-buttons").Subject | undefined = m.subject && typeof m.subject.text === "string" ? m.subject : draft.trim() ? { text: draft.trim() } : undefined;
+          subject ??= await pickPromptSubject(kind, pb.subjectChoices(ctx, kind));
+          if (!subject?.text.trim()) return;
+          const started = Date.now(), built = pb.buildPrompt(ctx, kind, subject), previous = typeof m.previous === "string" ? m.previous : draft;
+          const check = vscode.workspace.getConfiguration("entomatical").get<boolean>("prompts.checkLeads", true) ? pb.leadCheck(ctx, kind, subject) : undefined;
+          if (check) {
+            const sure = built.parts.filter((p) => !p.guess), token = cryptoMod().randomUUID();
+            void webview.postMessage({ builtPrompt: { ...built, parts: sure, text: pb.promptText(built.instruction, sure), ms: Date.now() - started, previous, checking: { token, by: pb.leadCheckModel().name } } });
+            void checkPromptLeads(board, webview, token, check, built.parts.filter((p) => p.guess), m.account);
+          } else void webview.postMessage({ builtPrompt: { ...built, ms: Date.now() - started, previous } });
+        } catch (e) { void vscode.window.showErrorMessage(`Entomatical: could not write the ${kind} prompt: ${e instanceof Error ? e.message : String(e)}`); }
+        return;
+      }
       if (m.type === "attach" || m.type === "attachData") {
         if (!board || typeof m.target !== "string") return;
         try {
@@ -1975,7 +2226,15 @@ ${own.styles.map((f) => `<link rel="stylesheet" href="${uri(f)}">`).join("")}<li
             files = (picked ?? []).map((u) => u.fsPath);
           } else ({ files, notes } = att.saveAttachments(board.dir, m.files, m.tooLarge));
           if (notes.length) void vscode.window.showWarningMessage(`Entomatical: ${notes.join(" ")}`);
-          if (files.length) void webview.postMessage({ attached: { target: m.target, text: att.attachmentText(files) } });
+          if (files.length) {
+            const targetId = m.target === "new" ? "" : m.target.replace(/^(?:follow[-_]?up|card|task):/i, "");
+            const targetTask = targetId ? board.get(targetId) : undefined;
+            const rawText = att.attachmentText(files);
+            const attachedText = targetTask?.provider === "codex"
+              ? att.translateAttachmentText(rawText, (p) => codexMod().toCodexPath(p))
+              : rawText;
+            void webview.postMessage({ attached: { target: m.target, text: attachedText } });
+          }
         } catch (e) { void vscode.window.showErrorMessage(`Entomatical: could not attach: ${e instanceof Error ? e.message : String(e)}`); }
         return;
       }
@@ -2018,6 +2277,7 @@ ${own.styles.map((f) => `<link rel="stylesheet" href="${uri(f)}">`).join("")}<li
         // A reloaded webview has marked its running helpers interrupted, so their calls are stopped too (F19-3 in session 3482f4's review).
         for (const controller of helpers.values()) { controller.abort(); allHelpers.delete(controller); }
         helpers.clear();
+        if (this.search?.webview === webview) void webview.postMessage({ boardSearch: { query: this.search.box.value } }); // the search box outlived the reload
         share.lastSentRev = 0;
         share.lastSentCardRevs.clear();
         share.lastSentOrder = [];
@@ -2080,7 +2340,7 @@ ${own.styles.map((f) => `<link rel="stylesheet" href="${uri(f)}">`).join("")}<li
         } catch (e) { void vscode.window.showErrorMessage(`Entomatical: ${e instanceof Error ? e.message : String(e)}`); }
         return;
       }
-      // the user, 4 Nov 2026: Refine draft and Improve prompt run visibly, each in its own editor tab beside the board, which
+      // the user, 4 Nov 2026: Refine draft runs visibly, in its own editor tab beside the board, which
       // stays usable meanwhile. The tab streams each model's thinking and answer. Results still go back to the board's draft box below.
       const helperTab = (kind: HelperKind, controller: AbortController, detail: string) => {
         const target = typeof m.id === "string" && m.id ? m.id : "new";
@@ -2089,7 +2349,7 @@ ${own.styles.map((f) => `<link rel="stylesheet" href="${uri(f)}">`).join("")}<li
           title: helperTabMod().helperTitle(kind, board?.tasks.find((t) => t.id === target)?.title),
           draft: typeof m.draft === "string" ? m.draft : "", answers: typeof m.answers === "string" ? m.answers : "" }, boardKey);
       };
-      const policyFor = (claudeNames: string[], action: "refine" | "improve") => { try {
+      const policyFor = (claudeNames: string[], action: "refine") => { try {
         return textActionsMod().helperPolicy(pickedAccount(board, action, m.account), claudeNames, { accounts: codexMod().codexAccounts().map(a => a.name), models: codexMod().codexModels() }, acpHelperAccounts(board), currentActionPicks()[action]); }
         catch (e) { return { error: e instanceof Error ? e.message : String(e) }; } };
       const detailOf = (p: ReturnType<typeof policyFor>) => ("error" in p ? String(m.account ?? "") : isAcpProvider(p.provider) ? `Uses the agent's default model · ${p.account}` : `${p.model} · ${p.effort} effort · ${p.account}`);
@@ -2117,7 +2377,8 @@ ${own.styles.map((f) => `<link rel="stylesheet" href="${uri(f)}">`).join("")}<li
           }
           const inventory = jobsMod().projectInventory(board.repo), draftText = handoff ? handoff.draft : boxText;
           const lintMod = promptLintMod();
-          for (const f of lintMod.lintText(handoff ? handoff.text : draftText, inventory)) tab.line(`Check the draft: ${f.message} (${f.text})`);
+          const instructionLint = lintMod.lintInstructionFiles(board.repo);
+          for (const f of [...lintMod.lintText(handoff ? handoff.text : draftText, inventory), ...instructionLint]) tab.line(`Check the draft: ${f.message} (${f.text})`);
           pruneHelpers(board.dir);
           const dir = refineDir(board.dir, m.requestId);
           fs.mkdirSync(path.dirname(dir), { recursive: true });
@@ -2127,7 +2388,7 @@ ${own.styles.map((f) => `<link rel="stylesheet" href="${uri(f)}">`).join("")}<li
             executorLine(board, m), handoff ? { path: handoff.path, text: handoff.text } : undefined);
           if (result.note) { useFallbackAccount(result.configDir ?? "", configDir, result.note); tab.line(result.note); }
           if (result.receipt) rememberReceipt(m.requestId, { kind: "refine", file: result.receipt });
-          const lint = result.value.kind === "revision" ? lintMod.lintProposal(handoff ? handoff.text : draftText, result.value.revision, inventory) : [];
+          const lint = result.value.kind === "revision" ? [...lintMod.lintProposal(handoff ? handoff.text : draftText, result.value.revision, inventory), ...instructionLint] : instructionLint;
           const ht = helperTabMod();
           const view = ht.refineView(result.value);
           const used = ht.usageNote(result.usage);
@@ -2142,48 +2403,6 @@ ${own.styles.map((f) => `<link rel="stylesheet" href="${uri(f)}">`).join("")}<li
         finally { clearTimeout(timer); helpers.delete(m.requestId); allHelpers.delete(controller); }
         return;
       }
-      if (m.type === "compile") {
-        if (!board || typeof m.requestId !== "string" || helpers.has(m.requestId)) return;
-        const controller = new AbortController(); helpers.set(m.requestId, controller); allHelpers.add(controller);
-        let timedOut = false;
-        const timer = setTimeout(() => { timedOut = true; controller.abort(); }, 600_000);
-        timer.unref?.();
-        const target = "new";
-        let tab: ReturnType<typeof helperTab> | undefined;
-        try {
-          const policy = policyFor(boardMod().accounts().filter((a) => !a.provider).map(a => a.name), "improve");
-          tab = helperTab("improve", controller, detailOf(policy));
-          if ("error" in policy) throw new Error(policy.error);
-          const { model, effort } = policy;
-          tab.line(`Model: ${policy.source}.`);
-          const dir = helperRunDir(board.dir);
-          const { configDir, via, fallback } = helperRoute(board, policy.account, policy.provider);
-          const inventory = jobsMod().projectInventory(board.repo);
-          const comp = compileMod();
-          const result = await comp.compileDraft(dir, typeof m.draft === "string" ? m.draft : "", typeof m.answers === "string" ? m.answers : "",
-            configDir, model, effort, controller.signal, fallback, via,
-            { executor: executorLine(board, m), context: refineContextMod().refinementContext(board.repo) }, tab);
-          if (result.note) { useFallbackAccount(result.configDir ?? "", configDir, result.note); tab.line(result.note); }
-          rememberReceipt(m.requestId, { kind: "improve", file: result.receipt });
-          const controls = comp.controlsOf(m);
-          let bindable = false;
-          try { bindable = !!comp.saveCandidate(board.dir, m.requestId, target, typeof m.draft === "string" ? m.draft : "", typeof m.answers === "string" ? m.answers : "", controls, result); }
-          catch (e) { tab.line(`The improved specification could not be saved, so Add task will send the text without it: ${e instanceof Error ? e.message : String(e)}`); }
-          const lint = result.rendered ? promptLintMod().lintProposal(typeof m.draft === "string" ? m.draft : "", result.rendered.text, inventory, result.record) : [];
-          const ht = helperTabMod();
-          const improved = ht.improveView({ ...result, lint }), used = ht.usageNote(result.usage);
-          tab.finish({ ...improved, notes: [...improved.notes, ...(used ? [used] : [])] }, result.model);
-          void webview.postMessage({ compilation: { requestId: m.requestId, target, original: m.draft, status: result.record.status, record: result.record,
-            rendered: result.rendered, conflicts: result.record.conflicts, dropped: result.dropped, sourceOnly: result.sourceOnly, quarantined: result.quarantined,
-            oversize: result.oversize, lint, tally: result.tally, model: result.model, effort, promptVersion: result.promptVersion, controls, bindable } });
-        } catch (e) {
-          const message = timedOut ? "Stopped after ten minutes without an answer." : e instanceof Error ? e.message : String(e);
-          tab?.fail(message, controller.signal.aborted && !timedOut);
-          void webview.postMessage({ compilation: { requestId: m.requestId, target, error: message } });
-        }
-        finally { clearTimeout(timer); helpers.delete(m.requestId); allHelpers.delete(controller); }
-        return;
-      }
       try {
         if (m.type === "cancelPlan") { selectedPlan = undefined; selectionId = ""; preview = undefined; return; }
         if (m.type === "runPlan") {
@@ -2193,7 +2412,10 @@ ${own.styles.map((f) => `<link rel="stylesheet" href="${uri(f)}">`).join("")}<li
         }
         if (m.type === "getPlanPresets" || m.type === "savePlanPreset" || m.type === "renamePlanPreset" || m.type === "deletePlanPreset") {
           if (!selectedPlan || m.selectionId !== selectionId) return;
-          const presets = state.get<PlanPreset[]>("planSetupPresets", []);
+          const stored = state.get<unknown>("planSetupPresets", []);
+          const presets: PlanPreset[] = Array.isArray(stored)
+            ? stored.filter((p): p is PlanPreset => !!p && typeof p === "object" && !Array.isArray(p) && typeof (p as PlanPreset).id === "string" && typeof (p as PlanPreset).name === "string").map((p) => ({ ...p }))
+            : [];
           if (m.type === "savePlanPreset") {
             const name = presetName(m.name);
             if (presets.some((p) => p.name.toLowerCase() === name.toLowerCase())) throw new Error("A personal preset already has that name.");
@@ -2287,6 +2509,13 @@ ${own.styles.map((f) => `<link rel="stylesheet" href="${uri(f)}">`).join("")}<li
               const { card, steps, reused } = await board.runPlan(checked.raw, picked.file.file, checked.vars, approval, { sourceHash: picked.hash, configHash: checked.configHash });
               selectedPlan = undefined; preview = undefined;
               void webview.postMessage({ planStarted: true });
+              // Plan first (F78): the card that planned this run has done its part. It goes to Done and names the run's card, unless
+              // it was started as a task of its own meanwhile.
+              const planner = picked.card ? board.get(picked.card) : undefined;
+              if (planner?.planHelp && planner.status === "queued" && !planner.sessionId) {
+                try { board.update(planner, { status: "done", planHelp: { ...planner.planHelp, ran: card.id } }); }
+                catch (e) { console.error("Entomatical: the planning card stays in Queued", e instanceof Error ? e.message : e); }
+              }
               void vscode.window.showInformationMessage(reused ? `Entomatical: using existing plan card ${card.id} (${card.title}).` : `Entomatical: "${card.title}" made ${steps.length} step card${steps.length === 1 ? "" : "s"}; ${steps.filter((t) => !!t.sessionId).length} started.`);
             } catch (e) {
               const created = board.tasks.filter((t) => !before.has(t.id));
@@ -2411,21 +2640,6 @@ interface NewCard {
   name?: boolean;
   asana?: AsanaSelection; obsidian?: string;
   githubContext?: string;
-}
-/**
- * The specification Improve produced for this text, when the box applied it and nothing changed since: the text, the account, model,
- * effort and permission, and the renderer (master plan phase 1). A stale one is not attached; the
- * text goes as written and a warning says why, so a structured record never rides on prose it did not produce.
- */
-function boundSpec(board: Board, m: Record<string, unknown>, sent: string) {
-  if (!Array.isArray(m.helpers) || !m.helpers.length) return undefined; // raw text: no Improve run shaped it
-  const comp = compileMod();
-  const requestId = comp.improveRequest(m.helpers), candidate = requestId ? comp.loadCandidate(board.dir, requestId) : undefined;
-  if (!candidate) return undefined;
-  const stale = comp.staleReasons(candidate, sent, comp.controlsOf(m), "new");
-  if (!stale.length) return comp.newSpec(candidate, "create");
-  void vscode.window.showWarningMessage(`Entomatical: the card was added with its text as written, without the improved specification: ${stale.join("; ")}.`);
-  return undefined;
 }
 /** Personal capability profiles live in the extension's global storage; workspace ones in workflows/ (master plan section 7). */
 let personalProfiles = "";
@@ -2558,19 +2772,23 @@ async function prepareAddedCard(board: Board, added: import("./board").Task, c: 
   // A Claude task is named by Claude Code itself after its first reply (the user, 3 December 2026, card ca0778): no helper call, and the
   // card follows that title (discover() in board.ts). The other providers do not name their sessions, so a helper names theirs.
   // Their helper runs while the card starts (4 December 2026: the start waited 2 to 6 s for it). The title goes on the card when it
-  // comes; Codex puts it on its thread when a turn ends (Board.nameThread). A copy, so Plan first's wrap below is not what gets named.
-  if (autoStart && c.name && !added.provider) board.update(added, { claudeTitle: true });
-  const naming = autoStart && c.name && added.provider ? autoTitle(board, namingTask, currentActionPicks().title) : undefined;
-  // Plan first (F99): the card is sent the planning prompt, shown in full in the form's preview and as the card's prompt #1. The
-  // helper names the task as typed, not the template. add() keeps planFirst only for an attended Claude or Codex card; a Codex
-  // card runs on Astra at ultra effort and gets the Codex planning prompt.
-  if (added.planFirst) board.update(added, { prompt: plannerPrompt(board.repo, added.prompt, added.provider === "codex") });
+  // comes; Codex puts it on its thread when a turn ends (Board.nameThread). A copy, so the GitHub context above is not what gets named.
+  // Plan first (F78, redesigned 8 December 2026): the card is added and never started here, whatever Auto start says. No session of
+  // its own will name it, so the Title helper does, on any provider.
+  const planning = !!added.planFirst;
+  if (!planning && autoStart && c.name && !added.provider) board.update(added, { claudeTitle: true });
+  const naming = c.name && (planning || (autoStart && added.provider)) ? autoTitle(board, namingTask, currentActionPicks().title) : undefined;
   // The Asana box (asana-board.ts): after the title, so a new Asana task gets the card's name; before the start, so its context goes in.
   if (c.asana) await naming; // a new Asana task still gets the card's name
-  if (c.asana) await asanaBoardMod().linkAsana(board, added, c.asana).catch((e) => vscode.window.showWarningMessage(`Entomatical: the card was added without an Asana task. ${e instanceof Error ? e.message : String(e)}`));
-  if (c.obsidian) await obsidianBoardMod().linkObsidian(board, added, c.obsidian).catch((e) => vscode.window.showWarningMessage(`Entomatical: the card was added without an Obsidian note. ${e instanceof Error ? e.message : String(e)}`));
+  if (c.asana) { activateAsanaStore(); await asanaBoardMod().linkAsana(board, added, c.asana).catch((e) => vscode.window.showWarningMessage(`Entomatical: the card was added without an Asana task. ${e instanceof Error ? e.message : String(e)}`)); }
+  if (c.obsidian) { activateObsidianStore(); await obsidianBoardMod().linkObsidian(board, added, c.obsidian).catch((e) => vscode.window.showWarningMessage(`Entomatical: the card was added without an Obsidian note. ${e instanceof Error ? e.message : String(e)}`)); }
+  if (planning) {
+    // The planner writes a plan file for the task in its own tab (planCard); its outcome goes on the card, which then offers Run this
+    // plan now. Not awaited: it runs for minutes, and the form was cleared on send.
+    void planCard(board, board.get(added.id) ?? added).catch((e) => vscode.window.showWarningMessage(`Entomatical: the card was added but its planner did not start. ${e instanceof Error ? e.message : String(e)}`));
+  }
   // The running limit (F82): the card waits in Queued and the board starts it when it may (startHeld).
-  if (autoStart && queueMod().waitReason(added, board.tasks, maxRunning())) board.update(added, { held: true });
+  else if (autoStart && queueMod().waitReason(added, board.tasks, maxRunning())) board.update(added, { held: true });
   else if (autoStart) {
     await handle(board, { type: "start", id: added.id }).catch((e) => vscode.window.showErrorMessage(`Entomatical: ${e instanceof Error ? e.message : String(e)}`));
   }
@@ -2603,6 +2821,12 @@ const BOARD_LOOKS = BOARD_LOOK_INFO.map((l) => l.id);
 function boardLook() {
   const look = vscode.workspace.getConfiguration("entomatical").get<string>("theme", "lanes");
   return BOARD_LOOKS.includes(look) ? look : "lanes";
+}
+const META_LORD_LOOKS = ["crown", "drawer", "dock"] as const;
+/** How Meta Lord appears on the board (entomatical.metaLord.look): crown (default), drawer, or dock. */
+function metaLordLook() {
+  const look = vscode.workspace.getConfiguration("entomatical").get<string>("metaLord.look", "crown");
+  return (META_LORD_LOOKS as readonly string[]).includes(look) ? look : "crown";
 }
 /** Default agent colours (board.css dark theme): Claude orange, Codex blue, Grok green, Antigravity purple. */
 const AGENT_COLOR_DEFAULTS = { claude: "#d97757", codex: "#4fa8ff", grok: "#3fa95a", antigravity: "#b392f0" } as const;
@@ -2725,7 +2949,7 @@ async function resetAppearance(): Promise<void> {
 
 /**
  * F144: a Start that throws is logged in the board's error log, whichever route it took (Claude's panel, a provider's
- * panel, a card terminal, a headless start). Board.start and Board.startHeadless log their own failures with the step they reached;
+ * panel, a card terminal, a headless start). Board.start and Board.startManaged log their own failures with the step they reached;
  * those are marked logged and not logged twice.
  */
 async function handle(board: Board | undefined, m: Record<string, unknown>, recordPrompt?: (id: string) => void, queuedStart = false, from?: number) {
@@ -2807,13 +3031,13 @@ async function handleMessage(board: Board | undefined, m: Record<string, unknown
     // A Done when applied with the draft is the card's one completion record. No model writes one at Add task (the Done When toggle
     // was removed on 28 November 2026, plan "Redesign Done when" step 4; a message that still carries its fields is read without them):
     // a draft no helper shaped, or one whose binding is refused, goes as written.
-    // Done When & Review are deprecated: drafts go as written (or as shaped by Refine / Improve).
+    // Done When & Review are deprecated: drafts go as written (or as shaped by Refine).
     const prompt = text(m.prompt), completion = undefined;
     // Pin the displayed profile revision before any card is added.
     const profile = readContext();
     // FR-26 item 10: refuse adding a task on an account or model currently at its usage limit.
     const chosenModel = text(m.model) || undefined;
-    const chosenAccount = account || board.resolveAccount(undefined, chosenModel)?.name || "";
+    const chosenAccount = account || board.resolveAccount?.(undefined, chosenModel)?.name || "";
     const limitWhy = chosenAccount ? board.limitRefusal?.(chosenAccount, chosenModel) : undefined;
     if (limitWhy) throw new Error(limitWhy);
     // The Orchestrator tickbox (F69, F71): the card gets the brief first in its message and may open cards of its own. A Claude or
@@ -2825,17 +3049,15 @@ async function handleMessage(board: Board | undefined, m: Record<string, unknown
     // board's notices (Board.startInPanel).
     const inPanel = orchestrator && m.openIn === "panel";
     const launchIn = !orchestrator && m.cardTerminal !== true && (m.launchIn === "panel" || m.launchIn === "terminal") ? m.launchIn : undefined;
-    // Plan first (F78): the first turn runs in Claude's plan mode, or on Codex's Astra at ultra effort; add() drops it for a Grok,
-    // Antigravity or headless card.
-    const spec = boundSpec(board, m, text(m.prompt));
-    const step = { ...(orchestrator ? { reviewPromptText: text(m.prompt) } : {}), ...(spec ? { spec } : {}), ...(profile ? { profile } : {}), ...(text(m.permission) ? { permission: text(m.permission) } : orchestrator ? { permission: "bypass" } : {}), ...(orchestrator ? { orchestrator: { caps: board.capsOf(), opened: 0, ...(inPanel ? { panel: true as const } : {}) } } : {}),
+    const agyOrchestrator = acpMod().normalizeAgyOrchestrator(m.agyOrchestrator);
+    // Plan first (F78): the card is added and not started; a planner helper writes a plan file for it (prepareAddedCard). Any
+    // provider; add() drops it for an orchestrator or a card a run opened.
+    const step = { ...(orchestrator ? { reviewPromptText: text(m.prompt) } : {}), ...(profile ? { profile } : {}), ...(text(m.permission) ? { permission: text(m.permission) } : orchestrator ? { permission: "bypass" } : {}), ...(orchestrator ? { orchestrator: { caps: board.capsOf(), opened: 0, ...(inPanel ? { panel: true as const } : {}) } } : {}),
+      ...(agyOrchestrator ? { agyOrchestrator } : {}),
       ...(m.planFirst === true ? { planFirst: true } : {}), ...(m.cardTerminal === true && !orchestrator ? { cardTerminal: true } : {}), ...(launchIn ? { launchIn } : {}) };
     // the user, 30 October 2026: an untitled task is named before it starts (Haiku, or Luna for Codex, at low effort), so the session
     // carries the title from its first message (--name, or the Codex thread's name). A failed naming keeps the prompt's first line.
     // The Haiku title tickbox beside Add task (the user, 29 October; ticked by default) turns it off.
-    // One request id binds one card: claimed before the first await, so a second Add of the same box finds it used; released if no card was added.
-    const bound = spec ? compileMod().improveRequest(m.helpers)! : undefined;
-    if (bound) compileMod().markCandidate(board.dir, bound, "");
     const choice = text(m.asana);
     const asana = choice ? { choice, project: text(m.asanaProject), generation: typeof m.asanaGeneration === "number" ? m.asanaGeneration : 0 } : undefined;
     const rawGithubIssue = typeof m.githubIssue === "number" ? m.githubIssue : typeof m.githubIssue === "string" && /^\d+$/.test(m.githubIssue.trim()) ? Number(m.githubIssue.trim()) : undefined;
@@ -2856,18 +3078,15 @@ async function handleMessage(board: Board | undefined, m: Record<string, unknown
     }
     const stepWithGithub = githubMeta ? { ...step, github: githubMeta } : step;
     const orchPrompt = githubContext ? `${githubContext}\n\n${prompt}` : prompt;
-    try {
-      const added = await addCard(board, { title: text(m.title), prompt: orchestrator ? orchestratorMod().masterPrompt(readBrief(board.briefPath), orchPrompt) : prompt, account, parentId,
-        model: text(m.model), effort: text(m.effort), completion, step: stepWithGithub, name: m.autoTitle !== false && !text(m.title).trim(), asana, obsidian: text(m.obsidian),
-        ...(orchestrator ? {} : { githubContext }) }, recordPrompt);
-      // F140: kept even with the setting off, so switching it on starts on the last Add task. The form sends its picks, not what a
-      // fixed menu showed (Plan first on Codex), so the next form starts as this one was set.
-      const used = (m.lastUsed ?? {}) as Record<string, unknown>;
-      await workspaceMemo?.update(LAST_USED_KEY, { account, model: text(used.model), effort: text(used.effort), permission: text(used.permission) });
-      return added;
-    } finally {
-      if (bound) compileMod().markCandidate(board.dir, bound, board.tasks.find((t) => t.spec?.specId === spec!.specId)?.id);
-    }
+    const added = await addCard(board, { title: text(m.title), prompt: orchestrator ? orchestratorMod().masterPrompt(readBrief(board.briefPath), orchPrompt) : prompt, account, parentId,
+      model: text(m.model), effort: text(m.effort), completion, step: stepWithGithub, name: m.autoTitle !== false && !text(m.title).trim(), asana, obsidian: text(m.obsidian),
+      ...(orchestrator ? {} : { githubContext }) }, recordPrompt);
+    // F140: kept even with the setting off, so switching it on starts on the last Add task. The form sends its picks, not what a
+    // fixed menu showed (Plan first on Codex), so the next form starts as this one was set.
+    const used = (m.lastUsed ?? {}) as Record<string, unknown>;
+    const usedAgyOrch = acpMod().normalizeAgyOrchestrator(used.agyOrchestrator);
+    await workspaceMemo?.update(LAST_USED_KEY, { account, model: text(used.model), effort: text(used.effort), permission: text(used.permission), ...(usedAgyOrch ? { agyOrchestrator: usedAgyOrch } : {}) });
+    return added;
   }
   // Archived runs (F75): by archive key, not by card, since their cards are off the board.
   if (m.type === "restoreRun") {
@@ -2894,6 +3113,39 @@ async function handleMessage(board: Board | undefined, m: Record<string, unknown
     await vscode.window.showTextDocument(await vscode.workspace.openTextDocument({ content, language: "markdown" }), { preview: true });
     return;
   }
+  if (m.type === "metaLordToggle") {
+    await board.toggleMetaLord(!!m.enabled);
+    return;
+  }
+  if (m.type === "metaLordPause") {
+    board.setMetaLordPaused(!!m.paused);
+    return;
+  }
+  if (m.type === "metaLordConfig") {
+    board.saveMetaLordConfig((m.patch && typeof m.patch === "object" ? m.patch : {}) as Partial<import("./metalord").MetaLordConfig>);
+    return;
+  }
+  if (m.type === "metaLordSend") {
+    await board.sendToMetaLord(text(m.text));
+    return;
+  }
+  if (m.type === "metaLordFocus") {
+    const ml = board.metaLordCard();
+    if (ml) await handle(board, { type: "open", id: ml.id }, recordPrompt, queuedStart, from);
+    return;
+  }
+  if (m.type === "metaLordRestart") {
+    await board.restartMetaLordBrain();
+    return;
+  }
+  if (m.type === "metaLordStartE2e") {
+    await startMetaLordE2eCard(board, board.metaLordDeferredTests().entries, recordPrompt);
+    return;
+  }
+  if (m.type === "metaLordClearDeferredTests") {
+    board.clearMetaLordDeferredTests();
+    return;
+  }
   const task = board.get(m.id);
   if (m.type === "openReview") {
     if (!task) throw new Error("The selected card is no longer available.");
@@ -2907,6 +3159,10 @@ async function handleMessage(board: Board | undefined, m: Record<string, unknown
     return;
   }
   if (!task) return;
+  // F187: a card's board.js verb (runUiAction): every dialog it brings up says first which card asked.
+  const askedBy = m.askedBy && typeof m.askedBy === "object" ? m.askedBy as { id?: unknown; title?: unknown } : undefined;
+  const asked = askedBy ? `Asked by card ${text(askedBy.id)} (${text(askedBy.title)}).` : undefined;
+  const withAsked = (detail?: string) => (asked ? (detail ? `${asked}\n${detail}` : asked) : detail);
   switch (m.type) {
     case "closeStep": {
       const s = task.workflow;
@@ -2964,11 +3220,13 @@ async function handleMessage(board: Board | undefined, m: Record<string, unknown
         finally { clearTimeout(timer); cancel.dispose(); allHelpers.delete(controller); }
       });
       if (result.note) useFallbackAccount(result.configDir ?? "", configDir, result.note);
-      if (board.get(task.id)?.title !== previous) throw new Error("The title changed while generation ran. Your newer title was preserved.");
+      const current = board.get(task.id);
+      if (!current || current.title !== previous) throw new Error("The title changed while generation ran. Your newer title was preserved.");
       const title = result.value.title;
-      await applyGeneratedTitle(board, task, title);
-      const undo = await vscode.window.showInformationMessage(`Entomatical: title saved as “${title}”.${!task.provider && (task.panel || task.adopted) ? " Reopen the Claude tab if needed." : ""}`, "Undo");
-      if (undo === "Undo" && board.get(task.id)?.title === title) await applyGeneratedTitle(board, task, previous);
+      await applyGeneratedTitle(board, current, title);
+      const undo = await vscode.window.showInformationMessage(`Entomatical: title saved as “${title}”.${!current.provider && (current.panel || current.adopted) ? " Reopen the Claude tab if needed." : ""}`, "Undo");
+      const forUndo = undo === "Undo" ? board.get(task.id) : undefined;
+      if (forUndo && forUndo.title === title) await applyGeneratedTitle(board, forUndo, previous);
       break;
     }
     case "checksRetry":
@@ -2978,10 +3236,14 @@ async function handleMessage(board: Board | undefined, m: Record<string, unknown
       board.mustOwn();
       const rows = accountsMod().accountRows();
       const acctName = task.account || claudeDefaultName() || "";
-      const row = rows.find((r) => (r.email || r.folder) === acctName || r.folder === acctName
-        || (r.provider === "grok" && acctName === `Grok · ${r.email || r.folder}`)
-        || (r.provider === "antigravity" && (acctName === "Antigravity" || acctName === "Antigravity · Shared" || acctName === `Antigravity · ${r.email || r.folder}`))
-        || (r.provider === "codex" && (acctName === r.folder || acctName === `Codex (${r.folder})`)));
+      const acct = acctName ? board.accountList().find((a) => a.name === acctName) : undefined;
+      const row = rows.find((r) => acct
+        ? (r.provider ?? "") === (acct.provider ?? "")
+          && (acct.provider === "codex" || acct.provider === "antigravity" || sessionsMod().sameFolder(r.configDir ?? "", acct.configDir ?? ""))
+        : ((r.email || r.folder) === acctName || r.folder === acctName
+          || (r.provider === "grok" && (acctName === `Grok · ${r.folder}` || acctName === `Grok · ${r.email || r.folder}`))
+          || (r.provider === "antigravity" && (acctName === "Antigravity" || acctName === "Antigravity · Shared" || acctName === `Antigravity · ${r.email || r.folder}`))
+          || (r.provider === "codex" && (acctName === r.folder || acctName === `Codex (${r.folder})` || acctName === `Codex · ${r.email ?? "API key"}`))));
       const advice = row ? usageHistoryMod().resetHeadroomAdvice({ account: acctName, usage: row.usage, weeklyQuota: row.weeklyQuota }) : undefined;
       const at = typeof m.at === "number" && Number.isFinite(m.at) && m.at > Date.now() ? m.at : advice?.nextResetAt;
       if (!at) throw new Error(`No upcoming reset time is known for ${acctName || "this account"}. Refresh usage or use Start directly.`);
@@ -3027,10 +3289,12 @@ async function handleMessage(board: Board | undefined, m: Record<string, unknown
       break;
     case "rename": {
       if (!board.isOwner()) throw new Error("Rename this session from the window that owns its board.");
+      // F187: board.js rename <id> --title gives the name, so no input box comes up.
+      const given = typeof m.title === "string" && m.title.trim() ? m.title.trim() : undefined;
       if (task.provider === "codex" || isAcpProvider(task.provider)) {
         // A reload can replace the object, and a provider switch can edit it in place while the dialog is open.
         const { id, createdAt, openedBy, provider, account, configDir, sessionId, boardSessionId, title: previous } = task;
-        const title = await vscode.window.showInputBox({ prompt: "Rename card", value: previous,
+        const title = given ?? await vscode.window.showInputBox({ prompt: "Rename card", value: previous,
           validateInput: (value) => !value.trim() || /[\r\n\x00-\x1f]/.test(value) ? "Enter a name on one line" : undefined });
         if (title === undefined) return;
         if (!board.isOwner()) throw new Error("Rename this session from the window that owns its board.");
@@ -3060,7 +3324,7 @@ async function handleMessage(board: Board | undefined, m: Record<string, unknown
       if (!task.sessionId || terminal) {
         if (terminal && (task.status === "running" || task.status === "needs-input")) throw new Error("Wait until this session is idle before renaming it.");
         const { id, createdAt, openedBy, provider, account, configDir, sessionId, boardSessionId, title: previous } = task;
-        const title = await vscode.window.showInputBox({ prompt: "Rename session", value: previous,
+        const title = given ?? await vscode.window.showInputBox({ prompt: "Rename session", value: previous,
           validateInput: (value) => !value.trim() || /[\r\n\x00-\x1f]/.test(value) ? "Enter a session name on one line" : undefined });
         if (title === undefined) return;
         if (!board.isOwner()) throw new Error("Rename this session from the window that owns its board.");
@@ -3083,6 +3347,8 @@ async function handleMessage(board: Board | undefined, m: Record<string, unknown
         const background = board.backgroundRefusal?.(task); // ?.: the stand-in boards of older handler tests lack it; Board always has it
         throw new Error(background ? `${background} Then rename it.` : "This session runs in another window. Rename it there; Entomatical will pick up its new name.");
       }
+      // F187: Claude Code's panel takes the new name only in its own Rename box, which no command fills in.
+      if (given) throw new Error(`Card ${task.id} runs in Claude Code's panel, whose own Rename box takes the name; board.js cannot fill it in. Ask the user to rename it there.`);
       if (!found) await board.openInPanel(task, panelHistoryDir());
       const runCmd = boardMod().claudeCommand ?? ((cmd: string, ...args: unknown[]) => vscode.commands.executeCommand(cmd, ...args));
       await runCmd("claude-vscode.primaryEditor.open", task.sessionId);
@@ -3092,7 +3358,6 @@ async function handleMessage(board: Board | undefined, m: Record<string, unknown
     case "start":
       if (task.status === "done") throw new Error("This task has already finished.");
       board.mustOwn(); // first: in another window Use panel would set this profile's claudeProcessWrapper, then Start would refuse
-      if (task.spec) compileMod().readSpec(task.spec); // an unreadable specification refuses the start here, before any effect
       if (!queuedStart) {
         const limit = board.taskLimit?.(task);
         if (limit) {
@@ -3117,8 +3382,7 @@ async function handleMessage(board: Board | undefined, m: Record<string, unknown
           if (wait) throw new Error(wait);
         } else board.update(task, { held: undefined, launchError: undefined, startRetryAt: undefined }); // ordinary manual Start may override its queue
       }
-      // The start's receipt is written only once a start call returned (a cancelled dialog or a failed start leaves none).
-      const started = () => { if (task.spec) compileMod().recordSpec(board, board.get(task.id) ?? task, "launch"); };
+      plans.get(task.id)?.abort(planHelperMod().PLAN_CANCELLED); // Plan first (F78): Start on a planning card runs the task itself, so its planner ends
       // Only an ordinary card opens the provider's own terminal or panel; a headless, orchestrator or worker card runs unattended below (runHeadlessAcp).
       if (["grok", "antigravity"].includes(String(task.provider)) && !(task.headless || task.orchestrator)) {
         if (task.providerPanel) throw new Error("Use Focus to open this card's provider panel.");
@@ -3126,16 +3390,17 @@ async function handleMessage(board: Board | undefined, m: Record<string, unknown
         if (task.sessionId) throw new Error("This task has already started.");
         // F131: Start opens an ordinary card in its provider's extension panel where that is this window's default.
         // ?.: the stand-in boards of older handler tests lack it; Board always has it.
-        if (board.startsInProviderPanel?.(task)) { await board.startInProviderPanel(task); started(); break; }
+        if (board.startsInProviderPanel?.(task)) { await board.startInProviderPanel(task); break; }
         if (task.launchIn === "panel") throw new Error("The provider's panel is unavailable in this window. Select Terminal beside Start.");
         const editorTab = task.provider === "grok" && task.launchIn === "terminal" && !task.cardTerminal &&
           !task.headless && !task.orchestrator && !task.openedBy && !task.workflow;
         await board.startCardTerminal(task, false, editorTab);
-        started();
         break;
       }
-      // An orchestrator with a card terminal (Claude or Codex, 18 November 2026) starts in it below; a Codex one saved without stays headless.
-      if (task.headless || (task.orchestrator && task.provider && !task.cardTerminal)) { await board.startHeadless(task); break; } // Board.startHeadless writes the receipt, as for every board-internal start
+      // An orchestrator with a card terminal (Claude or Codex, 18 November 2026) starts in it below. A card the board runs by itself (a
+      // run's child, a plan's model-reviewed root, a Codex orchestrator saved without one) starts as the board starts it: Grok and
+      // Antigravity headless, Claude and Codex in their card terminal (the user, 8 December 2026).
+      if (task.headless || task.openedBy || task.planRun?.review === "model" || (task.orchestrator && task.provider && !task.cardTerminal)) { await board.startManaged(task); break; }
       // Codex runs in a terminal only; so does a step that asks the owner to authenticate (never the panel's unattended first turn), and
       // an orchestrator: the board can type its notices into a terminal, never into the panel (Board.canDeliver). One the user chose the
       // panel for (F132) starts there and hears its notices through board.js listen. Where there is no panel to use (usePanel: Use
@@ -3148,7 +3413,6 @@ async function handleMessage(board: Board | undefined, m: Record<string, unknown
         if (wantsPanel) board.setOrchestratorPanel(task, false);
         (await board.start(task))?.show(task.launchIn !== "terminal"); // a Codex task in editor mode has no terminal
       }
-      started();
       break;
     case "open": {
       const quiet = m.quiet === true;
@@ -3177,9 +3441,7 @@ async function handleMessage(board: Board | undefined, m: Record<string, unknown
       break;
     case "handBack":
       break;
-      break;
     case "resume": {
-      if (task.spec) compileMod().readSpec(task.spec); // an unreadable specification refuses the resume before any effect
       const resumeLimit = board.taskLimit?.(task);
       if (resumeLimit) {
         const modelLabelText = resumeLimit.model ? (!task.provider ? modelsMod().claudeLabel(task.model || resumeLimit.model) : task.model || resumeLimit.model) : undefined;
@@ -3205,8 +3467,6 @@ async function handleMessage(board: Board | undefined, m: Record<string, unknown
         board.mustOwn();
         await board.startCardTerminal(task, true);
       } else if (await resumeTask(board, task, m.openIn === "panel" || m.openIn === "terminal" ? m.openIn : undefined) !== "continued") break; // F132: the pick beside Resume
-      const now = board.get(task.id) ?? task;
-      if (now.spec) compileMod().recordSpec(board, now, "resume");
       break;
     }
     case "profileDefaults": {
@@ -3221,68 +3481,113 @@ async function handleMessage(board: Board | undefined, m: Record<string, unknown
       if (await vscode.window.showWarningMessage(`Run "${task.title}" with Provider defaults?`, { modal: true, detail }, pick) === pick) board.useProviderDefaults(task, preview);
       break;
     }
-    case "resumeBypass":
-      if (task.spec) compileMod().readSpec(task.spec);
+    case "handoffContinue": {
+      board.mustOwn();
+      if (task.status === "done") throw new Error("This card is Done: its session has ended, so it has nothing to hand off.");
+      if (task.pendingHandoff || completingHandoff.has(task.id)) throw new Error("A handoff is already in progress on this card.");
       profileFirst(board, task);
-      // F91: a headless run its own hook stopped after refused calls continues in the same session with Bypass permissions.
-      await board.resumeWithBypass(task);
-      if (task.spec) compileMod().recordSpec(board, board.get(task.id) ?? task, "resume");
+      const scan = accountsMod().rescan();
+      scan.catch(() => undefined);
+      type HandoffPick = SwitchPick & { mode: "fresh" | "switch" };
+      const buildPicks = (): HandoffPick[] => [
+        {
+          label: "Fresh session (same account)",
+          description: task.account || "current account",
+          detail: "Write a handoff doc, then start a fresh session in this worktree on the same account",
+          mode: "fresh",
+        },
+        ...buildSwitchAccountPicks(board, task, { includeLimited: false }).map((p) => ({ ...p, mode: "switch" as const })),
+      ];
+      let picks = buildPicks();
+      if (picks.length <= 1) { await scan; picks = buildPicks(); }
+      const pick = await vscode.window.showQuickPick(picks, {
+        title: `Handoff & switch "${task.title}"`,
+        placeHolder: "Pick a fresh session or another account to continue on",
+      });
+      if (!pick) break;
+      if (pick.mode === "switch" && pick.account) {
+        await scan;
+        board.canSwitch(task, pick.account.name);
+        board.backgroundToMove(task, pick.account.name);
+      }
+      board.mustOwn();
+      const current = board.get(task.id);
+      if (!current) break;
+      const running = board.own().includes(current.id);
+      const ext = !running && current.sessionId ? board.external.get(current.sessionId) : undefined;
+      const background = !running ? board.background(current) : undefined;
+      const panelHere = !background && !!ext?.pid && (await ancestors(ext)).includes(process.pid);
+      if (ext && !panelHere && !background) throw new Error("This session is open in another window. Close it there, then switch.");
+      const isLive = running || panelHere || !!background || board.live().includes(current.id);
+      const isResumable = !isLive && (
+        !!(current.headless && current.sessionId)
+        || !!(current.providerPanel && !current.cardTerminalStarted && board.panelTakesFollowUp?.(current))
+        || (!current.provider && !!current.sessionId && board.everReady(current))
+        || !!current.cardTerminalStarted
+      );
+      if (!isLive) {
+        const dir = handoffsMod().handoffDir(board.repo);
+        const reply = board.finalReply?.(current) ?? board.lastReply?.(current);
+        const recentSince = Math.max(Date.parse(current.createdAt || "") || 0, (Date.parse(current.statusAt ?? current.updatedAt ?? "") || Date.now()) - 300_000);
+        const recentHandoff = handoffContinueMod().findWrittenHandoff(dir, recentSince, reply);
+        if (recentHandoff) {
+          board.startPendingHandoff(current, pick.mode, pick.account?.name);
+          await completePendingHandoffAndStart(board, current, recentHandoff);
+          break;
+        }
+        if (isResumable) {
+          const choice = await vscode.window.showInformationMessage(
+            `Entomatical: "${current.title}" is stopped. Ask its session to write a handoff doc first, or continue now without waiting?`,
+            { modal: true },
+            "Ask session to write handoff",
+            "Continue now without waiting",
+          );
+          if (choice === "Continue now without waiting") {
+            board.startPendingHandoff(current, pick.mode, pick.account?.name);
+            await completePendingHandoffAndStart(board, current, undefined);
+            break;
+          }
+          if (choice !== "Ask session to write handoff") break;
+        } else {
+          board.startPendingHandoff(current, pick.mode, pick.account?.name);
+          await completePendingHandoffAndStart(board, current, undefined);
+          break;
+        }
+      }
+      board.startPendingHandoff(current, pick.mode, pick.account?.name);
+      try {
+        const sent = await sendOrPaste(board, current, board.writeHandoffText(), "the handoff request");
+        if (sent === "sent") {
+          const targetLabel = pick.mode === "switch" ? `on ${pick.account!.name}` : "in a fresh session";
+          void vscode.window.showInformationMessage(`Entomatical: asked "${current.title}" to write a handoff doc; it will continue ${targetLabel} once it finishes.`);
+        }
+      } catch (e) {
+        const failed = board.get(current.id);
+        if (failed?.pendingHandoff) board.update(failed, { pendingHandoff: undefined });
+        throw e;
+      }
       break;
+    }
     case "switchAccount": {
       // When the task's account has reached its limit: move it to another signed-in account (Claude, Codex, Grok or Antigravity), then start or resume it there.
       board.mustOwn(); // first: in another window "Stop and switch" would end the session, then switchAccount would refuse
-      if (task.spec) compileMod().readSpec(task.spec); // an unreadable specification: nothing is stopped or moved
       profileFirst(board, task); // nothing is stopped; Board.switchAccount checks the target account too
       // A folder may have been logged into another login since the board last asked. The picker opens at once from the accounts known
       // now (the user, 4 December 2026: waiting for these checks, one CLI per account, held it back for seconds); the pick is checked
       // against them before anything is stopped or moved (canSwitch below).
       const scan = accountsMod().rescan();
       scan.catch(() => undefined); // a cancelled picker does not wait for it; a failed check is reported after a pick, as before
-      let here: string | undefined; // the task's own Claude folder, if its account still resolves; a renamed account must not block the move
-      try { here = task.provider ? undefined : board.configDirOf(task); } catch { here = undefined; }
-      type SwitchPick = vscode.QuickPickItem & { account?: import("./board").Account; limit?: import("./limits").LimitInfo };
-      const switchPicks = (): SwitchPick[] => {
-        const rows = accountsMod().accountRows();
-        const rowOf = (a: { configDir?: string; provider?: string }) => rows.find((r) =>
-          (r.provider ?? "") === (a.provider ?? "") && (a.provider === "codex" || a.provider === "antigravity" || sessionsMod().sameFolder(r.configDir, a.configDir ?? "")));
-        const hereEmail = (here !== undefined ? rowOf({ configDir: here })?.email : undefined) ?? task.account?.replace(/ \(.*\)$/, "").toLowerCase();
-        // A found session cannot change provider (switchAccount refuses), so it is offered only its own provider's accounts.
-        const available: SwitchPick[] = [];
-        const limitedPicks: SwitchPick[] = [];
-        for (const a of board.accountList().filter((a) => (!task.adopted || (a.provider ?? "") === (task.provider ?? ""))
-          && a.name !== task.account && (a.provider || task.provider || here === undefined || !sessionsMod().sameFolder(a.configDir ?? "", here)))) {
-          const row = rowOf(a), u = row?.usage;
-          const other = (a.provider ?? "") !== (task.provider ?? "");
-          const limit = board.limitOfAccount?.(a, !other ? task.model : undefined);
-          const providerDesc = a.provider ? ({ codex: "Codex", grok: "Grok", antigravity: "Antigravity" } as Record<string, string>)[a.provider] : `Claude · ${a.configDir ? path.basename(a.configDir) : "~/.claude"}`;
-          const baseDesc = [
-            limit && limitsMod().formatQuickPickLimit(limit),
-            providerDesc,
-            row?.plan,
-            !a.provider && !task.provider && row?.email && row.email === hereEmail && "same login as this task's account, so the same limit",
-            other && task.sessionId && "starts a new conversation",
-          ].filter(Boolean).join(" · ");
-          const item: SwitchPick = {
-            label: limit ? `$(circle-slash) ${a.name}` : a.name,
-            description: baseDesc,
-            detail: usageLine(u, undefined, row?.plan),
-            account: a,
-            ...(limit ? { limit } : {}),
-          };
-          if (limit) limitedPicks.push(item);
-          else available.push(item);
-        }
-        return [
-          ...available,
-          ...(limitedPicks.length ? [{ label: "At a usage limit", kind: vscode.QuickPickItemKind?.Separator ?? -1 }, ...limitedPicks] : []),
-        ];
-      };
+      const switchPicks = () => buildSwitchAccountPicks(board, task, { includeLimited: true });
       let picks = switchPicks();
       if (!picks.length) { await scan; picks = switchPicks(); } // nothing known yet (just after a reload): only then wait for the checks
       if (!picks.length) throw new Error("No other signed-in account. Add or sign in an account under Accounts first.");
-      const pick = await vscode.window.showQuickPick(picks, { title: `Move "${task.title}" to another account`,
+      // F187: board.js switch-account <id> --account A names the account, so the pick does not come up; the dialogs after it stay.
+      const named = typeof m.account === "string" && m.account.trim() ? m.account.trim().toLowerCase() : undefined;
+      const pick = named ? picks.find((p) => p.account?.name.toLowerCase() === named) : await vscode.window.showQuickPick(picks, { title: `Move "${task.title}" to another account`,
         placeHolder: task.sessionId ? "Pick the account to continue on" : "Pick the account to start on" });
+      if (named && !pick) throw new Error(`switch-account: ${m.account} is not another signed-in account for this card. Valid accounts: ${picks.flatMap((p) => p.account ? [p.account.name] : []).join(", ")}`);
       if (!pick || !pick.account) break;
+      if (named && pick.limit) throw new Error(limitsMod().formatRefusalFor(pick.account.name, pick.limit, pick.limit.model ?? undefined));
       if (pick.limit) {
         const modelLabelText = pick.limit.model ? (!pick.account.provider ? modelsMod().claudeLabel(task.model || pick.limit.model) : task.model || pick.limit.model) : undefined;
         void vscode.window.showWarningMessage(`Entomatical: ${limitsMod().formatRefusalFor(pick.account.name, pick.limit, modelLabelText)}`);
@@ -3311,30 +3616,11 @@ async function handleMessage(board: Board | undefined, m: Record<string, unknown
           fresh && `${other ? `${to} cannot continue this conversation` : "This account cannot continue the saved conversation"}, so a new ${to} session starts in the same worktree with the task's prompt. The work so far stays in the worktree, and the new session is told to check it first.`,
           other && `The model and effort go back to ${to}'s defaults unless ${to} offers the same ones.`].filter(Boolean).join(" ");
         const button = fresh ? "Start new session" : "Stop and switch";
-        const ok = await vscode.window.showWarningMessage(`Move "${task.title}" to ${pick.label}?`, { modal: true, detail }, button);
+        const ok = await vscode.window.showWarningMessage(`Move "${task.title}" to ${pick.label}?`, { modal: true, detail: withAsked(detail) }, button);
         if (ok !== button) break;
       }
       board.mustOwn(); // again: the window may have lost the board while the pickers were open
-      if (running || panelHere) {
-        if (running) await board.stop(task); else board.killSession(task);
-        if (!await board.ended(task)) throw new Error("The session did not end within 10 seconds. Stop it, then switch again.");
-      }
-      if (background) {
-        const [still] = await board.endBackground(task, [background]);
-        if (still) throw new Error(still.unread ? `${board.backgroundLeft(still)} Stop it in Claude Code, then switch again.` : "The session did not end within 10 seconds. Stop it, then switch again.");
-      }
-      // The background sessions it started: ended and moved before the card itself. The board does not start them again (the user,
-      // 26 November 2026); the moved cards are returned, so a Resume of each would go here.
-      try { await board.endAndMoveBackground(task, started, pick.account.name); } catch (e) {
-        // Nothing was moved, but this card's own session was ended above: say so, and that it has not changed account.
-        if (!(running || panelHere) || !(e instanceof Error)) throw e;
-        throw new Error(`${e.message} "${task.title}" itself was stopped and is still on ${task.account ?? "its account"}: press Resume to continue it there.`);
-      }
-      // An ended panel session's tab only reveals itself when reopened, so it goes; also when the session had died before (its tab may linger).
-      if (panelHere || (task.panel && !running)) {
-        const tabs = await closeClaudeTab(board, task);
-        if (tabs > 1 || (tabs === 0 && panelHere)) void vscode.window.showInformationMessage(`Entomatical: close the old Claude tab of "${task.title}" yourself; Entomatical could not tell which tab was its. Then press Resume on the card to continue on the new account.`);
-      }
+      await stopCardSessionForMove(board, task, pick.account.name, started);
       const next = board.switchAccount(task, pick.account.name);
       await handle(board, { type: next, id: task.id });
       break;
@@ -3356,9 +3642,9 @@ async function handleMessage(board: Board | undefined, m: Record<string, unknown
         if (blocking.length) throw new Error(fin.readinessText({ ...r, reasons: blocking }));
         const confirmed = fin.confirmationFor(r);
         // An uncertain earlier integration into the same branch: the user checks it and acknowledges, or nothing more is integrated there.
-        if (acks.length && await vscode.window.showWarningMessage("Acknowledge before Integrate?", { modal: true, detail: acks.map((x) => `- ${x.text}`).join("\n") }, "Acknowledge") !== "Acknowledge") break;
+        if (acks.length && await vscode.window.showWarningMessage("Acknowledge before Integrate?", { modal: true, detail: withAsked(acks.map((x) => `- ${x.text}`).join("\n")) }, "Acknowledge") !== "Acknowledge") break;
         const ok = await vscode.window.showWarningMessage(`Integrate "${task.title}" into ${r.destination!.branch} (its run branch, not ${await gitMod().git(board.repo, ["rev-parse", "--abbrev-ref", "HEAD"]).catch(() => "the target")})?`,
-          { modal: true, detail: [`Run ${r.run}, card ${r.card}. Submitted ${r.candidate}, merged into ${r.destination!.card}'s ${r.destination!.branch} at ${r.destination!.head}; then its worktree is removed.`, ...r.notes.map((n) => `Note: ${n}.`)].join("\n") }, "Integrate");
+          { modal: true, detail: [...(asked ? [asked] : []), `Run ${r.run}, card ${r.card}. Submitted ${r.candidate}, merged into ${r.destination!.card}'s ${r.destination!.branch} at ${r.destination!.head}; then its worktree is removed.`, ...r.notes.map((n) => `Note: ${n}.`)].join("\n") }, "Integrate");
         if (ok === "Integrate") await board.finish(task, "merge", confirmed);
         break;
       }
@@ -3367,23 +3653,25 @@ async function handleMessage(board: Board | undefined, m: Record<string, unknown
         + (await board.parentCommits(task) ? ` This includes its parent's commits that are not in ${target} yet.` : "")
         + (task.asana ? ` A comment with the last reply (up to 3,000 characters) will be posted to the Asana task "${task.asana.name}".` : "")
         + (task.obsidian ? ` The last reply (up to 3,000 characters) will be appended to the Obsidian note "${task.obsidian.note}".` : "");
-      const ok = await vscode.window.showWarningMessage(message, { modal: true }, "Merge");
+      const ok = await vscode.window.showWarningMessage(message, { modal: true, detail: withAsked() }, "Merge");
       if (ok === "Merge") {
         const branch = task.branch, reply = board.finalReply(task);
         await board.finish(task, "merge");
-        if (task.asana) await asanaBoardMod().commentOnFinish(task, branch, reply);
-        if (task.obsidian) await obsidianBoardMod().appendOnFinish(task, branch, reply);
+        if (task.asana) { activateAsanaStore(); await asanaBoardMod().commentOnFinish(task, branch, reply); }
+        if (task.obsidian) { activateObsidianStore(); await obsidianBoardMod().appendOnFinish(task, branch, reply); }
       }
       break;
     }
     case "asana":
+      activateAsanaStore();
       await asanaBoardMod().pickAsanaLink(board, task);
       break;
     case "obsidian":
+      activateObsidianStore();
       await obsidianBoardMod().pickObsidianLink(board, task);
       break;
     case "createPr":
-      await createGithubPrFlow(board, task);
+      await createGithubPrFlow(board, task, asked);
       break;
     case "finish": {
       const fin = finishMod();
@@ -3450,15 +3738,15 @@ async function handleMessage(board: Board | undefined, m: Record<string, unknown
             const title = `Finish "${task.title}"?`;
             timer.done("then its dialog came up");
             if (retry) return true; // no upload without his PIN at hand: a vault repo's upload stays pending, as Finish's notes say
-            if ((await vscode.window.showWarningMessage(title, { modal: true, detail: lines.join("\n") }, yes)) !== yes) return false;
+            if ((await vscode.window.showWarningMessage(title, { modal: true, detail: withAsked(lines.join("\n")) }, yes)) !== yes) return false;
             return plan?.vault && !state.cleanupOnly ? { upload: true } : true; // FR2: the vault and its command were among the steps he just read
           }, (text) => { if (text === "Checking the task") timer.mark("got ready to check"); progress.report({ message: text }); },
           async (t) => { await closeClaudeTab(board, t); }, undefined, { pick: currentActionPicks().finish, ...(task.governed ? { authorize: governedAuthorization } : {}) }));
         timer.done("with no dialog"); // a governed run's Finish
         const latest = board.get(task.id) ?? task;
         if (notes) {
-          if (latest.asana) await asanaBoardMod().commentOnFinish(latest, branch, reply);
-          if (latest.obsidian) await obsidianBoardMod().appendOnFinish(latest, branch, reply);
+          if (latest.asana) { activateAsanaStore(); await asanaBoardMod().commentOnFinish(latest, branch, reply); }
+          if (latest.obsidian) { activateObsidianStore(); await obsidianBoardMod().appendOnFinish(latest, branch, reply); }
         }
         // FR2: a vault repo's Finish says where the work is: uploaded, or merged here with the upload pending (its note), which Upload to Vault tries again.
         const vault = notes ? latest.vault : undefined;
@@ -3478,7 +3766,7 @@ async function handleMessage(board: Board | undefined, m: Record<string, unknown
     }
     case "discard": {
       board.mustOwn(); // before the question
-      const ok = await vscode.window.showWarningMessage(`Throw away "${task.title}": its worktree and branch, including any uncommitted work?`, { modal: true }, "Discard");
+      const ok = await vscode.window.showWarningMessage(`Throw away "${task.title}": its worktree and branch, including any uncommitted work?`, { modal: true, detail: withAsked() }, "Discard");
       if (ok === "Discard") await board.finish(task, "discard");
       break;
     }
@@ -3487,10 +3775,24 @@ async function handleMessage(board: Board | undefined, m: Record<string, unknown
       if (task.planRun?.review === "checks" && !board.everReady(task)) throw new Error("This plan card runs no session: the board checks its steps and merges them here. Press Finish when every step is Done.");
       // A cancelled card may go to Done: it keeps `cancelled`, so it still earns no completion credit (25 November 2026).
       if ((task.openedBy || task.orchestrator) && !task.cancelled && !board.everReady(task)) throw new Error("This card never started. Cancel it to preserve it without completion credit.");
+      plans.get(task.id)?.abort(planHelperMod().PLAN_CANCELLED);
       board.update(task, { status: "done" });
       break;
+    // Plan first (F78): Plan again, or Plan with these answers (an empty answer takes the planner's suggestion). A refusal throws here;
+    // after that every outcome is on the card and in the planner's own tab.
+    case "planCard":
+      await planCard(board, task, { answers: task.planHelp?.state === "questions" ? planAnswers(m.answers, task.planHelp.questions) : [] });
+      break;
+    case "cancelPlanning": {
+      const live = plans.get(task.id);
+      if (live) live.abort(planHelperMod().PLAN_CANCELLED);
+      // No planner of this window holds it (the window that ran it closed, and the board has not marked it yet): the card says so now.
+      else if (task.planHelp?.state === "running") board.update(task, { planHelp: { ...task.planHelp, state: "cancelled", error: planHelperMod().PLAN_CANCELLED } });
+      break;
+    }
     case "cancel":
       if (board.live().includes(task.id)) throw new Error("Stop the card before cancelling it.");
+      plans.get(task.id)?.abort(planHelperMod().PLAN_CANCELLED);
       board.checks.stop(task);
       board.update(task, { cancelled: true, held: undefined, status: "review" }, undefined, true);
       board.dependentsCancelled(task); // F82: the opener of a card waiting on this one is told it cannot start, as with board.js cancel
@@ -3531,7 +3833,7 @@ async function handleMessage(board: Board | undefined, m: Record<string, unknown
     case "stopRun": {
       const n = board.liveRun(task).length;
       if (!n) { vscode.window.showInformationMessage(`Entomatical: nothing in "${task.title}" is running.`); break; }
-      const ok = await vscode.window.showWarningMessage(`Stop ${n} session${n === 1 ? "" : "s"} in "${task.title}"? Worktrees and branches are kept.`, { modal: true }, "Stop run");
+      const ok = await vscode.window.showWarningMessage(`Stop ${n} session${n === 1 ? "" : "s"} in "${task.title}"? Worktrees and branches are kept.`, { modal: true, detail: withAsked() }, "Stop run");
       if (ok === "Stop run") board.stopRun(task);
       break;
     }
@@ -3540,12 +3842,18 @@ async function handleMessage(board: Board | undefined, m: Record<string, unknown
       board.mustOwn(); // before the question
       const n = 1 + (board.runSummaryOf(task)?.children.length ?? 0);
       const ok = await vscode.window.showWarningMessage(`Archive "${task.title}"? ${n} cards leave the board; nothing is deleted.`, { modal: true,
-        detail: "Its cards move to .entomatical/archive with the run's report. Archived runs at the foot of the Done column can restore them." }, "Archive run");
+        detail: withAsked("Its cards move to .entomatical/archive with the run's report. Archived runs at the foot of the Done column can restore them.") }, "Archive run");
       if (ok === "Archive run") await board.archiveRun(task);
       break;
     }
     case "reopen":
       board.update(task, { status: "review" });
+      break;
+    case "metaLordMuteCard":
+      board.setCardMetaLordMuted(task, !!m.muted);
+      break;
+    case "metaLordResetCard":
+      board.resetCardMetaLord(task);
       break;
     case "delete": {
       board.mustOwn(); // before the question, as Start and Switch account do (F45): a window that does not own the board changes nothing
@@ -3553,8 +3861,9 @@ async function handleMessage(board: Board | undefined, m: Record<string, unknown
       const keep = task.branch ? "Delete card, keep worktree" : "Delete";
       const choices = task.branch ? [keep, "Delete card and worktree"] : [keep];
       const detail = [task.branch && await board.hasUncommitted(task) && `Its worktree has uncommitted or untracked changes. "Delete card and worktree" throws them away; "Delete card, keep worktree" leaves them in ${task.worktree}.`].filter(Boolean).join("\n\n") || undefined;
-      const ok = await vscode.window.showWarningMessage(`Delete "${task.title}" from the board?`, { modal: true, detail }, ...choices);
+      const ok = await vscode.window.showWarningMessage(`Delete "${task.title}" from the board?`, { modal: true, detail: withAsked(detail) }, ...choices);
       if (!ok) break;
+      plans.get(task.id)?.abort(planHelperMod().PLAN_CANCELLED); // its planner (Plan first) ends with the card; a plan file already written stays listed
       if (ok === "Delete card and worktree") {
         if (board.removeAsync) await board.removeAsync(task, { discardWorktree: true });
         else { board.assertRemovable(task); await board.finish(task, "discard"); board.remove(task); }
@@ -3565,7 +3874,39 @@ async function handleMessage(board: Board | undefined, m: Record<string, unknown
   }
 }
 
-async function createGithubPrFlow(board: Board, task: Task): Promise<void> {
+/**
+ * F187 (the user, 8 December 2026): a card's `board.js <verb> <id>` runs the target card's Focus button or menu item as handle() runs
+ * his click. An action that asks him (a confirmation, a picker, the subtask composer) is started and answered at once, because the
+ * CLI waits 20 s at most; its dialog says which card asked. Every other action is awaited and answers with the handler's own words.
+ */
+async function runUiAction(board: Board, view: BoardView, m: { type: import("./orchestrator").UiAction; id: string; title?: string; account?: string; askedBy: { id: string; title: string } }): Promise<{ ok: true; note: string } | { error: string }> {
+  const o = orchestratorMod();
+  const task = board.get(m.id);
+  if (!task) return { error: `No card ${m.id}` };
+  const label = o.UI_LABELS[m.type], on = `${label} on ${task.id} (${task.title})`;
+  const msg: Record<string, unknown> = { type: m.type, id: task.id, askedBy: m.askedBy, ...(m.title !== undefined ? { title: m.title } : {}), ...(m.account !== undefined ? { account: m.account } : {}) };
+  if (m.type === "open") {
+    // A card whose terminal is inside the card: its Focus button runs only in the webview, so the host's terminalFocus opens it there.
+    if (!task.cliEditorTab && !task.vscodeTerminal && (task.cardTerminal || (isAcpProvider(task.provider) && task.cardTerminalStarted))) {
+      view.showBoard();
+      board.focusCardTerminal(task.id);
+      return { ok: true, note: `${on}: its terminal on the board has the focus.` };
+    }
+    msg.quiet = true;
+  }
+  if (o.uiAsksUser(m.type, m.account)) {
+    const confirm = ["finish", "merge", "discard", "delete", "stopRun", "archiveRun", "createPr"].includes(m.type);
+    // A picker or the composer has no detail line, so a notification says which card asked.
+    if (!confirm) void vscode.window.showInformationMessage(`Entomatical: asked by card ${m.askedBy.id} (${m.askedBy.title}): ${on}.`);
+    if (m.type === "subtask") view.cardAction("subtask", task.id);
+    else void report(handle(board, msg));
+    return { ok: true, note: `Asked the user to ${confirm ? "confirm" : m.type === "subtask" ? "fill in" : "choose"}: ${on}.` };
+  }
+  try { await handle(board, msg); return { ok: true, note: `${on}: done.` }; }
+  catch (e) { return { error: e instanceof Error ? e.message : String(e) }; }
+}
+
+async function createGithubPrFlow(board: Board, task: Task, askedBy?: string): Promise<void> {
   if (!task.branch || task.discarded || task.adopted) {
     throw new Error("This card has no branch eligible for a pull request.");
   }
@@ -3582,12 +3923,13 @@ async function createGithubPrFlow(board: Board, task: Task): Promise<void> {
   });
   if (preview.error) throw new Error(preview.error);
   if (preview.existingPr && preview.existingPr.state.toUpperCase() === "OPEN") {
+    const safeUrl = preview.existingPr.url && /^https?:\/\//i.test(preview.existingPr.url) ? preview.existingPr.url : undefined;
     const pick = await vscode.window.showInformationMessage(
       `Entomatical: Pull request #${preview.existingPr.number} already exists for branch '${preview.head}'.`,
-      ...(preview.existingPr.url ? ["Open PR"] : []),
+      ...(safeUrl ? ["Open PR"] : []),
     );
-    if (pick === "Open PR" && preview.existingPr.url) {
-      void vscode.env.openExternal(vscode.Uri.parse(preview.existingPr.url));
+    if (pick === "Open PR" && safeUrl) {
+      void vscode.env.openExternal(vscode.Uri.parse(safeUrl));
     }
     return;
   }
@@ -3606,6 +3948,7 @@ async function createGithubPrFlow(board: Board, task: Task): Promise<void> {
   const commitLines = preview.commits.slice(0, 5).map((c) => `- ${c.sha} ${c.subject || "(no subject)"}`);
   if (preview.commitCount > 5) commitLines.push(`… and ${preview.commitCount - 5} more`);
   const detail = [
+    askedBy ?? "", // F187: the card that asked for it
     preview.repo?.nameWithOwner ? `Repository: ${preview.repo.nameWithOwner}` : "",
     `Branch: ${preview.head} → ${preview.base}`,
     `Commits: ${preview.commitCount}`,
@@ -3628,12 +3971,13 @@ async function createGithubPrFlow(board: Board, task: Task): Promise<void> {
     draft: pick === "Create Draft PR",
   });
   const label = created.number ? `Pull request #${created.number}` : "Pull request";
+  const safeCreatedUrl = created.url && /^https?:\/\//i.test(created.url) ? created.url : undefined;
   const openPick = await vscode.window.showInformationMessage(
     `Entomatical: ${label} created for "${task.title}".`,
-    ...(created.url ? ["Open PR"] : []),
+    ...(safeCreatedUrl ? ["Open PR"] : []),
   );
-  if (openPick === "Open PR" && created.url) {
-    void vscode.env.openExternal(vscode.Uri.parse(created.url));
+  if (openPick === "Open PR" && safeCreatedUrl) {
+    void vscode.env.openExternal(vscode.Uri.parse(safeCreatedUrl));
   }
 }
 
@@ -3663,28 +4007,141 @@ async function runGithubCreatePrCommand(board: Board | undefined, taskId?: strin
   await createGithubPrFlow(board, task);
 }
 
-/** The orchestrator brief's text (docs/orchestrator/BRIEF.md, placed under ~/.entomatical), or a one-line stand-in when it is missing. */
-/** The installed extension's folder (activate): Plan first's planning prompt names its shipped guide and schema by absolute path. */
+/** The installed extension's folder (activate): Plan first's method is read from its docs/orchestrator/PLANNER.md. */
 let extensionRoot = "";
 /**
- * Plan first's planning prompt (F99): docs/orchestrator/PLANNER.md with the guide, the plan schema and this repo's check catalogue as
- * absolute paths. Without a task, {{task}} stays for the Add task form's preview (media/board.js fills it as the user types).
- * Codex (the user, 12 November 2026) gets PLANNER-CODEX.md: no plan mode, so it is asked to wait for approval, and no F98 hook, so it
- * writes the file straight into the main checkout's workflows/.
+ * Plan first's method (F78, redesigned 8 December 2026): docs/orchestrator/PLANNER.md, read once, or its built-in short form when the
+ * file cannot be read. One text for every provider: the planner is a helper call now, not a session's first turn.
  */
-const plannerTemplates = new Map<string, string>();
-function plannerPrompt(repo: string | undefined, task?: string, codex = false): string {
-  repo ??= ""; // never throw while the board's state is built
-  const docs = path.join(extensionRoot, "docs");
-  const file = path.join(docs, "orchestrator", codex ? "PLANNER-CODEX.md" : "PLANNER.md");
-  let template = plannerTemplates.get(file);
-  if (template === undefined) {
-    try { template = fs.readFileSync(file, "utf8"); }
-    catch { template = `Plan this task. ${codex ? "Propose the plan and wait for approval before you write anything" : "Get the plan approved before you change anything"}. If the approved plan is a single step, write no plan file: do that step yourself in this session. With two or more steps, do not do the work: write it as an Entomatical plan file, ${codex ? "{{workflows}}" : "workflows"}/<name>.plan.json (format: {{schema}}; rules: {{guide}}; checks by name from {{checks}})${codex ? "" : " with the Write tool"}, and end by naming its path. When the user will repeat the task with different inputs, declare them as vars (see the rules); such a plan stays listed after it finishes.\n\nTask:\n\n{{task}}`; }
-    plannerTemplates.set(file, template);
+let plannerMethodText: string | undefined;
+function plannerMethod(): string {
+  if (plannerMethodText === undefined) {
+    try { plannerMethodText = fs.readFileSync(path.join(extensionRoot, "docs", "orchestrator", "PLANNER.md"), "utf8"); }
+    catch { plannerMethodText = planHelperMod().PLAN_METHOD_FALLBACK; }
   }
-  return planMod().planningPrompt(template, { guide: path.join(docs, "agents", "README.md"), schema: path.join(docs, "agents", "schemas", "plan.schema.json"), checks: path.join(repo, "workflows", "checks.json"), workflows: path.join(repo, "workflows") }, task);
+  return plannerMethodText;
 }
+/**
+ * The planning prompt for the Add task form's preview (F99): the method with this repo's check names and step cap filled in, and
+ * {{task}} left for the form, which fills it as the user types (media/board/form.js). Kept until workflows/checks.json or the cap
+ * changes. The planner's own tab shows the exact packet of each run, with the answers and a non-reading agent's project summary.
+ */
+const plannerPreviews = new Map<string, { key: string; text: string }>();
+function plannerPrompt(board: Board | undefined): string {
+  try { // never throw while the board's state is built
+    if (!board) return "";
+    const total = (board.capsOf?.() ?? { total: 600 }).total;
+    let stamp = "none";
+    try { const s = fs.statSync(path.join(board.repo, "workflows", "checks.json")); stamp = `${s.mtimeMs}:${s.size}`; } catch { /* no catalogue */ }
+    const key = `${stamp}|${total}`, hit = plannerPreviews.get(board.repo);
+    if (hit?.key === key) return hit.text;
+    const text = planHelperMod().planPrompt(plannerMethod(), { catalogue: checksMod().catalogueOrNone(board.repo), maxSteps: total });
+    plannerPreviews.set(board.repo, { key, text });
+    return text;
+  } catch { return ""; }
+}
+
+/** Each running planner's call, by card id (Plan first, F78). An abort's reason is the text the card shows. */
+const plans = new Map<string, AbortController>();
+/**
+ * The planner's questions with the user's answers, as the card's boxes held them: at most three. A box starts on the planner's
+ * suggested answer, as Refine draft's do, so an answer is sent as shown and an emptied box means the planner decides.
+ */
+function planAnswers(raw: unknown, asked: PlanHelp["questions"] = []): PlanAnswered[] {
+  if (!Array.isArray(raw)) return [];
+  return asked.slice(0, 3).map((q, i) => {
+    const typed = typeof raw[i] === "string" ? (raw[i] as string).trim().slice(0, 4000) : "";
+    return { question: q.question, answer: typed || "(no answer: decide it yourself and record the choice as an assumption)" };
+  });
+}
+/**
+ * Plan first (F78; the user, 8 December 2026): "I don't want it to start a task … it will open a tab much like the refine does … it
+ * will show you everything it's doing, and it will create a plan". A planner helper writes a plan file for a card that was added and
+ * not started. It runs in its own helper tab, which shows what it was sent, each file it reads, its thinking and its answer. The
+ * card keeps the run (planHelp): the plan it wrote (planFile then gives the card Run this plan now), its questions (answered on the
+ * card, which runs the planner again with them), or why it failed. A refusal before anything started throws; after that every
+ * outcome is on the card.
+ */
+async function planCard(board: Board, task: Task, opts: { answers?: PlanAnswered[] } = {}): Promise<void> {
+  const ph = planHelperMod();
+  board.mustOwn();
+  if (plans.has(task.id)) throw new Error("A planner is already running for this card.");
+  if (task.sessionId || task.status !== "queued") throw new Error("Plan first works on a card that has not started.");
+  if (task.orchestrator || task.openedBy || task.planRun || task.workflow) throw new Error("Plan first is for a task you add yourself.");
+  const controller = new AbortController();
+  plans.set(task.id, controller); allHelpers.add(controller);
+  const requestId = cryptoMod().randomUUID(), at = new Date().toISOString();
+  // Answers add up over the rounds: the planner is sent every question it asked, with its answer.
+  const answered = [...(task.planHelp?.answered ?? []), ...(opts.answers ?? [])];
+  const previous = task.planFile;
+  const log = errorLogMod().startRun(board.dir, "plan", { id: task.id, title: task.title }, { provider: task.provider ?? "claude", account: task.account }, "Choosing the planner");
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let tab: ReturnType<HelperTabs["start"]> | undefined;
+  /** The run's record on the card, while the card is still there and this run is still its newest. */
+  const keep = (fields: Partial<PlanHelp>) => {
+    const now = board.get(task.id);
+    if (now?.planHelp?.requestId === requestId) board.update(now, { planHelp: { ...now.planHelp, ...fields } });
+    return now;
+  };
+  try {
+    board.update(task, { planHelp: { requestId, at, state: "running", ...(answered.length ? { answered } : {}) } });
+    // F102: the Plan first pick may name another signed-in account, and a model and effort for its provider. Unset: the maximum policy.
+    let policy: ReturnType<ReturnType<typeof textActionsMod>["helperPolicy"]> | undefined, refused: unknown;
+    try {
+      policy = textActionsMod().helperPolicy(pickedAccount(board, "plan", task.account), boardMod().accounts().map((a) => a.name),
+        { accounts: codexMod().codexAccounts().map((a) => a.name), models: codexMod().codexModels() }, acpHelperAccounts(board), currentActionPicks().plan);
+    } catch (e) { refused = e; }
+    const acp = !!policy && isAcpProvider(policy.provider);
+    tab = tabs().start(`${task.id}:plan`, { requestId, kind: "plan", target: task.id, title: helperTabMod().helperTitle("plan", task.title), draft: task.prompt,
+      answers: answered.map((a) => `Q: ${a.question}\nA: ${a.answer}`).join("\n\n"), cancel: () => controller.abort(ph.PLAN_CANCELLED),
+      detail: !policy ? String(task.account ?? "") : acp ? `${policy.model || "Uses the agent's default model"} · ${policy.account}` : `${policy.model} · ${policy.effort} effort · ${policy.account}` });
+    if (!policy) throw refused;
+    tab.line(`Model: ${policy.source}.`);
+    keep({ account: policy.account, model: policy.model || undefined, effort: policy.effort || undefined });
+    log.set({ provider: policy.provider ?? "claude", account: policy.account, model: policy.model || "(the agent's default)", effort: policy.effort || "(default)" });
+    const route = { ...helperRoute(board, policy.account, policy.provider), model: policy.model, effort: policy.effort || undefined };
+    const catalogue = checksMod().readCatalogue(board.repo); // a malformed checks.json fails the run with its own message
+    const context = acp ? refineContextMod().refinementContext(board.repo) : "";
+    const dir = helperRunDir(board.dir);
+    log.stage("Calling the planner");
+    log.set({ receipt: path.join(dir, "plan-receipt.json") });
+    timer = setTimeout(() => controller.abort(ph.PLAN_TIMEOUT), 1_800_000);
+    timer.unref?.();
+    const result = await ph.planTask({ dir, repo: board.repo, task: task.prompt, method: plannerMethod(), catalogue, maxSteps: board.capsOf().total, context, answered, route,
+      settings: { account: task.account, model: task.model, effort: task.effort, permission: task.permission },
+      check: (raw) => { const v = board.checkPlan(raw, undefined, catalogue); return "errors" in v ? v.errors : []; },
+      save: (plan) => ph.savePlanFile(board.repo, plan, task.id),
+      signal: controller.signal, progress: tab });
+    log.set({ receipt: result.receipt });
+    if (result.note) { useFallbackAccount(result.configDir ?? "", route.configDir, result.note); tab.line(result.note); }
+    const used = helperTabMod().usageNote(result.usage), view = ph.planView(result);
+    tab.finish({ ...view, notes: [...view.notes, ...(used ? [used] : [])] }, result.model);
+    const base = { model: result.model, summary: result.summary, assumptions: result.assumptions, error: undefined };
+    if (result.kind === "questions") {
+      keep({ ...base, state: "questions", questions: result.questions });
+      void vscode.window.showWarningMessage(`Entomatical: the planner has ${result.questions.length === 1 ? "a question" : "questions"} about "${task.title}". Answer on its card.`);
+    } else {
+      const now = board.get(task.id); // the card as it is now: it may have been deleted meanwhile, and then the file is simply listed
+      if (now?.planHelp?.requestId === requestId) {
+        board.update(now, { planFile: result.saved.rel, planHelp: { ...now.planHelp, ...base, state: "written", questions: undefined, file: result.saved.rel, steps: result.steps,
+          committed: result.saved.committed, uncommitted: result.saved.uncommitted, dropped: result.dropped } });
+        // Plan again: the plan this card wrote before leaves Run a plan… (archive/ beside it), so the list holds one plan per card.
+        if (previous && previous !== result.saved.rel) try { planMod().archivePlanFile(board.repo, previous, task.id); } catch { /* it stays listed */ }
+      }
+      void vscode.window.showInformationMessage(`Entomatical: the plan for "${task.title}" is ready (${result.steps} step${result.steps === 1 ? "" : "s"}). Its card has Run this plan now.`);
+    }
+    log.end();
+  } catch (e) {
+    const reason = controller.signal.reason;
+    const error = controller.signal.aborted && typeof reason === "string" ? reason : e instanceof Error ? e.message : String(e);
+    tab?.fail(error, reason === ph.PLAN_CANCELLED);
+    try { keep({ state: reason === ph.PLAN_CANCELLED ? "cancelled" : "failed", error }); } catch { /* the board went to another window: its takeover marks the run */ }
+    const outcome = !controller.signal.aborted ? undefined : reason === ph.PLAN_CANCELLED ? "cancelled" : reason === ph.PLAN_INTERRUPTED ? "interrupted" : reason === ph.PLAN_TIMEOUT ? "timeout" : undefined;
+    log.failed(e, { message: error, ...(outcome ? { outcome } : {}) });
+    if (reason !== ph.PLAN_CANCELLED && reason !== ph.PLAN_INTERRUPTED) void vscode.window.showErrorMessage(`Entomatical: planning "${task.title}" failed. ${error}`);
+  } finally { if (timer !== undefined) clearTimeout(timer); plans.delete(task.id); allHelpers.delete(controller); }
+}
+/** The orchestrator brief's text (docs/orchestrator/BRIEF.md, placed under ~/.entomatical), or a one-line stand-in when it is missing. */
 function readBrief(file: string): string {
   try { return fs.readFileSync(file, "utf8"); } catch { return `(The brief at ${file} could not be read. Use node ~/.entomatical/board.js --help for the verbs, plan first, and wait for approval.)`; }
 }
@@ -3748,7 +4205,7 @@ function acpCatalogsOf(board: Board) {
     if (!seen) continue;
     const pairs = (category: string): [string, string][] => seen.options.find((o) => o.category === category)?.values.map((v): [string, string] => [v.value, v.name]) ?? [];
     // ask: the advertised mode an unattended Ask card runs in, or null when the account advertises none (Ask is refused there).
-    // models: every model it advertised, for the task and plan menus and for the helper picks (Review, Improve) alike (28 November 2026).
+    // models: every model it advertised, for the task and plan menus and for the helper picks (Review, Refine) alike (28 November 2026).
     out[a.name] = { at: seen.at, models: pairs("model"), efforts: pairs("thought_level"), ask: board.acpAskMode(a) ?? null };
   }
   return out;
@@ -3772,7 +4229,7 @@ function executorLine(board: Board, m: Record<string, unknown>): string {
 }
 
 /**
- * What Refine draft and Improve prompt propose a Done when from, in their own call (plan "Redesign Done when", step 1): the repository's
+ * What Refine draft proposes a Done when from, in their own call (plan "Redesign Done when", step 1): the repository's
  * check catalogue and the Done when already accepted for the draft. Older views send the conditions inline.
  */
 function doneInputOf(board: Board, m: Record<string, unknown>): DoneInput {
@@ -3806,11 +4263,11 @@ function donePreview(done: DoneProposal | undefined, error?: string) {
 
 /**
  * A helper's proposed Done when with the exact text it was written for (plan "Redesign Done when", step 2). The host keeps it under the
- * request id, for Refine and Improve alike, so the criteria that reach a card are the host's own copy and never the webview's: the board
+ * request id, so the criteria that reach a card are the host's own copy and never the webview's: the board
  * sends only the request id of the Done when it shows as applied. applied: the user's Apply (cleared by Restore and Remove Done when);
  * usedBy: the card it went to ("" while that card is being added), since one proposal binds one Add task.
  */
-interface DoneBinding { version: 1; helper: "refine" | "improve"; target: string; text: string; done: DoneProposal; model: string; at: string; applied?: boolean; usedBy?: string; usedAt?: string }
+interface DoneBinding { version: 1; helper: "refine"; target: string; text: string; done: DoneProposal; model: string; at: string; applied?: boolean; usedBy?: string; usedAt?: string }
 const doneBindingFile = (boardDir: string, requestId: string) => path.join(boardDir, "helpers", "done-bindings", `${cryptoMod().createHash("sha256").update(requestId).digest("hex")}.json`);
 function loadDoneBinding(boardDir: string, requestId: unknown): DoneBinding | undefined {
   if (typeof requestId !== "string" || !requestId) return undefined;
@@ -3869,7 +4326,7 @@ function boundDone(board: Board, m: Record<string, unknown>, sent: string, what 
     const completion = dr.doneRecord(b.done, { helper: b.helper, requestId, at: b.at }, b.model);
     return { requestId, completion, prompt: dr.withDoneRecord(sent, completion) };
   } catch (e) { why = e instanceof Error ? e.message : String(e); }
-  void vscode.window.showWarningMessage(`Entomatical: ${what} added with the text as written, without the Done when shown with the draft: ${why}. Refine or improve the draft again for a refreshed Done when.`);
+  void vscode.window.showWarningMessage(`Entomatical: ${what} added with the text as written, without the Done when shown with the draft: ${why}. Refine the draft again for a refreshed Done when.`);
   return undefined;
 }
 
@@ -3883,7 +4340,7 @@ const RULE_DEFAULT = { model: "fable", effort: "high" };
 /**
  * Before a card that an orchestrator opens with `board.js add --autoRule` exists (board.ruleWriter), Fable at high effort writes its
  * completion rule (text-actions.ts completionRule). A rule that cannot be written leaves the task without one and says why. The new-task
- * form no longer calls this (28 November 2026): its Done when comes from Refine draft or Improve prompt (boundDone).
+ * form no longer calls this (28 November 2026): its Done when comes from Refine draft (boundDone).
  */
 async function prepareRule(board: Board, prompt: string, account: string, commands: boolean) {
   const pick = RULE_DEFAULT;
@@ -3978,6 +4435,7 @@ function triggerAutoReview(board: Board, task: Task) {
         .then((pick) => {
           if (pick === "Open findings") return report(handle(board, { type: "openReview", id: t.id, kind: "findings" }));
           if (pick === "Open") return report(handle(board, { type: "open", id: t.id }));
+          return undefined;
         }).catch(() => undefined);
     },
   }).catch((e) => console.error("Entomatical: auto-review", e instanceof Error ? e.message : e));
@@ -4366,8 +4824,8 @@ async function turnOnGrokRelay() {
 const isDevWrapper = (w: string | undefined) => !!w && !!devWrapper && sameFile(w, devWrapper);
 /** True when this build's wrapper is the claudeProcessWrapper setting. */
 const wrapperIsOn = () => {
-  const w = vscode.workspace.getConfiguration("claudeCode").get<string>("claudeProcessWrapper");
-  return w === WRAPPER || isDevWrapper(w);
+  const w = vscode.workspace.getConfiguration("claudeCode").get<string>("claudeProcessWrapper")?.trim();
+  return !!w && (isOwnWrapper(w) || isDevWrapper(w));
 };
 /**
  * A retired Entomatical build's wrapper: named like ours, in another folder (the speech edition retired on 2 November 2026 left one in
@@ -4424,7 +4882,7 @@ function swapWrapper(bundled: string, target: string, old: string, f: Pick<typeo
   }
 }
 
-function placeWrapper(extensionPath: string) {
+function placeWrapper(extensionPath: string): boolean {
   try {
     const dir = path.dirname(WRAPPER);
     fs.mkdirSync(dir, { recursive: true });
@@ -4458,8 +4916,10 @@ function placeWrapper(extensionPath: string) {
         }
       }
     }
+    return true;
   } catch (e) {
     void vscode.window.showWarningMessage(`Entomatical: could not update the panel wrapper in ${path.dirname(WRAPPER)} (${e instanceof Error ? e.message : e}). Panel sessions use the copy already there.`);
+    return false;
   }
 }
 
@@ -4548,7 +5008,8 @@ async function resumeTask(board: Board, task: Task, openIn?: "panel" | "terminal
       throw new Error("This orchestrator opens in the Claude Code panel, and the panel is off. Turn it on (Entomatical: Open Tasks in Claude Code Panel), or choose Terminal beside Resume.");
     if (await board.endBackgroundToResume(task)) found = undefined;
     // Never mark takenOver: orchestrators keep control of their cards even when the user steps in.
-    if (task.headless) board.update(task, { headless: undefined, ...(task.openedBy || task.watchedBy ? { humanIntervened: true } : {}) });
+    // A run's Claude or Codex card is no longer headless (the user, 8 December 2026), but his Resume on it is his stepping in all the same.
+    if (task.headless || task.openedBy || task.watchedBy) board.update(task, { ...(task.headless ? { headless: undefined } : {}), ...(task.openedBy || task.watchedBy ? { humanIntervened: true } : {}) });
     // Claude ignores initialPrompt on an already-open tab, and one conversation must not run twice. End only this window's idle session.
     const endFound = async () => {
       if (!found) return;
@@ -4601,18 +5062,163 @@ async function continueInWindow(board: Board, task: Task, account?: string): Pro
   await handle(board, { type: next, id: task.id });
 }
 
+type SwitchPick = vscode.QuickPickItem & { account?: import("./board").Account; limit?: import("./limits").LimitInfo };
+
+function buildSwitchAccountPicks(board: Board, task: Task, opts: { includeLimited: boolean }): SwitchPick[] {
+  let here: string | undefined;
+  try { here = task.provider ? undefined : board.configDirOf(task); } catch { here = undefined; }
+  const rows = accountsMod().accountRows();
+  const rowOf = (a: { configDir?: string; provider?: string }) => rows.find((r) =>
+    (r.provider ?? "") === (a.provider ?? "") && (a.provider === "codex" || a.provider === "antigravity" || sessionsMod().sameFolder(r.configDir, a.configDir ?? "")));
+  const hereEmail = (here !== undefined ? rowOf({ configDir: here })?.email : undefined) ?? task.account?.replace(/ \(.*\)$/, "").toLowerCase();
+  const available: SwitchPick[] = [];
+  const limitedPicks: SwitchPick[] = [];
+  for (const a of board.accountList().filter((a) => (!task.adopted || (a.provider ?? "") === (task.provider ?? ""))
+    && a.name !== task.account && (a.provider || task.provider || here === undefined || !sessionsMod().sameFolder(a.configDir ?? "", here)))) {
+    const row = rowOf(a), u = row?.usage;
+    const other = (a.provider ?? "") !== (task.provider ?? "");
+    const limit = board.limitOfAccount?.(a, !other ? task.model : undefined);
+    if (limit && !opts.includeLimited) continue;
+    const providerDesc = a.provider ? ({ codex: "Codex", grok: "Grok", antigravity: "Antigravity" } as Record<string, string>)[a.provider] : `Claude · ${a.configDir ? path.basename(a.configDir) : "~/.claude"}`;
+    const baseDesc = [
+      limit && limitsMod().formatQuickPickLimit(limit),
+      providerDesc,
+      row?.plan,
+      !a.provider && !task.provider && row?.email && row.email === hereEmail && "same login as this task's account, so the same limit",
+      other && task.sessionId && "starts a new conversation",
+    ].filter(Boolean).join(" · ");
+    const item: SwitchPick = {
+      label: limit ? `$(circle-slash) ${a.name}` : a.name,
+      description: baseDesc,
+      detail: usageLine(u, undefined, row?.plan),
+      account: a,
+      ...(limit ? { limit } : {}),
+    };
+    if (limit) limitedPicks.push(item);
+    else available.push(item);
+  }
+  return opts.includeLimited && limitedPicks.length
+    ? [...available, { label: "At a usage limit", kind: vscode.QuickPickItemKind?.Separator ?? -1 }, ...limitedPicks]
+    : available;
+}
+
+async function stopCardSessionForMove(
+  board: Board,
+  task: Task,
+  targetAccount?: string,
+  precomputedStarted?: import("./sessions").LiveSession[],
+): Promise<void> {
+  const running = board.own().includes(task.id);
+  const live = !running && task.sessionId ? board.external.get(task.sessionId) : undefined;
+  const background = !running ? board.background(task) : undefined;
+  const panelHere = !background && !!live?.pid && (await ancestors(live)).includes(process.pid);
+  if (live && !panelHere && !background) throw new Error("This session is open in another window. Close it there, then switch.");
+  const started = precomputedStarted ?? (targetAccount ? board.backgroundToMove(task, targetAccount) : []);
+  if (running || panelHere) {
+    if (running) await board.stop(task); else board.killSession(task);
+    if (!await board.ended(task)) throw new Error("The session did not end within 10 seconds. Stop it, then switch again.");
+  }
+  if (background) {
+    const [still] = await board.endBackground(task, [background]);
+    if (still) throw new Error(still.unread ? `${board.backgroundLeft(still)} Stop it in Claude Code, then switch again.` : "The session did not end within 10 seconds. Stop it, then switch again.");
+  }
+  if (targetAccount) {
+    try { await board.endAndMoveBackground(task, started, targetAccount); } catch (e) {
+      if (!(running || panelHere) || !(e instanceof Error)) throw e;
+      throw new Error(`${e.message} "${task.title}" itself was stopped and is still on ${task.account ?? "its account"}: press Resume to continue it there.`);
+    }
+  }
+  if (panelHere || (task.panel && !running)) {
+    const tabs = await closeClaudeTab(board, task);
+    if (tabs > 1 || (tabs === 0 && panelHere)) void vscode.window.showInformationMessage(`Entomatical: close the old Claude tab of "${task.title}" yourself; Entomatical could not tell which tab was its. Then press Resume on the card to continue on the new account.`);
+  }
+}
+
+/** Single-fire guard preventing duplicate F184 handoff completions when Review transitions race. */
+const completingHandoff = new Set<string>();
+
+async function completePendingHandoffAndStart(
+  board: Board,
+  task: Task,
+  found?: { file: string; text: string },
+): Promise<void> {
+  if (completingHandoff.has(task.id) || disposedBoards.has(board)) return;
+  completingHandoff.add(task.id);
+  try {
+    board.mustOwn();
+    const current = board.get(task.id);
+    if (!current?.pendingHandoff) return;
+    await stopCardSessionForMove(
+      board,
+      current,
+      current.pendingHandoff.mode === "switch" ? current.pendingHandoff.targetAccount : undefined,
+    );
+    const latest = board.get(task.id);
+    if (!latest?.pendingHandoff) return;
+    const next = board.completeHandoffContinue(latest, found);
+    await handle(board, { type: next, id: latest.id });
+  } finally {
+    completingHandoff.delete(task.id);
+  }
+}
+
+async function completePendingHandoffOnReview(board: Board, task: Task): Promise<void> {
+  if (disposedBoards.has(board) || completingHandoff.has(task.id)) return;
+  const current = board.get(task.id);
+  const pending = current?.pendingHandoff;
+  if (!current || !pending || current.status !== "review" || current.interrupted || current.cancelled) return;
+  const statusAtMs = Date.parse(current.statusAt ?? current.updatedAt ?? "");
+  if (Number.isFinite(statusAtMs) && statusAtMs < pending.requestedAt - 2000) return;
+  const dir = handoffsMod().handoffDir(board.repo);
+  const reply = board.finalReply?.(current) ?? board.lastReply?.(current);
+  const found = handoffContinueMod().findWrittenHandoff(dir, pending.requestedAt, reply);
+  await completePendingHandoffAndStart(board, current, found);
+}
+
 /**
  * Fix it (F06) and Accept prompt (F97): the prompt goes to the task's session (Board.sendPrompt). One the board cannot type into gets it
  * on the clipboard, and is opened.
  */
 async function sendOrPaste(board: Board, task: Task, prompt: string, what = "the fix prompt"): Promise<"sent" | "copied"> {
-  if (await board.sendPrompt(task, prompt) !== "paste") return "sent";
-  await vscode.env.clipboard.writeText(prompt);
+  const outgoing = task.provider === "codex"
+    ? attachmentsMod().translateAttachmentText(prompt, (p) => codexMod().toCodexPath(p))
+    : prompt;
+  if (await board.sendPrompt(task, outgoing) !== "paste") return "sent";
+  await vscode.env.clipboard.writeText(outgoing);
   if (task.sessionId && wrapperIsOn() && board.canResumeInPanel(task) && task.panel) await board.openInPanel(task, panelHistoryDir());
   else if (task.codexEditor && task.sessionId) await board.resume(task);
   else if (task.providerPanel && !task.cardTerminalStarted) await board.openProviderPanel(task).catch(() => undefined); // F131: the extension panel the board cannot type into
   void vscode.window.showInformationMessage(`Entomatical: ${what} for "${task.title}" is on the clipboard. Paste it into its session.`);
   return "copied";
+}
+
+async function startMetaLordE2eCard(board: Board, entries: import("./metalord").DeferredTestEntry[], recordPrompt?: (id: string) => void): Promise<void> {
+  board.mustOwn();
+  const cfg = board.metaLordConfig();
+  const acct = board.resolveAccount(cfg.account, cfg.model, cfg.provider);
+  const list = entries.length
+    ? entries.map((e) => `- Card ${e.cardId} ("${e.cardTitle}"): ${e.reason}`).join("\n")
+    : "- Completed cards since the last E2E run skipped full test suites.";
+  const prompt = [
+    "Run a full end-to-end verification pass covering the recent cards that completed with skipped full tests:",
+    "",
+    list,
+    "",
+    "Run the full relevant test / build / end-to-end checks for this repository, fix or clearly report any regressions, and leave a concise verification summary.",
+  ].join("\n");
+  const added = board.add(
+    "Full end-to-end test run",
+    prompt,
+    acct?.name,
+    undefined,
+    cfg.model,
+    cfg.effort,
+    undefined,
+    { permission: "bypass" },
+  );
+  recordPrompt?.(added.id);
+  await handle(board, { type: "start", id: added.id });
+  board.clearMetaLordDeferredTests();
 }
 
 const SHOW_OUTPUT = "Show Output", TRY_FIXING = "Try fixing it";
@@ -4665,7 +5271,8 @@ async function askCard(board: Board, task: Task, prompt: string): Promise<void> 
   board.mustOwn();
   if (task.providerPanel && !task.cardTerminalStarted) { await board.sendToProviderPanel(task, prompt); return; } // F131: throws for a panel the board cannot type into
   if (!task.sessionId) throw new Error("it has no session");
-  if (task.provider === "grok" || task.provider === "antigravity" || (task.headless && !task.takenOver)) { await board.followUpHeadless(task, prompt); return; }
+  // A card the board runs (the user, 8 December 2026: in its card terminal, typed there or resumed there) takes it as the board's own follow-up.
+  if (task.provider === "grok" || task.provider === "antigravity" || ((task.headless || task.openedBy || task.planRun?.review === "model") && !task.takenOver)) { await board.followUpManaged(task, prompt); return; }
   if (board.terminal(task)) { await board.send(task, prompt); return; }
   if (task.panel && !task.cardTerminal && wrapperIsOn() && board.canResumeInPanel(task)) {
     if (await closeClaudeTab(board, task) > 1) throw new Error("more than one Claude tab matches this card");
@@ -4690,9 +5297,12 @@ async function setPanel() {
   if (!nodeOnPath()) throw new Error(noNode());
   if (!fs.existsSync(WRAPPER)) throw new Error(`The panel wrapper is missing at ${WRAPPER}. Only an installed Entomatical places it; in an Extension Development Host set ENTOMATICAL_PLACE_FILES=1.`);
   const config = vscode.workspace.getConfiguration("claudeCode");
-  const current = config.get<string>("claudeProcessWrapper");
-  if (current !== WRAPPER) {
-    let earlier = current?.trim() ?? "";
+  const current = typeof config.inspect === "function"
+    ? config.inspect<string>("claudeProcessWrapper")?.globalValue
+    : config.get<string>("claudeProcessWrapper");
+  const trimmed = current?.trim() ?? "";
+  if (!trimmed || !isOwnWrapper(trimmed)) {
+    let earlier = trimmed;
     // A retired build's wrapper is dropped; what it kept inside it is what this profile had before any Entomatical.
     for (let i = 0; earlier && isRetiredWrapper(earlier) && i < 8; i++) earlier = innerOf(earlier);
     if (earlier && isOwnWrapper(earlier)) earlier = "";
@@ -4715,6 +5325,14 @@ async function usePanel(): Promise<boolean> {
   if (wrapperIsOn()) return true;
   if (settingsOff() || devWrapper || !panelHost.installed(CLAUDE_EXTENSION) || !fs.existsSync(WRAPPER)) return false;
   await setPanel();
+  if (!wrapperIsOn()) {
+    // A workspace or folder setting outranks the Global one just written.
+    const now = vscode.workspace.getConfiguration("claudeCode"), seen = typeof now.inspect === "function" ? now.inspect<string>("claudeProcessWrapper") : undefined;
+    const from = seen?.workspaceFolderValue !== undefined ? "a folder setting (.vscode/settings.json of this window's folder)"
+      : seen?.workspaceValue !== undefined ? "a workspace setting (this window's workspace or .vscode/settings.json)" : "a setting Entomatical cannot see";
+    void vscode.window.showWarningMessage(`Entomatical: claudeCode.claudeProcessWrapper was set to Entomatical's wrapper (${WRAPPER}), but this window still reads it as ${JSON.stringify(now.get<string>("claudeProcessWrapper") ?? "")}, so Claude tasks stay in a terminal. That value probably comes from ${from}.`);
+    return false;
+  }
   void vscode.window.showInformationMessage("Entomatical: Claude tasks open in the Claude Code panel. This set claudeCode.claudeProcessWrapper in your user settings to Entomatical's small wrapper (on Linux a wrapper already set there keeps running, inside it): it runs board tasks in their worktree and account, and every other Claude session passes through unchanged.");
   return true;
 }
@@ -4811,7 +5429,8 @@ function warnNoNode(board: boolean) {
   const text = old ? `Entomatical: ${old}, and ${own.join(", ")} in your user settings point at Entomatical's wrapper or relay, which with its hooks needs Node.js 18 or newer. Install it and reload, or put the settings back.`
     : `Entomatical: Node.js is not on PATH, so the Claude Code, Codex or Grok panel cannot start: ${own.join(", ")} in your user settings point at Entomatical's wrapper or relay, which needs node. Install Node.js and reload, or put the settings back.`;
   void Promise.resolve(vscode.window.showWarningMessage(text, button))
-    .then((pick) => { if (pick === button) return vscode.commands.executeCommand("entomatical.restorePanelSettings"); });
+    .then((pick) => (pick === button ? vscode.commands.executeCommand("entomatical.restorePanelSettings") : undefined))
+    .catch(() => undefined);
 }
 
 /** entomatical.usePanel: clears the off flag and turns the Claude wrapper and the relays on again. */
@@ -5144,7 +5763,8 @@ function endDictation(disposedOwner?: DictationOwner) {
   return d.voice?.closed.catch(() => undefined);
 }
 
-type SelectedPlan = { label: string; file: FoundPlan; raw: unknown; hash: string };
+/** `card`: the card whose Run this plan now chose the file (its own plan file), when one did. */
+type SelectedPlan = { label: string; file: FoundPlan; raw: unknown; hash: string; card?: string };
 type PlanPreset = { id: string; name: string; settings: Record<string, unknown> };
 function presetName(value: unknown): string {
   if (typeof value !== "string" || !value.trim() || value.length > 100 || /[\x00-\x1f\x7f]/.test(value)) throw new Error("A preset name must be one line of up to 100 characters.");
@@ -5222,7 +5842,7 @@ async function selectPlan(board: Board | undefined, m: Record<string, unknown>):
   try {
     const hash = planHash(pick.file.file), raw = planMod().loadPlanFile(pick.file.file);
     if (hash !== planHash(pick.file.file)) throw new Error("changed while being read; choose it again");
-    return { ...pick, raw, hash };
+    return { ...pick, raw, hash, ...(typeof m.id === "string" ? { card: m.id } : {}) };
   } catch (e) { throw new Error(`${pick.file.rel} is ${e instanceof Error ? e.message : String(e)}`); }
 }
 
@@ -5294,6 +5914,60 @@ async function pickHandoff(repo: string): Promise<string | undefined> {
   const chosen = await vscode.window.showQuickPick(items, { title: "Load handoff", placeHolder: "Pick a handoff doc; its text goes into the prompt box. Nothing starts." });
   if (!chosen) return undefined;
   return chosen.file ?? browse();
+}
+
+/**
+ * F180: which of the leads the words found stay in a prompt button's prompt. One tool-free call (src/prompt-buttons.ts leadCheck has
+ * the model and why) on the composer's Claude account, or the IDE's when another provider is selected, with the other Claude accounts
+ * behind it at a usage limit. The answer goes to the board, which adds the kept parts if its box still holds that prompt. No answer
+ * in 20 s, or a failed call: the word matches go instead, and the board says they are unchecked. A newer press ends an older check.
+ */
+let promptLeadCheck: AbortController | undefined;
+async function checkPromptLeads(board: Board, webview: vscode.Webview, token: string, check: import("./prompt-buttons").LeadCheck, unchecked: import("./prompt-buttons").PromptPart[], account: unknown) {
+  promptLeadCheck?.abort();
+  const controller = promptLeadCheck = new AbortController(), started = Date.now(), by = promptButtonsMod().leadCheckModel();
+  allHelpers.add(controller);
+  const timer = setTimeout(() => controller.abort(), 20_000);
+  timer.unref?.();
+  const answer = (parts: import("./prompt-buttons").PromptPart[], failed?: string) => void webview.postMessage({ promptChecked: { token, parts, by: by.name, ms: Date.now() - started, ...(failed ? { failed } : {}) } });
+  try {
+    const chosen = boardMod().accounts().find((a) => a.name === account);
+    const configDir = chosen && !chosen.provider ? board.configDirOf({ account } as import("./board").Task) : accountsMod().activeConfigDir();
+    const result = await workerMod().textCall(helperRunDir(board.dir), by.model, configDir, check.packet, check.schema, controller.signal, by.effort, undefined, sessionsMod().otherAccountDirs(configDir));
+    answer(check.settle(result.value));
+  } catch (e) {
+    if (promptLeadCheck === controller) answer(unchecked, controller.signal.aborted ? "no answer in 20 s" : e instanceof Error ? e.message : String(e));
+  } finally {
+    clearTimeout(timer); allHelpers.delete(controller);
+    if (promptLeadCheck === controller) promptLeadCheck = undefined;
+  }
+}
+
+/**
+ * F180: a prompt button pressed with an empty prompt box. The workspace supplies the subject: a recent error (Fix), an open backlog
+ * row (Build), a card in Review or a recent Done card (Review), an error or a Done card (Investigate). Words typed here that pick
+ * nothing are the subject themselves, so the list never stands in the way of saying it in one's own words.
+ */
+function pickPromptSubject(kind: import("./prompt-buttons").PromptKind, choices: import("./prompt-buttons").SubjectChoice[]): Promise<import("./prompt-buttons").Subject | undefined> {
+  type Item = vscode.QuickPickItem & { subject?: import("./prompt-buttons").Subject };
+  const NAMES = { fix: "Fix: what is broken?", build: "Build: what should be built?", review: "Review: which work?", investigate: "Investigate: what do you want to know?" };
+  const items: Item[] = [];
+  let group = "";
+  for (const c of choices) {
+    if (c.group !== group) items.push({ label: (group = c.group), kind: vscode.QuickPickItemKind.Separator });
+    items.push({ label: c.label, description: c.description, detail: c.detail, subject: c.subject });
+  }
+  return new Promise((resolve) => {
+    const qp = vscode.window.createQuickPick<Item>();
+    qp.title = NAMES[kind];
+    qp.placeholder = choices.length ? "Pick one, or type it in your own words and press Enter. The prompt goes into the box; nothing starts." : "Nothing to pick from in this workspace yet. Type it in your own words and press Enter.";
+    qp.items = items; qp.matchOnDescription = true; qp.matchOnDetail = true;
+    let done = false;
+    const end = (subject?: import("./prompt-buttons").Subject) => { if (done) return; done = true; resolve(subject); qp.dispose(); };
+    qp.onDidAccept(() => end(qp.selectedItems[0]?.subject ?? (qp.value.trim() ? { text: qp.value.trim() } : undefined)));
+    qp.onDidHide(() => end());
+    qp.show();
+  });
 }
 
 /** Reads `entomatical.finish.vaults` from user (global) settings only, ignoring workspace and folder overrides. */

@@ -3,10 +3,11 @@
 // short names with the id each resolves to, and the older versions by their full id, each with its effort levels (Claude Code
 // 2.1.332, 28 November 2026: 14 entries, the same for each of three signed-in accounts). It is the request the usage query already
 // starts with (src/usage.ts): no prompt is sent and no model is called. Shared and OS-independent; no VS Code dependency.
-import { spawn } from "child_process";
+import { execFile, spawn } from "child_process";
 import { createInterface } from "readline";
 import * as os from "os";
-import { claudeBinary } from "./worker";
+import { claudeBinary, claudeCommand } from "./worker";
+import { programPath } from "./program";
 import { claudeListedModels, parseClaudeModels, readClaudeModels, setClaudeListed, type ClaudeModel } from "./models";
 
 /** One account folder's answer ("" is ~/.claude). Rejects when Claude Code does not start, does not answer in time or lists nothing. */
@@ -17,8 +18,8 @@ export function askClaudeModels(configDir: string, timeoutMs = 30_000): Promise<
     const strip = new Set(["CLAUDE_CONFIG_DIR", "CLAUDECODE", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"]);
     for (const key of Object.keys(env)) if (strip.has(key.toUpperCase())) delete env[key];
     if (configDir) env.CLAUDE_CONFIG_DIR = configDir;
-    const child = spawn(claudeBinary(), ["--print", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--safe-mode", "--no-session-persistence"],
-      { cwd: os.homedir(), env, windowsHide: true });
+    const run = claudeCommand(claudeBinary(), ["--print", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--safe-mode", "--no-session-persistence"], env);
+    const child = spawn(run.file, run.args, { cwd: os.homedir(), env, windowsHide: true, ...(run.verbatim ? { windowsVerbatimArguments: true } : {}) });
     const reader = createInterface({ input: child.stdout });
     let done = false;
     const finish = (error?: Error, models?: ClaudeModel[]) => {
@@ -29,7 +30,13 @@ export function askClaudeModels(configDir: string, timeoutMs = 30_000): Promise<
       try { child.stdin.destroy(); } catch { /* closed */ }
       try { child.stdout.destroy(); } catch { /* closed */ }
       try { child.stderr.destroy(); } catch { /* closed */ }
-      try { child.kill(); } catch { /* already gone */ }
+      if (process.platform === "win32" && typeof execFile === "function" && child.pid && child.exitCode === null && child.signalCode === null) {
+        execFile(programPath("taskkill"), ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true }, (err) => {
+          if (err && child.exitCode === null && child.signalCode === null) try { child.kill(); } catch { /* already gone */ }
+        });
+      } else {
+        try { child.kill(); } catch { /* already gone */ }
+      }
       if (error) reject(error); else resolve(models!);
     };
     const timer = setTimeout(() => finish(new Error("Claude Code did not list its models in time.")), timeoutMs);

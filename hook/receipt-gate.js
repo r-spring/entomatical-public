@@ -5,12 +5,10 @@
 // other agent type. Prints nothing when the reply passes; on any error it prints nothing and exits 0, so the sub-agent stops as asked.
 // The prefixes and caps mirror the "Reply:" line of each .claude/agents/ab-*.md body.
 const FORMATS = {
-  "ab-reviewer": { prefix: "VERDICT: ", lines: 60 },
   "ab-host-investigator": { prefix: "VERDICT: ", lines: 40 },
   "ab-fixer": { prefix: "RESULT: ", lines: 25 },
   "ab-parity-checker": { prefix: "RESULT: ", lines: 40 },
   "ab-mapper": { prefix: "RESULT: ", lines: 40 },
-  "ab-test-gate": { prefix: "RESULT: ", lines: 15 },
 };
 let _fs, _path;
 const getFs = () => (_fs ??= require("fs"));
@@ -53,14 +51,21 @@ if (require.main === module) {
       if (out) process.stdout.write(JSON.stringify(out));
     } catch { /* fail open: the sub-agent stops with the reply it gave */ }
   };
+  const chunks = [], buf = Buffer.allocUnsafe(8192);
   try {
-    runData(fs.readFileSync(0, "utf8"));
+    for (;;) {
+      let n = 0;
+      try { n = fs.readSync(0, buf, 0, buf.length, null); } catch (e) { if (e && e.code === "EOF") break; throw e; }
+      if (n === 0) break;
+      chunks.push(Buffer.from(buf.subarray(0, n)));
+    }
   } catch (e) {
     if (e && e.code === "EAGAIN") {
-      const chunks = [];
-      process.stdin.setEncoding("utf8");
-      process.stdin.on("error", () => {}).on("data", (c) => chunks.push(c)).on("end", () => runData(chunks.join("")));
+      process.stdin.on("error", () => {}).on("data", (c) => chunks.push(typeof c === "string" ? Buffer.from(c) : c))
+        .on("end", () => runData(Buffer.concat(chunks).toString("utf8")));
     }
+    return;
   }
+  runData(Buffer.concat(chunks).toString("utf8"));
 }
 module.exports = { FORMATS, gate };

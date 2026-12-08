@@ -18,7 +18,7 @@
 .plan-setup-meta span { padding: 3px 8px; border: 1px solid var(--plan-line); border-radius: 999px; color: var(--plan-muted); font-size: .9em; }
 .plan-setup-source { font-size: .9em; }
 .plan-setup-tabs { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 82px), 1fr)); gap: 4px; padding: 4px; border: 1px solid var(--plan-line); border-radius: 6px; }
-.plan-setup .plan-setup-tabs button { min-width: 0; margin: 0; padding: 7px 4px; border: 1px solid transparent; border-radius: 4px; background: transparent; color: var(--plan-muted); }
+.plan-setup .plan-setup-tabs button { min-width: 0; margin: 0; padding: 3px 4px; border: 1px solid transparent; border-radius: 4px; background: transparent; color: var(--plan-muted); }
 .plan-setup .plan-setup-tabs button[aria-selected="true"] { color: var(--vscode-foreground, inherit); background: var(--vscode-list-activeSelectionBackground, #334256); border-color: var(--vscode-focusBorder, #58a); }
 .plan-setup-panel, .plan-setup [role="tabpanel"] { min-width: 0; }
 .plan-setup-section { margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--plan-line); }

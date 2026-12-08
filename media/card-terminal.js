@@ -149,7 +149,7 @@
     const sendSize = (id, card) => {
       clearTimeout(card.resizeTimer);
       card.resizeTimer = undefined;
-      if (isActive(card) && card.term.cols >= 2 && card.term.cols <= 500 && card.term.rows >= 2 && card.term.rows <= 500) {
+      if (card.open && isActive(card) && card.term.cols >= 2 && card.term.cols <= 500 && card.term.rows >= 2 && card.term.rows <= 500) {
         if (card.lastSentGen === card.generation && card.lastSentCols === card.term.cols && card.lastSentRows === card.term.rows) return;
         card.lastSentGen = card.generation;
         card.lastSentCols = card.term.cols;

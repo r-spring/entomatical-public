@@ -59,6 +59,7 @@ const usageButton = el("button", {
 usageButton.setAttribute("aria-expanded", "false");
 const usageStrip = el("div", { className: "usage-strip", role: "group", ariaLabel: "Model availability and usage" }, usageButton);
 const allAccounts = el("button", { className: "lnk", textContent: "All accounts", onclick: () => toggleAccounts(true, "") });
+allAccounts.dataset.focusKey = "all-accounts";
 const usageRail = el("div", { className: "ib-usage" }, el("h3", { textContent: "Availability" }), allAccounts);
 
 // Model efficiency (F93, F106) was removed on 26 November 2026: it showed which work each model was given, not how efficient it was
@@ -226,6 +227,7 @@ function providerPillEl(entry, rail = false) {
     onclick: () => toggleAccounts(undefined, entry.key),
   }, el("span", { className: "up-dot" }), el("span", { className: "up-name", textContent: entry.label }), indicator, count);
   btn.dataset.provider = entry.key;
+  btn.dataset.focusKey = `${rail ? "rail-up" : "up"}:${entry.key}`;
   btn.setAttribute("aria-expanded", String(active));
   return btn;
 }
@@ -451,11 +453,12 @@ function findAccountRowByName(name) {
   return rows.find((r) => {
     const id = (r.email || r.folder || "").toLowerCase();
     const fold = (r.folder || "").toLowerCase();
+    const folderShort = fold === "main (~/.claude)" ? "~/.claude" : fold === "default (~/.grok)" ? "~/.grok" : fold;
     return fold === low || id === low || accountShortName(r).toLowerCase() === low
-      || (r.provider === "codex" && low === "codex (" + fold + ")")
-      || (r.provider === "grok" && low === "grok · " + id)
+      || (r.provider === "codex" && (low === "codex · " + (r.email ? r.email.toLowerCase() : "api key") || low === "codex · " + id || low === "codex (" + fold + ")"))
+      || (r.provider === "grok" && (low === "grok · " + folderShort || low === "grok · " + fold || low === "grok · " + id))
       || (r.provider === "antigravity" && (low === "antigravity" || low === "antigravity · shared" || low === "antigravity · " + id))
-      || (!r.provider && low === "~/.claude" && !r.configDir);
+      || (!r.provider && ((low === "~/.claude" && !r.configDir) || (!!r.email && low === `${r.email.toLowerCase()} (${folderShort})`)));
   });
 }
 function accountHeadroomFor(accountName) {
@@ -595,8 +598,13 @@ function renderAccounts(fromTimer = false) {
   if (visible.length) {
     accountList.replaceChildren(...visible.map((r) => accountRow(r, rows, now)));
   } else {
-    const label = AGENT_PROVIDERS.find(([k]) => k === filter)?.[1] || "this provider";
-    accountList.replaceChildren(el("p", { className: "ac-empty muted", textContent: `No ${label} accounts signed in yet. Use Add account below to connect one.` }));
+    const label = filter ? (AGENT_PROVIDERS.find(([k]) => k === filter)?.[1] || filter) : "";
+    accountList.replaceChildren(el("p", {
+      className: "ac-empty muted",
+      textContent: label
+        ? `No ${label} accounts signed in yet. Use Add account below to connect one.`
+        : "No accounts signed in yet. Use Add account below to connect one.",
+    }));
   }
   renderDailyUsage();
   if (focusKey !== undefined) [...accountsBox.querySelectorAll("[data-focus-key]")].find((e) => e.dataset.focusKey === focusKey)?.focus({ preventScroll: true });

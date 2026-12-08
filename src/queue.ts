@@ -26,16 +26,23 @@ export interface QueueTask {
 /** Holds a session slot: in Running, or started and not yet reporting (queued with a session id). */
 export const active = (t: QueueTask) => t.status === "running" || (t.status === "queued" && !!t.sessionId);
 
-const queueByIdCache = new WeakMap<QueueTask[], { length: number; map: Map<string, QueueTask> }>();
+const queueByIdCache = new WeakMap<QueueTask[], { length: number; map: Map<string, { index: number; task: QueueTask }> }>();
 function taskById(tasks: QueueTask[], id: string): QueueTask | undefined {
+  const build = () => {
+    const map = new Map<string, { index: number; task: QueueTask }>();
+    for (let i = 0; i < tasks.length; i++) {
+      const t = tasks[i];
+      if (!map.has(t.id)) map.set(t.id, { index: i, task: t });
+    }
+    const entry = { length: tasks.length, map };
+    queueByIdCache.set(tasks, entry);
+    return entry;
+  };
   let hit = queueByIdCache.get(tasks);
-  if (!hit || hit.length !== tasks.length) {
-    const map = new Map<string, QueueTask>();
-    for (const t of tasks) if (!map.has(t.id)) map.set(t.id, t);
-    queueByIdCache.set(tasks, hit = { length: tasks.length, map });
-  }
-  const found = hit.map.get(id);
-  if (found && found.id === id) return found;
+  if (!hit || hit.length !== tasks.length) hit = build();
+  let found = hit.map.get(id);
+  if (found && tasks[found.index] === found.task && found.task.id === id) return found.task;
+  if (found) { hit = build(); found = hit.map.get(id); if (found && found.task.id === id) return found.task; }
   return tasks.find((t) => t.id === id);
 }
 

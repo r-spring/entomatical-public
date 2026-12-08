@@ -12,7 +12,11 @@
 //   node ~/.entomatical/board.js listen                        orchestrator in the Claude Code panel: run it under Claude Code's Monitor tool. Prints each notice the board
 //                               would type into a terminal ("Child settled: ...", messages, plan approval), as it comes; never exits. Arm it again when the Monitor expires
 //   node ~/.entomatical/board.js events <id|self> [--from n]  raw event lines
+//   node ~/.entomatical/board.js search "<words>" [--n 5] [--files a,b] [--json]   Done cards related to the words, best first: what each was asked, the files it changed,
+//                               its last commit and how it ended. Read from the Done-card index (no model); ids such as F89 or FR-06 and shared files count most
+//   node ~/.entomatical/board.js index [--rebuild]             write the Done-card index if it is missing (--rebuild: again from the cards, their events and git)
 //   node ~/.entomatical/board.js add --title T --prompt-file F [--parent <id>] [--account A] [--model M] [--effort E]
+//                               [--planner P --planner-effort E --executor X --executor-effort E]
 //                               [--runtime claude|codex|grok|antigravity] [--permission bypass] [--rule-file F.json | --autoRule] [--after a,b] [--start auto|manual] [--json] [--may-open|--orchestrator] [--role judge|scribe|research] [--judge] [--watch id,id]
 //                               governed run: [--profile REF] --assignment-file F.json {key, outcome, owns?, acceptance?, evidence?, returns?} [--delegate-file F.json {allowed?, defaultChild?, depth?}]
 //   node ~/.entomatical/board.js submit --head <commit> --summary-file F [--base <commit>] [--files a,b] [--check "<claimed check>"] [--covers A-01,A-02] [--limitations T] [--decision T]
@@ -27,12 +31,20 @@
 //   Models: Claude opus, sonnet, haiku, fable each run the fixed full id in src/models.ts CLAUDE_MODEL_IDS; another version the claude binary lists runs by its full id (`models` lists them), and any other Claude full id runs its family's current one. For Codex sol, terra, luna, astra; Grok grok, build; and Antigravity's from models, a short name always runs the newest version of that model, and a full id of any version runs the newest too. `models` lists each name with the id it runs now (--effort: Codex efforts, or the agent's thought levels).
 //   node ~/.entomatical/board.js send <id> --text-file F | --text T
 //   node ~/.entomatical/board.js mcp                           stdio MCP tools board_send and board_receive for this card
-//   node ~/.entomatical/board.js stop|start|resume|done|cancel|adopt <id>
-//                               stop, start (= resume; starts a card that never ran), cancel and send work on ANY card on the board when you are told to;
+//   node ~/.entomatical/board.js stop|start|resume|done|cancel|cancel-card|adopt <id>
+//                               stop, start (= resume; starts a card that never ran), cancel (= cancel-card) and send work on ANY card on the board when you are told to;
 //                               done and adopt only on cards you hold. A card you do not hold: its holder is told
+//   node ~/.entomatical/board.js focus <id>                    the card's Focus button, on ANY card of the board (as the verbs below)
+//   node ~/.entomatical/board.js rename <id> --title "<name>"  |  switch-account <id> [--account A]   the card menu's Rename and Switch account
+//   node ~/.entomatical/board.js mark-done|reopen|finish|merge|delete-task|discard-worktree|write-handoff|generate-title|new-subtask|asana-task|obsidian-note <id>
+//   node ~/.entomatical/board.js create-pull-request|pause-run|resume-run|stop-run|archive-run|allow-delegation <id>
+//                               the card menu's items, as the user's click: Finish, Merge, Delete task, Discard worktree, Stop run, Archive run,
+//                               Create Pull Request, New subtask and the pickers ask the user; the holder is told. Refused when the menu would
+//                               not offer it, in a governed run, and for ending your own card or one you hold (done, integrate, cancel, finish self)
 //   node ~/.entomatical/board.js claim <id> --reason "<text>"   take control of a card whose holders have finished (owner done, cancelled or idle 30 min, the card not live)
 //   node ~/.entomatical/board.js claim-tree <root> --reason "<text>"   claim every open card a finished or idle run left behind; live cards stay and are listed
 //   node ~/.entomatical/board.js request-takeover <id> --reason "<text>"   ask the user (Approve or Deny) when claim is refused; a live owner may hand it over first
+//   node ~/.entomatical/board.js approve|deny <id>     answer a plan or a takeover request that waits on the user, when the user tells you to; never your own run's
 //   node ~/.entomatical/board.js transfer <id|self> --to <card> [--reason "<text>"]   give a card you control (self: every open card you opened) to another orchestrator (old name: handoff)
 //   node ~/.entomatical/board.js rebind --session <current-session-id>   explicitly bind a detached controller (a session that is not the card's own waits for the user to Allow it on the board)
 //   node ~/.entomatical/board.js receive                       consume messages for this card (also works in detached sessions)
@@ -40,7 +52,8 @@
 //   node ~/.entomatical/board.js discard <id>                  unavailable to agents; ask the user to review and discard manually
 //   node ~/.entomatical/board.js switch <id> --account A       move a stopped card to another signed-in account (Switch account), then resume it
 //   node ~/.entomatical/board.js finish self                   when the whole run is delivered: the board reviews it after this turn; on Done it merges, pushes and cleans up
-//   node ~/.entomatical/board.js finish <id>                   root of an approved run: close a card of your run or of the user's whose work is in the target already (worktree removed, Done; never merges or pushes)
+//   node ~/.entomatical/board.js finish <id>                   root of an approved run: close a card of your run or of the user's whose work is in the target already (worktree removed, Done; never merges or pushes);
+//                               where that is refused to you (not an orchestrator, or a card another run holds), it is the card's Finish button
 //   node ~/.entomatical/board.js turn-done                     Grok or Antigravity card terminal: your turn ended; your card moves to Review (run it last, every turn)
 //   node ~/.entomatical/board.js note "<text>"                 a notification for the user, with Open
 //   node ~/.entomatical/board.js plan [--caps-file F.json] [--policy-file F.json]  root proposes one approval for the whole tree
@@ -132,8 +145,8 @@ function summarizeEvents(repo, id, lastCount) {
       try { e = JSON.parse(lineBuf.toString("utf8")); } catch { return; }
       if (!e || typeof e !== "object") return;
       const ev = e.hook_event_name;
-      if (ev === "Stop" && typeof e.last_assistant_message === "string") reply = e.last_assistant_message.trim().slice(0, 600);
       if (e.agent_id !== undefined) return;
+      if (ev === "Stop" && typeof e.last_assistant_message === "string") reply = e.last_assistant_message.trim().slice(0, 600);
       if (ev === "UserPromptSubmit") prompts++;
       else if (ev === "PostToolUse") calls++;
       ring[ringPos] = {
@@ -280,7 +293,9 @@ function filterFor(argv, env, tasks = []) {
   const ids = opt(argv, "--ids");
   if (ids) { const set = new Set(ids.split(",").map((s) => s.trim()).filter(Boolean)); return (r) => set.has(r.id); }
   if (flag(argv, "--mine")) {
-    const me = env.ENTOMATICAL_TASK, descendants = new Set([me]);
+    const me = env.ENTOMATICAL_TASK;
+    if (!me || !ID.test(me)) throw new Error("--mine needs ENTOMATICAL_TASK in this session's environment.");
+    const descendants = new Set([me]);
     for (let grew = true; grew;) { grew = false; for (const t of tasks) if (descendants.has(t.openedBy) && !descendants.has(t.id)) { descendants.add(t.id); grew = true; } }
     return (r) => {
       if (descendants.has(r.openedBy)) descendants.add(r.id);
@@ -382,7 +397,8 @@ function showText(repo, id, now = Date.now(), lastCount = 5) {
     return `+${Math.round(points * 10) / 10} pp ${label}`;
   };
   out.push(`cost: ${prompts} prompt${prompts === 1 ? "" : "s"} · ${calls} tool call${calls === 1 ? "" : "s"}` + (isAcp ? " · Provider usage unavailable" : finished.length ? ` · account moved ${movement("week", 10080, "weekly")}, ${movement("fiveHour", 300, "5-hour")}` : ""));
-  out.push(`branch: ${task.branch ?? "none"}  worktree: ${task.worktree ?? "none"}${task.account ? `  account: ${task.account}` : ""}${task.model ? `  model: ${task.model}` : ""}`);
+  const agyOrch = task.agyOrchestrator ? [task.agyOrchestrator.planner && `planner=${task.agyOrchestrator.planner}`, task.agyOrchestrator.plannerEffort && `plannerEffort=${task.agyOrchestrator.plannerEffort}`, task.agyOrchestrator.executor && `executor=${task.agyOrchestrator.executor}`, task.agyOrchestrator.executorEffort && `executorEffort=${task.agyOrchestrator.executorEffort}`].filter(Boolean).join(" ") : "";
+  out.push(`branch: ${task.branch ?? "none"}  worktree: ${task.worktree ?? "none"}${task.account ? `  account: ${task.account}` : ""}${task.model ? `  model: ${task.model}` : ""}${agyOrch ? `  orchestrator: ${agyOrch}` : ""}`);
   if (last.length) out.push("events:", ...last.map((e) => `  ${time(e.t)} ${label(e)}`));
   return out.join("\n");
 }
@@ -499,11 +515,20 @@ function readArgText(argv, fileFlag, textFlag) {
 const operatorMac = (token, nonce, req) => getCrypto().createHmac("sha256", token).update(`${nonce}\n${JSON.stringify(req)}`).digest("hex");
 const OPERATOR_VERBS = ["stop", "start", "resume", "done", "cancel", "send", "transfer", "handoff", "approve", "deny"];
 const OPERATOR_VERB_SET = new Set(OPERATOR_VERBS);
-const ID_VERBS = new Set(["send", "stop", "start", "resume", "done", "cancel", "adopt", "discard", "switch", "claim", "claim-tree", "request-takeover", "approve", "deny", "integrate", "readiness"]);
+/**
+ * F187 (the user, 8 December 2026): verbs that read as a card's Focus button and menu items, for any card of the board. Each is the
+ * `ui` op with the message type the extension's handle() takes for that control (src/orchestrator.ts UI_VERBS is the other way round).
+ */
+const UI_VERBS = { focus: "open", rename: "rename", "generate-title": "generateTitle", "write-handoff": "writeHandoff", "switch-account": "switchAccount",
+  "asana-task": "asana", "obsidian-note": "obsidian", "new-subtask": "subtask", "mark-done": "done", reopen: "reopen", "create-pull-request": "createPr", merge: "merge",
+  "discard-worktree": "discard", "delete-task": "delete", "pause-run": "pauseRun", "resume-run": "resumeRun", "stop-run": "stopRun", "archive-run": "archiveRun", "allow-delegation": "makeOrchestrator" };
+const ID_VERBS = new Set(["send", "stop", "start", "resume", "done", "cancel", "cancel-card", "adopt", "discard", "switch", "claim", "claim-tree", "request-takeover", "approve", "deny", "integrate", "readiness", "read", "elrond", "park", ...Object.keys(UI_VERBS)]);
 const COUNCIL_ACTIONS = new Set(["convene", "reconcile", "retry", "show"]);
-const READ_VERBS = new Set(["list", "show", "wait", "watch", "listen", "mcp", "events", "models", "accounts", "capabilities", "overview"]);
+const READ_VERBS = new Set(["list", "show", "wait", "watch", "listen", "mcp", "events", "models", "accounts", "capabilities", "overview", "search", "index"]);
 const WRITE_VERBS = new Set(["add", "send", "receive", "stop", "start", "resume", "done", "cancel", "adopt", "rebind", "ready", "note", "plan", "discard", "switch", "finish", "screen", "type",
-  "claim", "claim-tree", "request-takeover", "transfer", "handoff", "turn-done", "submit", "integrate", "readiness", "council"]);
+  "claim", "claim-tree", "request-takeover", "transfer", "handoff", "turn-done", "submit", "integrate", "readiness", "council", "read", "elrond", "park", "approve", "deny",
+  "cancel-card", "focus", "rename", "generate-title", "write-handoff", "switch-account", "asana-task", "obsidian-note", "new-subtask", "mark-done", "reopen",
+  "create-pull-request", "merge", "discard-worktree", "delete-task", "pause-run", "resume-run", "stop-run", "archive-run", "allow-delegation"]);
 const LOG_LEVELS = new Map([["debug", 0], ["info", 1], ["notice", 2], ["warning", 3], ["error", 4], ["critical", 5], ["alert", 6], ["emergency", 7]]);
 /**
  * F95: the verb `transfer` was `handoff` until 27 November 2026; both are accepted. The request says "transfer" to a host that lists it
@@ -695,9 +720,10 @@ async function request(repo, body, env, timeoutMs = 20_000, sleep, token, starte
         throw new Error("The unfinished add has an unreadable request record. Check board.js list --mine before retrying.");
       nonce = prior.nonce;
       const priorDone = path.join(doneDir, `${prior.nonce}.json`);
-      // Refresh `at` if the prior attempt timed out past the board's 2-minute staleness cutoff and has no done receipt.
+      // Refresh `at` if the prior attempt timed out past (or would wait past) the board's 2-minute staleness cutoff and has no done receipt.
       // Keeping `prior.nonce` still lets the board's request journal reject duplicates if it was already handled.
-      const at = !fs.existsSync(priorDone) && Date.now() - Date.parse(prior.at) >= 110_000 ? new Date().toISOString() : prior.at;
+      const priorAtMs = Date.parse(prior.at);
+      const at = !fs.existsSync(priorDone) && (!Number.isFinite(priorAtMs) || Date.now() - priorAtMs + timeoutMs >= 110_000) ? new Date().toISOString() : prior.at;
       req = { v: 1, by: req.by, session: req.session, at, ...(prior.protocol ? { protocol: prior.protocol } : {}), ...body };
     } finally { fs.rmSync(fresh, { force: true }); }
   }
@@ -777,7 +803,7 @@ async function writeVerb(argv, repo, env, timeoutMs, home) {
   const verb = argv[0];
   const token = operatorToken(argv, env, home);
   if (token && !OPERATOR_VERB_SET.has(verb)) throw new Error(`From the user's terminal: ${OPERATOR_VERBS.filter((v) => v !== "handoff").join(", ")}. ${verb} needs a card's session (ENTOMATICAL_TASK).`);
-  if (!token && (verb === "approve" || verb === "deny")) throw new Error(`${verb} answers a takeover request and is the user's: use Approve or Deny on the notification.`);
+  if (!token && (verb === "approve" || verb === "deny") && !env.ENTOMATICAL_TASK) throw new Error(`${verb} answers a takeover request and is the user's: use Approve or Deny on the notification.`);
   const id = ID_VERBS.has(verb) ? resolveId(argv[1], env) : undefined;
   let body;
   switch (verb) {
@@ -800,6 +826,10 @@ async function writeVerb(argv, repo, env, timeoutMs, home) {
       if (!title || !prompt) throw new Error("add needs --title and --prompt-file (or --prompt).");
       const rule = opt(argv, "--rule-file");
       body = { op: "add", title, prompt, parent: opt(argv, "--parent") ?? env.ENTOMATICAL_TASK ?? null, account: opt(argv, "--account") ?? null, model: opt(argv, "--model") ?? null, effort: opt(argv, "--effort") ?? null,
+        ...(opt(argv, "--planner") ? { planner: opt(argv, "--planner") } : {}),
+        ...(opt(argv, "--planner-effort") ? { plannerEffort: opt(argv, "--planner-effort") } : {}),
+        ...(opt(argv, "--executor") ? { executor: opt(argv, "--executor") } : {}),
+        ...(opt(argv, "--executor-effort") ? { executorEffort: opt(argv, "--executor-effort") } : {}),
         completion: rule ? JSON.parse(fs.readFileSync(rule, "utf8")) : null, autoRule: flag(argv, "--autoRule") || flag(argv, "--auto-rule"), after: (opt(argv, "--after") ?? "").split(",").map((s) => s.trim()).filter(Boolean),
         start: opt(argv, "--start") ?? "auto", mayOpen: flag(argv, "--may-open") || flag(argv, "--orchestrator"),
         ...(opt(argv, "--role") ? { role: opt(argv, "--role") } : {}), ...(flag(argv, "--judge") ? { judge: true } : {}), ...(opt(argv, "--watch") ? { watch: opt(argv, "--watch").split(",").map((s) => s.trim()).filter(Boolean) } : {}),
@@ -821,6 +851,7 @@ async function writeVerb(argv, repo, env, timeoutMs, home) {
     }
     case "send": { const text = readArgText(argv.slice(2), "--text-file", "--text"); if (!text) throw new Error("send needs --text-file (or --text)."); body = { op: "send", id, text }; break; }
     case "start": body = { op: "resume", id }; break; // F153: start is resume's other name
+    case "cancel-card": body = { op: "cancel", id }; break; // F187: the name the card's menu would give cancel
     case "stop": case "resume": case "done": case "cancel": case "adopt": case "discard": case "integrate": case "readiness": body = { op: verb, id }; break;
     case "screen": { const lines = opt(argv, "--lines"); body = { op: "screen", id: resolveId(argv[1], env), ...(lines ? { lines: Number(lines) } : {}) }; break; }
     case "type": {
@@ -830,10 +861,12 @@ async function writeVerb(argv, repo, env, timeoutMs, home) {
       break;
     }
     case "switch": { const account = opt(argv, "--account"); if (!account) throw new Error("switch needs --account."); body = { op: "switch", id, account }; break; }
-    case "finish":
+    case "finish": {
       if (!argv[1] || argv[1].startsWith("--")) throw new Error("finish needs `self` (the board reviews and finishes your own card's run) or the id of a card whose work has landed.");
-      body = argv[1] === "self" ? { op: "finish", self: true } : { op: "finish", id: resolveId(argv[1], env) };
+      const testsSkipped = opt(argv, "--tests-skipped");
+      body = argv[1] === "self" ? { op: "finish", self: true } : { op: "finish", id: resolveId(argv[1], env), ...(testsSkipped ? { testsSkipped } : {}) };
       break;
+    }
     case "ready": body = { op: verb }; break;
     case "receive": body = { op: verb }; break;
     case "council": {
@@ -849,9 +882,34 @@ async function writeVerb(argv, repo, env, timeoutMs, home) {
     case "rebind": body = { op: verb, ...(opt(argv, "--session") ? { session: opt(argv, "--session") } : {}) }; break;
     case "note": { const text = argv.slice(1).filter((a) => !a.startsWith("--")).join(" ").trim(); if (!text) throw new Error("note needs a text."); body = { op: "note", text }; break; }
     case "plan": body = { op: "plan", ...(opt(argv, "--caps-file") ? { caps: JSON.parse(fs.readFileSync(opt(argv, "--caps-file"), "utf8")) } : {}), ...(opt(argv, "--policy-file") ? { policy: JSON.parse(fs.readFileSync(opt(argv, "--policy-file"), "utf8")) } : {}) }; break;
-    default: throw new Error(`Unknown verb ${verb}.`);
+    case "read": {
+      const turns = opt(argv, "--turns");
+      body = { op: "read", id, ...(turns ? { turns: Number(turns) } : {}) };
+      break;
+    }
+    case "elrond": {
+      const question = readArgText(argv.slice(2), "--question-file", "--question");
+      if (!question || !question.trim()) throw new Error("elrond needs --question (or --question-file).");
+      const draft = readArgText(argv.slice(2), "--draft-file", "--draft");
+      body = { op: "elrond", id, question, ...(draft ? { draft } : {}) };
+      break;
+    }
+    case "park": {
+      const note = readArgText(argv.slice(2), "--note-file", "--note");
+      const testsSkipped = opt(argv, "--tests-skipped");
+      body = { op: "park", id, ...(note ? { note } : {}), ...(testsSkipped ? { testsSkipped } : {}) };
+      break;
+    }
+    default: {
+      // F187: a card's Focus button or menu item. Rename needs the new name; switch-account without --account asks the user to pick.
+      const action = Object.prototype.hasOwnProperty.call(UI_VERBS, verb) ? UI_VERBS[verb] : undefined;
+      if (!action) throw new Error(`Unknown verb ${verb}.`);
+      const title = opt(argv, "--title"), account = opt(argv, "--account");
+      if (action === "rename" && (!title || !title.trim())) throw new Error('rename needs --title "<new name>".');
+      body = { op: "ui", id, action, ...(action === "rename" ? { title } : {}), ...(action === "switchAccount" && account ? { account } : {}) };
+    }
   }
-  return submitRequest(repo, body, env, timeoutMs, token);
+  return submitRequest(repo, body, env, timeoutMs ?? (verb === "elrond" ? 120_000 : undefined), token);
 }
 
 async function submitRequest(repo, body, env, timeoutMs, token) {
@@ -1054,6 +1112,245 @@ function reloadWindows(io) {
   return 0;
 }
 
+// ---- F181: the Done-card index (<board folder>/index/cards.jsonl) and `search` (8 December 2026) ----
+// One JSON line for each card that reached Done: what it was asked, the files it changed, the ids it names (F89, FR-06), a commit of
+// its own line and how its session ended. No model writes any of it. The board appends a line when a card is Done (src/board.ts
+// indexDone) and requires this file to do it, so the placed CLI (one file, no node_modules) and the board rank cards the same way.
+// A card that is Done twice has two lines; the later one is the card's.
+const INDEX_CAPS = { title: 200, prompt: 4000, last: 1500, files: 80, ids: 40 };
+const indexFile = (dir) => path.join(dir, "index", "cards.jsonl");
+const STOP_WORDS = new Set(("a about after again all also am an and any are as at be because been before being both but by can could did do does done each "
+  + "few for from get had has have he her here him his how i if in into is it its just kind let like make maybe me more most much my need no not now of "
+  + "off ok okay on once only or other our out over own please same she should so some still such than that the their them then there these they thing "
+  + "things this those to too uh um under until up us use very want was we were what when where which while who why will with would yeah yes you your").split(" "));
+/** A light stem, the same on both sides of a match: fixes and fixed meet fix, resuming and resumed meet resume. */
+function stem(w) {
+  if (/^\d+$/.test(w)) return w;
+  if (w.length > 5 && w.endsWith("ing")) w = w.slice(0, -3);
+  else if (w.length > 4 && w.endsWith("ed")) w = w.slice(0, -2);
+  else if (w.length > 4 && /(?:[sxz]|ch|sh)es$/.test(w)) w = w.slice(0, -2);
+  else if (w.length > 3 && w.endsWith("s") && !w.endsWith("ss")) w = w.slice(0, -1);
+  return w.length > 4 && w.endsWith("e") ? w.slice(0, -1) : w;
+}
+/** Each word of a text as [the stem it is matched by, the word as written in lower case], filler left out. cardTerminal.ts gives cardterminal, card, terminal and ts. */
+function wordPairs(text) {
+  const out = [];
+  for (const raw of String(text || "").match(/[A-Za-z0-9]+/g) || []) {
+    const parts = raw.split(/(?<=[a-z0-9])(?=[A-Z])/);
+    for (const p of parts.length > 1 ? [raw, ...parts] : parts) {
+      const w = p.toLowerCase();
+      if (w.length > 1 && !STOP_WORDS.has(w)) out.push([stem(w), w]);
+    }
+  }
+  return out;
+}
+/** The words a text is matched by: lower case, stemmed, no filler. */
+const indexWords = (text) => wordPairs(text).map((p) => p[0]);
+/** Ids a text names the way a backlog or a register does: F89, FR-06, BUG-01, UI-019. */
+const refsIn = (text) => [...new Set(String(text || "").match(/\b[A-Z]{1,5}-?\d{1,4}\b/g) || [])];
+const clipText = (s, n) => { s = typeof s === "string" ? s : ""; return s.length > n ? `${s.slice(0, n)}…` : s; };
+
+const EDIT_EVENT_RE = /"tool_name":\s*"(?:Edit|Write|MultiEdit|NotebookEdit|apply_patch|edit_file|write_file)"/;
+/**
+ * What a card's own event file says: when its session began (ms), the files its edits named (repo-relative) and its last answer.
+ * Only the lines that can hold one of these are parsed: an event file runs to megabytes.
+ */
+function eventFacts(file) {
+  let text;
+  try { text = fs.readFileSync(file, "utf8"); } catch { return {}; }
+  const parse = (l) => { try { return JSON.parse(l); } catch { return undefined; } };
+  const lines = text.split("\n"), files = new Set();
+  let start, last;
+  for (const l of lines) {
+    if (start === undefined && l) { const t = parse(l)?.t; if (typeof t === "number") start = t; }
+    if (!EDIT_EVENT_RE.test(l)) continue;
+    const e = parse(l), m = typeof e?.desc === "string" ? /^[A-Za-z0-9_.-]+\s+(.+)$/.exec(e.desc.trim()) : null;
+    if (!m || m[1].endsWith("…")) continue; // a description cut short names no whole path
+    let p = m[1].trim().replace(/\\/g, "/");
+    const cwd = typeof e.cwd === "string" ? e.cwd.replace(/\\/g, "/").replace(/\/+$/, "") : "";
+    if (cwd && p.toLowerCase().startsWith(`${cwd.toLowerCase()}/`)) p = p.slice(cwd.length + 1);
+    // Not a path in the repository: absolute or outside it, a patch header ("*** Begin Patch"), a shell line, or the board's own folders.
+    if (!p || p.length > 260 || /^(?:[A-Za-z]:|\/|~|-|\.\.\/)/.test(p) || /[*<>|"]/.test(p) || p.includes(" && ") || /^\.(?:entomatical|scratch)\//.test(p)) continue;
+    files.add(p);
+  }
+  for (let i = lines.length - 1; i >= 0 && last === undefined; i--) {
+    if (!lines[i].includes('"Stop"') || !lines[i].includes("last_assistant_message")) continue;
+    const e = parse(lines[i]);
+    if (e?.hook_event_name === "Stop" && typeof e.last_assistant_message === "string" && e.last_assistant_message.trim()) last = e.last_assistant_message.trim();
+  }
+  return { ...(start !== undefined ? { start } : {}), files: [...files], ...(last ? { last } : {}) };
+}
+
+/** A card's index line. facts: files, commit, last, doneAt, src ("backfill" when rebuilt from old cards, where files and commit are a best reading). */
+function cardRow(task, facts = {}) {
+  const last = typeof facts.last === "string" ? facts.last.trim() : "";
+  return {
+    id: task.id, title: clipText(task.title, INDEX_CAPS.title), prompt: clipText(task.prompt, INDEX_CAPS.prompt),
+    outcome: task.discarded ? "discarded" : task.merged ? "merged" : "done",
+    doneAt: facts.doneAt || task.statusAt || task.updatedAt || new Date().toISOString(),
+    ...(task.provider ? { provider: task.provider } : {}),
+    ...(facts.commit ? { commit: facts.commit } : {}),
+    files: [...new Set(facts.files || [])].slice(0, INDEX_CAPS.files),
+    ids: refsIn(`${task.title}\n${task.prompt}\n${last}`).slice(0, INDEX_CAPS.ids),
+    ...(last ? { last: clipText(last, INDEX_CAPS.last) } : {}),
+    ...(facts.src ? { src: facts.src } : {}),
+  };
+}
+/** Every card's latest line, oldest first. A missing index or a damaged line reads as no line. */
+function readIndex(dir) {
+  let text;
+  try { text = fs.readFileSync(indexFile(dir), "utf8"); } catch { return []; }
+  const rows = new Map();
+  for (const l of text.split("\n")) {
+    if (!l) continue;
+    try { const r = JSON.parse(l); if (r && typeof r.id === "string") { rows.delete(r.id); rows.set(r.id, r); } } catch { /* a line cut off by a crash */ }
+  }
+  return [...rows.values()];
+}
+/**
+ * The board's call when a card is Done. rec: the commit and files git.ts read from the card's branch before deleting it (exact), the
+ * card's events file, and its last answer when the events hold none. Without a branch record the files are the ones its edits named.
+ */
+function indexCard(dir, task, rec = {}) {
+  const facts = eventFacts(rec.events || path.join(dir, "events", `${task.id}.jsonl`));
+  const row = cardRow(task, { commit: rec.commit, files: rec.files?.length ? rec.files : facts.files, last: facts.last || rec.last, doneAt: new Date().toISOString() });
+  fs.mkdirSync(path.dirname(indexFile(dir)), { recursive: true });
+  fs.appendFileSync(indexFile(dir), `${JSON.stringify(row)}\n`);
+  return row;
+}
+
+/**
+ * Done cards related to a query, best first. Words are ranked as BM25 does (a word few cards hold counts for more; the title counts
+ * three times and file paths twice), and an id both name (F89), the card's own id in the query ("plan card d45d47") or a file both
+ * changed (opts.files) counts for more than any word.
+ * A card is kept only for such an id or file, or two matched words that say enough between them and a word score of at least
+ * opts.near (half) of the best one: plain words alone match a tenth of a board (36 of 322 cards for "terminal resume focus" on
+ * 8 December 2026). opts.floor also leaves out a word match worth less than that many of the board's rarest words.
+ *
+ * Measured on 8 December 2026 against this repository's Done cards (217 that changed files and have a related card): each was asked
+ * for by its own first sentences, itself left out, and a pick counted as right when the two changed the same uncommon file, name
+ * the same uncommon id or name each other. As first written, 47.1% of the picks were right (a random card: 6.6%) and the first
+ * pick 54.8%; asked for by a card's title and whole prompt, as Review does, 43.4% and 48.4%. Three changes took that to 51.8% and
+ * 58.5%, and to 51.8% and 60.8%: a card's file paths no longer count towards its length (a card that changed many files was held
+ * back for it), a card the query names by its id is a match and comes first, and two words that stand together in both count
+ * again by how rare the pair is. No gain, so not done: a fuller stemmer, the subjects of a card's commits as text, newer cards
+ * first, other weights for the title, files and last answer, a cap on a long query's words, more filler words, and a second hop
+ * over the files the best matches changed. The picks a floor of 2 removes were right 15 to 22% of the time, those it keeps 51 to 56%.
+ */
+function searchCards(rows, query, opts = {}) {
+  // opts.lengthWeight: how much a long text is held back (BM25's b). Cards differ in length by what was said; a register's sections by how much was recorded.
+  const n = opts.n ?? 5, near = opts.near ?? 0.5, K1 = 1.2, B = opts.lengthWeight ?? 0.75, REF_WEIGHT = 4, FILE_WEIGHT = 2, TITLE_WEIGHT = 1;
+  const written = new Map(); // a matched word is reported as the query wrote it, not as its stem
+  const asked = wordPairs(query);
+  for (const [s, w] of asked) if (!written.has(s)) written.set(s, w);
+  const after = new Map(); // each word of the query, with the words the query writes right after it
+  for (let i = 1; i < asked.length; i++) { const a = asked[i - 1][0], s = asked[i][0]; if (a !== s) after.set(a, (after.get(a) || new Set()).add(s)); }
+  const docs = rows.filter((r) => r && typeof r.id === "string" && r.id !== opts.exclude).map((row) => {
+    const tf = new Map(), pairs = new Set(); let len = 0;
+    // lengthy: the text counts towards the card's length (file paths do not). subject: the card's own words, title and prompt,
+    // where two words the query writes side by side are looked for (the last answer reports on the work; it is not the subject).
+    const add = (text, weight, lengthy, subject) => {
+      const ws = indexWords(text);
+      ws.forEach((w, i) => { tf.set(w, (tf.get(w) || 0) + weight); if (lengthy) len += weight; if (subject && i && after.get(ws[i - 1])?.has(w)) pairs.add(`${ws[i - 1]} ${w}`); });
+      return ws;
+    };
+    const title = add(row.title, 3, true, true);
+    add((row.files || []).join(" "), 2, false, false); add(row.prompt, 1, true, true); add(row.last, 1, true, false);
+    return { row, tf, len, pairs, title: new Set(title), refs: new Set(row.ids || []), files: new Set(row.files || []) };
+  });
+  const N = docs.length;
+  if (!N) return [];
+  const avg = docs.reduce((s, d) => s + d.len, 0) / N || 1;
+  const count = (has) => docs.reduce((c, d) => c + (has(d) ? 1 : 0), 0);
+  const idf = (df) => Math.log(1 + (N - df + 0.5) / (df + 0.5));
+  const together = new Map(); // each pair of words the query writes side by side, with how rare that pair is among the cards
+  for (const [a, next] of after) for (const s of next) { const k = `${a} ${s}`; together.set(k, idf(count((d) => d.pairs.has(k)))); }
+  const words = [...written.keys()].map((w) => { const df = count((d) => d.tf.has(w)); return { w, df, idf: idf(df) }; }).filter((x) => x.df);
+  const refs = refsIn(query).map((r) => ({ r, idf: idf(count((d) => d.refs.has(r))) }));
+  const named = new Set(String(query || "").toLowerCase().match(/\b[0-9a-f]{6}\b/g) || []); // a card's id, as the board writes it
+  const files = [...new Set(opts.files || [])].map((f) => ({ f, idf: idf(count((d) => d.files.has(f))) }));
+  const hits = [];
+  for (const d of docs) {
+    let score = 0, said = 0;
+    const matched = [], sharedRefs = [], sharedFiles = [];
+    for (const x of words) {
+      const tf = d.tf.get(x.w);
+      if (!tf) continue;
+      // BM25 levels off as a word repeats, so the title's three counts alone add little: a word of the title also counts once outright.
+      score += x.idf * (tf * (K1 + 1)) / (tf + K1 * (1 - B + B * d.len / avg)) + (d.title.has(x.w) ? TITLE_WEIGHT * x.idf : 0);
+      matched.push(written.get(x.w)); said += x.idf;
+    }
+    // "card terminal" together says more than card here and terminal there. A pair every plan step repeats ("plan card") is common, and counts for little.
+    for (const [k, rare] of together) if (d.pairs.has(k)) score += rare;
+    const wordScore = score;
+    for (const x of refs) if (d.refs.has(x.r)) { score += REF_WEIGHT * x.idf; sharedRefs.push(x.r); }
+    const byName = named.has(d.row.id);
+    if (byName) { score += REF_WEIGHT * idf(1); sharedRefs.push(d.row.id); }
+    for (const x of files) if (d.files.has(x.f)) { score += FILE_WEIGHT * x.idf; sharedFiles.push(x.f); }
+    if (score > 0) hits.push({ row: d.row, score, wordScore, said, byName, words: matched, ids: sharedRefs, files: sharedFiles });
+  }
+  // What the matched words must say between them: as much as one word a single card holds, and on a large board no more than two
+  // words that a third of the cards hold. "card" and "board" together say far less. A query of two words or more needs two of them.
+  const best = hits.reduce((m, h) => Math.max(m, h.wordScore), 0), need = Math.min(2, written.size), enough = Math.min(2, idf(1)), floor = (opts.floor || 0) * idf(1);
+  return hits
+    .filter((h) => h.ids.length || h.files.length || (h.said >= enough && h.words.length >= need && h.wordScore >= near * best && h.wordScore >= floor))
+    // A card the query names is no guess: it comes before every card found by words (on long queries, the first pick was right 59% of the time so, 52% by score).
+    .sort((a, b) => b.byName - a.byName || b.score - a.score || String(b.row.doneAt).localeCompare(String(a.row.doneAt)))
+    .slice(0, n)
+    .map(({ wordScore, said, byName, ...h }) => ({ ...h, score: Math.round(h.score * 100) / 100 }));
+}
+
+/**
+ * Writes the index again from every Done card on the board: its title and prompt, the files its edits named in its events, and its
+ * last answer. A card whose events name no file (Codex, Grok, Antigravity) gets the files of its own commits from git where the
+ * history still shows them: the newest "Merge … into task/<id>" is a commit of that card's line, and the first parents of its card
+ * side that its target side does not hold, merges left out, are the card's own commits up to that merge (a card that never merged
+ * its target leaves no such commit). A line the board wrote at Done is exact and is kept as it is.
+ * opts.pause: awaited after each card, so the extension host is not held (the board's first start in a workspace).
+ */
+async function rebuildIndex(repo, dir, opts = {}) {
+  const { execFile } = require("child_process");
+  const git = (args) => new Promise((resolve) => execFile("git", ["-C", repo, ...args], { maxBuffer: 64 * 1024 * 1024, windowsHide: true }, (e, out) => resolve(e ? "" : String(out))));
+  const done = (opts.tasks || readTasks(repo)).filter((t) => t && typeof t.id === "string" && t.status === "done" && !(t.adopted && t.ended));
+  const merges = new Map();
+  if (done.length) for (const line of (await git(["log", "--merges", "--format=%H%x09%s", "HEAD"])).split("\n")) {
+    const m = /^([0-9a-f]{40})\t.*\binto task\/([A-Za-z0-9_-]+)\s*$/.exec(line.trim());
+    if (m && !merges.has(m[2])) merges.set(m[2], m[1]);
+  }
+  const counts = { cards: 0, fromEvents: 0, fromGit: 0, noFiles: 0, kept: 0 };
+  const rows = new Map();
+  for (const task of done) {
+    const facts = eventFacts(path.join(dir, "events", `${task.id}.jsonl`)), commit = merges.get(task.id);
+    let files = facts.files || [];
+    if (files.length) counts.fromEvents++;
+    else if (commit) {
+      files = [...new Set((await git(["-c", "core.quotePath=false", "log", "--first-parent", "--no-merges", "--no-renames", "--format=", "--name-only", `${commit}^1`, `^${commit}^2`])).split(/\r?\n/).filter(Boolean))];
+      if (files.length) counts.fromGit++;
+    }
+    if (!files.length) counts.noFiles++;
+    rows.set(task.id, cardRow(task, { commit, files, last: facts.last, doneAt: task.statusAt || task.updatedAt, src: "backfill" }));
+    if (opts.pause) await opts.pause();
+  }
+  for (const r of readIndex(dir)) if (r.src !== "backfill") { rows.set(r.id, r); counts.kept++; }
+  const out = [...rows.values()].sort((a, b) => String(a.doneAt).localeCompare(String(b.doneAt)));
+  counts.cards = out.length;
+  fs.mkdirSync(path.dirname(indexFile(dir)), { recursive: true });
+  const tmp = `${indexFile(dir)}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, out.map((r) => `${JSON.stringify(r)}\n`).join(""));
+  fs.renameSync(tmp, indexFile(dir));
+  return counts;
+}
+const rebuiltText = (c) => `Indexed ${c.cards} Done cards: ${c.fromEvents} with files from their events, ${c.fromGit} with files from git, ${c.noFiles} with no files found${c.kept ? `, ${c.kept} lines written at Done kept as they were` : ""}.`;
+/** One search hit as the lines a session reads. */
+function hitText(h, i) {
+  const r = h.row, more = r.files.length > 6 ? ` (+${r.files.length - 6} more)` : "";
+  const why = [...h.ids, ...h.files.map((f) => `shares ${f}`), ...h.words].slice(0, 8).join(", ");
+  return [`${i + 1}. "${r.title}" (card ${r.id}, ${r.outcome} ${String(r.doneAt).slice(0, 10)})${why ? `  matched: ${why}` : ""}`,
+    ...(r.files.length ? [`   changed: ${r.files.slice(0, 6).join(", ")}${more}`] : []),
+    ...(r.commit ? [`   commit: ${r.commit.slice(0, 10)}  (its own commits: git log --first-parent --no-merges -15 ${r.commit.slice(0, 10)})`] : []),
+    ...(r.last ? [`   ended: ${clipText(r.last.replace(/\s+/g, " "), 240)}`] : [])].join("\n");
+}
+
 async function main(argv, io = { cwd: process.cwd(), env: process.env, write: (s) => process.stdout.write(s), written: (s) => new Promise((done, fail) => process.stdout.write(s, (e) => (e ? fail(e) : done()))) }) {
   const verb = argv[0];
   if (verb === "reload-windows") return reloadWindows(io);
@@ -1105,6 +1402,24 @@ async function main(argv, io = { cwd: process.cwd(), env: process.env, write: (s
         ID.test(me || "") ? path.join(repo, ".entomatical", "wait", `${me}.json`) : undefined,
         ID.test(me || "") ? () => priorityMail(path.join(repo, ".entomatical", "notices", me), sessionOf(io.env)) : undefined);
     }
+    case "index": case "search": {
+      const dir = path.join(repo, ".entomatical");
+      if (verb === "index" || !fs.existsSync(indexFile(dir))) {
+        if (verb === "index" && !flag(argv, "--rebuild") && fs.existsSync(indexFile(dir))) { io.write(`The index is there: ${readIndex(dir).length} cards in ${indexFile(dir)}. --rebuild writes it again.\n`); return 0; }
+        const text = rebuiltText(await rebuildIndex(repo, dir));
+        if (verb === "index") { io.write(`${text}\n`); return 0; }
+        process.stderr.write(`No card index yet, so it was written first. ${text}\n`);
+      }
+      const VALUE_FLAGS = new Set(["--n", "--files"]);
+      const query = argv.slice(1).filter((a, i, all) => !a.startsWith("--") && !VALUE_FLAGS.has(all[i - 1])).join(" ").trim();
+      const n = Number(opt(argv, "--n") ?? 5);
+      if (!query && !opt(argv, "--files")) throw new Error('search needs words: search "card terminal loses focus"');
+      if (!Number.isInteger(n) || n < 1 || n > 50) throw new Error("--n must be between 1 and 50");
+      const hits = searchCards(readIndex(dir), query, { n, files: (opt(argv, "--files") || "").split(",").map((f) => f.trim().replace(/\\/g, "/")).filter(Boolean) });
+      if (flag(argv, "--json")) io.write(`${JSON.stringify(hits, null, 2)}\n`);
+      else io.write(hits.length ? `${hits.map(hitText).join("\n")}\n` : `No related Done cards for: ${query}\n`);
+      return 0;
+    }
     case "watch": return waitFor(repo, filterFor(argv, io.env, flag(argv, "--mine") ? readTasks(repo) : []), Infinity, false, io.write);
     case "listen":
       // `written` resolves once the text has left this process and rejects when it could not: a closed pipe is then that failed write,
@@ -1120,10 +1435,15 @@ async function main(argv, io = { cwd: process.cwd(), env: process.env, write: (s
       if (result.error) { io.write(`refused: ${result.error}\n`); return 1; }
       if (verb === "screen") { io.write(`${result.text ?? ""}\n-- ${result.live ? "live" : "ended"}, ${result.cols}x${result.rows}; the user last typed here: ${result.userInputAt ?? "never"}\n`); return 0; }
       if (verb === "receive") { io.write(JSON.stringify(result.messages || [], null, 2) + "\n"); return 0; }
+      if (verb === "readiness") { io.write(JSON.stringify(result.readiness, null, 2) + "\n"); return 0; }
+      if (verb === "council") { io.write(JSON.stringify(result.council ?? result, null, 2) + "\n"); return 0; }
+      if (verb === "read") { io.write((result.text ?? JSON.stringify(result.packet ?? result, null, 2)) + "\n"); return 0; }
+      if (verb === "elrond") { io.write(JSON.stringify(result.elrond ?? result, null, 2) + "\n"); return 0; }
       io.write(`${result.id ? result.id : "ok"}${result.note ? `  ${result.note}` : ""}\n`); return result.launchError ? 1 : 0;
     }
   }
 }
 
-module.exports = { findRepo, readStatus, latest, listLines, showText, waitFor, listen, request, main };
+module.exports = { findRepo, readStatus, latest, listLines, showText, waitFor, listen, request, main,
+  indexFile, indexWords, refsIn, eventFacts, cardRow, readIndex, indexCard, searchCards, rebuildIndex };
 if (require.main === module) main(process.argv.slice(2)).then((code) => { process.exitCode = code; }, (e) => { process.stderr.write(`${e.message}\n`); process.exitCode = 1; });

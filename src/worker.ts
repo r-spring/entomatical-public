@@ -1,4 +1,4 @@
-/** Tool-free provider calls for the text helpers, and the detached worker that runs acceptance checks. No VS Code dependency. */
+/** Provider calls for the text helpers (tool-free, or read-only for Plan first's planner), and the detached worker that runs acceptance checks. No VS Code dependency. */
 import * as fs from "fs";
 import * as path from "path";
 import * as os from "os";
@@ -11,13 +11,14 @@ import { acpModelChoice, startAcp, type AcpProvider } from "./acp";
 import { claudeModelId, exactModel, isExactModel, newestOf, parseModel } from "./models";
 import { isTempRoot, makeTemp, tempRoot, workspaceRepo } from "./workspace";
 import { programPath } from "./program";
-import { claudeBinary, claudeCommand } from "./sessions";
+import { claudeBinary as _claudeBinary, claudeCommand as _claudeCommand } from "./sessions";
+import { CODEX_DIR, codexStatus } from "./codex";
 import { formatRefusalFor, limitOf, loginOf, parseLimitMessage, recordRefusal, recordSuccess, type LimitInfo } from "./limits";
 
 /** A Claude short name (haiku, sonnet, fable, opus), or an exact id the claude binary lists (claude-opus-4-8; models.ts claudeChoices). */
 export type TextModel = string;
 export type TextEffort = "low" | "medium" | "high" | "xhigh" | "max";
-/** The four providers a helper call (title, completion rule, Refine, Improve) can run on. */
+/** The four providers a helper call (title, Refine, Review, Plan first) can run on. */
 export type HelperProvider = "claude" | "codex" | AcpProvider;
 /**
  * A helper call on Grok or Antigravity (orchestrator run 0db6d1): one headless ACP prompt. configDir is the Grok profile's GROK_HOME
@@ -33,7 +34,39 @@ export const viaProvider = (via?: TextVia): HelperProvider => typeof via === "ob
 export const acpHelper = { start: startAcp };
 /** provider "codex": a text job on a Codex model the user picked (member then holds that model). */
 /** fallbackConfigDirs: other signed-in Claude account folders, tried in order when a Claude call hits a usage limit. */
-interface Job { member: string; configDir: string; codexPath: string; effort?: string; provider?: "codex" | AcpProvider; fallbackConfigDirs?: string[]; onOutput?: HelperOutput }
+/** read: read mode (HelperOptions). */
+interface Job { member: string; configDir: string; codexPath: string; effort?: string; provider?: "codex" | AcpProvider; fallbackConfigDirs?: string[]; onOutput?: HelperOutput; read?: string }
+/**
+ * read: read mode, for Plan first's planner (the user, 8 December 2026). The call runs in this folder (the main checkout) and may read
+ * it, and only read: Claude gets the Read, Grep and Glob tools under --restricted, which confines them to that folder and leaves out
+ * every tool that runs a command; Codex keeps its shell in the read-only sandbox. Each read is an activity line in the helper tab.
+ * Grok and Antigravity take no tool list, so a call there stays tool-free whatever this says. The folder is only ever a process's
+ * working folder: nothing here writes to it or deletes it.
+ */
+export interface HelperOptions { read?: string }
+const READ_TOOLS = ["Read", "Grep", "Glob"];
+/** One activity line for a read tool's call, from its input as streamed. */
+function readToolLine(name: string, json: string): string {
+  let input: any = {};
+  try { input = JSON.parse(json || "{}"); } catch { /* cut off: the name alone */ }
+  const s = (v: unknown) => (typeof v === "string" ? v : "");
+  if (name === "Read") return `Read ${s(input.file_path) || "a file"}${typeof input.offset === "number" ? ` from line ${input.offset}` : ""}`;
+  if (name === "Grep") return `Searched for "${s(input.pattern)}"${s(input.path) ? ` in ${s(input.path)}` : ""}${s(input.glob) ? ` (${s(input.glob)})` : ""}`;
+  return `Listed ${s(input.pattern) || "files"}${s(input.path) ? ` in ${s(input.path)}` : ""}`;
+}
+/** Read mode: a saved "user" event without what its tools returned (file text); cut is how many characters that was. */
+function withoutToolResults(event: any): { event: any; cut: number } {
+  let cut = 0;
+  const size = (v: unknown) => (typeof v === "string" ? v.length : JSON.stringify(v ?? "").length);
+  const content = Array.isArray(event?.message?.content) ? event.message.content.map((b: any) => {
+    if (b?.type !== "tool_result") return b;
+    const n = size(b.content); cut += n;
+    return { ...b, content: `[${n} characters returned to the model; not kept]` };
+  }) : event?.message?.content;
+  const out = { ...event, ...(event?.message ? { message: { ...event.message, content } } : {}) };
+  for (const k of ["tool_use_result", "toolUseResult"]) if (out[k] !== undefined) { cut += size(out[k]); out[k] = "[not kept]"; }
+  return { event: out, cut };
+}
 /**
  * Live output from a helper call, for the helper tab (src/helper-tab.ts). Without stream: one activity line. With stream: a piece of the
  * model's thinking (Claude's thinking summary, Codex's reasoning summaries) or of its answer as it is written. Memory only: never written to disk here.
@@ -48,6 +81,8 @@ export function codexEventLine(event: any): string | undefined {
     case "item.completed":
       if (event.item?.type === "agent_message" || event.item?.type === "reasoning") return undefined;
       if (event.item?.type === "error") return `Codex reported: ${clip(event.item.message ?? event.item.text ?? "")}`;
+      // Read mode: the command Codex ran in its read-only sandbox.
+      if (event.item?.type === "command_execution" && typeof event.item.command === "string") return `Ran: ${clip(event.item.command)}`;
       return event.item?.type ? `${event.item.type} finished.` : undefined;
     case "turn.completed": {
       const u = event.usage || {};
@@ -65,7 +100,12 @@ export function newestModel(models: Array<{ model: string; hidden?: boolean }>, 
 }
 
 /** The claude binary to spawn: centralized in sessions.ts so .exe is preferred and .cmd/.bat shims resolve cleanly. */
-export { claudeBinary, claudeCommand };
+export function claudeBinary(env?: NodeJS.ProcessEnv, platform?: NodeJS.Platform, home?: string): string {
+  return _claudeBinary(env, platform, home);
+}
+export function claudeCommand(binary: string, args: string[], env: NodeJS.ProcessEnv) {
+  return _claudeCommand(binary, args, env);
+}
 
 const STRIP_WORKER_ENV = new Set([
   "CLAUDECODE", "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_EFFORT_LEVEL",
@@ -281,6 +321,8 @@ async function call(job: Job, dir: string, model: string, prompt: string, schema
   const claude = provider === "claude", acp = provider === "grok" || provider === "antigravity";
   // An ACP call with no effort keeps the agent's own thought level; Claude and Codex default to medium.
   const effort = job.effort || (acp ? "" : "medium");
+  // Read mode (HelperOptions): Claude and Codex only.
+  const read = acp ? undefined : job.read;
   const inputKey = helperInputKey({ provider, model, effort, prompt, schema });
   const inputFile = path.join(dir, `${key}.input.json`);
   const providerOutput = path.join(dir, `${key}.provider-output.jsonl`);
@@ -337,10 +379,14 @@ async function call(job: Job, dir: string, model: string, prompt: string, schema
     ? ["--print", "--model", exactModel("claude", claudeModelId(model)), "--effort", effort,
       ...(stream ? ["--output-format", "stream-json", "--include-partial-messages", "--thinking-display", "summarized"] : ["--output-format", "json"]), "--verbose", "--name", `Entomatical ${job.member} ${key}`, "--json-schema", JSON.stringify(schema),
       "--settings", JSON.stringify({ fallbackModel: [], switchModelsOnFlag: false }),
-      "--safe-mode", "--strict-mcp-config", "--tools", "", "--no-session-persistence", "--permission-mode", "dontAsk"]
+      // Read mode: the three read tools, named so nothing else is on offer, allowed so dontAsk does not refuse them, and --restricted,
+      // which keeps them inside the working folder and takes out every tool that runs a command.
+      "--safe-mode", "--strict-mcp-config", ...(read ? ["--tools", READ_TOOLS.join(","), "--allowedTools", READ_TOOLS.join(","), "--restricted"] : ["--tools", ""]),
+      "--no-session-persistence", "--permission-mode", "dontAsk"]
     : ["exec", "--ignore-user-config", "--ignore-rules", "--ephemeral", "--skip-git-repo-check", "--sandbox", "read-only",
       "--model", exactModel("codex", model), "--json", "--output-schema", wslDistro ? toWsl(schemaFile, wslDistro) : schemaFile, "--color", "never",
-      "--disable", "shell_tool", "--disable", "multi_agent", "--disable", "apps", "--disable", "plugins", "--disable", "goals",
+      // Read mode keeps Codex's shell, in the read-only sandbox above with approvals off: it can read and search, and change nothing.
+      ...(read ? [] : ["--disable", "shell_tool"]), "--disable", "multi_agent", "--disable", "apps", "--disable", "plugins", "--disable", "goals",
       "-c", "web_search=\"disabled\"", "-c", `model_reasoning_effort=${JSON.stringify(effort)}`, "-c", "approval_policy=\"never\"",
       // No AGENTS.md from the cwd or its parents: a repository's (20.5 KB in sample-project) went to the model unseen and uncapped (F20-2, 3482f4's review).
       "-c", "project_doc_max_bytes=0",
@@ -356,8 +402,13 @@ async function call(job: Job, dir: string, model: string, prompt: string, schema
   let result: CallResult | undefined;
   let skippedLimit: { label: string; limit: LimitInfo } | undefined;
   const runnableAccounts: string[] = [];
+  const codexEmail = !claude ? codexStatus()?.email : undefined;
+  const codexDir = wslDistro ? codexHomeIn(wslDistro) : (process.env.CODEX_HOME || CODEX_DIR);
+  const limitAcct = (dir: string) => claude
+    ? { name: accountLabel(dir), provider: "claude" as const, configDir: dir }
+    : { name: codexEmail ? `Codex · ${codexEmail}` : "Codex", provider: "codex" as const, configDir: codexDir, ...(codexEmail ? { email: codexEmail } : {}) };
   for (const configDir of accounts) {
-    const acct = { name: claude ? accountLabel(configDir) : "Codex", provider: claude ? "claude" : "codex", configDir: claude ? configDir : "" };
+    const acct = limitAcct(configDir);
     const hit = limitOf(acct, claude ? model : undefined);
     if (hit) {
       const label = claude ? accountLabel(configDir) : "Codex";
@@ -426,18 +477,23 @@ async function call(job: Job, dir: string, model: string, prompt: string, schema
     // the distro's ~/.codex/AGENTS.md, read through its Windows path (found unannounced on Windows, 5 November 2026).
     const agents = claude ? undefined : codexAgentsNote(wslDistro);
     if (agents) job.onOutput?.(agents);
+    if (read) job.onOutput?.(claude ? `It may read files in ${read} with Read, Grep and Glob. It has no tool that writes or runs a command.`
+      : `It may run commands in ${read} in Codex's read-only sandbox. It cannot write there.`);
     const exec = neutralExecutionDir();
+    // Read mode runs in the folder it reads. `cwd` is only ever a working folder: removeExec below deletes exec.dir and nothing else.
+    const cwd = read ?? exec.dir;
     const spawnEnv = wslDistro ? { ...environment(configDir), WSL_UTF8: "1" } : environment(configDir);
     const run: { file: string; args: string[]; verbatim?: true } = wslDistro
-      ? wslCommand({ distro: wslDistro }, args, exec.dir)
+      ? wslCommand({ distro: wslDistro }, args, cwd)
       : claude
         ? claudeCommand(binary, args, spawnEnv)
         : { file: binary, args };
     // The inline schema is long and already saved beside the receipt; the recorded argv names that file instead.
-    const shownArgs = run.args.map((a, i) => (run.args[i - 1] === "--json-schema" ? `<${path.basename(schemaFile)}>` : a));
+    const loggedArgs = args.map((a, i) => (args[i - 1] === "--json-schema" ? `<${path.basename(schemaFile)}>` : a));
+    const shownArgs = run.verbatim && claude ? claudeCommand(binary, loggedArgs, spawnEnv).args : run.args.map((a, i) => (run.args[i - 1] === "--json-schema" ? `<${path.basename(schemaFile)}>` : a));
     const record: HelperAttempt = { n: attempts.length + 1, provider: claude ? "claude" : "codex", account: claude ? accountLabel(configDir) : "the Codex account",
-      model, effort: effort, stream, executable: run.file, argv: shownArgs, cwd: exec.dir, wslCd: wslDistro ? exec.dir : null,
-      cwdOutsideRepository: exec.outsideRepository, startedAt: new Date(started).toISOString(), endedAt: null, elapsedMs: null, outcome: "running",
+      model, effort: effort, stream, executable: run.file, argv: shownArgs, cwd, wslCd: wslDistro ? cwd : null,
+      cwdOutsideRepository: read ? !insideRepository(read) : exec.outsideRepository, startedAt: new Date(started).toISOString(), endedAt: null, elapsedMs: null, outcome: "running",
       exitCode: null, error: null, reported: { model: null, cwd: null, version: null }, usage: null, costUsd: null, providerOutput: null };
     attempts.push(record);
     const end = (outcome: HelperAttempt["outcome"], error?: unknown) => {
@@ -448,7 +504,7 @@ async function call(job: Job, dir: string, model: string, prompt: string, schema
     const removeExec = () => { try { fs.rmSync(exec.dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch { /* left for the OS to clean */ } };
     // WSL_UTF8: wsl.exe's own messages come as UTF-16 otherwise (F20-4, 3482f4's review).
     // On POSIX, spawn detached into its own process group so cancel/timeout kills helper subprocesses too.
-    const child = spawn(run.file, run.args, { cwd: exec.dir, env: spawnEnv, windowsHide: true, detached: process.platform !== "win32", ...(run.verbatim ? { windowsVerbatimArguments: true } : {}) });
+    const child = spawn(run.file, run.args, { cwd, env: spawnEnv, windowsHide: true, detached: process.platform !== "win32", ...(run.verbatim ? { windowsVerbatimArguments: true } : {}) });
     // Decode as streams: a multi-byte character split across two chunks used to become U+FFFD and could be applied into a draft (F19-1).
     child.stdout.setEncoding("utf8"); child.stderr.setEncoding("utf8");
     let killTimer: NodeJS.Timeout | undefined;
@@ -485,6 +541,10 @@ async function call(job: Job, dir: string, model: string, prompt: string, schema
     // --output-format json would have printed, so the saved output and its parsing are the same either way.
     let partial = "", eventsBytes = 0, outputOverflow = false;
     const events: unknown[] = [], blocks: Record<number, string> = {};
+    // Read mode: a read tool's input arrives in pieces and is shown as one activity line when its block ends; what the tool returned
+    // (file text) is left out of the saved events and counted in `unkept`.
+    const tools: Record<number, { name: string; json: string }> = {};
+    let unkept = 0;
     const out = job.onOutput;
     const tripOverflow = () => {
       if (outputOverflow) return;
@@ -497,19 +557,32 @@ async function call(job: Job, dir: string, model: string, prompt: string, schema
       try { e = JSON.parse(line); } catch { return; } // not a JSON line
       if (claude) {
         if (e?.type !== "stream_event") {
-          eventsBytes += line.length;
+          let size = line.length;
+          if (read && e?.type === "user") { const kept = withoutToolResults(e); if (kept.cut) { unkept += kept.cut; e = kept.event; size = JSON.stringify(e).length; } }
+          eventsBytes += size;
           if (eventsBytes > MAX_HELPER_OUTPUT) { tripOverflow(); return; }
           events.push(e);
           return;
         }
         const d = e.event;
         if (!out || e.parent_tool_use_id != null || !d) return;
-        if (d.type === "content_block_start") blocks[d.index] = d.content_block?.type;
-        else if (d.type === "content_block_stop" && blocks[d.index] === "thinking") out("\n\n", "thinking");
+        if (d.type === "content_block_start") {
+          blocks[d.index] = d.content_block?.type;
+          if (read && d.content_block?.type === "tool_use" && READ_TOOLS.includes(d.content_block.name)) tools[d.index] = { name: d.content_block.name, json: "" };
+        }
+        else if (d.type === "content_block_stop") {
+          if (blocks[d.index] === "thinking") out("\n\n", "thinking");
+          const tool = tools[d.index];
+          if (tool) { delete tools[d.index]; out(readToolLine(tool.name, tool.json)); }
+        }
         else if (d.type === "content_block_delta") {
           if (d.delta?.type === "thinking_delta" && typeof d.delta.thinking === "string") out(d.delta.thinking, "thinking");
           else if (d.delta?.type === "text_delta" && typeof d.delta.text === "string") out(d.delta.text, "answer");
-          else if (d.delta?.type === "input_json_delta" && typeof d.delta.partial_json === "string") out(d.delta.partial_json, "answer");
+          else if (d.delta?.type === "input_json_delta" && typeof d.delta.partial_json === "string") {
+            // A read tool's input goes into its one activity line; anything else is the structured answer being written.
+            const tool = tools[d.index];
+            if (tool) tool.json += d.delta.partial_json; else out(d.delta.partial_json, "answer");
+          }
         }
         return;
       }
@@ -561,6 +634,7 @@ async function call(job: Job, dir: string, model: string, prompt: string, schema
         if (outputOverflow) throw new Error("Provider output exceeded the 16 MiB safety limit.");
         // A streamed Claude call is saved and parsed as the same JSON array a non-streamed one prints.
         if (claude && stream) stdout = JSON.stringify(events);
+        if (unkept) out?.(`The files it read (${unkept.toLocaleString("en")} characters) went to the model and are not kept in the saved output.`);
         // The raw output is kept even after a cancel: it is evidence. Each attempt also gets its own copy, so a later attempt cannot overwrite it.
         await fs.promises.writeFile(providerOutput, stdout);
         record.providerOutput = path.basename(providerOutput);
@@ -578,7 +652,7 @@ async function call(job: Job, dir: string, model: string, prompt: string, schema
           const failure = providerFailure(stdout, stderr, claude, parsedClaude);
           if (failure.limited) {
             try {
-              const acct = { name: claude ? accountLabel(configDir) : "Codex", provider: claude ? "claude" : "codex", configDir: claude ? configDir : "" };
+              const acct = limitAcct(configDir);
               recordRefusal({ provider: claude ? "claude" : "codex", login: loginOf(acct), model: failure.model, window: failure.window, until: failure.until, untilKnown: failure.untilKnown, at: Date.now(), source: `helper:${job.member}`, message: failure.message });
             } catch { /* best effort */ }
           }
@@ -609,7 +683,7 @@ async function call(job: Job, dir: string, model: string, prompt: string, schema
         if (record.outcome === "cancelled") { await keepAttemptOutput(); return; } // cancelled while the answer arrived: the cancel stands
         end("answered");
         try {
-          const acct = { name: claude ? accountLabel(configDir) : "Codex", provider: claude ? "claude" : "codex", configDir: claude ? configDir : "" };
+          const acct = limitAcct(configDir);
           recordSuccess({ provider: claude ? "claude" : "codex", login: loginOf(acct), model: claude ? actual : undefined, at: started, kind: "stop" });
         } catch { /* best effort */ }
         job.onOutput?.(`${actual} answered after ${Math.round((Date.now() - started) / 1000)} s.`);
@@ -772,11 +846,12 @@ function providerTelemetry(stdout: string, claude: boolean, parsedClaude?: unkno
 
 /** One tool-free call on exactly this model (other accounts on a usage limit, never another model). A finished call's answer is kept in dir. */
 /** via: the Codex CLI path, or { acp: "grok" | "antigravity" } for one headless ACP prompt; nothing for Claude. Effort defaults to medium on Claude and Codex, to the agent's own on ACP. */
-export function textCall(dir: string, model: string, configDir: string, prompt: string, schema: unknown, signal: AbortSignal, effort?: string, via?: TextVia, fallbackConfigDirs: string[] = [], onOutput?: HelperOutput) {
+/** options.read: read mode (HelperOptions): the call may read that folder; without it the call has no tools. */
+export function textCall(dir: string, model: string, configDir: string, prompt: string, schema: unknown, signal: AbortSignal, effort?: string, via?: TextVia, fallbackConfigDirs: string[] = [], onOutput?: HelperOutput, options: HelperOptions = {}) {
   fs.mkdirSync(dir, { recursive: true });
   const provider = viaProvider(via);
   return call({ member: model, effort, configDir, codexPath: typeof via === "string" ? via : "", provider: provider === "claude" ? undefined : provider,
-    fallbackConfigDirs: provider === "claude" ? fallbackConfigDirs : [], onOutput }, dir, model, prompt, schema, signal);
+    fallbackConfigDirs: provider === "claude" ? fallbackConfigDirs : [], onOutput, read: options.read }, dir, model, prompt, schema, signal);
 }
 
 /** The helper tab's line when Codex's own AGENTS.md holds anything (native, or in `wslDistro` through its Windows path). */
@@ -790,8 +865,8 @@ export function codexAgentsNote(wslDistro?: string): string | undefined {
 }
 
 /** Naming and refinement share the tested tool-free provider runner; monitoring never calls this. */
-export async function textJob(dir: string, model: string, configDir: string, prompt: string, schema: unknown, signal: AbortSignal, effort?: string, codexPath?: TextVia, fallbackConfigDirs: string[] = [], onOutput?: HelperOutput) {
-  const run = (m: string) => textCall(dir, m, configDir, prompt, schema, signal, effort, codexPath, fallbackConfigDirs, onOutput);
+export async function textJob(dir: string, model: string, configDir: string, prompt: string, schema: unknown, signal: AbortSignal, effort?: string, codexPath?: TextVia, fallbackConfigDirs: string[] = [], onOutput?: HelperOutput, options: HelperOptions = {}) {
+  const run = (m: string) => textCall(dir, m, configDir, prompt, schema, signal, effort, codexPath, fallbackConfigDirs, onOutput, options);
   try { return await run(model); }
   catch (e) {
     // the user, 29 Oct 2026: once Fable's limit is reached everywhere, work carries on with Opus and below. Same effort: Opus takes max too.

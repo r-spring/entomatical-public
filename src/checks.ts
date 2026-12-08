@@ -193,6 +193,8 @@ export interface ConditionEvidence { index: number; text: string; check?: string
 export interface DoneConfirmation { text: string; note: string; by: "the user"; at: string; revision?: string }
 interface CheckJob { commands: string[]; revision?: string; at?: string; clean?: boolean; conditions?: { text: string; check: string; command?: string }[] }
 type CommandResult = { exitCode: number | null; timedOut?: boolean } | undefined;
+export interface CheckCommandReceipt { command: string; exitCode: number | null; timedOut?: boolean; passed: boolean }
+export interface CheckReceiptSummary { revision?: string; clean?: boolean; commands: CheckCommandReceipt[] }
 
 const short = (rev?: string) => rev ? rev.slice(0, 7) : "an unrecorded revision";
 const RUN_CACHE_MAX = 200;
@@ -226,6 +228,32 @@ function readRun(run: string, finished: boolean, complete = false): { job?: Chec
     runCache.set(run, out);
   }
   return out;
+}
+
+/** Summarizes the executed commands, outcomes and tested revision from a card's latest check run. */
+export function summarizeCheckRun(task: Task): CheckReceiptSummary | undefined {
+  const k = task.checks;
+  if (!k?.run) return undefined;
+  const { job, results } = readRun(k.run, k.status !== "running", k.status === "complete");
+  if (!job || !Array.isArray(job.commands)) return undefined;
+  const commands: CheckCommandReceipt[] = [];
+  for (let i = 0; i < job.commands.length; i++) {
+    const r = results[i];
+    if (!r) continue;
+    commands.push({
+      command: job.commands[i],
+      exitCode: r.exitCode ?? null,
+      ...(r.timedOut ? { timedOut: true } : {}),
+      passed: r.exitCode === 0 && !r.timedOut,
+    });
+  }
+  const revision = job.revision ?? k.revision;
+  const clean = job.clean ?? k.clean;
+  return {
+    ...(revision !== undefined ? { revision } : {}),
+    ...(clean !== undefined ? { clean } : {}),
+    commands,
+  };
 }
 
 /** The card's conditions: the applied record's, else its Done when split as Review splits it (older cards). */
@@ -395,7 +423,7 @@ export class TaskChecks {
   runningWorker(task: Task) {
     if (task.checks?.status !== "running" || !task.checks.run) return;
     const { live, receipt } = worker(task.checks.run, true);
-    if (live && receipt?.pid) return { run: task.checks.run, pid: receipt.pid };
+    return live && receipt?.pid ? { run: task.checks.run, pid: receipt.pid } : undefined;
   }
 
   /** A crash or temporary receipt read error after the commit leaves the exact old worker on the card for the next owner. */

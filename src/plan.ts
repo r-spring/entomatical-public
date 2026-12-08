@@ -189,7 +189,7 @@ export function validatePlanFile(raw: unknown, rules: PlanRules, vars: InputValu
       list(s.documents, `"scribe.documents"`);
       list(s.after, `"scribe.after"`);
       if (!Array.isArray(s.documents) || !s.documents.length) errors.push(`"scribe.documents" must name at least one document.`);
-      else for (const doc of s.documents) if (typeof doc === "string" && (path.isAbsolute(doc) || /^[A-Za-z]:/.test(doc) || doc.includes("\\") || doc.split("/").some((part) => !part || part === "." || part === ".." || part === ".git" || part === ".entomatical"))) errors.push(`Scribe document "${doc}" must be a safe repository-relative path.`);
+      else for (const doc of s.documents) if (typeof doc === "string" && (path.isAbsolute(doc) || /^[A-Za-z]:/.test(doc) || doc.includes("\\") || doc.split("/").some((part) => { const low = part.toLowerCase(); return !part || part === "." || part === ".." || low === ".git" || low === ".entomatical"; }))) errors.push(`Scribe document "${doc}" must be a safe repository-relative path.`);
       if (!Array.isArray(s.after) || !s.after.length) errors.push(`"scribe.after" must name at least one milestone step.`);
     }
   }
@@ -401,7 +401,8 @@ export const finalCheckNames = (plan: PlanFile, cards: PlanCard[]): string[] =>
 
 export function finalCheckRule(plan: PlanFile, cards: PlanCard[], catalogue: Catalogue | undefined) {
   const names = finalCheckNames(plan, cards);
-  if (names.length) return { commands: names.map(name => catalogue![name].run), doneWhen: `Delivery checks pass: ${names.join(", ")}.` };
+  if (!names.length || !catalogue || names.some((name) => !catalogue[name])) return undefined;
+  return { commands: names.map(name => catalogue[name].run), doneWhen: `Delivery checks pass: ${names.join(", ")}.` };
 }
 
 /** The check commands of a step, from the catalogue. */
@@ -417,7 +418,7 @@ export function stepPrompt(plan: PlanFile, cards: PlanCard[], index: number, pla
     `Goal:\n${step.goal.trim()}${step.source ? `\n\nThe full task is written down: read ${inputDirectory ? path.join(inputDirectory, step.source) : step.source.trim()} before you start, and follow it.` : ""}`,
     [
       `Work in: ${step.files?.length ? step.files.join(", ") : "the files the goal needs"}.`,
-      `Do not touch: ${step.avoid?.length ? `${step.avoid.join(", ")}. Also never` : "never"} push, merge into main, or change settings or CLAUDE.md.`,
+      `Do not touch: ${step.avoid?.length ? `${step.avoid.join(", ")}. Also never` : "never"} push, merge into main, or change settings, AGENTS.md or CLAUDE.md.`,
       checks.length ? `When you finish, the board runs these checks in your worktree: ${checks.join(", ")}. It sends failures back. Run a targeted check yourself only when needed to diagnose a problem.` : "",
       plan.v === 1 && step.mayOpen ? "You may open your own cards for parts of this step (node ~/.entomatical/board.js add; the brief above says how). Merge each card you accept into this branch, mark it Done, and run board.js ready before your last reply. The board accepts this step only when every card you opened is Done or cancelled." : "",
       step.noChangeExpected ? "This plan explicitly allows a passing verification step with no new commit." : "Commit your work on this branch before you finish.",
@@ -507,18 +508,6 @@ export function describePlanFile(repo: string, file: string, shared = false): Fo
     const vars = p.vars && typeof p.vars === "object" && !Array.isArray(p.vars) ? Object.fromEntries(Object.entries(p.vars).filter(([, v]) => typeof v === "string")) as Record<string, string> : undefined;
     return { file, rel, shared, name: typeof p.name === "string" ? p.name : undefined, about: typeof p.about === "string" ? p.about : undefined, ...(vars ? { vars } : {}) };
   } catch (e) { return { file, rel, shared, error: e instanceof Error ? e.message : String(e) }; }
-}
-
-/**
- * Plan first's planning prompt (F99; the user, 11 November 2026: "I'm not sure exactly what the prompt even is, so I would like that to
- * be printed in line"). The template is docs/orchestrator/PLANNER.md; {{guide}}, {{schema}} and {{checks}} become absolute paths, and
- * {{task}} the task as typed, last, so the webview's preview (media/board.js) fills the same text the card is sent.
- */
-export function planningPrompt(template: string, paths: { guide: string; schema: string; checks: string; workflows?: string }, task?: string): string {
-  // {{workflows}}: the main checkout's workflows/ folder, in the Codex template (PLANNER-CODEX.md), which has no F98 hook to move the file.
-  const filled = template.replace(/\{\{guide\}\}/g, paths.guide).replace(/\{\{schema\}\}/g, paths.schema).replace(/\{\{checks\}\}/g, paths.checks)
-    .replace(/\{\{workflows\}\}/g, paths.workflows ?? "workflows").trim();
-  return task === undefined ? filled : filled.split("{{task}}").join(task.trim());
 }
 
 /** Copy the shipped guide with its relative schema and example links. Publish the brief after its targets exist. */

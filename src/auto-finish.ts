@@ -8,8 +8,8 @@ import * as fs from "fs";
 import * as path from "path";
 import { leftoverFiles, type Board, type Task } from "./board";
 import { AUTO_ROUNDS, checkRuleId, type DoneReview } from "./done-review";
-import { assertTaskCheckout, checkedOut, commitStaged, fallbackMessage, mergeInProgress, planFinish, stageAll, submoduleCommitError, unpushedSubmodules, vaultStatus, type FinishPlan } from "./finish";
-import { discardWorktree, git, mergeTask } from "./git";
+import { assertTaskCheckout, checkedOut, commitStaged, fallbackMessage, isUrlRemote, mergeInProgress, planFinish, remoteSha, stageAll, statusPath, submoduleCommitError, unpushedSubmodules, vaultStatus, type FinishPlan } from "./finish";
+import { discardWorktree, git, gitRaw, mergeTask } from "./git";
 import { sleep } from "./sessions";
 import { appendEntry, errorTrace, outcomeOf, wasLogged, type Level, type Outcome as LogOutcome } from "./error-log";
 import { readJson, saveJson, type Receipt } from "./jobs";
@@ -32,7 +32,7 @@ export interface AutoFinishDeps {
 
 async function resolveExpectedBranch(repo: string, master: Task, deps: AutoFinishDeps): Promise<string | undefined> {
   const extra = master as Task & { finishBase?: string; defaultBranch?: string };
-  const explicit = deps.expectedBranch ?? extra.finishBase ?? extra.defaultBranch;
+  const explicit = deps.expectedBranch ?? master.baseBranch ?? master.governed?.target?.ref ?? extra.finishBase ?? extra.defaultBranch;
   if (explicit) return explicit;
   const configured = await git(repo, ["config", "--get", "entomatical.targetBranch"]).catch(() => "");
   if (configured) return configured;
@@ -129,7 +129,7 @@ async function finishOnce(board: Board, master: Task, deps: AutoFinishDeps): Pro
     try {
       if (!master.headless && !master.controller && !master.orchestrator?.session && board.terminal(master))
         await board.send(master, prompt, true, "automatic-submit");
-      else await board.followUpHeadless(master, prompt);
+      else await board.followUpManaged(master, prompt);
     } catch (error) { forget(); throw error; }
     board.update(master, { [counter]: (master[counter] ?? 0) + 1, finishAsked: undefined, selfFinish: undefined, ...patch });
     return "sent-back" as const;
@@ -175,7 +175,11 @@ async function finishOnce(board: Board, master: Task, deps: AutoFinishDeps): Pro
       if (childUncommitted || childMerging) {
         step(`Committing ${child.title}`);
         await assertTaskCheckout(child.worktree, child.branch);
-        const { diff } = await stageAll(child.worktree);
+        const { files, diff } = await stageAll(child.worktree);
+        if (!files.length && !childMerging) {
+          const left = (await gitRaw(child.worktree, ["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none", "-z"])).split("\0").filter(Boolean).map(statusPath);
+          throw new Error(`Nothing could be committed: what changed is inside ${left.join(", ")}. If that is a submodule, commit the change inside it and push it first, then Finish again.`);
+        }
         const message = await (deps.helpers?.message ?? (async () => fallbackMessage(child.title)))(diff);
         await assertTaskCheckout(child.worktree, child.branch);
         await commitStaged(child.worktree, message);
@@ -188,7 +192,11 @@ async function finishOnce(board: Board, master: Task, deps: AutoFinishDeps): Pro
     if (uncommitted || merging) {
       step("Committing the orchestrator's work");
       await assertTaskCheckout(worktree, branch);
-      const { diff } = await stageAll(worktree);
+      const { files, diff } = await stageAll(worktree);
+      if (!files.length && !merging) {
+        const left = (await gitRaw(worktree, ["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none", "-z"])).split("\0").filter(Boolean).map(statusPath);
+        throw new Error(`Nothing could be committed: what changed is inside ${left.join(", ")}. If that is a submodule, commit the change inside it and push it first, then Finish again.`);
+      }
       const message = await (deps.helpers?.message ?? (async () => fallbackMessage(master.title)))(diff);
       await assertTaskCheckout(worktree, branch);
       await commitStaged(worktree, message);
@@ -271,7 +279,7 @@ async function finishOnce(board: Board, master: Task, deps: AutoFinishDeps): Pro
     };
     let plan: FinishPlan | undefined;
     if (busy()) return leave();
-    const expectedTarget = master.baseBranch || master.governed?.target?.ref;
+    const expectedTarget = expectedBranch ?? master.baseBranch ?? master.governed?.target?.ref;
     const notes = (await board.completeHeld(master, async (p) => {
       if (expectedBranch && p && p.target !== expectedBranch) {
         throw new Error(`The main checkout is on ${p.target}, not the expected target branch ${expectedBranch}. Switch the main checkout back to ${expectedBranch} before finishing.`);
@@ -284,7 +292,15 @@ async function finishOnce(board: Board, master: Task, deps: AutoFinishDeps): Pro
     // 7. Clean up every child's worktree, branch and temp files, and mark all finished non-cancelled children Done.
     // A card with work not in what was pushed (e.g. a cancelled child with separate commits) is left untouched and listed.
     step("Cleaning up");
-    const finished = plan as FinishPlan | undefined, ref = finished ? (finished.remote ? `${finished.remote}/${finished.remoteBranch}` : finished.target) : "HEAD";
+    const finished = plan as FinishPlan | undefined;
+    const displayRef = finished ? (finished.remote ? `${finished.remote}/${finished.remoteBranch}` : finished.target) : "HEAD";
+    const urlRemote = !!finished?.remote && await isUrlRemote(board.repo, finished.remote);
+    const ref = !finished ? "HEAD" : !finished.remote ? finished.target
+      : urlRemote
+        ? ((await remoteSha(board.repo, finished.remote, finished.remoteBranch!).catch(() => null)) ?? finished.target)
+        : (await git(board.repo, ["rev-parse", "--verify", "-q", `refs/remotes/${finished.remote}/${finished.remoteBranch}`]).catch(() => "")
+          ? `refs/remotes/${finished.remote}/${finished.remoteBranch}`
+          : (await git(board.repo, ["rev-parse", "--verify", "-q", "FETCH_HEAD"]).catch(() => "")) ? "FETCH_HEAD" : finished.target);
     const cleaned = [`The worktree and branch of "${master.title}" (Finish).`], left: string[] = [];
     let cleanupError: string | undefined;
     try {
@@ -317,7 +333,7 @@ async function finishOnce(board: Board, master: Task, deps: AutoFinishDeps): Pro
     const sha = finished ? await git(board.repo, ["rev-parse", ref]).catch(() => "") : "";
     const vault = finished?.vault ? master.vault : undefined, waits = !!vault && vault.state !== "uploaded";
     const pushed = !finished ? "Nothing was pushed: its branch was already gone."
-      : `${ref} at ${sha}${finished.vault ? ` (merged here; nothing is pushed in a repo with a vault${waits ? `, and the upload to ${vault!.destination.name} is pending: see Notes` : ""})` : finished.remote ? "" : " (no remote is set, so it was merged locally)"}`;
+      : `${displayRef} at ${sha}${finished.vault ? ` (merged here; nothing is pushed in a repo with a vault${waits ? `, and the upload to ${vault!.destination.name} is pending: see Notes` : ""})` : finished.remote ? "" : " (no remote is set, so it was merged locally)"}`;
     const file = path.join(board.dir, "reports", `${master.id}.md`);
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, [`# ${master.title} (${master.id}): finished by itself`,
@@ -328,7 +344,7 @@ async function finishOnce(board: Board, master: Task, deps: AutoFinishDeps): Pro
     if (cleanupError) board.runEvents.fire({ kind: "needsYou", master, task: master, text: cleanupError });
     if (waits) board.runEvents.fire({ kind: "needsYou", master, task: master, text: vaultStatus(vault!) });
     const show = () => vscode.workspace.openTextDocument(vscode.Uri.file(file)).then((doc) => vscode.window.showTextDocument(doc, { viewColumn: vscode.ViewColumn.Beside, preview: true, preserveFocus: true }));
-    void Promise.resolve(vscode.window.showInformationMessage(`Entomatical: "${master.title}" finished by itself${sha ? `: ${sha.slice(0, 7)} is on ${ref}` : ""}${waits ? `; the upload to ${vault!.destination.name} is pending` : ""}.`, "Open report"))
+    void Promise.resolve(vscode.window.showInformationMessage(`Entomatical: "${master.title}" finished by itself${sha ? `: ${sha.slice(0, 7)} is on ${displayRef}` : ""}${waits ? `; the upload to ${vault!.destination.name} is pending` : ""}.`, "Open report"))
       .then((pick) => (pick ? show() : undefined)).catch(() => undefined);
     await Promise.resolve(show()).catch(() => undefined);
     return "finished";
@@ -355,6 +371,7 @@ async function childCheckoutProblem(task: Task, repo?: string): Promise<string |
     await assertTaskCheckout(task.worktree, task.branch, false);
     const subs = await unpushedSubmodules(task.worktree, repo);
     if (subs.length) return submoduleCommitError(subs, "Finish");
+    return undefined;
   } catch (e) { return e instanceof Error ? e.message : String(e); }
 }
 

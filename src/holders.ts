@@ -139,9 +139,9 @@ export function spared(h: Holder, self: { pid: number; ancestors: readonly numbe
   if (h.parent === self.pid && GIT_NAME.test(h.name)) return "a git command of the board's own";
   if (h.window) return "an app with a window";
   if (h.image && h.image.toLowerCase() === h.parentImage.toLowerCase() && CHROME_TYPE.test(h.command)) return "part of an app with a window";
-  if (CODEX_NAME.test(h.name) && APP_SERVER_CMD.test(h.command) && !h.paths.includes(".")) return "Codex's server for this window's conversations";
-  if (GROK_NAME.test(h.name) && GROK_SERVER_CMD.test(h.command) && !h.paths.includes(".")) return "Grok's shared server";
-  if (ANTIGRAVITY_NAME.test(h.name) && ANTIGRAVITY_SERVER_CMD.test(h.command) && !h.paths.includes(".")) return "Antigravity's shared server";
+  if (CODEX_NAME.test(h.name) && APP_SERVER_CMD.test(h.command) && (h.watching || !h.paths.includes("."))) return "Codex's server for this window's conversations";
+  if (GROK_NAME.test(h.name) && GROK_SERVER_CMD.test(h.command) && (h.watching || !h.paths.includes("."))) return "Grok's shared server";
+  if (ANTIGRAVITY_NAME.test(h.name) && ANTIGRAVITY_SERVER_CMD.test(h.command) && (h.watching || !h.paths.includes("."))) return "Antigravity's shared server";
   return undefined;
 }
 

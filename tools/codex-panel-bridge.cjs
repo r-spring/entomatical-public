@@ -419,7 +419,7 @@ module.exports = function installPanelBridge(vscode, connection, subscriptions) 
       threadId, input: [{ type: "text", text: options.prompt }], ...(options.effort ? { effort: options.effort } : {}),
     }, () => { timedOut = true; timeout.resolve(unknown()); }).then(async result => {
       const id = result?.turn?.id;
-      if (typeof id !== "string" || !id.trim()) return unidentified();
+      if (typeof id !== "string" || !id.trim() || !active.early || turns.get(threadId) !== active) return unidentified();
       active.turnId = id;
       if (timedOut) report(active, "dispatch/accepted", undefined, id);
       const events = active.early.eventsByTurn.get(id);

@@ -234,14 +234,15 @@ const hasEnvOrHeaders = (def: unknown): boolean => {
  */
 export function claudeInventory(configDir: string, cwd: string, platform: string = process.platform): Inventory {
   const dir = configDir || path.join(os.homedir(), ".claude");
-  const state = readJson(configDir ? path.join(dir, ".claude.json") : path.join(os.homedir(), ".claude.json")) ?? {};
-  const items: Found[] = [], unknown = ["Claude's built-in tools", "managed (enterprise) settings", "plugin commands, agents and hooks", "claude.ai connectors", "skills bundled with the CLI"];
+  const unknown = ["Claude's built-in tools", "managed (enterprise) settings", "plugin commands, agents and hooks", "claude.ai connectors", "skills bundled with the CLI"];
+  const state = load(configDir ? path.join(dir, ".claude.json") : path.join(os.homedir(), ".claude.json"), json, unknown) ?? {};
+  const items: Found[] = [];
   const add = (f: Found) => { if (!items.some((x) => x.kind === f.kind && x.id === f.id && x.source === f.source)) items.push(f); };
   // enabledPlugins: user settings, then the project's shared and local settings override them.
   const enabled: Record<string, boolean> = {};
   for (const f of [path.join(dir, "settings.json"), path.join(cwd, ".claude", "settings.json"), path.join(cwd, ".claude", "settings.local.json")])
-    Object.assign(enabled, (readJson(f)?.enabledPlugins as Record<string, boolean> | undefined) ?? {});
-  const installed = (readJson(path.join(dir, "plugins", "installed_plugins.json"))?.plugins ?? {}) as Record<string, { scope?: string; projectPath?: string; installPath?: string; version?: string }[]>;
+    Object.assign(enabled, (load(f, json, unknown)?.enabledPlugins as Record<string, boolean> | undefined) ?? {});
+  const installed = (load(path.join(dir, "plugins", "installed_plugins.json"), json, unknown)?.plugins ?? {}) as Record<string, { scope?: string; projectPath?: string; installPath?: string; version?: string }[]>;
   for (const [id, copies] of Object.entries(installed)) {
     const at = (scope: string) => (copies ?? []).find((c) => c.scope === scope && (scope === "user" || scope === "managed" || (!!c.projectPath && samePath(c.projectPath, cwd, platform))));
     // The CLI's own order (2.1.326): an install with scope local for this folder, then scope project, then the user install.
@@ -255,13 +256,13 @@ export function claudeInventory(configDir: string, cwd: string, platform: string
     const servers = (decl: unknown): string[] => {
       if (Array.isArray(decl)) return decl.flatMap(servers);
       if (typeof decl !== "string") return keys(decl);
-      const j = decl.endsWith(".json") ? readJson(path.resolve(root, decl)) : undefined;
+      const j = decl.endsWith(".json") ? load(path.resolve(root, decl), json, unknown) : undefined;
       if (j) return keys(j.mcpServers ?? j);
       if (on) unknown.push(`MCP servers of plugin ${id} from ${decl}`);
       return [];
     };
-    const mcp = readJson(path.join(root, ".mcp.json"));
-    for (const s of [...servers(readJson(path.join(root, ".claude-plugin", "plugin.json"))?.mcpServers), ...keys(mcp?.mcpServers ?? mcp)]) add({ kind: "mcp", id: s, source: "plugin", enabled: on, via: id });
+    const mcp = load(path.join(root, ".mcp.json"), json, unknown);
+    for (const s of [...servers(load(path.join(root, ".claude-plugin", "plugin.json"), json, unknown)?.mcpServers), ...keys(mcp?.mcpServers ?? mcp)]) add({ kind: "mcp", id: s, source: "plugin", enabled: on, via: id });
   }
   // What the CLI brings itself and no plugin or MCP file lists: its built-in plugins and, when the account has it on, the Chrome server.
   for (const [id, mcp] of Object.entries(CLAUDE_BUILTIN_PLUGINS)) {
@@ -276,7 +277,7 @@ export function claudeInventory(configDir: string, cwd: string, platform: string
   // Every key naming this folder, in either Windows form, counts: listing a server too many blocks, one too few would leak.
   for (const [, project] of Object.entries((state.projects as Record<string, { mcpServers?: unknown }> | undefined) ?? {}).filter(([k]) => samePath(k, cwd, platform)))
     for (const [s, def] of entriesOf(project?.mcpServers)) add({ kind: "mcp", id: s, source: "local", enabled: true, ...(hasEnvOrHeaders(def) ? { copiesDefinition: true } : {}) });
-  for (const [s, def] of entriesOf(readJson(path.join(cwd, ".mcp.json"))?.mcpServers)) add({ kind: "mcp", id: s, source: "project", enabled: true, ...(hasEnvOrHeaders(def) ? { copiesDefinition: true } : {}) });
+  for (const [s, def] of entriesOf(load(path.join(cwd, ".mcp.json"), json, unknown)?.mcpServers)) add({ kind: "mcp", id: s, source: "project", enabled: true, ...(hasEnvOrHeaders(def) ? { copiesDefinition: true } : {}) });
   return { items, unknown };
 }
 
@@ -303,16 +304,38 @@ export function parseToml(text: string): Toml {
     : v.startsWith("\"") ? (() => { try { return JSON.parse(v); } catch { return v; } })() : v.startsWith("'") && v.endsWith("'") ? v.slice(1, -1)
     : v.startsWith("[") ? [...v.matchAll(/"((?:[^"\\]|\\.)*)"|'([^']*)'/g)].map((m) => m[2] ?? JSON.parse(`"${m[1]}"`)) : v;
   const segs = (h: string) => [...h.matchAll(/\s*(?:"((?:[^"\\]|\\.)*)"|'([^']*)'|([\w-]+))\s*(?:\.|$)/g)].map((m) => m[2] ?? (m[1] !== undefined ? JSON.parse(`"${m[1]}"`) : m[3]));
+  const stripComment = (s: string): string => {
+    let quote: '"' | "'" | undefined;
+    for (let i = 0; i < s.length; i++) {
+      const ch = s[i];
+      if (quote === '"') { if (ch === "\\") i++; else if (ch === '"') quote = undefined; }
+      else if (quote === "'") { if (ch === "'") quote = undefined; }
+      else if (ch === '"' || ch === "'") quote = ch;
+      else if (ch === "#") return s.slice(0, i).trim();
+    }
+    return s;
+  };
+  const hasCloseBracket = (s: string): boolean => {
+    let quote: '"' | "'" | undefined;
+    for (let i = 0; i < s.length; i++) {
+      const ch = s[i];
+      if (quote === '"') { if (ch === "\\") i++; else if (ch === '"') quote = undefined; }
+      else if (quote === "'") { if (ch === "'") quote = undefined; }
+      else if (ch === '"' || ch === "'") quote = ch;
+      else if (ch === "]") return true;
+    }
+    return false;
+  };
   for (const raw of text.split(/\r?\n/)) {
-    const line = raw.trim();
-    if (pending) { pending.text += " " + line; if (line.includes("]")) { cur[pending.key] = scalar(pending.text); pending = undefined; } continue; }
-    if (!line || line.startsWith("#")) continue;
-    const h = /^\[\[?(.+?)\]\]?\s*(#.*)?$/.exec(line);
+    const line = stripComment(raw.trim());
+    if (pending) { if (line) pending.text += " " + line; if (line && hasCloseBracket(line)) { cur[pending.key] = scalar(pending.text); pending = undefined; } continue; }
+    if (!line) continue;
+    const h = /^\[\[?(.+?)\]\]?$/.exec(line);
     if (h) { const k = segs(h[1]).join(SEP); if (!tables.has(k)) tables.set(k, {}); cur = tables.get(k)!; continue; }
-    const kv = /^("(?:[^"\\]|\\.)*"|'[^']*'|[\w-]+)\s*=\s*(.*?)\s*(#[^"']*)?$/.exec(line);
+    const kv = /^("(?:[^"\\]|\\.)*"|'[^']*'|[\w-]+)\s*=\s*(.+)$/.exec(line);
     if (!kv) continue;
     const key = segs(kv[1])[0];
-    if (kv[2].startsWith("[") && !kv[2].includes("]")) pending = { key, text: kv[2] };
+    if (kv[2].startsWith("[") && !hasCloseBracket(kv[2])) pending = { key, text: kv[2] };
     else cur[key] = scalar(kv[2]);
   }
   return tables;
@@ -457,7 +480,9 @@ export function resolve(sel: Selection | undefined, ctx: { provider: Provider; m
       if (!found.length) { why("unavailable", `${it.kind} ${it.id} is not installed or configured for this account and worktree`); continue; }
       const live = found.filter((x) => x.enabled);
       if (!live.length) { why("disabled", `${it.kind} ${it.id} is installed but disabled for this account and worktree (enabledPlugins)`); continue; }
-      const f = live.find((x) => !it.version || x.version === it.version) ?? live[0];
+      const rank = (x: Found) => x.via ? 3 : x.source === "local" ? 0 : x.source === "project" ? 1 : 2;
+      const ordered = live.slice().sort((a, b) => rank(a) - rank(b));
+      const f = ordered.find((x) => !it.version || x.version === it.version) ?? ordered[0];
       if (it.version && f.version !== it.version) why("drift", `${it.kind} ${it.id} is ${f.version ?? "unversioned"} here, the profile pins ${it.version}`);
       manifest.push(f);
       // Claude loads a plugin as a whole: one of its skills or servers alone cannot be selected.

@@ -204,10 +204,11 @@ function applyTzutil(clock: HostClock, raw: string): boolean {
 }
 
 let cached: HostClock | undefined;
-let refining = false;
+let refineState: "idle" | "running" | "done" = "idle";
 const refinedListeners = new Set<() => void>();
 
 function notifyRefined() {
+  refineState = "done";
   clearFormatCaches();
   for (const fn of refinedListeners) {
     try { fn(); } catch { /* listener error */ }
@@ -215,26 +216,31 @@ function notifyRefined() {
   refinedListeners.clear();
 }
 
+function finishRefineNoChange() {
+  refineState = "done";
+  refinedListeners.clear();
+}
+
 function startAsyncRefine(clock: HostClock) {
-  if (refining) return;
-  refining = true;
+  if (refineState !== "idle") return;
+  refineState = "running";
   const cp = getCp();
   if (process.platform === "win32") {
     if (!clock.hostTimezone || clock.hostTimezone === "America/Vancouver") {
       try {
         const child = cp.execFile(getProgram().programPath("tzutil.exe"), ["/g"], { encoding: "utf8", windowsHide: true, timeout: 2000 }, (err, stdout) => {
           if (!err && typeof stdout === "string" && applyTzutil(clock, stdout)) notifyRefined();
-          else refinedListeners.clear();
+          else finishRefineNoChange();
         });
         child.unref?.();
-      } catch { refinedListeners.clear(); }
+      } catch { finishRefineNoChange(); }
     } else {
-      refinedListeners.clear();
+      finishRefineNoChange();
     }
     return;
   }
   if (process.env.TZ === "" || process.env.TZ === "UTC") {
-    refinedListeners.clear();
+    finishRefineNoChange();
     return;
   }
   try {
@@ -249,14 +255,14 @@ function startAsyncRefine(clock: HostClock) {
           return;
         }
       }
-      refinedListeners.clear();
+      finishRefineNoChange();
     });
     child.unref?.();
-  } catch { refinedListeners.clear(); }
+  } catch { finishRefineNoChange(); }
 }
 
 export function warmHostClock(onRefined?: () => void): HostClock {
-  if (onRefined && !refining) refinedListeners.add(onRefined);
+  if (onRefined && refineState !== "done") refinedListeners.add(onRefined);
   return hostClock();
 }
 

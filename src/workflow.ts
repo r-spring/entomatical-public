@@ -142,7 +142,15 @@ export class WorkflowStore {
   receipt(id: string) { return this.read<RunReceipt>("receipts", id); }
   saveReceipt(r: RunReceipt) { saveJson(this.file("receipts", r.attempt), r); }
   approval(scope: Scope) { return this.read<Approval>("approvals", scopeHash(scope)); }
-  approve(scope: Scope, touches = 1) { const a: Approval = { scopeHash: scopeHash(scope), scope, at: new Date().toISOString(), touches, used: [] }; saveJson(this.file("approvals", a.scopeHash), a); return a; }
+  approve(scope: Scope, touches = 1) {
+    const file = this.file("approvals", scopeHash(scope));
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    return withLock(file, () => {
+      const a: Approval = { scopeHash: scopeHash(scope), scope, at: new Date().toISOString(), touches, used: [] };
+      saveJson(file, a);
+      return a;
+    });
+  }
   /** Whether the named admission is current: unexpired and recorded in this boot. */
   admitted(name: string, now = Date.now(), boot = bootTime()) {
     const a = this.read<Admission>("admission", name);
@@ -160,7 +168,11 @@ export class WorkflowStore {
       const c: Claim = { resource, slot, attempt: attempt.id, task: attempt.task, window: attempt.window, at: new Date().toISOString() };
       const file = path.join(dir, `${slot}.json`);
       try { fs.writeFileSync(file, JSON.stringify(c), { flag: "wx" }); }
-      catch (e) { if ((e as NodeJS.ErrnoException).code === "EEXIST") continue; throw e; }
+      catch (e) {
+        const code = (e as NodeJS.ErrnoException).code;
+        if (code === "EEXIST" || (process.platform === "win32" && (code === "EPERM" || code === "EBUSY"))) continue;
+        throw e;
+      }
       // A reduced budget can leave a higher numbered local slot occupied while a lower one is free.
       if (resource === "local" && fs.readdirSync(dir).filter(name => name.endsWith(".json")).length > slots) {
         fs.unlinkSync(file);
@@ -188,16 +200,18 @@ export function resourceProblem(tasks: StepTask[], store: WorkflowStore): string
       store.attempts().some((a) => !valid(a.resources)) ||
       store.claims().some((c) => typeof c.resource !== "string" || !resourceOk(c.resource)))
     return "Workflow resources require explicit reconciliation: unknown or retired resource in stored tasks, attempts or claims";
+  return undefined;
 }
 
 const depText = (t: StepTask) => `${t.title}${t.workflow?.receipt ? ` (receipt ${t.workflow.receipt})` : ""}`;
 const terminal = (o: Outcome) => !["pending", "unknown"].includes(o);
 
 function authorizationProblem(scope: Scope, now: number): string | undefined {
-  if (!scope.expires) return;
+  if (!scope.expires) return undefined;
   const expires = Date.parse(scope.expires);
   if (!Number.isFinite(expires)) return "Authorization expiry is invalid; awaiting scope review";
   if (expires <= now) return "Authorization expired; awaiting scope review";
+  return undefined;
 }
 
 function sameScope(current: Scope | undefined, recorded: Scope | undefined, pin: string | undefined): boolean {
@@ -207,6 +221,7 @@ function sameScope(current: Scope | undefined, recorded: Scope | undefined, pin:
 function referenceProblem(current: Step["refs"], dispatched: Step["refs"]): string | undefined {
   if ((["inputs", "tools", "outputs"] as const).some((key) => JSON.stringify(current?.[key] ?? []) !== JSON.stringify(dispatched?.[key] ?? [])))
     return "Input, tool or output references changed since dispatch; awaiting scope review";
+  return undefined;
 }
 
 /** Why a step cannot be dispatched now, or Ready. Dependency waits (I need this result) and resource waits (ready, but held) are told apart. */
@@ -314,7 +329,16 @@ export function admit(task: StepTask, store: WorkflowStore, ctx: Context, window
     if (s.scope) {
       // Another window can spend a touch of the same approval since readiness looked: it is read, checked and written under one lock.
       const file = path.join(store.dir, "approvals", `${scopeHash(s.scope)}.json`), scope = s.scope;
-      const spent = withLock(file, () => { const ap = store.approval(scope); if (!ap || ap.used.length >= ap.touches) return false; ap.used.push(a.id); saveJson(file, ap); return true; });
+      if (!fs.existsSync(file)) { store.release(a.id); return undefined; }
+      const spent = withLock(file, () => {
+        const ap = store.approval(scope);
+        const expiresAt = scope.expires ? Date.parse(scope.expires) : NaN;
+        const expired = Number.isFinite(expiresAt) && expiresAt <= (ctx.now ?? Date.now());
+        if (!ap || !sameScope(scope, ap.scope, ap.scopeHash) || expired || ap.used.length >= ap.touches) return false;
+        ap.used.push(a.id);
+        saveJson(file, ap);
+        return true;
+      });
       if (!spent) { store.release(a.id); return undefined; }
       spentApproval = { file, scope };
     }

@@ -4,7 +4,9 @@
 
 /* Board chrome colours that board.css's global rules read straight from VS Code. */
 body[data-accent] .vs button.primary:not(.b) { background: var(--btn); color: var(--btn-fg); }
+body[data-accent-text] .vs button.primary:not(.b) { color: var(--btn-fg); }
 body[data-accent] .vs .toggle:has(input:checked) { background: var(--btn); color: var(--btn-fg); border-color: var(--btn); }
+body[data-accent]:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .toggle:has(input:checked) { border-color: var(--vscode-contrastActiveBorder, currentColor); }
 body[data-error] .vs :is(.error, summary.error) { color: var(--err); }
 body[data-link] .vs button.link { color: var(--link); }
 body[data-focus] .vs :is(button, summary, select, input, textarea):focus-visible { outline-color: var(--focus); }
@@ -23,10 +25,12 @@ body[data-density="compact"] .vs .card { padding: 6px 8px !important; }
 body[data-density="compact"] .vs .srow.kid { padding-left: 28px !important; }
 body[data-density="compact"] .vs { --td-pad: 2px 6px; } /* Table cells (table.css) */
 body[data-density="compact"] .vs :is(.d, .d-body) { gap: 6px; }
-body[data-density="compact"] .vs :is(.cols, .l-body) { gap: 6px; }
+body[data-density="compact"] .vs :is(.cols, .l-body, .narrow-lanes) { gap: 6px; }
 body[data-density="compact"] .vs .col { gap: 4px; }
-body[data-density="compact"] .vs .b { min-height: 24px !important; padding: 2px 8px !important; }
+body[data-density="compact"] .vs .b { min-height: 24px !important; padding: 1px 4px !important; }
 body[data-density="compact"] .vs .b.b-ico { width: 24px; padding: 0 !important; }
+body[data-density="compact"] .vs .b.split-arrow { padding: 0 !important; }
+body[data-density="compact"] .vs .card .d-body button:not(.b, .tt, .k-open, .grp-btn, .link, .lnk, .card-terminal *) { min-height: 24px !important; padding: 1px 4px !important; }
 body[data-density="spacious"] .vs[data-mode="narrow"] { --pad: 12px; }
 body[data-density="spacious"] .vs[data-mode="wide"] { --pad: 16px; }
 body[data-density="spacious"] .vs .scroll { gap: 12px; }
@@ -37,16 +41,20 @@ body[data-density="spacious"] .vs .card { padding: 14px 16px !important; }
 body[data-density="spacious"] .vs .srow.kid { padding-left: 38px !important; }
 body[data-density="spacious"] .vs { --td-pad: 9px 10px; }
 body[data-density="spacious"] .vs :is(.d, .d-body) { gap: 14px; }
-body[data-density="spacious"] .vs :is(.cols, .l-body) { gap: 14px; }
+body[data-density="spacious"] .vs :is(.cols, .l-body, .narrow-lanes) { gap: 14px; }
 body[data-density="spacious"] .vs .col { gap: 10px; }
-body[data-density="spacious"] .vs .b { min-height: 32px !important; padding: 6px 14px !important; }
-body[data-density="spacious"] .vs .b.b-ico { width: 32px; padding: 0 !important; }
+body[data-density="spacious"] .vs .b { min-height: 28px !important; padding: 4px 10px !important; }
+body[data-density="spacious"] .vs .b.b-ico { width: 28px; padding: 0 !important; }
+body[data-density="spacious"] .vs .b.split-arrow { padding: 0 !important; }
+body[data-density="spacious"] .vs .cmp .add > select, body[data-density="spacious"] .vs .card .acts select, body[data-density="spacious"] .vs .accounts footer select { height: 28px; }
+body[data-density="spacious"] .vs .card .d-body button:not(.b, .tt, .k-open, .grp-btn, .link, .lnk, .card-terminal *) { min-height: 28px !important; padding: 4px 10px !important; }
 
 /* Corner radius: cards and lists take --r-card, buttons, chips and fields --r-ctl, pop-ups and drawers --r-pop. */
-body[data-radius] .vs :is(.tile, .card, .rows, .srows, .kids, .note, .review-ev, .governed, .ctr, .rail, .quote) { border-radius: var(--r-card) !important; }
+body[data-radius] .vs :is(.tile, .card, .rows, .srows, .kids, .note, .review-ev, .governed, .ctr, .rail, .quote, .cmp-box) { border-radius: var(--r-card) !important; }
 body[data-radius] .vs :is(.b, .chip, .newbar, .find, .badge, .ac-mod, .setup-opt, .setup-url, .dock-set, .up-pill, .usage-btn, select, input, textarea) { border-radius: var(--r-ctl) !important; }
-body[data-radius] .vs .split > .b:not(:last-child) { border-top-right-radius: 0 !important; border-bottom-right-radius: 0 !important; }
-body[data-radius] .vs .split > .b.split-arrow { border-top-left-radius: 0 !important; border-bottom-left-radius: 0 !important; }
+body[data-radius] .vs .cmp-box textarea { border-radius: var(--r-card) var(--r-card) 0 0 !important; }
+body[data-radius] .vs .split > .b:has(~ :not([hidden])) { border-top-right-radius: 0 !important; border-bottom-right-radius: 0 !important; }
+body[data-radius] .vs .split > :is(.b.split-arrow, select) { border-top-left-radius: 0 !important; border-bottom-left-radius: 0 !important; }
 body[data-radius] .vs .pop, body[data-radius] .split-menu { border-radius: var(--r-pop) !important; }
 body[data-radius] .vs[data-mode="wide"] .drawer { border-bottom-left-radius: var(--r-pop); }
 
@@ -56,10 +64,19 @@ body[data-stripe] .vs .accounts .account { border-left-width: var(--stripe-w); }
 body[data-edge] .vs :is(.tile, .srow, .card)::before { height: var(--edge-h); }
 
 /* How strongly a card that needs you is tinted in its status colour. */
-body[data-tint] .vs .tile.s-needs, body[data-tint] .vs .card[data-status="needs-input"] { background: color-mix(in srgb, var(--needs) var(--needs-tint), var(--card)); }
-body[data-tint] .vs .srow.s-needs { background: color-mix(in srgb, var(--needs) var(--needs-tint), transparent); }
-body[data-tint] .vs .srow.s-needs:hover { background: color-mix(in srgb, var(--needs) calc(var(--needs-tint) + 6%), transparent); }
-body[data-tint] .vs .srow.s-needs.on { background: color-mix(in srgb, var(--needs) calc(var(--needs-tint) + 4%), var(--selbg)); }
+body[data-tint="1"]:not(.vscode-high-contrast, .vscode-high-contrast-light) .vs .tile.s-needs,
+body[data-tint="1"]:not(.vscode-high-contrast, .vscode-high-contrast-light) .vs .card[data-status="needs-input"] { background: color-mix(in srgb, var(--needs) var(--needs-tint), var(--card)); }
+body[data-tint="1"]:not(.vscode-high-contrast, .vscode-high-contrast-light) .vs .srow.s-needs { background: color-mix(in srgb, var(--needs) var(--needs-tint), transparent); }
+body[data-tint="1"]:not(.vscode-high-contrast, .vscode-high-contrast-light) .vs .srow.s-needs:hover { background: color-mix(in srgb, var(--needs) calc(var(--needs-tint) + 6%), transparent); }
+body[data-tint="1"]:not(.vscode-high-contrast, .vscode-high-contrast-light) .vs .srow.s-needs.on { background: color-mix(in srgb, var(--needs) calc(var(--needs-tint) + 4%), var(--selbg)); }
+body[data-tint="0"]:not(.vscode-high-contrast, .vscode-high-contrast-light) .vs .tile.s-needs,
+body[data-tint="0"]:not(.vscode-high-contrast, .vscode-high-contrast-light) .vs .card[data-status="needs-input"] { background: var(--card); }
+body[data-tint="0"]:not(.vscode-high-contrast, .vscode-high-contrast-light) .vs .srow.s-needs,
+body[data-tint="0"]:not(.vscode-high-contrast, .vscode-high-contrast-light) .vs[data-look="table"] .tb tr.r.s-needs > td { background: transparent; }
+body[data-tint="0"]:not(.vscode-high-contrast, .vscode-high-contrast-light) .vs .srow.s-needs:hover,
+body[data-tint="0"]:not(.vscode-high-contrast, .vscode-high-contrast-light) .vs[data-look="table"] .tb tr.r.s-needs:hover > td { background: var(--sec); }
+body[data-tint="0"]:not(.vscode-high-contrast, .vscode-high-contrast-light) .vs .srow.s-needs.on,
+body[data-tint="0"]:not(.vscode-high-contrast, .vscode-high-contrast-light) .vs[data-look="table"] .tb tr.r.s-needs.on > td { background: var(--selbg); }
 
 /* Lines of a Lanes tile's title before it is cut. */
 body[data-tile-lines] .vs .tile .tt { -webkit-line-clamp: var(--tile-lines); }

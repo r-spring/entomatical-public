@@ -1,8 +1,7 @@
-/* The composer's helpers: the Refine draft and Improve prompt block in div.cmp-help, the results it shows (Refine's in div.refine-result,
-   Improve's in div.compilation, the applied Done when in div.compilation.done-pin), and the F102 action menu. The block's rules sit
+/* The composer's helpers: the Refine draft block in div.cmp-help, the result it shows (in div.refine-result), and the F102 action menu. The block's rules sit
    under .vs so they win over ui.css's .vs .b and the global element rules of media/board.css whatever the link order. */
 
-/* Refinement and compilation */
+/* Refinement */
 .vs .cmp-help > div { flex: 1 1 100%; }
 .vs .refinement { display: flex; flex-direction: column; gap: 6px; margin: 0; font-size: 12px; line-height: 1.45; color: var(--muted); }
 .vs .refinement :is(p, ol, ul) { margin: 0; }
@@ -11,19 +10,19 @@
 /* An alert (a changed draft, a refused Apply, an error) is marked by a bar, so a long one stays easy to read. */
 .vs .refinement [role="alert"] { padding-left: 8px; border-left: 2px solid var(--needs); color: var(--fg); }
 .vs .refinement .row { gap: 6px; }
-/* A long label ("Improve prompt: Astra 6·high") wraps inside its button instead of pushing past the panel's edge at 180 px. */
-.vs .refinement .b { height: auto; min-height: 28px; max-width: 100%; padding: 3px 10px; white-space: normal; }
+/* A long label ("Refine draft: Astra 6·high") wraps inside its button instead of pushing past the panel's edge at 180 px. */
+.vs .refinement .b { height: auto; min-height: 24px; max-width: 100%; padding: 2px 6px; white-space: normal; }
 .vs .refinement .split > .b.split-arrow { padding: 0; }
 .vs .refinement .split { flex: 0 1 auto; max-width: 100%; }
 .vs .refinement .split > .b:first-child { flex: 0 1 auto; }
 
 /* One bordered box per result. Text and rows take a whole line; buttons next to each other share one. */
-.vs .refinement :is(.refine-result, .compilation) { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 8px 10px;
+.vs .refinement .refine-result { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 8px 10px;
   border: 1px solid var(--hair2); border-radius: 6px; }
-.vs .refinement :is(.refine-result, .compilation) > :not(.b) { flex: 1 1 100%; }
-/* A result's button row (Apply and Show changes, Use answers and Improve with these answers) shares its line with the buttons after it
+.vs .refinement .refine-result > :not(.b) { flex: 1 1 100%; }
+/* A result's button row (Apply and Show changes) shares its line with the buttons after it
    (Restore original, Keep, Dismiss) instead of leaving them a line each. */
-.vs .refinement :is(.refine-result, .compilation) > .row { display: contents; }
+.vs .refinement .refine-result > .row { display: contents; }
 /* Each question with its reason and answer box stands apart from the one before. */
 .vs .refinement label + label { margin-top: 4px; }
 /* The wider left border takes its extra pixel from the padding, so the text lines up with the other boxes. */
@@ -38,8 +37,6 @@
 .vs .refinement details > summary { width: fit-content; cursor: pointer; color: var(--muted); }
 .vs .refinement details[open] > summary { margin-bottom: 4px; }
 .vs .refinement details > p + p { margin-top: 4px; }
-.vs .refinement .conflicts { padding-inline-start: 18px; color: var(--fg); }
-.vs .refinement .conflicts li + li { margin-top: 8px; }
 
 /* Done when: proposed under a result's text, set off by a hairline; its goal, then numbered conditions with their evidence. */
 .vs .refinement .done-proposal { display: flex; flex-direction: column; gap: 4px; padding-top: 8px; border-top: 1px solid var(--hair); }
@@ -60,7 +57,7 @@
 .split-menu.action-menu .split-group > span { min-width: 0; padding: 4px 8px 2px; font-size: 12px; font-weight: 600; color: var(--muted); }
 /* contain keeps a long note from widening the menu: it wraps at the width the rows set. */
 .split-menu.action-menu .split-group > .split-note { flex-basis: auto; padding: 2px 8px 4px; font-weight: 400; line-height: 1.4; contain: inline-size; }
-.split-menu.action-menu button { display: flex; align-items: center; gap: 8px; width: 100%; min-height: 26px; padding: 3px 8px; border: 0;
+.split-menu.action-menu button { display: flex; align-items: center; gap: 6px; width: 100%; min-height: 24px; padding: 2px 6px; border: 0;
   border-radius: 4px; background: none; color: var(--fg); font-size: 13px; text-align: start; white-space: normal; }
 /* Every row keeps room for the check mark, so the picked row's text lines up with the others. */
 .split-menu.action-menu button::before { content: ""; flex: none; width: 8px; height: 4px; margin: 0 3px 3px 1px; }

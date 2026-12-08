@@ -223,6 +223,8 @@ export async function setUp(folder: string, progress: (step: string) => void, ex
       notes.push("no Radicle repository: the Radicle CLI (rad) is missing or not initialized; run rad auth, then rad init in this folder");
     } else if (await hasRemote("rad")) {
       notes.push("kept existing Radicle repository");
+    } else if (!createdRepo) {
+      notes.push("kept the existing local git repository without initializing a Radicle repository");
     } else {
       try {
         await exec("rad", ["init", "--name", repoName(folder), "--description", "", "--default-branch", "main", visFlag, "--no-confirm"], folder);

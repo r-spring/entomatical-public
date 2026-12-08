@@ -581,7 +581,7 @@ export async function createGithubPr(
       .filter(Boolean);
     const prUrlMatch = [...lines].reverse().find((line) => /^https?:\/\/\S+\/pull\/\d+/i.test(line));
     const anyUrlMatch = [...lines].reverse().find((line) => /^https?:\/\/\S+$/i.test(line));
-    const url = prUrlMatch ?? anyUrlMatch ?? lines[lines.length - 1] ?? "";
+    const url = prUrlMatch ?? anyUrlMatch ?? "";
     const number = parsePrNumberFromUrl(url);
     return number !== undefined ? { url, number } : { url };
   } catch (err) {

@@ -2,15 +2,48 @@
 
 Source changes are listed below. Check [GitHub Releases](https://github.com/r-spring/entomatical-public/releases) for published releases and any attached packages.
 
+## Unreleased
+
+## 0.11.0
+
+### Changed
+
+- **No hidden sessions.** A Claude or Codex card the board runs by itself (a card another card opened, a plan's step, judge, scribe or reviewer) now runs in the terminal inside its card, where you can watch it and type; it no longer runs out of sight. Its session opens for each turn and closes a few seconds after the turn ends; the last screen stays on the card. A reload of the window interrupts a turn that is running. Grok and Antigravity cards the board runs still go over ACP for now. The stop after repeated refused calls (F91) is removed: such a card asks in its terminal.
+- **Plan first** writes a plan file instead of starting the task (F78). Switched on, **Add task** adds the card and starts nothing; a planner works in its own tab beside the board, showing what it was sent, each file it reads, its thinking and its answer. It can read the project and cannot change it. The plan is saved to `workflows/` and committed on `main`, so **Run a plan…** lists it and the card gets **Run this plan now**. A planner that needs an answer asks on the card, up to three questions with a suggested answer each. It works on every provider, and the arrow beside the switch picks its provider, model and effort.
+- A Claude Code or Codex card's session is given, at its start, the lessons digest of the repository it works in (`.claude/retrospective/library/QUICKREF.md`), when the repository has one (F182).
+- A refinement is sent the opening of `AGENTS.md` where a repository has one, and of `CLAUDE.md` where it has none. A plan step's "Do not touch" line names both files.
+- The `ab-reviewer` and `ab-test-gate` sub-agent types are gone; four `ab-*` types remain.
+- The board's status order is **Queued, Running, Review, Needs you, Done** in every look (it was Needs you, Review, Running, Queued, Done): Lanes' lanes and counters, Inbox's filters and list, Table's rows and chips, and Focus's counts and side lists. Table's side bar line reads "Sorted by status, Queued first".
+- Lanes: a lane with no cards folds to a narrow rail, as Done does, and opens again with its first card. The lanes that have cards share the width, up to 480 px each.
+- A card whose last reply asked you something is shown in **Needs you** instead of Review, with its "Asked you something" line. It keeps Review's actions (Focus, Finish, Create PR). Grok, Antigravity and background Codex cards are now detected as well.
+
+### Fixed
+
+- A Claude task the board starts shows its title on its Claude Code tab. The card took the title Claude Code writes for the session, but the tab stayed untitled: Claude Code tells its panel a session's name, not a title it generated itself.
+- The editor tab of a Grok task started on **Terminal** reads "Grok" and the card's title, and follows the title when it changes. It read "agy" and the prompt's first line.
+
+### Removed
+
+- **Improve prompt** is gone from the New task form, with the saved specifications, the card chips and the evaluation set that belonged to it. It did not work well enough to use. **Refine draft** is unchanged.
+- Plan first's first turn in Claude's plan mode, with its "Plan" chip, and on a Codex account its switch to Astra at ultra effort and its own planning prompt (`docs/orchestrator/PLANNER-CODEX.md`). A Plan first card no longer starts a session to plan.
+
 ## 0.10.2
 
 ### Added
 
 - Appearance settings (F178): color presets (Follow VS Code, Vivid, Soft, Color-blind safe, Monochrome), colors for the five statuses, the board itself, Bypass and the activity strip, density, corner radius, stripe and edge widths, Needs you tint (reaching Table rows, Focus's hero and card buttons as well), layout widths, which marks show, board size, fonts, animations, card terminal font, size, cursor, scrollback and height, and the quiet, long-waiting and recent-prompt numbers. The Theme picker offers Color preset, Density, Size, Card terminal settings, and Reset appearance under the looks. Every default leaves the board as it was.
+- Done-card index (F181): when a card reaches Done the board records its title, prompt, changed files, commit, the feature and backlog ids it names and its session's last message in `.entomatical/index/cards.jsonl`, with no model. `node ~/.entomatical/board.js search "<words>"` lists the Done cards nearest those words, and `board.js index --rebuild` builds the index again; cards finished before this are indexed on the first start.
+- Prompt buttons (F180): **Fix**, **Build**, **Review** and **Investigate** under the composer's prompt box write a full prompt from the words in the box and from what the board finds in the workspace (the error log, the backlog, recorded decisions, the feature register and related Done cards); nothing starts. The prompt lands at once. What was only found by matching words joins it about five seconds later, after one call to Claude Opus at low effort has kept what really bears on the request (`entomatical.prompts.checkLeads`, on by default). With an empty box they offer a list to pick from. Each gathered part can be taken out, and **Undo** puts the draft back.
 
 ### Changed
 
+- Lanes: **New task** and **Search cards** moved from the board's top row to the title bar of the board view and of the board tab, before Theme and Settings, and the row's own Theme and Settings buttons were removed. Search cards opens VS Code's own input box at the top of the window, and the lanes follow what is typed there, in the side bar too.
+- Needs you and Review list the card that has waited there longest first, instead of the most recently changed one. Pinned cards still come before the rest, and the other groups keep the newest first.
 - Cleaned up retired internal plans, handoff archives, and legacy check catalogue entries.
+
+### Removed
+
+- The composer's fill-in **Templates** (Bug fix, Code review, Refactor, Test coverage). The prompt buttons take their place.
 
 ## 0.10.1
 

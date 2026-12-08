@@ -23,7 +23,7 @@ function tableLines(model) {
 }
 
 function tableHead() {
-  // Sorting is fixed (status, Needs you first), so the headings are plain text; the sort icon only marks the sorted column.
+  // Sorting is fixed (status, Queued first), so the headings are plain text; the sort icon only marks the sorted column.
   const status = attrs(el("th", { className: "c-st" }, el("span", { textContent: "Status" }), icon("sort")), { "aria-sort": "ascending" });
   return el("thead", {}, el("tr", {}, status,
     el("th", { className: "c-task", textContent: "Task" }),
@@ -40,7 +40,7 @@ function ensureTableState(slots, wide) {
     const table = el("table", { className: "tb" }, tableHead(), tbody);
     slots.tState = { table, list: tbody };
   } else {
-    const sortline = el("p", { className: "sortline" }, icon("sort"), el("span", { textContent: "Sorted by status, Needs you first" }));
+    const sortline = el("p", { className: "sortline" }, icon("sort"), el("span", { textContent: "Sorted by status, Queued first" }));
     const ul = el("ul", { className: "dense" });
     slots.tState = { sortline, list: ul };
   }
@@ -116,13 +116,13 @@ registerLook("table", {
     const main = attrs(el("div", { className: "scroll tb-main" }), { "data-scroll": "main" });
     let slots;
     if (mode === "wide") {
-      main.append(el("div", { className: "tb-bar" }, searchBox, chips, el("span", { className: "sp" }), themeButton(true), settingsButton(true), tableNewTask()), usageStrip, noticeBox, body);
+      main.append(el("div", { className: "tb-bar" }, searchBox, chips, el("span", { className: "sp" }), typeof metaLordTopControl === "function" ? metaLordTopControl() : null, themeButton(true), settingsButton(true), tableNewTask()), usageStrip, noticeBox, typeof metaLordCrownControl === "function" ? metaLordCrownControl() : null, body);
       const modal = layerModal("New task", "cmp", closeComposer);
       modal.box.append(composerBox);
       root.append(main, modal.shade, modal.box);
       slots = { chips, body, layers: [modal.shade, modal.box] };
     } else {
-      main.append(el("div", { className: "l-top" }, tableNewTask(), el("span", { className: "sp" }), themeButton(true), settingsButton(true)), searchBox, chips, usageStrip, noticeBox, body);
+      main.append(el("div", { className: "l-top" }, tableNewTask(), el("span", { className: "sp" }), typeof metaLordTopControl === "function" ? metaLordTopControl() : null, themeButton(true), settingsButton(true)), searchBox, chips, usageStrip, noticeBox, typeof metaLordCrownControl === "function" ? metaLordCrownControl() : null, body);
       const sheet = layerSheet("New task", "cmp");
       sheet.append(composerBox);
       root.append(main, sheet);

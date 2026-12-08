@@ -75,13 +75,12 @@ static class Recorder {
       IntPtr stdoutHandle = GetStdHandle(STD_OUTPUT_HANDLE);
       var chunk = new byte[CHUNK];
       try {
+        int flagsOffset = Marshal.OffsetOf(typeof(WaveHeader), "Flags").ToInt32();
         for (int i = 0; ; i = (i + 1) % BUFFERS) { // buffers come back in the order they were added
           int waited = 0;
-          var h = (WaveHeader)Marshal.PtrToStructure(headers[i], typeof(WaveHeader));
-          while ((h.Flags & WHDR_DONE) == 0) {
+          while ((Marshal.ReadInt32(headers[i], flagsOffset) & (int)WHDR_DONE) == 0) {
             uint w = WaitForSingleObject(evt, WAIT_MS);
-            h = (WaveHeader)Marshal.PtrToStructure(headers[i], typeof(WaveHeader));
-            if ((h.Flags & WHDR_DONE) != 0) break;
+            if ((Marshal.ReadInt32(headers[i], flagsOffset) & (int)WHDR_DONE) != 0) break;
             if (w == WAIT_TIMEOUT) {
               if (StdoutClosed(stdoutHandle)) return 0;
               waited += (int)WAIT_MS;
@@ -93,6 +92,8 @@ static class Recorder {
               return Fail("WaitForSingleObject", Marshal.GetLastWin32Error());
             }
           }
+          Thread.MemoryBarrier();
+          var h = (WaveHeader)Marshal.PtrToStructure(headers[i], typeof(WaveHeader));
           int n = (int)Math.Min(h.Recorded, (uint)CHUNK);
           if (n > 0) {
             Marshal.Copy(h.Data, chunk, 0, n);

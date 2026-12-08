@@ -14,6 +14,9 @@
 // no merge, rebase or cherry-pick under way. Never pushed. When it cannot commit, it says why and leaves the file in place; a file
 // gone by then (archived, deleted) is skipped quietly. A turn ended by Esc or an API error (no Stop) leaves the list for the next Stop.
 // With no argument (a settings file from an older Entomatical) PostToolUse commits at once, as before.
+// Since the hooks audit of 8 December 2026 a card's settings run PostToolUse and Stop through hook/hook.js, which calls settle and
+// finish in its own process; this script's own PostToolUse and Stop entry stays for settings files written before that. A session
+// with such a file runs both for one edit: the list then holds the file twice, and finish de-duplicates it and claims it by rename.
 //
 // A plan file is a name ending in .plan.json, or JSON content that is an object with "v": 1 and a "steps" list.
 // Prints nothing when it has no decision; on any error it prints nothing and exits 0, so the tool runs as asked.
@@ -209,15 +212,24 @@ function finish(event, env = process.env, pending, commit = commitPlan) {
 }
 
 function readStdin(cb) {
+  const chunks = [], buf = Buffer.allocUnsafe(8192);
   try {
-    cb(fs.readFileSync(0, "utf8"));
-    return;
+    for (;;) {
+      let n = 0;
+      try { n = fs.readSync(0, buf, 0, buf.length, null); } catch (e) { if (e && e.code === "EOF") break; throw e; }
+      if (n === 0) break;
+      chunks.push(Buffer.from(buf.subarray(0, n)));
+    }
   } catch (e) {
-    if (e && e.code !== "EAGAIN") { cb(""); return; }
+    if (e && e.code === "EAGAIN") {
+      process.stdin.on("error", () => {}).on("data", (c) => chunks.push(typeof c === "string" ? Buffer.from(c) : c))
+        .on("end", () => cb(Buffer.concat(chunks).toString("utf8")));
+      return;
+    }
+    cb("");
+    return;
   }
-  const chunks = [];
-  process.stdin.setEncoding("utf8");
-  process.stdin.on("error", () => {}).on("data", (c) => chunks.push(c)).on("end", () => cb(chunks.join("")));
+  cb(Buffer.concat(chunks).toString("utf8"));
 }
 
 if (require.main === module) {

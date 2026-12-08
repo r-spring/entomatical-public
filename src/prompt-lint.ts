@@ -5,15 +5,30 @@
  *
  * The tracked-file inventory and package scripts stay host-side (projectContext in jobs.ts); only the findings are shown.
  */
-import { isPathLike } from "./compile-check";
-import { quarantined, type TaskRecord } from "./task-record";
+import { checkInstructionFileSizes } from "./mcp-health";
 
-type LintKind = "not-tracked" | "not-script" | "helper-path" | "git-status" | "source-duplicate" | "expansion" | "assumed-obligations";
-interface LintFinding { kind: LintKind; text: string; message: string }
+export type LintKind = "not-tracked" | "not-script" | "helper-path" | "git-status" | "expansion" | "instruction-size";
+export interface LintFinding { kind: LintKind; text: string; message: string }
 /** What the repository holds: tracked files (git ls-files) and package.json script names. Absent: no existence checks are made. */
 export interface Inventory { files: string[]; scripts: string[] }
 
-const squash = (s: string) => s.replace(/\s+/g, " ").trim();
+/**
+ * Whether a slash-joined candidate is a path rather than alternatives in prose (4 November 2026 review, item 24). "accounts/Claude",
+ * "folders/Codex" and "F41/F32" were reported as dropped paths (0ebb27e8). A candidate is a path when it has a drive letter or a leading
+ * ./ ../ or /, three or more parts, a trailing slash, or a dotted last part; a bare two-part pair is a path only when both parts are
+ * lowercase words (src/worker), never when either is capitalised or an id like F41.
+ */
+export function isPathLike(candidate: string): boolean {
+  const c = candidate.replace(/[.,;:!?)\]]+$/, "");
+  if (/^(?:[A-Za-z]:[\\/]|\.{1,2}[\\/]|[\\/])/.test(c) || /[\\/]$/.test(c)) return true;
+  const parts = c.split(/[\\/]/).filter(Boolean);
+  if (parts.length >= 3) return true;
+  if (parts.length < 2) return false;
+  if (/\.[A-Za-z0-9]{1,8}$/.test(parts[parts.length - 1])) return true;
+  const word = (p: string) => /^[a-z][a-z0-9_-]*$/.test(p);
+  return parts.every(word);
+}
+
 const Q = "`";
 // Where an absolute path starts.
 const START =
@@ -87,20 +102,20 @@ export function lintText(text: string, inventory?: Inventory): LintFinding[] {
   return out;
 }
 
-/** Findings on a proposal: lintText on it, how much longer it is than the draft, facts that repeat a source, and held-back obligations. */
-export function lintProposal(draft: string, proposal: string, inventory?: Inventory, record?: TaskRecord): LintFinding[] {
+/** Findings on a proposal: lintText on it, and how much longer it is than the draft. */
+export function lintProposal(draft: string, proposal: string, inventory?: Inventory): LintFinding[] {
   const out = lintText(proposal, inventory);
   // Advisory only, no fixed ratio is right (consensus item 11): flag a proposal three times the draft and over 1,500 characters.
   if (draft.trim() && proposal.length > 1500 && proposal.length >= 3 * draft.length)
     out.push({ kind: "expansion", text: `${draft.length} → ${proposal.length} characters`, message: `The proposal is ${(proposal.length / draft.length).toFixed(1)} times as long as the draft.` });
-  if (record) {
-    const sources = record.context.sources.map((s) => squash(s.content));
-    for (const f of record.context.facts) {
-      const t = squash(f.text);
-      if (t.length >= 40 && sources.some((s) => s.includes(t))) out.push({ kind: "source-duplicate", text: f.text, message: "This fact repeats pasted source material word for word." });
-    }
-    const held = quarantined(record);
-    if (held.length) out.push({ kind: "assumed-obligations", text: String(held.length), message: `${held.length} obligation${held.length === 1 ? "" : "s"} the model assumed ${held.length === 1 ? "was" : "were"} held out of the prompt.` });
-  }
   return out;
+}
+
+/** Advisory size warnings for root CLAUDE.md and AGENTS.md instruction files exceeding warnBytes (default 24 KB). */
+export function lintInstructionFiles(repo: string, warnBytes?: number): LintFinding[] {
+  return checkInstructionFileSizes(repo, warnBytes).map((w) => ({
+    kind: "instruction-size",
+    text: w.file,
+    message: w.message,
+  }));
 }

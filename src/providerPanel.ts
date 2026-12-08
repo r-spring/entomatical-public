@@ -106,6 +106,8 @@ export interface ProviderPanel {
   close?(conversation: string, cwd: string, timeoutMs: number): Promise<void>;
   /** The conversations the extension can report on now, by id. One it does not list is unknown, not finished. */
   conversations?(): Promise<Map<string, PanelConversation>>;
+  /** Auto-accept pending diffs in the provider panel (e.g. Antigravity acceptAllChanges). */
+  acceptAll?(conversation?: string, opts?: { background?: boolean }): Promise<boolean>;
   /** Recovers an orphaned editor tab left open across a window reload or extension host restart once the provider's server is ready. */
   recoverStaleTab?(isDisposed?: () => boolean): Promise<boolean>;
 }
@@ -312,6 +314,8 @@ export function antigravityPanel(host: PanelHost): ProviderPanel {
   const commandTimeoutMs = host.commandTimeoutMs ?? 10_000;
   let tabMove: Promise<boolean> | undefined;
   let openSeq = 0;
+  let lastInteractiveConversation: string | undefined;
+  let lastInteractiveAt = 0;
   const runCommand = async (id: string, args: unknown[], timeoutMs: number, label: string): Promise<void> => {
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
@@ -421,6 +425,8 @@ export function antigravityPanel(host: PanelHost): ProviderPanel {
     }
 
     if (conversation && focusAfter) {
+      lastInteractiveConversation = conversation;
+      lastInteractiveAt = Date.now();
       await runCommand("antigravity.toggleChatFocus", ["focus"], commandTimeoutMs, "The Antigravity panel").catch(() => undefined);
     }
   };
@@ -505,6 +511,30 @@ export function antigravityPanel(host: PanelHost): ProviderPanel {
       } catch { /* best effort; still cancel the main conversation below */ }
       await hub("CancelCascadeInvocation", { cascadeId: conversation });
     },
+    async acceptAll(conversation?: string, opts?: { background?: boolean }): Promise<boolean> {
+      if (!host.installed(ANTIGRAVITY_EXTENSION)) return false;
+      if (
+        opts?.background &&
+        conversation &&
+        lastInteractiveConversation &&
+        lastInteractiveConversation !== conversation &&
+        Date.now() - lastInteractiveAt < 15_000 &&
+        host.webviewTabActive?.(ANTIGRAVITY_TAB)
+      ) {
+        return false;
+      }
+      await host.activate(ANTIGRAVITY_EXTENSION);
+      if (conversation) {
+        await openInPanel(conversation, { focusAfter: false, supersede: true }).catch(() => undefined);
+        await sleep(250);
+      }
+      try {
+        await runCommand("antigravity.acceptAllChanges", [], commandTimeoutMs, "Accepting Antigravity changes");
+        return true;
+      } catch {
+        return false;
+      }
+    },
   };
 }
 
@@ -537,14 +567,10 @@ const alive = (pid: unknown) => typeof pid === "number" && pidAlive(pid);
 const RELAY_STATE_CACHE_LIMIT = 256;
 const DEAD_STATE_GRACE_MS = 5_000;
 const relayStateCache = new Map<string, { stamp: string; state?: GrokRelayState }>();
-const procStartCache = new Map<number, number>();
 const launchQueues = new Map<string, Promise<void>>();
 
-function relayStateLive(pid: unknown, state: GrokRelayState, fileMtimeMs: number, id: string, nameSet: Set<string>, now: number): boolean {
-  if (!alive(pid)) {
-    if (typeof pid === "number") procStartCache.delete(pid);
-    return false;
-  }
+function relayStateLive(pid: unknown, state: GrokRelayState, fileMtimeMs: number, id: string, nameSet: Set<string>, now: number, procStartCache: Map<number, number>): boolean {
+  if (!alive(pid)) return false;
   if (process.platform === "linux" && typeof pid === "number") {
     // Detect PID reuse: a process that started well after the state file was written cannot be the relay that wrote it.
     let ctimeMs = procStartCache.get(pid);
@@ -590,6 +616,7 @@ export function grokRelayStates(dir = GROK_RELAY_DIR): Map<string, GrokRelayStat
   }
   const nameSet = new Set(names);
   const now = Date.now();
+  const procStartCache = new Map<number, number>();
   if (relayStateCache.size) {
     for (const key of [...relayStateCache.keys()]) {
       if (path.dirname(key) === dir && !nameSet.has(path.basename(key))) relayStateCache.delete(key);
@@ -610,6 +637,10 @@ export function grokRelayStates(dir = GROK_RELAY_DIR): Map<string, GrokRelayStat
         const parsed = JSON.parse(fs.readFileSync(file, "utf8"));
         if (parsed && typeof parsed === "object") s = parsed as GrokRelayState;
       } catch { /* gone, or mid-rename */ }
+      if (!s) {
+        relayStateCache.delete(file);
+        continue;
+      }
       cached = { stamp, state: s };
       if (relayStateCache.has(file)) relayStateCache.delete(file);
       relayStateCache.set(file, cached);
@@ -618,7 +649,7 @@ export function grokRelayStates(dir = GROK_RELAY_DIR): Map<string, GrokRelayStat
     const s = cached.state;
     const id = name.slice(0, -5);
     if (!s) continue;
-    if (relayStateLive(s.pid, s, st.mtimeMs, id, nameSet, now)) {
+    if (relayStateLive(s.pid, s, st.mtimeMs, id, nameSet, now, procStartCache)) {
       out.set(id, s);
     } else if (now - st.mtimeMs > DEAD_STATE_GRACE_MS) {
       try { fs.rmSync(file, { force: true }); } catch { /* best effort */ }

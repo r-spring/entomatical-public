@@ -1,6 +1,6 @@
 import { randomUUID } from "crypto";
 import * as path from "path";
-import { acpBinary, acpCommand, AcpProvider, antigravityArgs, grokArgs } from "./acp";
+import { acpBinary, acpCommand, AcpProvider, AgyOrchestratorConfig, antigravityArgs, grokArgs } from "./acp";
 import { ownPids } from "./acpSessions";
 import { exactModel } from "./models";
 import type { IPty, IPtyForkOptions } from "node-pty";
@@ -48,13 +48,13 @@ class OutputRing {
   trim(limit: number): void {
     while (this.chars > limit && this.head < this.chunks.length) {
       const oldest = this.chunks[this.head];
-      if (this.chars - oldest.length >= limit || this.chunks.length - this.head > 1) {
+      const excess = this.chars - limit;
+      if (oldest.length <= excess) {
         this.chars -= oldest.length;
         this.chunks[this.head++] = "";
       } else {
-        const keep = oldest.slice(-limit);
-        this.chunks[this.head] = keep;
-        this.chars = keep.length;
+        this.chunks[this.head] = oldest.slice(excess);
+        this.chars = limit;
         break;
       }
     }
@@ -133,6 +133,7 @@ interface Entry {
   exitedScreen?: string;
   started: number;
   outputAt?: number;
+  writtenAt?: number;
   treeKill?: TreeKill;
   isRealPty: boolean;
   pendingData: string;
@@ -315,17 +316,23 @@ export class CardTerminals {
   }
   /** When a live card terminal last printed anything: the card's own activity signal, whatever provider or hooks it has (F80 Quiet). */
   lastOutputAt(id: string): number | undefined { const e = this.entries.get(id); return e?.state.state === "running" ? e.outputAt : undefined; }
+  /** When the board or a parent card last typed into this card's live terminal (write): a follow-up may be on its way to a turn. */
+  lastWriteAt(id: string): number | undefined { const e = this.entries.get(id); return e?.state.state === "running" ? e.writtenAt : undefined; }
+  /** The card's terminal takes input: running, and not being ended (has() stays true until the process has gone). */
+  takesInput(id: string): boolean { return this.entries.get(id)?.state.state === "running"; }
   attach(id: string): CardTerminalSnapshot | undefined {
     this.check(id);
     const entry = this.entries.get(id);
-    return entry && { ...entry.state, snapshot: entry.output.text() };
+    if (!entry) return undefined;
+    this.flushData(entry);
+    return { ...entry.state, snapshot: entry.output.text() };
   }
   /**
    * extraArgs: fixed agy flags the board adds (Board.startCardTerminal): `--conversation=<id>` to open the card's conversation again,
    * or `--log-file=<file>` on a new one. Only a terminal that opens a conversation again may start without a prompt: it shows that
    * conversation and waits.
    */
-  start(request: { id: string; provider: AcpProvider; cwd: string; configDir?: string; prompt: string; env?: Record<string, string>; notice?: string; model?: string; effort?: string; permission?: string; extraArgs?: string[] }): CardTerminalState {
+  start(request: { id: string; provider: AcpProvider; cwd: string; configDir?: string; prompt: string; env?: Record<string, string>; notice?: string; model?: string; effort?: string; permission?: string; agyOrchestrator?: AgyOrchestratorConfig; extraArgs?: string[] }): CardTerminalState {
     const { id, provider, cwd, configDir, prompt, env, notice } = request;
     this.check(id);
     if (this.has(id)) throw new Error("A terminal is already running on this card.");
@@ -409,6 +416,8 @@ export class CardTerminals {
       this.entries.delete(id);
       this.clearTimers(e);
       this.disposeListeners(e);
+      try { e.screen?.dispose(); } catch { /* already disposed */ }
+      e.screen = undefined;
       e.output.clear();
       e.exitedScreen = undefined;
       e.process = undefined;
@@ -485,9 +494,20 @@ export class CardTerminals {
       if (entry.process && globalThis.process.platform === "win32") this.disposeWindowsWorker(entry.process);
       entry.process = undefined;
       if (entry.screen) {
-        if (!retired) try { entry.exitedScreen = this.screenFromBuffer(entry.screen, 500); } catch { /* screen unavailable */ }
-        try { entry.screen.dispose(); } catch { /* already disposed */ }
-        entry.screen = undefined;
+        const screen = entry.screen;
+        if (!retired) try { entry.exitedScreen = this.screenFromBuffer(screen, 500); } catch { /* screen unavailable */ }
+        if (!retired && typeof screen.write === "function" && screen.write.length >= 2) {
+          screen.write("", () => {
+            if (entry.screen === screen && !entry.state.retired) {
+              try { entry.exitedScreen = this.screenFromBuffer(screen, 500); } catch { /* screen unavailable */ }
+            }
+            try { screen.dispose(); } catch { /* already disposed */ }
+            if (entry.screen === screen) entry.screen = undefined;
+          });
+        } else {
+          try { screen.dispose(); } catch { /* already disposed */ }
+          entry.screen = undefined;
+        }
       }
       if (retired) entry.output.clear();
       else entry.output.trim(EXITED_REPLAY_LIMIT);
@@ -550,9 +570,20 @@ export class CardTerminals {
       this.clearTimers(entry);
       this.disposeListeners(entry);
       if (entry.screen) {
-        if (!retired) try { entry.exitedScreen = this.screenFromBuffer(entry.screen, 500); } catch { /* screen unavailable */ }
-        try { entry.screen.dispose(); } catch { /* already disposed */ }
-        entry.screen = undefined;
+        const screen = entry.screen;
+        if (!retired) try { entry.exitedScreen = this.screenFromBuffer(screen, 500); } catch { /* screen unavailable */ }
+        if (!retired && typeof screen.write === "function" && screen.write.length >= 2) {
+          screen.write("", () => {
+            if (entry.screen === screen && !entry.state.retired) {
+              try { entry.exitedScreen = this.screenFromBuffer(screen, 500); } catch { /* screen unavailable */ }
+            }
+            try { screen.dispose(); } catch { /* already disposed */ }
+            if (entry.screen === screen) entry.screen = undefined;
+          });
+        } else {
+          try { screen.dispose(); } catch { /* already disposed */ }
+          entry.screen = undefined;
+        }
       }
       if (retired) entry.output.clear();
       else entry.output.trim(EXITED_REPLAY_LIMIT);
@@ -691,6 +722,7 @@ export class CardTerminals {
     if (!entry || !entry.process || entry.state.state !== "running" || (generation !== undefined && entry.state.generation !== generation)) throw new Error("That terminal has ended or been replaced.");
     if (typeof data !== "string" || data.length > INPUT_LIMIT) throw new Error("Terminal input is too large.");
     entry.process.write(data);
+    entry.writtenAt = Date.now();
   }
   /**
    * What the card's terminal shows, as plain text (F89, `board.js screen`): the last `lines` lines of the headless screen, scrollback
@@ -836,7 +868,7 @@ export class CardTerminals {
       this.disposeListeners(entry);
       const curPid = entry.process?.pid || entry.pid;
       if (curPid > 0) ownPids.delete(curPid);
-      if (entry.process && globalThis.process.platform === "win32" && windowsPtyExited(entry.process)) this.disposeWindowsWorker(entry.process);
+      if (entry.process && globalThis.process.platform === "win32") this.disposeWindowsWorker(entry.process);
       entry.process = undefined;
       try { entry.screen?.dispose(); } catch { /* already disposed */ }
       entry.screen = undefined;

@@ -31,8 +31,27 @@ export const EXTRA_CAPS = ["pointsFiveHour", "points", "mayClaim"];
 export const RUNTIMES = ["claude", "codex", "grok", "antigravity"] as const;
 export type Runtime = typeof RUNTIMES[number];
 export const OPS = ["add", "send", "receive", "stop", "resume", "done", "cancel", "adopt", "rebind", "ready", "note", "plan", "discard", "switch", "finish", "screen", "type",
-  "claim", "claim-tree", "request-takeover", "transfer", "handoff", "turn-done", "submit", "integrate", "readiness", "council"] as const;
+  "claim", "claim-tree", "request-takeover", "transfer", "handoff", "turn-done", "submit", "integrate", "readiness", "council", "read", "elrond", "park", "approve", "deny", "ui"] as const;
 export type Op = typeof OPS[number];
+/**
+ * F187 (the user, 8 December 2026: "the verbiage to match what the user sees. Focus and anything in the drop down menu"): the `ui` op
+ * carries one of these, the message type handle() in src/extension.ts takes for the card's Focus button or a menu item. Each maps to
+ * the board.js verb that reads as its label (UI_VERBS) and the label itself (UI_LABELS).
+ */
+export const UI_ACTIONS = ["open", "rename", "generateTitle", "writeHandoff", "switchAccount", "asana", "obsidian", "subtask", "done", "reopen", "createPr",
+  "merge", "discard", "delete", "pauseRun", "resumeRun", "stopRun", "archiveRun", "makeOrchestrator", "finish"] as const;
+export type UiAction = typeof UI_ACTIONS[number];
+export const UI_VERBS: Record<UiAction, string> = { open: "focus", rename: "rename", generateTitle: "generate-title", writeHandoff: "write-handoff", switchAccount: "switch-account",
+  asana: "asana-task", obsidian: "obsidian-note", subtask: "new-subtask", done: "mark-done", reopen: "reopen", createPr: "create-pull-request", merge: "merge",
+  discard: "discard-worktree", delete: "delete-task", pauseRun: "pause-run", resumeRun: "resume-run", stopRun: "stop-run", archiveRun: "archive-run", makeOrchestrator: "allow-delegation", finish: "finish" };
+export const UI_LABELS: Record<UiAction, string> = { open: "Focus", rename: "Rename", generateTitle: "Generate title", writeHandoff: "Write handoff", switchAccount: "Switch account",
+  asana: "Asana task", obsidian: "Obsidian note", subtask: "New subtask", done: "Mark done", reopen: "Reopen", createPr: "Create Pull Request", merge: "Merge",
+  discard: "Discard worktree", delete: "Delete task", pauseRun: "Pause run", resumeRun: "Resume run", stopRun: "Stop run", archiveRun: "Archive run", makeOrchestrator: "Allow delegation", finish: "Finish" };
+/** F187: the actions that end a card or a run; a card's own run keeps its own way to end them (uiRefusal). */
+export const UI_ENDING: readonly UiAction[] = ["done", "finish", "merge", "discard", "delete", "stopRun", "archiveRun"];
+/** F187: the actions that open a dialog or picker for the user; the board starts them and answers at once (the CLI waits 20 s at most). */
+export const uiAsksUser = (action: UiAction, account?: string | null) =>
+  ["finish", "merge", "discard", "delete", "stopRun", "archiveRun", "createPr", "asana", "obsidian", "subtask"].includes(action) || (action === "switchAccount" && !account);
 /** F95: `transfer` was `handoff` until 27 November 2026 ("handoff" now means only the docs, F101); the old name is still accepted and read as transfer. */
 const OP_ALIASES: Partial<Record<string, Op>> = { handoff: "transfer" };
 export interface RunPolicy { allow: string[]; deny: string[]; noSync: boolean }
@@ -44,6 +63,7 @@ export const normalizeModel = (model: string) => claudeName(model);
 export interface Request {
   v: 1; op: Op; by: string; session: string | null; at: string; nonce: string;
   title?: string; prompt?: string; parent?: string | null; account?: string | null; model?: string | null; effort?: string | null; permission?: string | null;
+  planner?: string | null; plannerEffort?: string | null; executor?: string | null; executorEffort?: string | null;
   completion?: { commands: string[]; doneWhen?: string; goal?: string; conditions?: { text: string; evidence: string; check: string; basis: string }[] } | null; autoRule?: boolean; after?: string[]; start?: "auto" | "manual"; mayOpen?: boolean;
   id?: string; text?: string; self?: true; inferredEditor?: true;
   runtime?: Runtime;
@@ -63,18 +83,22 @@ export interface Request {
   /** Phase 3 submit: the submission of a governed child. */
   head?: string; base?: string; summary?: string; files?: string[]; claimedChecks?: string[]; limitations?: string; decisions?: string[]; covers?: string[];
   /** Phase 5 council (the root only): convene a checkpoint, reconcile its findings, retry a member, or show the record. */
-  action?: "convene" | "reconcile" | "retry" | "show"; checkpoint?: string; member?: string; dispositions?: unknown[];
+  action?: "convene" | "reconcile" | "retry" | "show" | UiAction; checkpoint?: string; member?: string; dispositions?: unknown[];
+  /** Meta Lord: read packet turns, Council of Elrond question/draft, park note, and skipped test reason. */
+  turns?: number; question?: string; draft?: string; note?: string; testsSkipped?: string;
 }
 const ID = /^[0-9a-f]{6}$/;
 /** The key names board.js type accepts (TERMINAL_KEYS in cardTerminal.ts holds their bytes). */
 export const TYPE_KEYS = ["enter", "escape", "tab", "shift-tab", "backspace", "up", "down", "right", "left", "ctrl-c", "ctrl-d", "ctrl-l", "ctrl-u", "ctrl-o", "ctrl-r", "ctrl-t"];
 const FIELDS: Record<Op, string[]> = {
-  add: ["title", "prompt", "parent", "account", "model", "effort", "permission", "completion", "autoRule", "after", "start", "mayOpen", "runtime", "role", "judge", "watch", "profile", "assignment", "delegate"],
+  add: ["title", "prompt", "parent", "account", "model", "effort", "permission", "planner", "plannerEffort", "executor", "executorEffort", "completion", "autoRule", "after", "start", "mayOpen", "runtime", "role", "judge", "watch", "profile", "assignment", "delegate"],
   send: ["id", "text", "inferredEditor"], receive: ["inferredEditor"], stop: ["id"], resume: ["id"], done: ["id"], cancel: ["id"], adopt: ["id"], rebind: [], ready: [], note: ["text"], plan: ["caps", "policy"],
-  discard: ["id"], switch: ["id", "account"], finish: ["self", "id"], screen: ["id", "lines"], type: ["id", "text", "keys", "enter", "override"],
+  discard: ["id"], switch: ["id", "account"], finish: ["self", "id", "testsSkipped"], screen: ["id", "lines"], type: ["id", "text", "keys", "enter", "override"],
   claim: ["id", "reason"], "claim-tree": ["id", "reason"], "request-takeover": ["id", "reason"], transfer: ["id", "self", "to", "reason"], handoff: ["id", "self", "to", "reason"], "turn-done": [],
   submit: ["head", "base", "summary", "files", "claimedChecks", "limitations", "decisions", "covers"],
   integrate: ["id"], readiness: ["id"], council: ["action", "checkpoint", "member", "dispositions"],
+  read: ["id", "turns"], elrond: ["id", "question", "draft"], park: ["id", "note", "testsSkipped"], approve: ["id"], deny: ["id"],
+  ui: ["id", "action", "title", "account"],
 };
 const COMMON = ["v", "op", "by", "session", "at", "nonce", "protocol"];
 export const PROMPT_CAP = 24_000, TITLE_CAP = 200;
@@ -123,6 +147,8 @@ export function validateRequest(raw: unknown, nonce: string): { request: Request
       request.parent = str("parent", 6, false) ?? null;
       if (request.parent && !ID.test(request.parent)) return e("parent is not a card id");
       request.account = str("account", 200, false) ?? null; request.model = str("model", 40, false) ?? null; request.effort = str("effort", 20, false) ?? null; request.permission = str("permission", 20, false) ?? null;
+      request.planner = str("planner", 40, false) ?? null; request.plannerEffort = str("plannerEffort", 20, false) ?? null;
+      request.executor = str("executor", 40, false) ?? null; request.executorEffort = str("executorEffort", 20, false) ?? null;
       if (r.completion !== undefined && r.completion !== null) {
         if (typeof r.completion !== "object" || Array.isArray(r.completion)) return e("completion must be an object or null");
         const c = r.completion as Record<string, unknown>;
@@ -237,6 +263,23 @@ export function validateRequest(raw: unknown, nonce: string): { request: Request
         if (id === undefined) return e("finish needs self: true (your own card's run) or the id of a card whose work has landed");
         if (!ID.test(id)) return e("id is not a card id");
         request.id = id;
+        const ts = str("testsSkipped", 500, false)?.trim();
+        if (ts) request.testsSkipped = ts;
+      }
+    } else if (op === "ui") {
+      // F187: a card's Focus button or one of its menu items; title only for rename, account only for switchAccount.
+      request.id = str("id", 6, true)!;
+      if (!ID.test(request.id)) return e("id is not a card id");
+      if (typeof r.action !== "string" || !(UI_ACTIONS as readonly string[]).includes(r.action)) return e(`action must be one of: ${UI_ACTIONS.join(", ")}`);
+      request.action = r.action as UiAction;
+      if (r.title !== undefined) {
+        if (request.action !== "rename") return e("title goes with rename only");
+        request.title = str("title", TITLE_CAP, true)!.trim();
+        if (/[\r\n\u2028\u2029]/.test(request.title)) return e("title must be one line: it holds a line break");
+      }
+      if (r.account !== undefined) {
+        if (request.action !== "switchAccount") return e("account goes with switchAccount only");
+        request.account = str("account", 200, true)!.trim();
       }
     } else if (op === "transfer") {
       // F95: one card (with its subtree) or `self`, every open card the caller opened, to another orchestrator card.
@@ -266,6 +309,20 @@ export function validateRequest(raw: unknown, nonce: string): { request: Request
         }
         for (const k of ["enter", "override"] as const) if (r[k] !== undefined) { if (typeof r[k] !== "boolean") return e(`${k} must be true or false`); request[k] = r[k] as boolean; }
         if (!request.text && !request.keys?.length && !request.enter) return e("type needs text, keys or enter");
+      }
+      if (op === "read" && r.turns !== undefined) {
+        if (typeof r.turns !== "number" || !Number.isInteger(r.turns) || r.turns < 1 || r.turns > 20) return e("turns must be a whole number from 1 to 20");
+        request.turns = r.turns;
+      }
+      if (op === "elrond") {
+        request.question = str("question", 4000, true)!.trim();
+        request.draft = str("draft", PROMPT_CAP, false);
+      }
+      if (op === "park") {
+        const note = str("note", 1000, false)?.trim();
+        if (note) request.note = note;
+        const ts = str("testsSkipped", 500, false)?.trim();
+        if (ts) request.testsSkipped = ts;
       }
     }
     return { request };
@@ -421,6 +478,10 @@ export interface RightsContext {
   idleSince?: (task: Task) => number;
   /** F95: how long a holder in Review, Queued or Needs input must have been idle before its cards may be claimed (default 30 min). */
   claimGraceMs?: number;
+  /** Meta Lord sovereign permissions from .entomatical/metalord.json. */
+  metaLord?: { allowDiscard: boolean; autoFinish: boolean; includeGoverned: boolean };
+  /** F187: what the board's menu reads beside the card (media/board/card.js cardContext): Asana, Obsidian and GitHub in this window. */
+  menu?: () => { asana: boolean; obsidian: boolean; github: boolean };
 }
 
 // ---- F95: claim, claim-tree, request-takeover and transfer (docs/agents/README.md) ----
@@ -497,6 +558,16 @@ function claimRefusalIn(g: TaskGraph, by: Task, target: Task, ctx: RightsContext
     owner = g.byId.get(owner)?.openedBy;
   }
   const subtree = [target, ...runOf(g, target.id).cards];
+  const done = subtree.find((t) => t.status === "done");
+  if (done) return `claim: card ${done.id}${done === target ? "" : ` under ${target.id}`} is Done. This run's finish would merge and push its branch, so a Done card stays as it is; nothing was moved.`;
+  const caps = ctx.capsOf(root);
+  const inRun = runOf(g, root.id);
+  const added = subtree.filter((t) => !inRun.ids.has(t.id));
+  const addedOpen = added.filter((t) => t.status !== "done" && !t.cancelled).length;
+  if (!root.planRun && addedOpen > 0 && inRun.cards.filter((t) => t.status !== "done" && !t.cancelled).length + addedOpen > caps.open) return `open cap (${caps.open})`;
+  if (added.length > 0 && (root.orchestrator?.opened ?? 0) + added.length > caps.total) return `total cap (${caps.total})`;
+  const base = depthIn(g, target), height = Math.max(...subtree.map((t) => depthIn(g, t) - base));
+  if (depthIn(g, by) + 1 + height > caps.depth) return `depth cap (${caps.depth})`;
   for (const t of subtree) {
     const hold = heldClaim(t, ctx);
     if (hold) return `Card ${t.id}${t === target ? "" : ` under ${target.id}`} was claimed by ${hold.to} at ${hhmm(Date.parse(hold.at))}; it stays with ${hold.to} for an hour so collectors do not pass it back and forth. Message ${hold.to} (\`board.js send ${hold.to} --text "..."\`).`;
@@ -536,10 +607,25 @@ function claimTreeIn(g: TaskGraph, by: Task, root: Task, ctx: RightsContext): Cl
   };
   for (const l of live) blockWithFamily(l);
   for (const t of cards) if (heldClaim(t, ctx)) blockWithFamily(t);
+  for (const t of cards) if (t.status === "done") for (const a of holdersIn(g, t)) blocked.add(a.id);
   const movable = cards.filter((t) => !blocked.has(t.id) && t.status !== "done" && !t.cancelled);
   const ids = new Set(movable.map((t) => t.id));
   const tops = movable.filter((t) => !t.openedBy || !ids.has(t.openedBy));
   const moved = [...new Set([...tops, ...tops.flatMap((t) => runOf(g, t.id).cards)].map((t) => t.id))];
+  if (moved.length > 0) {
+    const myRoot = runRootIn(g, by) ?? by;
+    const caps = ctx.capsOf(myRoot);
+    const inRun = runOf(g, myRoot.id);
+    const added = moved.map((id) => g.byId.get(id)!).filter((t) => t && !inRun.ids.has(t.id));
+    const addedOpen = added.filter((t) => t.status !== "done" && !t.cancelled).length;
+    if (!myRoot.planRun && addedOpen > 0 && inRun.cards.filter((t) => t.status !== "done" && !t.cancelled).length + addedOpen > caps.open) return { error: `open cap (${caps.open})` };
+    if (added.length > 0 && (myRoot.orchestrator?.opened ?? 0) + added.length > caps.total) return { error: `total cap (${caps.total})` };
+    const maxHeight = tops.reduce((max, top) => {
+      const base = depthIn(g, top);
+      return Math.max(max, ...[top, ...runOf(g, top.id).cards].map((t) => depthIn(g, t) - base));
+    }, 0);
+    if (depthIn(g, by) + 1 + maxHeight > caps.depth) return { error: `depth cap (${caps.depth})` };
+  }
   return { tops, moved, live: live.map((t) => t.id), waiting: cards.filter((t) => blocked.has(t.id) && !liveSet.has(t)).map((t) => t.id) };
 }
 /** transfer self: every open card the caller opened. */
@@ -621,6 +707,65 @@ export function governedRefusal(req: Request, by: Task, target: Task | undefined
  */
 export const ANY_CARD_OPS: readonly string[] = ["stop", "resume", "cancel"];
 
+/**
+ * F187: the host's copy of the card menu's conditions, the `when` keys of package.json's webview/context menu that
+ * media/board/card.js cardContext sets. Undefined when the menu offers the action for this card, else why it does not.
+ */
+export function menuRefusal(action: UiAction, t: Task, env: { live: boolean; asana: boolean; obsidian: boolean; github: boolean; orchestratorEnabled: boolean }): string | undefined {
+  const verb = UI_VERBS[action], done = t.status === "done", master = !!t.orchestrator && !t.orchestrator.root;
+  const why = (s: string) => `${verb}: card ${t.id} ${s}, so its menu has no ${UI_LABELS[action]}`;
+  switch (action) {
+    case "writeHandoff": return !t.sessionId ? why("has no session yet") : done ? why("is Done") : undefined;
+    case "switchAccount": return done ? why("is Done") : undefined;
+    case "asana": return !(env.asana || t.asana) ? why("has no Asana link and Asana is not set up in this window") : done ? why("is Done") : undefined;
+    case "obsidian": return !(env.obsidian || t.obsidian) ? why("has no Obsidian note and Obsidian is not the context source") : done ? why("is Done") : undefined;
+    case "done": return done ? why("is Done already") : undefined;
+    case "reopen": return !done ? why("is not Done") : undefined;
+    case "finish": return !t.worktree ? why("has no worktree") : t.adopted ? why("is an adopted session") : undefined;
+    case "merge": case "discard": return !t.worktree ? why("has no worktree") : t.adopted ? why("is an adopted session") : env.live ? why("has a live session") : undefined;
+    case "createPr": return !((t.status === "review" || done)) ? why("is not in Review or Done") : !t.branch || t.discarded || t.adopted ? why("has no branch for a pull request")
+      : !env.github ? why("is on a board without GitHub") : undefined;
+    case "pauseRun": return !master ? why("runs no run") : t.paused ? why("is paused already") : undefined;
+    case "resumeRun": return !master ? why("runs no run") : !t.paused ? why("is not paused") : undefined;
+    case "stopRun": return !master ? why("runs no run") : undefined;
+    case "archiveRun": return !master ? why("runs no run") : !done ? why("is not Done") : undefined;
+    case "makeOrchestrator": return !env.orchestratorEnabled ? why("is on a board with delegation off")
+      : t.orchestrator || t.openedBy || t.planRun || t.workflow || t.role || t.council || t.governedBy ? why("is not one of the user's own ordinary cards") : done ? why("is Done") : undefined;
+    default: return undefined; // open, rename, generateTitle, subtask, delete: on every card
+  }
+}
+
+/** F187: a card's Focus button and menu item (op `ui`), for any card of the board. Every refusal is one line that says why. */
+function uiRefusal(req: Request, by: Task, target: Task | undefined, g: TaskGraph, tasks: Task[], ctx: RightsContext): string | undefined {
+  if (!target) return `No card ${req.id}`;
+  const action = req.action as UiAction, verb = UI_VERBS[action];
+  if (action !== "open") {
+    const gov = governedRootIn(g, tasks, by) ?? governedRootIn(g, tasks, target);
+    if (gov) return `${verb}: governed run ${gov.id} keeps its own rules; message the card's holder instead (board.js send)`;
+  }
+  if (UI_ENDING.includes(action)) {
+    if (target.id === by.id) return `${verb}: card ${target.id} is your own card, and its run's rules apply: when your work is delivered, use \`board.js finish self\``;
+    if (isOwnIn(g, by, target)) {
+      const alt = action === "done" ? "done" : action === "finish" || action === "merge" ? "integrate" : "cancel";
+      return `${verb}: you hold card ${target.id}, and its run's rules apply: use \`board.js ${alt} ${target.id}\``;
+    }
+  }
+  const menu = ctx.menu?.() ?? { asana: false, obsidian: false, github: false };
+  return menuRefusal(action, target, { live: !!(ctx.alive ?? ctx.live)?.(target), ...menu, orchestratorEnabled: ctx.enabled });
+}
+
+/**
+ * F187: `finish <id>` keeps its meaning and rules; where they refuse who is asking (not an orchestrator or Meta Lord, or a target
+ * with an opener that is not the caller's own) it becomes the card's Finish button (op `ui`). Board.handleRequest asks this only
+ * after refusal() said no to the finish.
+ */
+export function finishAsButton(req: Request, tasks: Task[]): boolean {
+  if (req.op !== "finish" || !req.id) return false;
+  const g = taskGraph(tasks), by = g.byId.get(req.by), target = g.byId.get(req.id);
+  if (!by || !target) return false;
+  return (!by.orchestrator && !by.metaLord) || (!!target.openedBy && target.id !== by.id && !isOwnIn(g, by, target));
+}
+
 /** Section 8, in order: the one-line refusal, or undefined when the request may go ahead. */
 export function refusal(req: Request, tasks: Task[], ctx: RightsContext): string | undefined {
   const g = taskGraph(tasks);
@@ -629,10 +774,10 @@ export function refusal(req: Request, tasks: Task[], ctx: RightsContext): string
   // `finish self` once it fixed the cause, whether or not it orchestrates, and with the orchestrator off. Its case below has the rest.
   const fixing = req.op === "finish" && !req.id && !!by?.finishFix && !by.finishFix.auto;
   // turn-done is a Grok or Antigravity card terminal's own turn end (F87), not orchestration: it works with the orchestrator off.
-  if (!ctx.enabled && req.op !== "turn-done" && !fixing) return "Orchestrator disabled (entomatical.orchestrator.enabled is off)";
+  if (!ctx.enabled && !by?.metaLord && req.op !== "turn-done" && !fixing) return "Orchestrator disabled (entomatical.orchestrator.enabled is off)";
   if ((req.op === "receive" || req.op === "send" || req.op === "rebind") && g.dup && tasks.some(t => t !== by && t.id === req.by)) return "Ambiguous card id on this board.";
   // A card terminal's ancestors may read and type in it whether or not they orchestrate (F89).
-  if (!by || (!by.orchestrator && !fixing && !["send", "receive", "rebind", "screen", "type", "turn-done", "submit", "readiness", ...ANY_CARD_OPS].includes(req.op))) return req.op === "turn-done" ? `No card ${req.by}` : "Not an orchestrator";
+  if (!by || (!by.orchestrator && !by.metaLord && !fixing && !["send", "receive", "rebind", "screen", "type", "turn-done", "submit", "readiness", "read", "ui", "approve", "deny", ...ANY_CARD_OPS].includes(req.op))) return req.op === "turn-done" ? `No card ${req.by}` : "Not an orchestrator";
   // Knowing a card id is not enough to act for it. Detached sessions bind explicitly; ordinary requests need the current controller.
   if (!req.session?.trim()) return "Not bound: the request names no session. Run board.js inside the card's own session; a chat that only knows the card id cannot act for it";
   const identity = boundSession(by);
@@ -646,9 +791,48 @@ export function refusal(req: Request, tasks: Task[], ctx: RightsContext): string
   const last = ctx.lastRequestAt.get(req.by);
   if ((ctx.rateMs ?? 1000) > 0 && last !== undefined && ctx.now - last < (ctx.rateMs ?? 1000)) return "Rate: at most one request per second";
   if (ctx.unprocessed(req.by) > 20) return "Rate: more than 20 requests waiting";
+  const target = req.id ? g.byId.get(req.id) : undefined;
+  if (req.op === "ui") return uiRefusal(req, by, target, g, tasks, ctx);
+  if (by.metaLord) {
+    if (req.id && !target) return `No card ${req.id}`;
+    if (!target && req.op !== "add" && req.op !== "receive" && req.op !== "rebind" && req.op !== "ready" && req.op !== "note" && req.op !== "plan" && req.op !== "council" && req.op !== "submit" && req.op !== "turn-done" && !(req.op === "finish" && req.self)) {
+      return `${req.op}: missing card id`;
+    }
+    if (target?.id === by.id && ["stop", "cancel", "discard", "park", "done", "finish"].includes(req.op)) return `Meta Lord cannot target itself with ${req.op}`;
+    if (req.op === "discard" && !ctx.metaLord?.allowDiscard) return "discard: Allow Discard is off in Meta Lord parameters";
+    if (req.op === "finish" && !ctx.metaLord?.autoFinish) return "finish: Auto-Finish is off in Meta Lord parameters";
+    if (target && !ctx.metaLord?.includeGoverned && (governedRootIn(g, tasks, target) || governedBelow(target, tasks)))
+      return `${req.op}: card ${target.id} belongs to a governed run, and Include Governed is off in Meta Lord parameters`;
+    if (req.op === "add") {
+      if (req.account && !ctx.accountSignedIn(req.account)) return `Account not signed in: ${req.account}`;
+      if (req.account) { const limited = ctx.accountLimitRefusal?.(req.account, req.model ?? undefined); if (limited) return limited; }
+      if (req.model && !ctx.models.includes(normalizeModel(req.model))) return `Unknown model ${req.model}. Valid models: ${ctx.models.join(", ")}`;
+      if (req.effort && !ctx.efforts.includes(req.effort)) return `Unknown effort ${req.effort}. Valid efforts: ${ctx.efforts.join(", ")}`;
+      if (req.permission && !ctx.permissions.includes(req.permission)) return `Unknown permission ${req.permission}. Valid permissions: ${ctx.permissions.join(", ")}`;
+      for (const id of req.after ?? []) if (!g.byId.has(id)) return `after: no card ${id}`;
+      if (req.completion) for (const c of req.completion.commands) if (!ctx.catalogue || !inCatalogue(c, ctx.catalogue)) return `Check not in workflows/checks.json: ${c}`;
+    }
+    if (req.op === "cancel" && (ctx.live?.(target!) || target!.status === "running" || target!.status === "needs-input")) return "Stop the card before cancelling it";
+    if (req.op === "stop" && target!.status !== "running" && target!.status !== "needs-input" && !ctx.live?.(target!)) return "not running";
+    if (req.op === "resume" && (target!.status === "running" || ctx.live?.(target!) || ctx.starting?.(target!.id))) return "busy";
+    return undefined;
+  }
+  if (req.op === "elrond" || req.op === "park") return `${req.op}: only Meta Lord may run ${req.op}`;
+  // F188 (the user, 8 December 2026): any card may answer a plan or a takeover request that waits on the user, when he tells it to; never
+  // its own run's. It need not hold the card, so the ownership rules below do not apply. Governed runs keep their own rules, from either side.
+  if (req.op === "approve" || req.op === "deny") {
+    if (!target) return `No card ${req.id}`;
+    const gov = governedRootIn(g, tasks, by) ?? governedRootIn(g, tasks, target);
+    if (gov) return `${req.op}: governed run ${gov.id} keeps its own rules; message the card's holder instead (board.js send)`;
+    const plan = req.op === "approve" && !!target.plan && !target.approved && !!target.plan.preview, ask = target.takeoverAsk;
+    if (!plan && !ask) return `${req.op}: nothing waits for an answer on card ${target.id}`;
+    const top = (t: Task) => masterIn(g, t) ?? t, mine = top(by).id, asker = ask && g.byId.get(ask.by);
+    const own = plan ? target.id === by.id || target.id === mine || runOf(g, target.id).ids.has(by.id)
+      : ask!.by === by.id || (!!asker && top(asker).id === mine);
+    return own ? `${req.op}: that is your own run's request; the user or a card outside the run answers it` : undefined;
+  }
   const root = runRootIn(g, by) ?? by;
   const caps = ctx.capsOf(root);
-  const target = req.id ? g.byId.get(req.id) : undefined;
   // F153: a card the caller does not hold. Governed runs keep their own rules, from either side.
   if (target && ANY_CARD_OPS.includes(req.op) && !isOwnIn(g, by, target)) {
     const gov = governedRootIn(g, tasks, by) ?? governedRootIn(g, tasks, target);
@@ -658,6 +842,7 @@ export function refusal(req: Request, tasks: Task[], ctx: RightsContext): string
     if (!target) return `No card ${req.id}`;
     // `finish <id>` also takes a card of the user's own (no opener); its own case below decides the rest.
     if (!["send", "adopt", "screen", "type", "claim", "claim-tree", "request-takeover", "readiness"].includes(req.op) && !(req.op === "finish" && !target.openedBy)
+      && !(req.op === "read" && target.id === by.id)
       && !runOf(g, by.id).ids.has(target.id) && target.watchedBy !== req.by)
       return ownershipRefusalIn(g, by, target, ctx);
   }
@@ -680,7 +865,7 @@ export function refusal(req: Request, tasks: Task[], ctx: RightsContext): string
   } else if (req.op === "add" && (req.profile || req.assignment || req.delegate)) return "add: --profile, --assignment-file and --delegate-file need a governed run (the user approves one); nothing was made, so nothing runs on Provider defaults by mistake";
   // Ordinary integration also closes the child, so it must satisfy every completion rule below.
   switch (!gov && req.op === "integrate" ? "done" : req.op) {
-    case "submit": case "integrate": case "readiness": case "council": return undefined; // governedRefusal checked the caller; the board checks the revisions
+    case "submit": case "integrate": case "readiness": case "council": case "read": return undefined; // checked above; the board runs them
     case "add": {
       // F119: a step the plan file marks "mayOpen": true is a coordinator under the plan card and opens cards as any coordinator does.
       if (by.status === "done" || by.cancelled || root.status === "done" || root.cancelled) return "add: this card or its run has ended";
@@ -804,9 +989,12 @@ export function refusal(req: Request, tasks: Task[], ctx: RightsContext): string
         }
       }
       const toRoot = runRootIn(g, to) ?? to;
+      if (!toRoot.approved || toRoot.paused || toRoot.status === "done" || toRoot.cancelled) return "transfer: destination run must be approved, unpaused and open";
       const toCaps = ctx.capsOf(toRoot);
       const toRun = runOf(g, toRoot.id);
       const added = subtree.filter((t) => !toRun.ids.has(t.id));
+      const done = added.find((t) => t.status === "done");
+      if (done) return `transfer: card ${done.id} is Done; a Done card cannot be transferred into another run`;
       const addedOpen = added.filter((t) => t.status !== "done" && !t.cancelled).length;
       if (!toRoot.planRun && addedOpen > 0 && toRun.cards.filter((t) => t.status !== "done" && !t.cancelled).length + addedOpen > toCaps.open) return `open cap (${toCaps.open})`;
       if (added.length > 0 && (toRoot.orchestrator?.opened ?? 0) + added.length > toCaps.total) return `total cap (${toCaps.total})`;
@@ -1066,7 +1254,7 @@ export const settleKey = (r: StatusRecord) => JSON.stringify([r.status, r.checks
 /** One notice for the children that settled together, one line each (4.2). */
 export const noticeText = (lines: string[]) => (lines.length === 1 ? `Child settled: ${lines[0]}` : `Children settled:\n${lines.map((l) => `- ${l}`).join("\n")}`);
 export const INTERRUPTED_NUDGE = "Your previous turn was interrupted by a window reload or a stop. Read the state of your worktree and continue the task from where you left off.";
-export const APPROVED_NOTICE = (time: string) => `Plan approved by the user at ${time}. Open your first cards now (board.js add), then wait for them (board.js wait --mine --timeout 600).`;
+export const APPROVED_NOTICE = (time: string, by = "the user") => `Plan approved by ${by} at ${time}. Open your first cards now (board.js add), then wait for them (board.js wait --mine --timeout 600).`;
 
 /** The signed-in Claude account with the most headroom: 5-hour window under 95 % and the lowest weekly use, skipping limited accounts; undefined when none has room. */
 export function bestAccount(accounts: (Pick<Usage, "week" | "fiveHour" | "quotaCoverage"> & { name: string; limited?: boolean; configDir?: string; provider?: string; email?: string })[], except?: string): string | undefined {
@@ -1087,66 +1275,19 @@ export function bestAccount(accounts: (Pick<Usage, "week" | "fiveHour" | "quotaC
   return ok[0]?.name;
 }
 
-export interface HeadlessPlan { claude: string; hooks: string; messaging?: string; strictArgs?: string[]; sessionId: string; resume: boolean; title?: string; named?: boolean; orchestrator?: boolean; promptFile: string; stream: string; stderr: string; cwd: string; repo?: string }
 /**
- * The arguments of a headless run (4.3): print mode, streamed, nobody to answer prompts, the task's settings file, the run's session.
- * repo: the main checkout, added as a working directory so a child in a stricter mode can read and copy what is there and in its
- * sibling worktrees (uncommitted kit files, a sibling's output). Under Bypass, the default, it changes nothing (failed tool calls plan,
- * fix 1, 6 November 2026: under Accept edits a nested worktree's Read and cp of the main checkout were refused without it, allowed with
- * it). Last, because --add-dir takes every value up to the next option.
- * --autocompact: an orchestrator compacts early and relies on its files (4.3). 150k, not the CLI's 100k minimum (the user, 17 November
- * 2026): at 100k the CLI compacted at 66k to 74k of context, and a session now reloads about 43k of prompt, skills and instructions
- * after each compaction, so a Fable orchestrator came back at 66k to 69k, compacted three times in a row and was stopped (card 49d1da).
+ * Where an older build's hidden Claude run kept its files under the board folder. No card writes them since 8 December 2026 (no
+ * hidden sessions); deleting a card still removes any an older build left (Board's per-card clean-up).
  */
-export function headlessArgs(p: HeadlessPlan): string[] {
-  return ["-p", "--output-format", "stream-json", "--verbose", "--permission-prompts", "none", "--settings", p.hooks,
-    ...(p.orchestrator ? ["--autocompact", "150k"] : []),
-    ...(p.resume ? ["--resume", p.sessionId] : ["--session-id", p.sessionId, ...(p.named && p.title ? ["--name", p.title] : [])]),
-    ...(p.strictArgs ? p.strictArgs : p.messaging ? ["--mcp-config", p.messaging] : []),
-    ...(p.repo ? ["--add-dir", p.repo] : [])];
-}
-const cmdQuote = (s: string) => {
-  if (/["\r\n]/.test(s)) throw new Error("Windows headless script argument cannot contain double quotes or newlines.");
-  return `"${s.replace(/\\+$/, (m) => m + m)}"`;
-};
-/** The script the hidden terminal runs: the prompt on stdin, the stream to a file, as the probes ran it (`run-probe.js`). */
-export function headlessScript(p: HeadlessPlan, platform = process.platform): string {
-  // cmd.exe acts on these even inside quotes (%) or once a stray " ends them, so a card title keeps none of them (audit, 10 November 2026).
-  // ENTOMATICAL_NO_PROMPTS=1 for this claude process only (F91): its hooks inherit it, so hook.js knows nobody can answer a prompt here
-  // and stops a run that keeps getting refused. Terminal, panel and Codex sessions never have it.
-  // A .cmd file expands % even inside quotes, so every % in a path or argument is doubled to %% (audit finding 8, 11 November 2026).
-  // The script changes into the worktree itself: cmd.exe starts it by its bare name from its own folder (headlessLaunch), since cmd /c
-  // expands %NAME% in a path on its command line (F71 live check, 12 November 2026: a board folder holding %OS% was not found).
-  // chcp 65001 switches cmd.exe to UTF-8 so non-ASCII Windows paths work cleanly (Dec 3 F9).
-  if (platform === "win32") {
-    const args = headlessArgs({ ...p, title: p.title?.replace(/["%&|<>^\r\n]/g, "") })
-      .map((a) => (/[\s"&|<>^()!;=,\r\n]/.test(a) ? cmdQuote(a) : a)).join(" ");
-    return `@echo off\r\nchcp 65001 >nul\r\nset ENTOMATICAL_NO_PROMPTS=1\r\n${`cd /d ${cmdQuote(p.cwd)} || exit /b 1`.replace(/%/g, "%%")}\r\n${`${cmdQuote(p.claude)} ${args} < ${cmdQuote(p.promptFile)} > ${cmdQuote(p.stream)} 2> ${cmdQuote(p.stderr)}`.replace(/%/g, "%%")}\r\n`;
-  }
-  const sq = (s: string) => `'${s.replace(/'/g, "'\\''")}'`;
-  // No exec: sh keeps the hidden terminal's pty open. An exec'd claude with all three streams redirected left nothing holding it, and
-  // VS Code ended the run within 0.3 s, before it read its prompt (Linux machine, 4 November 2026).
-  return `#!/bin/sh\nENTOMATICAL_NO_PROMPTS=1 ${sq(p.claude)} ${headlessArgs(p).map(sq).join(" ")} < ${sq(p.promptFile)} > ${sq(p.stream)} 2> ${sq(p.stderr)}\n`;
-}
-/**
- * How the hidden terminal starts the script. Windows: cmd.exe runs `.\<id>.run.cmd` (never a % in it; ".\" so NoDefaultCurrentDirectoryInExePath cannot hide it) from the
- * launch folder, because cmd /c expands %NAME% in a full path on its command line, so a board folder or user name holding one made
- * the script "not found" (F71, 12 November 2026); the script's own `cd /d` (headlessScript) puts claude in the worktree. Linux: sh
- * runs the full path in the worktree, as before.
- */
-export function headlessLaunch(script: string, worktree: string, platform = process.platform): { shellPath: string; shellArgs: string[]; cwd: string } {
-  return platform === "win32" ? { shellPath: "cmd.exe", shellArgs: ["/d", "/c", `.\\${path.basename(script)}`], cwd: path.dirname(script) }
-    : { shellPath: "/bin/sh", shellArgs: [script], cwd: worktree };
-}
-/** Where a headless run's files live under the board folder. */
 export const headlessFiles = (dir: string, id: string) => ({
   promptFile: path.join(dir, "launch", `${id}.prompt.txt`), followUpFile: path.join(dir, "launch", `${id}.followup.txt`),
   script: path.join(dir, "launch", `${id}.run.${process.platform === "win32" ? "cmd" : "sh"}`),
   stream: path.join(dir, "stream", `${id}.jsonl`), stderr: path.join(dir, "stream", `${id}.stderr.txt`),
 });
 /**
- * The commands a headless card in Accept edits or Auto mode may run without asking (headlessPermissions). A headless run has nobody to
- * answer a prompt, so without these the project's own commands (git merge, npm test, node board.js) were refused (4 November 2026).
+ * The commands a card the board runs, in Accept edits or Auto mode, may run without asking (managedPermissions). Found when such a card
+ * ran hidden, with nobody to answer a prompt: without these the project's own commands (git merge, npm test, node board.js) were
+ * refused (4 November 2026).
  * Both shells: on Windows sessions run git through the PowerShell tool, whose rules are separate from Bash's. Checked live 6 November
  * 2026: PowerShell(git merge *) let `git merge --no-edit` run in a headless Accept edits session; without it the call was refused.
  */
@@ -1155,26 +1296,13 @@ export const HEADLESS_ALLOW = [
   ...["node", "npm", "npx", "git", "python", "Get-ChildItem", "Get-Content", "Select-String", "Test-Path", "Copy-Item", "New-Item"].map((c) => `PowerShell(${c} *)`),
 ];
 /**
- * A Claude card's permissions block for its --settings file. Ask stays strict on purpose (nothing that prompts runs headless); Bypass
- * needs no list; plan mode only reads. A terminal or panel card has a person to answer, so only headless cards get the list.
+ * A Claude card's permissions block for its --settings file. Ask stays strict on purpose; Bypass needs no list; plan mode only reads.
+ * A card the user runs has a person to answer, so only a card the board runs by itself (`managed`: in its card terminal since
+ * 8 December 2026, headless before) gets the list.
  */
-export function headlessPermissions(defaultMode: string, headless: boolean, messaging = false): { defaultMode: string; allow?: string[] } {
-  return headless && (defaultMode === "acceptEdits" || defaultMode === "auto")
+export function managedPermissions(defaultMode: string, managed: boolean, messaging = false): { defaultMode: string; allow?: string[] } {
+  return managed && (defaultMode === "acceptEdits" || defaultMode === "auto")
     ? { defaultMode, allow: messaging ? [...HEADLESS_ALLOW, "mcp__entomatical_board__board_send", "mcp__entomatical_board__board_receive"] : HEADLESS_ALLOW } : { defaultMode };
-}
-
-/** The last assistant text in a headless run's stream file (the live line's second source, 4.2), from its tail. */
-export function streamText(tail: string): { text: string; at?: number } | undefined {
-  const lines = tail.split("\n").filter(Boolean);
-  for (let i = lines.length - 1; i >= 0; i--) {
-    try {
-      const e = JSON.parse(lines[i]);
-      if (e?.type !== "assistant" || e.parent_tool_use_id) continue;
-      const text = Array.isArray(e.message?.content) ? e.message.content.find((p: { type: string }) => p.type === "text")?.text : undefined;
-      if (typeof text === "string" && text.trim()) return { text: text.trim().split("\n")[0].slice(0, 80), at: typeof e.timestamp === "string" ? Date.parse(e.timestamp) : undefined };
-    } catch { /* a cut-off first line of the tail */ }
-  }
-  return undefined;
 }
 
 /** A run's summary for the master card's run row and report (4.7, 13.2 item 8). */
@@ -1459,16 +1587,10 @@ export function overlaps(cards: Task[]): { a: string; b: string; paths: string[]
 /** A stable digest of an assignment payload, for idempotent add (same key, same payload: the same card; another payload: refused). */
 export const payloadHash = (x: unknown): string => crypto.createHash("sha256").update(JSON.stringify(x) ?? "undefined").digest("hex");
 
-/** The compact, authoritative brief: derived from the root's accepted spec (phase 1) or prompt, and the user's governed configuration. Not editable. */
+/** The compact, authoritative brief: derived from the root's prompt and the user's governed configuration. Not editable. */
 export function governedBrief(root: Task): Record<string, unknown> {
-  const g = root.governed!, rec = root.spec?.revisions.at(-1);
-  return { root: root.id, title: root.title,
-    ...(rec ? { outcome: rec.record.outcome.goal, deliverable: rec.record.outcome.deliverable,
-      requirements: rec.record.requirements.slice(0, 12).map((r, i) => ({ id: rec.ids.requirements[i] ?? r.id, text: r.text.slice(0, 200), source: r.provenance })),
-      acceptance: rec.record.success.criteria.slice(0, 12).map((a, i) => ({ id: rec.ids.acceptance[i] ?? a.id, text: a.text.slice(0, 200) })),
-      exclusions: rec.record.permissions.prohibited.slice(0, 8).map((s) => s.text.slice(0, 200)),
-      unresolved: rec.record.unresolved.slice(0, 8).map((u) => u.text.slice(0, 200)) }
-      : { outcome: root.prompt.slice(0, 600) }),
+  const g = root.governed!;
+  return { root: root.id, title: root.title, outcome: root.prompt.slice(0, 600),
     decisions: [`Governed configuration selected by the user at ${g.at} (revision ${g.revision})`],
     allowances: { limits: g.limits, allowed: g.delegation.allowed, defaultChild: g.delegation.defaultChild ?? null, rootProfile: profileRef(root.profile) ?? PROVIDER_DEFAULTS },
     targetEffects: "the user's Finish on the root after the readiness check (board.js readiness self); push only when he chooses it; children integrate into their opener's branch",

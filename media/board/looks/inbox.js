@@ -1,4 +1,4 @@
-// Entomatical board, Inbox look (contract 4.2): one list grouped by status, Needs you first, with the open card beside it.
+// Entomatical board, Inbox look (contract 4.2): one list grouped by status, Queued first, with the open card beside it.
 // Wide: three panes that each scroll by themselves: the rail (New task, a filter per status, usage, Settings), the list, and the
 // inspector, which shows the open card or, while New task is open, the composer. Narrow: one page at a time, the list, the open card
 // or the composer, the last two with a "Board" bar back to the list.
@@ -165,8 +165,8 @@ function inboxMountWide(root) {
   const pane = el("div", { className: "ib-card" });
   const insp = inboxRegion("ib-insp", "insp", cmp, pane);
   root.append(el("div", { className: "ib" },
-    el("nav", { className: "ib-rail", ariaLabel: "Board" }, inboxNewTask(), nav, usageRail, themeButton(false), settingsButton(false)),
-    inboxRegion("ib-list", "list", el("div", { className: "ib-find" }, searchBox, noticeBox), groups),
+    el("nav", { className: "ib-rail", ariaLabel: "Board" }, inboxNewTask(), nav, usageRail, typeof metaLordTopControl === "function" ? metaLordTopControl() : null, themeButton(false), settingsButton(false)),
+    inboxRegion("ib-list", "list", el("div", { className: "ib-find" }, searchBox, noticeBox), typeof metaLordCrownControl === "function" ? metaLordCrownControl() : null, groups),
     insp));
   const slots = { nav, groups, insp, cmp, pane, tops: new Map() };
   inboxShowPane(slots);
@@ -195,8 +195,8 @@ function inboxMountNarrow(root) {
   const groups = el("div", { className: "ib-groups" });
   const pane = el("div", { className: "ib-card" });
   const listPage = inboxRegion("scroll ib-page", "main",
-    el("div", { className: "l-top" }, inboxNewTask(), el("span", { className: "sp" }), themeButton(true), settingsButton(true)),
-    searchBox, chips, usageStrip, noticeBox, groups);
+    el("div", { className: "l-top" }, inboxNewTask(), el("span", { className: "sp" }), typeof metaLordTopControl === "function" ? metaLordTopControl() : null, themeButton(true), settingsButton(true)),
+    searchBox, chips, usageStrip, noticeBox, typeof metaLordCrownControl === "function" ? metaLordCrownControl() : null, groups);
   const cardPage = inboxRegion("scroll ib-page", "page", pageBar(() => closeCard()), pane);
   const cmpPage = inboxRegion("scroll ib-page", "cmp", pageBar(() => closeComposer()), composerBox);
   root.append(listPage, cardPage, cmpPage);

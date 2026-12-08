@@ -89,7 +89,7 @@ Branch task/<your id> at <hash>; worktree clean: yes|no
 ## Never
 
 - Push, merge into main or master, or finish the root.
-- Change run limits, settings or `CLAUDE.md`.
+- Change run limits, settings, `AGENTS.md` or `CLAUDE.md`.
 - Open coordinators (`--may-open`) or extra watchers.
 - Claim or take over cards outside your assignment.
 - Reset, clean or stash anyone's work.

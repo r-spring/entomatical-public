@@ -19,6 +19,7 @@ function mountLook() {
       trackScrollRegions(scrollRegions);
       mounted = { look, mode, slots, scrollRegions };
       boardRoot.append(accountsPop, filterPop);
+      if (typeof mountMetaLordOverlays === "function") mountMetaLordOverlays(boardRoot);
     });
     drawnKey = "";
     lastVisibleCards = null;
@@ -66,6 +67,7 @@ function render(fromHost = false) {
   if (snapshotReady && draftAccount && !state.accounts.includes(draftAccount)) draftAccount = null;
   const now = Date.now();
   const limitsSig = activeLimitsKey(now);
+  if (typeof lastTickLimitsSig !== "undefined") lastTickLimitsSig = limitsSig;
   const acctRefs = [state.accounts, state.activeAccount, state.externalProviders, draftAccount === null, accountBox.dataset.names, limitsSig, state.hostTimezone, state.hostTimeOffsets];
   if (!sameRefs(acctRefs, lastAccountRefs)) {
     const names = JSON.stringify([state.accounts, state.activeAccount, state.externalProviders, draftAccount === null, limitsSig, state.hostTimezone || "", state.hostTimeOffsets || null]);
@@ -128,6 +130,7 @@ function render(fromHost = false) {
   syncObsidian();
   syncGithub();
   syncDraftBlock();
+  if (typeof syncInstructionWarnings === "function") syncInstructionWarnings();
   orchestrator.label.hidden = !!selectedPlan || state.orchestratorEnabled === false;
   paintContextSource();
   updateRefinementControls();
@@ -159,13 +162,15 @@ function render(fromHost = false) {
   if (!frame) return;
   const impl = LOOK_IMPLS[frame.look];
   impl.sync?.(frame.mode, frame.slots);
+  reportHostSearch();
   showLayer(accountsPop, boardUi.accounts);
   const key = columnsKey(state, taskSig);
-  if (fromHost && key === drawnKey) { cardTerminals?.retryPending?.(lastVisibleCards); placeAccounts(); return; }
+  if (fromHost && key === drawnKey) { if (typeof syncMetaLord === "function") syncMetaLord(null); cardTerminals?.retryPending?.(lastVisibleCards); placeAccounts(); placeFilters(); return; }
   prepareRenderSigs();
   activeVisibleCards = new Set();
   const model = boardModel(frame.look, frame.mode);
   keepFocus(() => keepScroll(() => impl.update(model, frame.mode, frame.slots)));
+  if (typeof syncMetaLord === "function") syncMetaLord(activeVisibleCards);
   // card() adds each card whose terminal it drew; the terminals of all others are disposed.
   const visible = activeVisibleCards;
   activeVisibleCards = null;
@@ -174,6 +179,7 @@ function render(fromHost = false) {
   cardTerminals?.retryPending?.(visible);
   drawnKey = key;
   placeAccounts();
+  placeFilters();
 }
 
 window.addEventListener("message", (e) => {
@@ -198,18 +204,18 @@ window.addEventListener("message", (e) => {
     if (current?.pending && current.requestId === s.requestId) { current.handoff = s.handoff; saveDrafts(); refreshRefinement(s.target); }
     return;
   }
-  if (e.data.compilation) {
-    const c = e.data.compilation, current = compilations.get(c.target);
-    if (!current || current.requestId !== c.requestId) return;
-    if (c.error && !current.pending) return;
-    compilations.set(c.target, { ...current, ...c, error: c.error, pending: false });
-    saveDrafts(); refreshRefinement(c.target); return;
-  }
   if (e.data.cardAction) {
     const { type, id } = e.data.cardAction;
     if (type === "subtask") { parentId = id; saveDrafts(); openComposer(); }
     return;
   }
+  if (e.data.boardAction) { // a button on the title bar of the view or tab (New task, Search cards), or Filters in the host's search box
+    if (e.data.boardAction === "newTask") openComposer();
+    else if (e.data.boardAction === "search") openSearch();
+    else if (e.data.boardAction === "filters" && hostSearch) setUi({ filtersOpen: !boardUi.filtersOpen, accounts: false });
+    return;
+  }
+  if (e.data.boardSearch) { hostSearchChanged(e.data.boardSearch); return; } // the host's search box (Lanes)
   if (e.data.created) {
     if (pendingCreates.delete(e.data.created)) saveDrafts();
     if (boardUi.compose) closeComposer(); // the task was added: the composer has done its job
@@ -236,7 +242,7 @@ window.addEventListener("message", (e) => {
       const pending = pendingCreates.get(m.createId);
       if (!pending) return;
       pendingCreates.delete(m.createId);
-      const entry = { message: pending.message, issue: e.data.createContextIssue, compilation: pending.compilation, refinement: pending.refinement };
+      const entry = { message: pending.message, issue: e.data.createContextIssue, refinement: pending.refinement };
       if (m.createId === latestCreate && !selectedPlan && pending.emptyForm === createFormKey()) restoreCreate(entry);
       else { refusedCreates.set(m.createId, entry); capMap(refusedCreates); saveDrafts(); }
     } else if (m.type === "create") {
@@ -246,6 +252,13 @@ window.addEventListener("message", (e) => {
     syncComposerText();
   if (typeof syncAccountHeadroom === "function") syncAccountHeadroom();
   syncFiltersUi(); openComposer(); // the refused draft is back in the composer, or listed there to restore
+    return;
+  }
+  if (e.data.builtPrompt) { // F180: a prompt button's prompt, written by the board with no model, replaces the prompt box. Nothing is started.
+    if (typeof e.data.builtPrompt.text === "string") { applyBuiltPrompt(e.data.builtPrompt); if (typeof syncAccountHeadroom === "function") syncAccountHeadroom(); syncFiltersUi(); }
+    return;
+  }  if (e.data.promptChecked) { // F180: which of the parts the words found bear on that prompt, as one small model call judged; they join it now.
+    if (typeof e.data.promptChecked.token === "string") applyPromptChecked(e.data.promptChecked);
     return;
   }
   if (typeof e.data.insertPrompt === "string") {

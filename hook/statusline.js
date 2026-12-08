@@ -37,53 +37,64 @@ const writeAtomic = (file, text, dir) => {
   }
 };
 function readStdin(cb) {
+  const chunks = [], buf = Buffer.allocUnsafe(8192);
   try {
-    cb(fs.readFileSync(0, "utf8"));
-    return;
+    for (;;) {
+      let n = 0;
+      try { n = fs.readSync(0, buf, 0, buf.length, null); } catch (e) { if (e && e.code === "EOF") break; throw e; }
+      if (n === 0) break;
+      chunks.push(Buffer.from(buf.subarray(0, n)));
+    }
   } catch (e) {
-    if (e && e.code !== "EAGAIN") { cb(""); return; }
+    if (e && e.code === "EAGAIN") {
+      process.stdin.on("error", () => {}).on("data", (c) => chunks.push(typeof c === "string" ? Buffer.from(c) : c))
+        .on("end", () => cb(Buffer.concat(chunks).toString("utf8")));
+      return;
+    }
+    cb("");
+    return;
   }
-  const chunks = [];
-  process.stdin.setEncoding("utf8");
-  process.stdin.on("error", () => {}).on("data", (c) => chunks.push(c)).on("end", () => cb(chunks.join("")));
+  cb(Buffer.concat(chunks).toString("utf8"));
 }
 readStdin((data) => {
-  let status = {};
-  try { status = JSON.parse(data) || {}; } catch { /* print nothing */ }
-  const r = status.rate_limits;
-  const five = r && r.five_hour && typeof r.five_hour.used_percentage === "number" ? r.five_hour.used_percentage : undefined;
-  const week = r && r.seven_day && typeof r.seven_day.used_percentage === "number" ? r.seven_day.used_percentage : undefined;
-  if (five === undefined && week === undefined) {
-    const name = status.model && status.model.display_name;
-    if (name) process.stdout.write(name);
-    return;
-  }
-  const path = require("path");
-  const dir = process.env.ENTOMATICAL_USAGE_DIR || path.join(require("os").homedir(), ".entomatical", "usage");
   try {
-    const key = process.argv[2] || "main";
-    const file = path.join(dir, `${key}.json`);
-    const now = Date.now();
-    const fiveHourResets = r.five_hour && r.five_hour.resets_at;
-    const weekResets = r.seven_day && r.seven_day.resets_at;
-    const next = { fiveHour: five, week, fiveHourResets, weekResets, at: now, source: "statusline" };
-    // Every reading that differs from the last one goes to <key>.readings.jsonl with the session that saw it, so a later study
-    // can put each change in the limits beside the API calls made at that time (hook.js writes those).
-    let last = {};
+    let status = {};
+    try { status = JSON.parse(data) || {}; } catch { /* print nothing */ }
+    const r = status.rate_limits;
+    const five = r && r.five_hour && typeof r.five_hour.used_percentage === "number" ? r.five_hour.used_percentage : undefined;
+    const week = r && r.seven_day && typeof r.seven_day.used_percentage === "number" ? r.seven_day.used_percentage : undefined;
+    if (five === undefined && week === undefined) {
+      const name = status.model && status.model.display_name;
+      if (typeof name === "string" && name) process.stdout.write(name);
+      return;
+    }
+    const path = require("path");
+    const dir = process.env.ENTOMATICAL_USAGE_DIR || path.join(require("os").homedir(), ".entomatical", "usage");
     try {
-      const parsed = JSON.parse(fs.readFileSync(file, "utf8"));
-      if (parsed && typeof parsed === "object") last = parsed;
-    } catch { /* no earlier reading */ }
-    const scoped = Array.isArray(last.scoped) ? last.scoped : undefined; // per-model limits (Fable) come only from the board's usage query
-    const changed = last.fiveHour !== five || last.week !== week || last.fiveHourResets !== fiveHourResets || last.weekResets !== weekResets;
-    if (changed) {
-      appendWithDir(path.join(dir, `${key}.readings.jsonl`), JSON.stringify({ ...next, sessionId: status.session_id }) + "\n", dir);
-    }
-    const stale = typeof last.at !== "number" || now - last.at >= REFRESH_MS;
-    const newer = typeof last.at === "number" && last.at > now;
-    if (!newer && (changed || stale)) {
-      writeAtomic(file, JSON.stringify({ ...next, scoped }), dir);
-    }
-  } catch { /* locked or unwritable: the summary still prints */ }
-  process.stdout.write(`5h ${five === undefined ? "?" : five}% · week ${week === undefined ? "?" : week}%`);
+      const key = process.argv[2] || "main";
+      const file = path.join(dir, `${key}.json`);
+      const now = Date.now();
+      const fiveHourResets = r.five_hour && r.five_hour.resets_at;
+      const weekResets = r.seven_day && r.seven_day.resets_at;
+      const next = { fiveHour: five, week, fiveHourResets, weekResets, at: now, source: "statusline" };
+      // Every reading that differs from the last one goes to <key>.readings.jsonl with the session that saw it, so a later study
+      // can put each change in the limits beside the API calls made at that time (hook.js writes those).
+      let last = {};
+      try {
+        const parsed = JSON.parse(fs.readFileSync(file, "utf8"));
+        if (parsed && typeof parsed === "object") last = parsed;
+      } catch { /* no earlier reading */ }
+      const scoped = Array.isArray(last.scoped) ? last.scoped : undefined; // per-model limits (Fable) come only from the board's usage query
+      const changed = last.fiveHour !== five || last.week !== week || last.fiveHourResets !== fiveHourResets || last.weekResets !== weekResets;
+      if (changed) {
+        appendWithDir(path.join(dir, `${key}.readings.jsonl`), JSON.stringify({ ...next, sessionId: status.session_id }) + "\n", dir);
+      }
+      const stale = typeof last.at !== "number" || now - last.at >= REFRESH_MS;
+      const newer = typeof last.at === "number" && last.at > now;
+      if (!newer && (changed || stale)) {
+        writeAtomic(file, JSON.stringify({ ...next, scoped }), dir);
+      }
+    } catch { /* locked or unwritable: the summary still prints */ }
+    process.stdout.write(`5h ${five === undefined ? "?" : five}% · week ${week === undefined ? "?" : week}%`);
+  } catch { /* fail open: never print a trace in the session's status bar */ }
 });

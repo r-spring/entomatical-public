@@ -53,8 +53,20 @@ function waitingOnCards(t, childrenByParent) {
   return n;
 }
 let waitingOn = new Map(); // task id -> waitingOnCards, worked out once per draw
-// The column a card is drawn in: Running while cards under it work, else its status. Its stripe and its dot go by this too.
-const columnOf = (t) => (waitingOn.get(t.id) ? "running" : t.status);
+// A card whose last reply asked the user something (F79). It is drawn in Needs you (the user, 8 December 2026: "anytime you detect that a
+// card has asked me something, it needs to move into the ... needs you column"). Display only: its stored status stays review.
+const asksYou = (t) => !!t.asks && t.status === "review";
+// Plan first (F78): the state of the planner's run on a card that was added and not started (t.planHelp, src/plan-helper.ts):
+// running, questions, written, failed or cancelled; "" on any other card. Display only, as asksYou: the stored status stays queued.
+const planningOf = (t) => (t.planHelp && t.status === "queued" && !t.sessionId ? t.planHelp.state : "");
+// Its planner asked the user something, or its plan waits for his Run: both are his move, so the card is drawn in Needs you.
+const planNeedsYou = (t) => planningOf(t) === "questions" || (planningOf(t) === "written" && !!t.planReady);
+// The column a card is drawn in: Needs you when its reply or its planner asked or its plan is ready to run, Running while cards
+// under it or its planner work, else its status. Its stripe and its dot go by this too.
+const columnOf = (t) => (asksYou(t) || planNeedsYou(t) ? "needs-input" : waitingOn.get(t.id) || planningOf(t) === "running" ? "running" : t.status);
+// A card whose turn is over: in Review, or in Needs you because its reply asked. Review's actions and evidence go by this (Focus,
+// Create PR, the review evidence), so a card that asked keeps them.
+const turnEnded = (t) => asksYou(t) || columnOf(t) === "review";
 
 // Quiet (F80): no observed session or subagent activity for 10 minutes; orange from 20.
 // Not for found sessions (the host sends no lastEventAt for them). The minute timer below redraws it as the minutes go by.

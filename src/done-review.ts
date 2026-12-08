@@ -10,7 +10,7 @@ import { spawn } from "child_process";
 import type { Board, Task } from "./board";
 import type { CodexModel } from "./codex";
 import type { ActionPick } from "./action-picks";
-import { git, gitWorktreeState } from "./git";
+import { git, gitRaw, gitWorktreeState } from "./git";
 import type { Receipt } from "./jobs";
 import type { HelperOutput, TextVia } from "./worker";
 import { programPath } from "./program";
@@ -47,7 +47,8 @@ export const REVIEW_WAITS = {
   unsure: "The reviewer is unsure: its questions are on the card.",
 };
 export function terminalReviewWait(task: Task): boolean {
-  return task.status !== "done" && isTop(task) && !!task.sessionId && (!task.headless || !!task.takenOver)
+  // A plan root with a model reviewer ran hidden until 8 December 2026 and keeps the hidden runs' rule in its card terminal.
+  return task.status !== "done" && isTop(task) && !!task.sessionId && (!(task.headless || task.planRun?.review === "model") || !!task.takenOver)
     && !task.controller && !task.orchestrator?.session
     && !!task.finishAsked && !task.finishAsked.reviewInterrupted && !task.selfFinish?.error
     && Object.values(REVIEW_WAITS).includes(task.selfFinish?.step ?? "");
@@ -359,7 +360,7 @@ export function canReview(t: Task, tasks: Task[]): string | undefined {
   if (!t.worktree) return "This card has no worktree to review.";
   if (t.planRun || tasks.find((x) => x.id === t.openedBy)?.planRun) return "A plan's own reviewer judges this card.";
   const top = isTop(t);
-  if (t.headless && !t.takenOver && !top) return "Its orchestrator reviews this card.";
+  if ((t.headless || t.openedBy) && !t.takenOver && !top) return "Its orchestrator reviews this card.";
   if (t.status !== "review" && !(top && t.status === "needs-input")) return "Review works on a card in Review.";
   const run = t.doneReviewRun;
   if (run && !run.error) return "A review of this card is already running.";
@@ -537,10 +538,10 @@ export async function gatherWork(worktree: string, base: string, hint = "", cap:
   const [logText, uncommitted, numstat, others] = await allInOrder([
     // One record per commit: "\x01<hash> <short hash> <subject>\0", then "\n" and each file it changed with "\0" after it (none for a merge).
     sh("log", "-z", "--name-only", "--no-renames", "--format=%x01%H %h %s", `${base}..HEAD`),
-    own ? sh("diff", "-z", "--name-only", "--no-renames", "HEAD") : "",
+    own ? gitRaw(worktree, ["diff", "-z", "--name-only", "--no-renames", "HEAD"]) : "",
     // -z: raw paths, not C-quoted; --no-renames: each path is one `git diff -- <path>` can take.
     sh("diff", "-z", "--numstat", "--no-renames", base),
-    sh("ls-files", "-z", "--others", "--exclude-standard")] as const);
+    gitRaw(worktree, ["ls-files", "-z", "--others", "--exclude-standard"])] as const);
   const all = logText.split("\x01").filter(Boolean).map((record) => {
     const [head, ...names] = record.split("\0"), [hash, ...line] = head.split(" ");
     return { hash, line: line.join(" "), files: names.map((n) => n.replace(/^\n/, "")).filter(Boolean) };
@@ -875,7 +876,7 @@ export async function reviewInput(board: Board, task: Task, answers?: string): P
   // while a required file already in the base may have no diff. Check the actual candidate for both.
   const relevant = new Set([...work.fileLines.keys(), ...[scope.prompt, ...followUps, ...conditions].flatMap(pathsIn)]);
   // The candidate's file list and the saved check results at once; the list is still taken first.
-  const [listing, checked] = await Promise.allSettled([git(worktree, ["ls-files", "-z", "--cached", "--others", "--exclude-standard"]),
+  const [listing, checked] = await Promise.allSettled([gitRaw(worktree, ["ls-files", "-z", "--cached", "--others", "--exclude-standard"]),
     checkResults(task, worktree, c, children)]);
   if (listing.status === "rejected") throw listing.reason;
   const listed = listing.value.split("\0");
@@ -954,7 +955,7 @@ export function doneWhenConditions(text = ""): string[] {
 }
 
 /**
- * The one completion record of a card whose draft had a Done when applied in Refine draft or Improve prompt (plan "Redesign Done when",
+ * The one completion record of a card whose draft had a Done when applied in Refine draft (plan "Redesign Done when",
  * step 2). doneWhen is the conditions as a numbered list that doneWhenConditions reads back as exactly their texts (checked here; a
  * heading is added when a text would otherwise split), so Review, auto-finish and checkRuleId need no second representation. The
  * suggested checks stay names on their conditions and commands is empty here; Board.add adds their catalogue commands (step 3).
@@ -1095,7 +1096,7 @@ export function reviewMarkdown(task: Pick<Task, "id" | "title" | "completion">, 
 export async function worktreeSnapshot(worktree: string): Promise<string> {
   const h = crypto.createHash("sha256");
   // Status and HEAD at once (a failure is taken in that order); the hash still takes HEAD, then the status.
-  const [status, head] = await allInOrder([git(worktree, ["status", "--porcelain", "-z", "--untracked-files=all"]), git(worktree, ["rev-parse", "HEAD"])] as const);
+  const [status, head] = await allInOrder([gitRaw(worktree, ["status", "--porcelain", "-z", "--untracked-files=all"]), git(worktree, ["rev-parse", "HEAD"])] as const);
   h.update(head).update("\0");
   h.update(status).update("\0");
   const untracked: string[] = [];

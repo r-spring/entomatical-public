@@ -1,5 +1,7 @@
-// Entomatical board, Lanes look (contract 4.1): a lane of short tiles per status, with Done folded to a rail; in the side bar
-// one lane at a time, picked with five counter tabs. A card opens in a drawer from the right, and New task opens over the board.
+// Entomatical board, Lanes look (contract 4.1): a lane of short tiles per status that has cards, with an empty lane and Done folded
+// to a rail; in the side bar five counter toggles above all active lanes stacked by status (or the chosen lane when a counter is
+// toggled on). A card opens in a drawer from the right, and New task opens over the board. New task and Search cards are buttons on
+// the title bar, not here, and the search box is VS Code's own input box.
 
 function lanesTile(t, kid) {
   const tile = summaryTile(summaryOf(t));
@@ -46,15 +48,23 @@ function makeLanesColumn(key, ...headEnd) {
   return { sec, head, badge };
 }
 
+// What a lane with no cards folds to (the user, 8 December 2026: "collapsed like the done card is, unless there's something in
+// there"): Done's rail, with the lane's own icon and word. It has nothing to open, so it is not a button.
+function makeLanesEmptyRail(key) {
+  const { word, cls } = STATUS_INFO[key];
+  return attrs(el("div", { className: `rail ${cls}`, ariaLabel: `${word}, 0` }, statusIcon(key), el("span", { textContent: word }), countBadge(0)),
+    { role: "group", "data-lane": key });
+}
+
 function lanesMoveTab(e) {
-  const tab = STATUS_ORDER.includes(boardUi.tab) ? boardUi.tab : "needs-input";
-  const n = STATUS_ORDER.length, at = STATUS_ORDER.indexOf(tab);
+  const cur = e.target?.closest?.(".ctr");
+  const at = cur ? STATUS_ORDER.indexOf(cur.dataset.tab) : -1;
+  if (at < 0) return;
+  const n = STATUS_ORDER.length;
   const to = { ArrowLeft: at - 1, ArrowRight: at + 1, Home: 0, End: n - 1 }[e.key];
   if (to === undefined) return;
   e.preventDefault();
   const key = STATUS_ORDER[(to + n) % n];
-  setUi({ tab: key });
-  // The redraw gave focus back to the tab that had it; the chosen tab takes it now.
   boardRoot.querySelector(`[data-focus-key="tab:${key}"]`)?.focus();
 }
 
@@ -64,7 +74,7 @@ function ensureLanesWide(slots) {
   const lanes = new Map();
   for (const key of STATUS_ORDER) {
     if (key === "done") continue;
-    lanes.set(key, makeLanesColumn(key));
+    lanes.set(key, { ...makeLanesColumn(key), emptyRail: makeLanesEmptyRail(key), filled: false });
   }
   const fold = attrs(iconButton("Fold Done", "right", () => setUi({ doneOpen: false })), { "aria-expanded": "true", "data-focus-key": "grp:done" });
   const doneCol = makeLanesColumn("done", el("span", { className: "sp" }), fold);
@@ -80,25 +90,32 @@ function ensureLanesWide(slots) {
 
 function ensureLanesNarrow(slots) {
   if (slots.narrowState) return slots.narrowState;
-  // The side bar's five counters are one tablist: the chosen lane's tab is the only tab stop, and the arrow keys, Home and End
-  // pick another lane.
-  const counters = attrs(el("div", { className: "counters", ariaLabel: "Lanes" }), { role: "tablist" });
+  // The side bar's five counters act as toggle filters over the stacked active lanes below; arrow keys, Home and End move focus across them.
+  const counters = attrs(el("div", { className: "counters", ariaLabel: "Lanes" }), { role: "group" });
   const tabs = new Map();
   for (const key of STATUS_ORDER) {
     const word = STATUS_INFO[key].word;
     const countEl = el("b", { textContent: "0" });
     const btn = attrs(el("button", {
-      className: `ctr ${STATUS_INFO[key].cls}`, id: `lanes-tab-${key}`, tabIndex: -1,
-      ariaLabel: `${word}, 0`, onclick: () => setUi({ tab: key }),
+      className: `ctr ${STATUS_INFO[key].cls}`, id: `lanes-tab-${key}`,
+      ariaLabel: `${word}, 0`, onclick: () => setUi({ tab: boardUi.tab === key ? "" : key }),
     }, countEl, el("span", { textContent: word })), {
-      role: "tab", "aria-selected": "false", "aria-controls": "lanes-panel", "data-tab": key, "data-focus-key": `tab:${key}`,
+      "aria-pressed": "false", "data-tab": key, "data-focus-key": `tab:${key}`,
     });
     tabs.set(key, { btn, countEl, word });
     counters.append(btn);
   }
   counters.onkeydown = lanesMoveTab;
-  const panel = attrs(el("div", { className: "col", id: "lanes-panel" }), { role: "tabpanel", "aria-labelledby": "lanes-tab-needs-input" });
-  slots.narrowState = { counters, tabs, panel };
+  const lanes = new Map();
+  for (const key of STATUS_ORDER) {
+    if (key === "done") continue;
+    lanes.set(key, makeLanesColumn(key));
+  }
+  const stack = el("div", { className: "narrow-lanes" });
+  const single = el("div", { className: "col" });
+  const panel = el("div", { className: "narrow-panel", id: "lanes-panel" });
+  const noneEl = el("p", { className: "none", textContent: "No cards here." });
+  slots.narrowState = { counters, tabs, lanes, stack, single, panel, noneEl };
   return slots.narrowState;
 }
 
@@ -108,7 +125,15 @@ function updateLanesBody(model, mode, slots) {
   if (!model.tasks.length) {
     if (model.empty && !model.setup) {
       const emptyEl = slots.emptyEl || (slots.emptyEl = emptyState());
-      syncChildren(slots.body, [emptyEl]);
+      let archEl = null;
+      if (renderArchivedSig) {
+        if (slots.emptyArchSig !== renderArchivedSig || !slots.emptyArchEl) {
+          slots.emptyArchEl = archivedRuns();
+          slots.emptyArchSig = renderArchivedSig;
+        }
+        archEl = slots.emptyArchEl;
+      }
+      syncChildren(slots.body, archEl ? [emptyEl, archEl] : [emptyEl]);
     } else {
       syncChildren(slots.body, []);
     }
@@ -127,6 +152,13 @@ function updateLanesBody(model, mode, slots) {
     for (const key of STATUS_ORDER) {
       if (key === "done") continue;
       const g = model.byKey[key], col = w.lanes.get(key);
+      // An empty lane is its rail; the tiles it held go once, when it empties.
+      if (!g.cards.length) {
+        if (col.filled) { syncLanesContent(col.sec, col.head, model, g); col.filled = false; }
+        colEls.push(col.emptyRail);
+        continue;
+      }
+      col.filled = true;
       const countText = String(g.cards.length);
       if (col.badge.textContent !== countText) col.badge.textContent = countText;
       syncLanesContent(col.sec, col.head, model, g);
@@ -147,7 +179,7 @@ function updateLanesBody(model, mode, slots) {
     return;
   }
   const n = ensureLanesNarrow(slots);
-  const tab = STATUS_ORDER.includes(boardUi.tab) ? boardUi.tab : "needs-input";
+  const tab = STATUS_ORDER.includes(boardUi.tab) ? boardUi.tab : "";
   for (const g of model.groups) {
     const t = n.tabs.get(g.key);
     const on = g.key === tab;
@@ -155,25 +187,39 @@ function updateLanesBody(model, mode, slots) {
     if (t.countEl.textContent !== countText) t.countEl.textContent = countText;
     const label = `${t.word}, ${countText}`;
     if (t.btn.ariaLabel !== label) t.btn.ariaLabel = label;
-    const tabIdx = on ? 0 : -1;
-    if (t.btn.tabIndex !== tabIdx) t.btn.tabIndex = tabIdx;
-    const sel = String(on);
-    if (t.btn.getAttribute("aria-selected") !== sel) t.btn.setAttribute("aria-selected", sel);
+    const pressed = String(on);
+    if (t.btn.getAttribute("aria-pressed") !== pressed) t.btn.setAttribute("aria-pressed", pressed);
   }
-  const labelledBy = `lanes-tab-${tab}`;
-  if (n.panel.getAttribute("aria-labelledby") !== labelledBy) n.panel.setAttribute("aria-labelledby", labelledBy);
-  syncLanesContent(n.panel, null, model, model.byKey[tab]);
+  if (tab) {
+    syncLanesContent(n.single, null, model, model.byKey[tab]);
+    syncChildren(n.panel, [n.single]);
+  } else {
+    const colEls = [];
+    for (const key of STATUS_ORDER) {
+      if (key === "done") continue;
+      const g = model.byKey[key];
+      if (!g.cards.length) continue;
+      const col = n.lanes.get(key);
+      const countText = String(g.cards.length);
+      if (col.badge.textContent !== countText) col.badge.textContent = countText;
+      syncLanesContent(col.sec, col.head, model, g);
+      colEls.push(col.sec);
+    }
+    syncChildren(n.stack, colEls.length ? colEls : [n.noneEl]);
+    syncChildren(n.panel, [n.stack]);
+  }
   syncChildren(slots.body, [n.counters, n.panel]);
 }
 
 registerLook("lanes", {
   mount(root, mode) {
     const wide = mode === "wide";
-    const newbar = attrs(el("button", { className: "newbar", onclick: () => openComposer() }, el("span", { textContent: "New task" })),
-      { "data-focus-key": "new" });
+    // New task, Search cards, Theme and Settings are buttons on the title bar of the view or tab (package.json: view/title and
+    // editor/title), so the board has no row of them, and no search box: Search cards opens VS Code's own (shell.js: hostSearch).
     const body = el("div", { className: "l-body" });
-    const main = attrs(el("div", { className: "scroll l-main" },
-      el("div", { className: "l-top" }, newbar, el("span", { className: "sp" }), wide ? searchBox : null, themeButton(!wide), settingsButton(!wide)), usageStrip, noticeBox, body), { "data-scroll": "main" });
+    // Meta Lord keeps its pill and crown bar in Lanes: the pill sits alone on a slim top row, since the other buttons moved to the title bar.
+    const mlTop = typeof metaLordTopControl === "function" ? el("div", { className: "l-top" }, el("span", { className: "sp" }), metaLordTopControl()) : null;
+    const main = attrs(el("div", { className: "scroll l-main" }, mlTop, usageStrip, noticeBox, typeof metaLordCrownControl === "function" ? metaLordCrownControl() : null, body), { "data-scroll": "main" });
     const drawer = layerDrawer("Card", "drawer", !wide, () => closeCard());
     const composer = wide ? layerPopover("New task", "cmp") : layerSheet("New task", "cmp");
     if (wide) composer.classList.add("cmp-pop");
@@ -187,7 +233,8 @@ registerLook("lanes", {
     showLayer(slots.drawer.el, !!model.open);
     showLayer(slots.composer, boardUi.compose);
   },
-  search: (mode) => mode === "wide",
+  search: () => true,
+  searchOnRequest: true,
   cardOverlay: () => true,
   toggleOpen: false,
 });

@@ -1,3 +1,4 @@
+import * as crypto from "crypto";
 import * as fs from "fs";
 import * as path from "path";
 import * as os from "os";
@@ -28,7 +29,7 @@ export const saveJson = (file: string, value: unknown) => {
 };
 
 /**
- * The repository's tracked files, cached for 30 seconds per repository and bounded by a 10-second timeout: every Refine, Improve and
+ * The repository's tracked files, cached for 30 seconds per repository and bounded by a 10-second timeout: every Refine and
  * Review used to run git ls-files synchronously on the extension host (F59-8 in session 3482f4's review). Throws when git cannot list.
  */
 const TRACKED_TTL_MS = 30_000, TRACKED_MAX_ENTRIES = 8;
@@ -114,21 +115,68 @@ const lockSleepBuf = new Int32Array(new SharedArrayBuffer(4));
 
 /** Runs fn while holding `<file>.lock` (created exclusively), so a read, change and write of file by two windows cannot interleave. */
 export function withLock<T>(file: string, fn: () => T): T {
-  const lock = `${file}.lock`, until = Date.now() + 5000;
+  const lock = `${file}.lock`, reap = `${lock}.reap`;
+  const token = `${process.pid}:${crypto.randomBytes(6).toString("hex")}\n`;
+  const start = Date.now(), hardUntil = start + 25_000;
+  let stallUntil = start + 5_000, lastStamp = "";
   for (;;) {
-    try { fs.writeFileSync(lock, `${process.pid}\n`, { flag: "wx" }); break; } catch (e) {
+    try { fs.writeFileSync(lock, token, { flag: "wx" }); break; } catch (e) {
       // Windows answers EPERM or EBUSY, not EEXIST, while the holder is deleting or releasing the lock: the name stays taken until the
       // delete completes (18 November 2026: "three processes saving at once" failed there). It is held, so wait like any other.
       const code = (e as NodeJS.ErrnoException).code;
       if (code !== "EEXIST" && !(process.platform === "win32" && (code === "EPERM" || code === "EBUSY"))) throw e;
     }
-    // shortcut: a lock older than 10 s is taken as left by a crashed window (a save takes milliseconds); two takers racing on it can both proceed.
-    let stale = false;
-    try { stale = Date.now() - fs.statSync(lock).mtimeMs > 10_000; } catch { /* gone meanwhile: the next try takes it, within the same deadline */ }
-    if (stale) { try { fs.rmSync(lock, { force: true }); continue; } catch { /* still held open: wait for it within the deadline */ } }
-    if (Date.now() > until) throw new Error(`${file} is being saved by another window; try again.`);
-    // Jittered backoff (5-20 ms) avoids lock starvation when multiple processes save back-to-back under load.
-    Atomics.wait(lockSleepBuf, 0, 0, 5 + Math.floor(Math.random() * 15));
+    let st: fs.BigIntStats;
+    try { st = fs.statSync(lock, { bigint: true }); }
+    catch {
+      // Gone meanwhile: reset stall deadline and take the lock immediately without sleeping.
+      stallUntil = Math.min(hardUntil, Date.now() + 5_000);
+      continue;
+    }
+    const stamp = `${st.dev}:${st.ino}:${st.mtimeNs}:${st.ctimeNs}`;
+    if (stamp !== lastStamp) {
+      lastStamp = stamp;
+      stallUntil = Math.min(hardUntil, Date.now() + 5_000);
+    }
+    // shortcut: a lock older than 10 s is taken as left by a crashed window (a save takes milliseconds); reap under a separate lock.
+    const now = Date.now(), mtimeMs = Number(st.mtimeNs / 1_000_000n);
+    if (now - mtimeMs > 10_000) {
+      let reaping = false;
+      try { fs.writeFileSync(reap, token, { flag: "wx" }); reaping = true; }
+      catch {
+        try {
+          const rst = fs.statSync(reap, { bigint: true });
+          if (Date.now() - Number(rst.mtimeNs / 1_000_000n) > 10_000) fs.rmSync(reap, { force: true });
+        } catch { /* gone */ }
+      }
+      if (reaping) {
+        try {
+          const st2 = fs.statSync(lock, { bigint: true });
+          if (Date.now() - Number(st2.mtimeNs / 1_000_000n) > 10_000) {
+            fs.rmSync(lock, { force: true });
+            lastStamp = "";
+            stallUntil = Math.min(hardUntil, Date.now() + 5_000);
+            continue;
+          }
+        } catch { /* gone meanwhile */ }
+        finally { try { fs.rmSync(reap, { force: true }); } catch { /* ignore */ } }
+      }
+    }
+    if (now > stallUntil || now > hardUntil) throw new Error(`${file} is being saved by another window; try again.`);
+    // Short jittered backoff avoids lock starvation when multiple processes save back-to-back under load.
+    Atomics.wait(lockSleepBuf, 0, 0, 2 + Math.floor(Math.random() * 6));
   }
-  try { return fn(); } finally { fs.rmSync(lock, { force: true, maxRetries: 5, retryDelay: 20 }); }
+  try { return fn(); } finally {
+    for (let i = 0; i < 5; i++) {
+      try {
+        if (fs.readFileSync(lock, "utf8") === token) fs.rmSync(lock, { force: true, maxRetries: 5, retryDelay: 20 });
+        break;
+      } catch (e) {
+        const code = (e as NodeJS.ErrnoException).code;
+        if (code === "ENOENT") break;
+        if (process.platform === "win32" && (code === "EBUSY" || code === "EPERM") && i < 4) Atomics.wait(lockSleepBuf, 0, 0, 10);
+        else break;
+      }
+    }
+  }
 }

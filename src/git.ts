@@ -304,18 +304,26 @@ export async function sharedCommits(repo: string, branch: string, other: string)
 /** Merges the task branch into the repo's current branch. Refuses uncommitted changes to tracked files (untracked ones are safe: git will not overwrite one); a conflict is aborted, leaving the repo as it was. */
 export async function mergeTask(repo: string, branch: string, beforeMerge?: () => void): Promise<void> {
   if (await gitRaw(repo, ["status", "--porcelain", "--untracked-files=no"])) throw new Error("The repo has uncommitted changes. Commit or stash them, then merge.");
+  if (await git(repo, ["rev-parse", "-q", "--verify", "MERGE_HEAD"]).then(() => true, () => false)) {
+    throw new Error("A merge is already in progress in the main checkout. Finish or abort it, then merge.");
+  }
+  const branchTip = await git(repo, ["rev-parse", "--verify", `${branch}^{commit}`]);
   beforeMerge?.();
   try {
-    await git(repo, ["merge", "--no-ff", "--no-edit", branch]);
+    await git(repo, ["merge", "--no-overwrite-ignore", "--no-ff", "--no-edit", branch]);
   } catch (e) {
     const said = (e as Error).message.split("\n").slice(0, 6).join("\n");
     let abortErr: string | undefined;
-    const hasMergeHead = await git(repo, ["rev-parse", "-q", "--verify", "MERGE_HEAD"]).then(() => true, () => false);
-    if (hasMergeHead) {
-      try {
-        await git(repo, ["merge", "--abort"]);
-      } catch (ae) {
-        abortErr = (ae as Error).message.split("\n").slice(0, 4).join("\n");
+    const mergeHead = await git(repo, ["rev-parse", "-q", "--verify", "MERGE_HEAD"]).catch(() => "");
+    if (mergeHead) {
+      if (mergeHead !== branchTip) {
+        abortErr = "another merge is already in progress";
+      } else {
+        try {
+          await git(repo, ["merge", "--abort"]);
+        } catch (ae) {
+          abortErr = (ae as Error).message.split("\n").slice(0, 4).join("\n");
+        }
       }
     } else {
       const leftover = await gitRaw(repo, ["status", "--porcelain", "--untracked-files=no"]).catch(() => null);
@@ -365,7 +373,7 @@ export async function addWorktree(repo: string, worktree: string, branch: string
       // The hook's own reason is git's last output; its first lines are the checkout's progress.
       return `The task's worktree was made, but git reported an error after checking it out (a hook, perhaps):\n\n${said.split("\n").filter((l) => l.trim()).slice(-3).join("\n")}`;
     }
-    await git(repo, ["worktree", "remove", "--force", worktree]).catch(() => undefined); // registered or not, depending on where git stopped
+    await git(repo, ["worktree", "remove", "-f", "-f", worktree]).catch(() => undefined); // registered or not, depending on where git stopped
     // Retried as in discardWorktree: on Windows a virus scanner or the indexer can hold a file just written for a moment.
     const left = await fs.promises.rm(worktree, { recursive: true, force: true, maxRetries: 6, retryDelay: 200 })
       .then(() => "", () => `\n\nEntomatical could not delete ${worktree}; delete it before the next Start.`);
@@ -482,11 +490,38 @@ export function inWorktreeRoot(repo: string, folder: string, dirs = [".entomatic
   });
 }
 
+/**
+ * F181: what a card's branch held, read just before the branch is deleted (discardWorktree), for the Done-card index: its tip, and the
+ * files of the commits made on it. The branch's own reflog says which those are ("commit: …" and "commit (amend): …"), so a merge of
+ * the target, or a fast-forward onto it, adds none of the target's files. Read-only; a branch with no commit of its own leaves no record.
+ */
+export interface BranchRecord { commit: string; files: string[] }
+const branchRecords = new Map<string, BranchRecord>();
+const branchKey = (repo: string, branch: string) => `${path.resolve(repo)}\n${branch}`;
+/** The record of a branch deleted in this window, once: the card that is Done takes it for its index line. */
+export function takeBranchRecord(repo: string, branch: string): BranchRecord | undefined {
+  const key = branchKey(repo, branch), record = branchRecords.get(key);
+  branchRecords.delete(key);
+  return record;
+}
+async function recordBranch(repo: string, branch: string): Promise<void> {
+  const ref = `refs/heads/${branch}`;
+  const tip = await git(repo, ["rev-parse", "--verify", "--quiet", ref]);
+  const own = [...new Set((await git(repo, ["reflog", "show", "--format=%H%x09%gs", ref])).split(/\r?\n/)
+    .flatMap((line) => { const [sha, what = ""] = line.split("\t"); return /^commit(?: \(amend\))?: /.test(what) ? [sha] : []; }))].slice(0, 150);
+  if (!tip || !own.length) return;
+  const files = [...new Set((await git(repo, ["-c", "core.quotePath=false", "show", "--no-renames", "--format=", "--name-only", ...own])).split(/\r?\n/).filter(Boolean))];
+  branchRecords.delete(branchKey(repo, branch));
+  branchRecords.set(branchKey(repo, branch), { commit: tip, files: files.slice(0, 200) });
+  while (branchRecords.size > 64) branchRecords.delete(branchRecords.keys().next().value as string); // records nobody took (a refused start)
+}
+
 /** Removes a task's worktree folder and branch. Only folders under <repo>\.entomatical\wt are ever removed. */
 export async function discardWorktree(repo: string, worktree: string, branch: string, legacySpeech = false): Promise<void> {
   // Audit of 3 December 2026, finding 2: only a card's own branch is ever deleted, never "main" or a name git would take as an option.
   if (typeof branch !== "string" || !/^task\/[A-Za-z0-9_-]{1,128}$/.test(branch)) throw new Error(`${JSON.stringify(String(branch).slice(0, 60))} is not a card's branch (task/<id>), so nothing was deleted.`);
   if (!inWorktreeRoot(repo, worktree, [legacySpeech ? ".entomatical-speech" : ".entomatical"])) throw new Error(`${worktree} is not a task worktree of this repo.`);
+  await recordBranch(repo, branch).catch(() => undefined); // F181: never in the way of the delete
   // May fail: already gone, locked or in use. The steps below finish the job or throw. No global prune: it would also drop the user's
   // own worktrees on a drive that is not mounted; remove --force already clears this folder's entry when the folder is missing.
   // The shared node_modules link goes first, so no delete below can reach through it into the main checkout's packages.

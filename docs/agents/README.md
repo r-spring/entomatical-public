@@ -103,7 +103,7 @@ Read verbs need no rights. Write verbs drop a request in `.entomatical/inbox/` a
 A request the board has not started by then is withdrawn, and nothing is done. A request the board has started is not withdrawn: the board carries it out, and `board.js` keeps waiting for the answer, up to 10 minutes after the start.
 When `board.js` gives up it prints `no answer yet: <what happened>` and exits 2. This is not a refusal. The text says whether the board had started on the request: if it had, do not send it again, and check with `list --mine` or `show <id>`. The MCP tools give the same text, starting with `no answer yet:`.
 Repeating the same add from the same session reads the original request's answer. When the board stopped while it handled the first one (a window reload), the repeat is answered `refused: Request … was being handled when the board stopped; whether it took effect is uncertain …`: the card may exist, so check `list --mine` before you add again. Once you have read an answer, another add creates new work. A refusal prints `refused: <why>`
-and exits 1: the board answered and did not carry the request out. Write verbs other than `send`, `receive`, `rebind`, `screen`, `type`, `turn-done`, `submit`, `readiness` need a card with delegation rights, and every write needs your own bound session.
+and exits 1: the board answered and did not carry the request out. Write verbs other than `send`, `receive`, `rebind`, `screen`, `type`, `turn-done`, `submit`, `readiness`, `stop`, `start`, `resume`, `cancel` and the card verbs of F187 (`focus`, `rename`, `mark-done` and the rest of the card menu) need a card with delegation rights, and every write needs your own bound session.
 
 | Verb | Flags | Example |
 |---|---|---|
@@ -116,11 +116,18 @@ and exits 1: the board answered and did not carry the request out. Write verbs o
 | `watch` | `--mine`; never exits; one line per change of a card's record, several a turn | `board.js watch --mine` |
 | `listen` | — ; an orchestrator in the Claude Code panel runs it under Claude Code's Monitor tool (F132). Prints each notice the board would type into a terminal, as it comes; never exits; the newest listener is the card's, and an older one ends; arm it again when the Monitor expires | `board.js listen` |
 | `events` | `<id\|self>`, `--from N` | `board.js events self --from 40` |
+| `search` | `"<words>"`, `[--n 5]`, `[--files a,b]`, `[--json]`; Done cards related to the words, best first, from the Done-card index (F181) | `board.js search "parser F89"` |
+| `index` | `[--rebuild]`; writes the Done-card index if it is missing (F181) | `board.js index` |
 | `add` | `--title T` and `--prompt-file F` (or `--prompt T`); `--parent id`, `--account A`, `--runtime claude\|codex\|grok\|antigravity`, `--model M`, `--effort E`, `--permission P`, `--rule-file F.json` or `--autoRule`, `--after a,b`, `--start auto\|manual`, `--json`, `--may-open` (or `--orchestrator`), `--role judge\|scribe\|research`, `--judge`, `--watch id,id` | `board.js add --title "Fix parser" --prompt-file p.md --runtime codex --model gpt-6.1-sol --rule-file rule.json` |
 | `send` | `<id>` `--text-file F` or `--text T` | `board.js send 744cc3 --text "Step 2 is merged."` |
 | `receive` | Collect your card's pending messages, direct messages first. Safe to call during a turn. | `board.js receive` |
 | `mcp` | Start the card's stdio MCP server. `board_send({id, text})` and `board_receive({})` use the same inbox as the CLI. | `board.js mcp` |
 | `stop` / `start` / `resume` / `cancel` | `<id>`; any card of the board when you are told to (F153): `start` is `resume`, and also starts a card that never ran; on a card you do not hold the board acts as the user's terminal does and tells its holder; not a governed run's card | `board.js stop 5c41bc` |
+| `cancel-card` | `<id>`; the same as `cancel` (F187) | `board.js cancel-card 5c41bc` |
+| `focus` | `<id>`; the card's Focus button, on any card of the board (F187); a card whose terminal is inside the card gets it focused on the board | `board.js focus 5c41bc` |
+| `rename` | `<id>` `--title T` (required); the card menu's Rename without its input box | `board.js rename 5c41bc --title "Parser fix"` |
+| `switch-account` | `<id>`, `--account A` (without it the user picks); the menu's Switch account | `board.js switch-account 5c41bc --account "Codex · Work"` |
+| `mark-done` / `reopen` / `finish` / `merge` / `delete-task` / `discard-worktree` / `write-handoff` / `generate-title` / `new-subtask` / `asana-task` / `obsidian-note` / `create-pull-request` / `pause-run` / `resume-run` / `stop-run` / `archive-run` / `allow-delegation` | `<id>`; the card menu's item of that name, on any card of the board, as the user's click (F187, op `ui`). Finish, Merge, Delete task, Discard worktree, Stop run, Archive run, Create Pull Request, the pickers and New subtask ask the user, and the answer says so; the holder is told. Refused when the menu would not offer it for that card, in a governed run, and for ending your own card or one you hold (use `done`, `integrate`, `cancel`, `finish self`). `finish <id>` keeps its meaning below and is the Finish button only where that refuses you | `board.js mark-done 5c41bc` |
 | `done` / `adopt` | `<id>`; only a card you hold (adopt: one you may take) | `board.js done 5c41bc` |
 | `claim` | `<id>` `--reason T`; the card's holders finished (see below) | `board.js claim 5b3cc6 --reason "run 9126b7 is done; I cancel its leftover"` |
 | `claim-tree` | `<root>` `--reason T`; every open card a finished or idle run left behind | `board.js claim-tree 9126b7 --reason "superseded by this run"` |
@@ -131,7 +138,7 @@ and exits 1: the board answered and did not carry the request out. Write verbs o
 | `note` | `"<text>"` | `board.js note "Plan ready for review"` |
 | `plan` | `--caps-file F.json`, `--policy-file F.json` | `board.js plan --caps-file caps.json --policy-file policy.json` |
 | `switch` | `<id>` `--account A` | `board.js switch 1a2b3c --account "Codex · Work"` |
-| `finish` | `self`: your own run, reviewed when the turn ends. `<id>` (F120): the root of an approved run closes a card of its run or of the user's whose work is in the target already (in Review, session ended, clean worktree, every commit landed); only its worktree and branch are removed, nothing is merged or pushed | `board.js finish self`, `board.js finish 5c41bc` |
+| `finish` | `self`: your own run, reviewed when the turn ends. `<id>` (F120): the root of an approved run closes a card of its run or of the user's whose work is in the target already (in Review, session ended, clean worktree, every commit landed); Meta Lord triggers full monitored Finish and accepts `[--tests-skipped T]` | `board.js finish self`, `board.js finish 5c41bc` |
 | `screen` | `<id>`, `--lines N` (1–500); any ancestor, orchestrator or not | `board.js screen 5c41bc --lines 60` |
 | `type` | `<id>`, `--text T` or `--text-file F`, `--key K` (repeatable: `escape`, `ctrl-c`, …), `--enter`, `--override`; refused if the user typed there since your last `screen` | `board.js type 5c41bc --key escape --text "yes" --enter` |
 | `turn-done` | — ; only your own Grok or Antigravity card terminal while it is Running (works with the orchestrator off); moves it to Review, not Interrupted; Enter typed in the terminal runs it again | `board.js turn-done` |
@@ -140,7 +147,11 @@ and exits 1: the board answered and did not carry the request out. Write verbs o
 | `readiness` | governed run only: `[<id>\|self]`; read-only. A child: can it be integrated; the root: what blocks the user's Finish | `board.js readiness self` |
 | `council` | governed root with a council only: `convene <checkpoint>`, `reconcile <checkpoint> --file F.json`, `retry <checkpoint> <member>`, `show [<checkpoint>]` | `board.js council convene final` |
 | `overview` | governed run only: `[<root>\|self]`, `--since <seq>`; JSON brief, project state and the material events after your cursor | `board.js overview --since 42` |
-| `discard` | `<id>`: always refused to agents; ask the user | — |
+| `read` | `<id>`, `[--turns N]`; card goal, recent turns, last reply, terminal tail, diff stat and check status | `board.js read 5c41bc --turns 5` |
+| `elrond` | Meta Lord only: `<id>`, `--question T` (or `--question-file`), `[--draft T]`; invisible Council of Elrond review | `board.js elrond 5c41bc --question "Needs another prompt?"` |
+| `park` | Meta Lord only: `<id>`, `[--note T]`, `[--tests-skipped T]`; mark card verified/handled so Meta Lord stops re-poking it | `board.js park 5c41bc --note "Verified complete"` |
+| `approve` / `deny` | `<id>`; approve a plan preview or a takeover request that waits on the user, or deny a takeover request. Any card, when the user tells it to (F188): never its own run's request, and not in or into a governed run; it need not hold the card. Meta Lord answers as before | `board.js approve 5c41bc` |
+| `discard` | `<id>`: always refused to agents (unless Meta Lord with Allow Discard enabled); ask the user | — |
 | `reload-windows` | — (reloads every Entomatical window and ends their sessions; only when told to) | `board.js reload-windows` |
 
 A `--rule-file` holds `{ "commands": ["test"], "doneWhen": "…", "goal": "…" }`; each command must be a `workflows/checks.json` name
@@ -171,12 +182,16 @@ For a SuperGrok parity run, refresh Accounts and check the selected profile’s 
 | Grok, Antigravity | only ids the account **last advertised** (`models` shows them with the account and "last seen") | its advertised thought levels | `ask`, `bypass` |
 
 Before a Grok or Antigravity account has advertised anything, a model or effort is kept and checked when the session opens; an
-unknown one fails that card. Unattended cards have nobody to answer prompts: `ask` stops at the first tool request. Orchestrated cards
-default to Bypass; a Grok or Antigravity child given a mode it lacks gets `ask`, never something wider.
+unknown one fails that card. A Claude or Codex card the board runs is in the terminal inside its card, never out of sight (the user,
+8 December 2026): the user can watch it and type there, and `board.js screen <id>` and `board.js type <id>` reach it while its turn runs. The session ends a few seconds after each turn; its last screen stays on the card, and the next follow-up resumes the conversation in a new terminal. Nobody waits at its
+prompt, though: in `ask` it stops at its first tool request, in Needs you, and its parent is told. A Grok or Antigravity card the board
+runs is unattended over ACP: in `ask` its request is raised to its parent and refused. Orchestrated cards default to Bypass; a Grok or
+Antigravity child given a mode it lacks gets `ask`, never something wider.
 
 ## Run approval: caps and policy
 
 `board.js plan` proposes your plan; the user approves it once for the whole tree. Only the root sends caps or policy.
+No Allow delegation is needed first (F189): a card of the user's own becomes a run's root when it sends `plan`, and a card another card opened becomes a coordinator of its opener's approved run when it sends `add`.
 
 - **Caps file** (`capsFile` in the schema): `{ "open": 4, "total": 600, "depth": 4 }`. Keys `open`, `total`, `depth` (≤ 8),
   `followUps`, `pending`, `watchers`, `perWatcher`, `pointsFiveHour`, `points`, `mayClaim` (0 or 1); whole numbers ≥ 0. Omitted keys keep their value.
@@ -337,22 +352,3 @@ OS filesystem or network sandbox**. Keep live privileged operations out of an
 unattended preparation plan. Preparing a report does not establish live device
 acceptance. V2 uses governed review; the legacy standing `judge`/`scribe` plan
 fields remain available in v1.
-
-## Improve prompt (compile stage)
-
-**Improve prompt** turns the current task-box text and the latest confirmed clarification answers into one execution prompt. The model returns a task record (`TaskRecord` in `src/task-record.ts`). Entomatical renders the prompt from that record (`renderExecutionPrompt` in `src/compile.ts`) and shows it for review. Apply writes it into the box; Restore and Keep are the other choices. A consequential contradiction comes back unfinished, with the conflicts listed, and Apply stays unavailable.
-
-Current contract, named in code rather than by line:
-
-- Prompt version `compile-2026-11-29-c5` (`COMPILE_PROMPT_VERSION` in `src/compile.ts`). The instruction text is recorded in [../refinement-prompt.md](../refinement-prompt.md).
-- `isComplex` chooses XML for a complex task and one paragraph of prose for a simple one. Markdown and JSON renderings exist only in the comparison harness `eval/compile-format/`; the extension does not send them.
-- `validTaskRecord` and `TASK_RECORD_SCHEMA` (`src/task-record.ts`) accept or reject the record. `preservationCheck` and `structuralEditingCheck` (`src/compile-check.ts`) run on the rendered text. A preservation failure leaves the draft unchanged. Dropped anchors are shown; they do not block.
-- Permissions in the prompt are recorded boundaries (`Authorized:`, `Requires confirmation:`, `Not authorized:`). An effort level or permission written into the prompt does not change the task's model, effort or permission mode.
-- Apply changes the task box. Add task sends the improved text and clears the result.
-- The compile call goes through the provider CLI. There is no pre-execution token estimate. The receipt records the usage the CLI reports.
-
-### Token counting
-
-The design notes point at a token-counting endpoint for estimates before the call. Entomatical has no API-key path for that endpoint, so those estimates are not available. Per-call usage is the CLI's reported usage on the compile receipt.
-
-The October 2026 design note and its trial outputs are not in this public tree. The comparison harness is `eval/compile-format/`.

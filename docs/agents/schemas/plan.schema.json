@@ -356,7 +356,7 @@
       "minLength": 1
     },
     "permission": {
-      "description": "What the card may do without asking. Claude: ask, edits, auto or bypass. Codex: ask, auto or bypass. Grok and Antigravity: ask or bypass. Headless steps have nobody to answer a prompt, so ask stops a step at its first tool request.",
+      "description": "What the card may do without asking. Claude: ask, edits, auto or bypass. Codex: ask, auto or bypass. Grok and Antigravity: ask or bypass. Nobody waits at a step's prompt, so ask stops a step at its first tool request: a Claude or Codex step waits in Needs you, in the terminal inside its card; a Grok or Antigravity step's request is refused.",
       "enum": [
         "ask",
         "edits",
@@ -414,7 +414,7 @@
         },
         "avoid": {
           "$ref": "#/$defs/nameList",
-          "description": "Paths the worker must not touch, put in the prompt's \"Do not touch:\" line. The prompt always adds: never push, merge into main, or change settings or CLAUDE.md."
+          "description": "Paths the worker must not touch, put in the prompt's \"Do not touch:\" line. The prompt always adds: never push, merge into main, or change settings, AGENTS.md or CLAUDE.md."
         },
         "checks": {
           "$ref": "#/$defs/nameList",

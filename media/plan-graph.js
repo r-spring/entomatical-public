@@ -80,8 +80,10 @@
         const ids = allIds.filter((id) => id !== step.id && !afterSet.has(id));
         for (const id of ids) { const option = element("option", id); option.value = id; select.append(option); }
         const wanted = previous.get(`Dependency for ${step.id}`);
-        if (wanted && !ids.includes(wanted)) { const option = element("option", `${wanted} (no longer available)`); option.value = wanted; select.append(option); }
-        if (wanted) select.value = wanted;
+        if (wanted && !afterSet.has(wanted)) {
+          if (!ids.includes(wanted)) { const option = element("option", `${wanted} (no longer available)`); option.value = wanted; select.append(option); }
+          select.value = wanted;
+        }
         select.disabled = !ids.length;
         const canAdd = () => ids.includes(select.value);
         const addBtn = button(`Add dependency to ${step.id}`, () => {

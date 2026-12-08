@@ -26,7 +26,7 @@ let hasBoard = false;
 // entomatical.asana.project is resource-scoped: read it for the board's folder, or VS Code logs a warning on every read.
 const settingsFor = () => vscode.workspace.getConfiguration("entomatical", vscode.workspace.workspaceFolders?.[0]?.uri);
 const project = () => projectGid(settingsFor().get<string>("asana.project", "") ?? "");
-const asanaActive = () => !["obsidian", "none"].includes(settingsFor().get<string>("contextSource", "asana") ?? "asana");
+const asanaActive = () => !["obsidian", "github", "none"].includes(settingsFor().get<string>("contextSource", "asana") ?? "asana");
 export const asanaSnapshot = () => snapshot && snapshot.project === project() ? snapshot : undefined;
 const isCurrent = (request: AsanaRequest) => request.generation === generation && request.project === project();
 const staleSelection = () => new Error("The Asana selection expired. Refresh and pick again.");
@@ -91,9 +91,12 @@ export function registerAsana(context: vscode.ExtensionContext, board: Board | u
     vscode.commands.registerCommand("entomatical.asanaProject", () => report(chooseProject())),
     vscode.commands.registerCommand("entomatical.asanaRefresh", () => report(refreshAsana())));
   if (board) {
+    const before = board.beforeStart;
     board.beforeStart = async (task) => {
       board.startContext.delete(task.id);
-      const gid = task.asana?.gid;
+      await before?.(task);
+      const live = typeof board.get === "function" ? board.get(task.id) : task;
+      const gid = live && live.createdAt === task.createdAt ? live.asana?.gid : undefined;
       if (!gid) return;
       try {
         const asana = await client();
@@ -200,7 +203,8 @@ export async function pickAsanaLink(board: Board, task: Task): Promise<void> {
   const current = cardWithLink(board, task, linked);
   if (!current) throw new Error("The card's Asana link changed. Open Asana task again.");
   await linkAsana(board, current, { project: shown.project, generation: shown.generation, choice: pick.gid });
-  if (task.sessionId) void vscode.window.showInformationMessage(`Entomatical: linked to "${task.asana?.name}". This session already started, so its context was not sent; Finish still adds a comment there.`);
+  const updated = board.get(current.id) ?? current;
+  if (updated.sessionId) void vscode.window.showInformationMessage(`Entomatical: linked to "${updated.asana?.name}". This session already started, so its context was not sent; Finish still adds a comment there.`);
 }
 
 /** After Finish or Merge: a comment with the session's last reply on the linked Asana task. A failure is a warning, never a stop. */

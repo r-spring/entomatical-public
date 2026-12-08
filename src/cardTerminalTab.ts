@@ -1,10 +1,19 @@
 import * as vscode from "vscode";
 import type { CardTerminals } from "./cardTerminal";
 
+/** The tab's name: the CLI that runs in it, then the card's title. Only a Grok card opens this tab (the "start" case in extension.ts). */
+export const cardTabName = (provider: string | undefined, title: string) => `${provider === "grok" ? "Grok" : "agy"} · ${title}`;
+
+const renames = new WeakMap<vscode.Terminal, vscode.EventEmitter<string>>();
+/** Renames a tab cardTerminalTab made: the card's title can come after the start (the Title helper), or change (Rename). */
+export function renameCardTab(tab: vscode.Terminal, name: string) {
+  renames.get(tab)?.fire(name);
+}
+
 /** Display the board-owned PTY in a terminal editor. Its generation identifies this specific launch. */
-export function cardTerminalTab(terms: CardTerminals, id: string, generation: string, title: string) {
-  const write = new vscode.EventEmitter<string>(), exit = new vscode.EventEmitter<number | void>();
-  const subscriptions: vscode.Disposable[] = [write, exit];
+export function cardTerminalTab(terms: CardTerminals, id: string, generation: string, name: string) {
+  const write = new vscode.EventEmitter<string>(), exit = new vscode.EventEmitter<number | void>(), rename = new vscode.EventEmitter<string>();
+  const subscriptions: vscode.Disposable[] = [write, exit, rename];
   const resize = ({ columns, rows }: vscode.TerminalDimensions) => {
     const c = Math.min(500, Math.max(2, Math.floor(columns)));
     const r = Math.min(500, Math.max(2, Math.floor(rows)));
@@ -13,10 +22,10 @@ export function cardTerminalTab(terms: CardTerminals, id: string, generation: st
   };
   const dispose = () => { for (const sub of subscriptions.splice(0)) sub.dispose(); };
   try {
-    return vscode.window.createTerminal({
-      name: `agy · ${title}`, location: { viewColumn: vscode.ViewColumn.Active }, isTransient: true,
+    const tab = vscode.window.createTerminal({
+      name, location: { viewColumn: vscode.ViewColumn.Active }, isTransient: true,
       pty: {
-        onDidWrite: write.event, onDidClose: exit.event,
+        onDidWrite: write.event, onDidClose: exit.event, onDidChangeName: rename.event,
         open(size: vscode.TerminalDimensions | undefined) {
           let snapshot;
           try { snapshot = terms.attach(id); } catch { exit.fire(); dispose(); return; }
@@ -42,5 +51,7 @@ export function cardTerminalTab(terms: CardTerminals, id: string, generation: st
         },
       },
     });
+    renames.set(tab, rename);
+    return tab;
   } catch (error) { dispose(); throw error; }
 }

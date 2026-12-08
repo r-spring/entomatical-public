@@ -57,8 +57,9 @@ function icon(name) {
   return tpl.cloneNode(true);
 }
 
-// The five statuses in the order every look shows them. The keys are the stored statuses; the colour comes from cls (ui.css sets --c).
-const STATUS_ORDER = ["needs-input", "review", "running", "queued", "done"];
+// The five statuses in the order every look shows them (the user, 8 December 2026: Queued, Running, Review, Needs you, Done; Needs you
+// came first before). The keys are the stored statuses; the colour comes from cls (ui.css sets --c).
+const STATUS_ORDER = ["queued", "running", "review", "needs-input", "done"];
 const STATUS_INFO = {
   "needs-input": { word: "Needs you", icon: "alert", cls: "s-needs" },
   review: { word: "Review", icon: "eye", cls: "s-review" },
@@ -103,7 +104,16 @@ const providerKey = (t) => t.provider || "claude";
 // F143: the last six letters and digits of the session id, as the card's session label shows them.
 const sessionShort = (t) => (t.sessionId || t.providerPanel?.conversation || "").replace(/[^a-z0-9]/gi, "").slice(-6).toUpperCase();
 
-/** Who runs the card: a provider initial, then (short) provider and model, or (full) also effort and account. mini: the initial only. */
+// The agent line's model (the user, 8 December 2026: "fable → claude-fable-5-2" says one thing twice): the model's name and version, then
+// its effort, "Fable 5.2 - ExtraHigh". The name is the host's sessionModelLabel (src/models.ts modelLabel); an id with no known shape
+// shows as it is. An Antigravity id that carries its effort (gemini-4-neon-high) gives the effort. Session details keep the exact id (F92).
+const EFFORT_NAMES = { low: "Low", medium: "Medium", high: "High", xhigh: "ExtraHigh", max: "Max" };
+function agentModel(t) {
+  const effort = t.effort || (t.provider === "antigravity" ? AGY_EFFORT_IN_ID.exec(t.runModel || t.model || "")?.[1] : "");
+  return [t.sessionModelLabel || t.runModel || t.model, effort && (EFFORT_NAMES[effort] || effort)].filter(Boolean).join(" - ");
+}
+
+/** Who runs the card: a provider initial, then (short) provider, model and effort, or (full) also the account. mini: the initial only. */
 function agentTag(t, how) {
   const provider = providerLabel(t), key = providerKey(t);
   const badge = el("span", { className: "pb", title: provider, textContent: provider[0] });
@@ -112,7 +122,8 @@ function agentTag(t, how) {
     tag.dataset.provider = key;
     return tag;
   }
-  const model = modelText(t), rest = (how === "full" ? [t.effort && `${t.effort} effort`, t.account] : []).filter(Boolean);
+  const agyOrch = typeof agyOrchestratorSummary === "function" ? agyOrchestratorSummary(t.agyOrchestrator) : "";
+  const model = agentModel(t), rest = (how === "full" ? [agyOrch, t.account] : []).filter(Boolean);
   const text = [provider, model, ...rest].filter(Boolean).join(" · ");
   // The text is cut with an ellipsis in a narrow tile; the tooltip keeps all of it. The model is in the provider's colour too.
   const label = el("span", { title: text }, el("span", { className: "provider-name", textContent: provider }),
@@ -168,6 +179,10 @@ function applyAppearance(a) {
     if (!value || /[;{}]/.test(value) || (window.CSS?.supports && !CSS.supports("color", value))) continue;
     for (const name of c.vars || []) setVar(name, value);
     for (const [name, tpl] of Object.entries(c.derive || {})) setVar(name, String(tpl).split("$").join(value));
+    if (typeof c.flag === "string" && /^[a-z]\w*$/i.test(c.flag)) {
+      body.dataset[c.flag] = "1";
+      appearanceData.push(c.flag);
+    }
   }
   for (const [name, value] of Object.entries(a?.vars || {})) if (typeof value === "string" && !/[;{}]/.test(value)) setVar(name, value);
   for (const [name, value] of Object.entries(a?.data || {})) {

@@ -104,8 +104,18 @@ export function claudeCommand(binary: string, args: string[], env: NodeJS.Proces
   if (platform !== "win32") return { file: binary, args };
   const file = findProgram(binary, env, platform, false) ?? findProgram(binary, env, platform, true) ?? programPath(binary, env, platform);
   if (!/\.(cmd|bat)$/i.test(file)) return { file, args };
+  const cli = path.win32.join(path.win32.dirname(file), "node_modules", "@anthropic-ai", "claude-code", "cli.js");
+  if (fs.existsSync(cli)) {
+    const node = findProgram("node", env, platform, false);
+    if (node) return { file: node, args: [cli, ...args] };
+  }
   if (args.every((a) => !/["%\r\n]/.test(a))) return programCommand(file, args, env, platform);
-  return { file: programPath("cmd.exe", env, platform), args: ["/d", "/c", file, ...args] };
+  const escapeCmdArg = (arg: string) => {
+    if (/[\r\n]/.test(arg)) throw new Error("Arguments passed to a .cmd program cannot contain newlines.");
+    const quoted = `"${arg.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, "$1$1")}"`;
+    return quoted.replace(/[()%!^"<>&|]/g, "^$&").replace(/[()%!^"<>&|]/g, "^$&");
+  };
+  return { file: programPath("cmd.exe", env, platform), args: ["/d", "/s", "/c", `"${[`"${file}"`, ...args.map(escapeCmdArg)].join(" ")}"`], verbatim: true };
 }
 
 /** Only the current CLI response can confirm an attempted login. */
@@ -151,21 +161,24 @@ export async function authStatus(configDir: string, binary?: string): Promise<Ac
 // answer, so the account vanished and its cards could not start ("Account … is not available") until the 15-minute poll.
 export const authStatusFile = () => path.join(USAGE_DIR, "auth-status.json");
 let statusCache: Map<string, AccountStatus> | undefined;
-const readAuthStatuses = (): Map<string, AccountStatus> => {
+type AuthStatusRead = { ok: true; map: Map<string, AccountStatus> } | { ok: false; missing: boolean };
+const readAuthStatuses = (): AuthStatusRead => {
   const map = new Map<string, AccountStatus>();
   try {
     const parsed = JSON.parse(fs.readFileSync(authStatusFile(), "utf8"));
     if (Array.isArray(parsed)) {
       for (const s of parsed as AccountStatus[]) if (typeof s?.configDir === "string") map.set(s.configDir, s);
     }
-  } catch { /* none saved yet */ }
-  return map;
+    return { ok: true, map };
+  } catch (e) {
+    return { ok: false, missing: (e as NodeJS.ErrnoException)?.code === "ENOENT" };
+  }
 };
 const lastStatus = () => {
-  const file = authStatusFile();
-  const fresh = readAuthStatuses();
-  if (fresh.size || fs.existsSync(file)) statusCache = fresh;
-  else statusCache ??= fresh;
+  const res = readAuthStatuses();
+  if (res.ok) statusCache = res.map;
+  else if (res.missing) statusCache = new Map();
+  else statusCache ??= new Map();
   return statusCache;
 };
 const saveStatuses = (map: Map<string, AccountStatus>) => {
@@ -173,16 +186,23 @@ const saveStatuses = (map: Map<string, AccountStatus>) => {
 };
 /** Updates one folder's cached auth status via read-modify-write so another window's sign-out is never clobbered. */
 export const setAuthStatus = (configDir: string, status: AccountStatus) => {
-  const current = readAuthStatuses();
+  const res = readAuthStatuses();
+  if (!res.ok && !res.missing) {
+    (statusCache ??= new Map()).set(configDir, status);
+    return;
+  }
+  const current = res.ok ? res.map : new Map<string, AccountStatus>();
   current.set(configDir, status);
   statusCache = current;
   saveStatuses(current);
 };
 /** After a sign-out or removal the folder's old login must not stand in for a check that fails (a new login in the same folder). */
 export const forgetAuthStatus = (configDir: string) => {
-  const current = readAuthStatuses();
-  const had = current.delete(configDir);
+  const res = readAuthStatuses();
   const hadCached = statusCache?.delete(configDir) ?? false;
+  if (!res.ok && !res.missing) return;
+  const current = res.ok ? res.map : new Map<string, AccountStatus>();
+  const had = current.delete(configDir);
   statusCache = current;
   if (had || hadCached) saveStatuses(current);
 };
@@ -494,10 +514,15 @@ export class RequestJournal {
   private load(): Map<string, RequestEntry> {
     const st = fs.statSync(this.file, { throwIfNoEntry: false }), stat = st ? `${st.size}:${st.mtimeMs}` : "";
     if (this.entries && stat === this.seenStat) return this.entries;
-    this.seenStat = stat;
     const m = new Map<string, RequestEntry>();
-    let text = "";
-    try { text = fs.readFileSync(this.file, "utf8"); } catch { /* none yet */ }
+    let text = "", nextStat = stat;
+    if (st) {
+      try { text = fs.readFileSync(this.file, "utf8"); } catch (e) {
+        if ((e as NodeJS.ErrnoException)?.code !== "ENOENT") throw e;
+        nextStat = "";
+      }
+    }
+    this.seenStat = nextStat;
     this.torn = text !== "" && !text.endsWith("\n");
     for (const line of text.split("\n")) { if (!line) continue; try { const e = JSON.parse(line) as RequestEntry; m.set(e.nonce, { ...m.get(e.nonce), ...e }); } catch { /* a torn last line */ } }
     return (this.entries = m);

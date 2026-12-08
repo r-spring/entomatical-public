@@ -102,6 +102,7 @@ namespace Entomatical {
           h.Count++;
           if (!watched) h.Blocking++;
           if (h.Paths.Count < 5 && !h.Paths.Contains(shown)) h.Paths.Add(shown);
+          else if (shown == "." && h.Paths.Count > 0 && !h.Paths.Contains(".")) h.Paths[h.Paths.Count - 1] = ".";
         }
       } finally { CloseHandle(copy); }
     }

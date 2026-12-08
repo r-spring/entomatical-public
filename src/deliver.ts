@@ -102,7 +102,7 @@ export async function deliver(repo: string, worktree: string, branch: string, ti
       await assertTaskCheckout(worktree, branch, false);
       if (await git(repo, ["symbolic-ref", "--quiet", "HEAD"]) !== `refs/heads/${plan.target}`)
         return { refused: `The main checkout moved off ${plan.target}.`, ...also };
-      await git(repo, ["merge", "--ff-only", "-q", branch]);
+      await git(repo, ["merge", "--ff-only", "--no-overwrite-ignore", "-q", branch]);
     }
     catch (e) { return { refused: `Git would not fast-forward the main checkout: ${first(e)}`, ...also }; }
     const [changed, delivered] = await Promise.all([git(repo, ["diff", "--no-ext-diff", "--no-textconv", "--name-only", before, "HEAD"]), git(repo, ["rev-parse", "--short", "HEAD"])]);

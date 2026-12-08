@@ -123,7 +123,7 @@
         plan.reviewer = plan.reviewer?.permission === undefined ? {} : { permission: plan.reviewer.permission };
         for (const key of fields.slice(0, 3)) if (draft.reviewer[key]) plan.reviewer[key] = draft.reviewer[key];
       }
-      if (plan.judge && draft.judge) plan.judge = draft.judge;
+      if (plan.judge !== undefined && draft.judge !== undefined) plan.judge = draft.judge;
       if (plan.scribe && draft.scribe && typeof draft.scribe === "object") { if (draft.scribe.model) plan.scribe.model = draft.scribe.model; else delete plan.scribe.model; }
       for (const step of plan.steps) for (const key of fields) { if (draft.steps[step.id]?.[key]) step[key] = draft.steps[step.id][key]; else delete step[key]; }
       if (draft.order) plan.steps.sort((a, b) => draft.order.indexOf(a.id) - draft.order.indexOf(b.id));
@@ -479,7 +479,7 @@
       getDraft() { return draft ? copy(draft) : undefined; },
       getSelection() { return selection ? copy(selection) : undefined; },
       ready() { if (!selection) return; pending = false; render(); },
-      setPresets(next) { presetList = Array.isArray(next) ? next : []; if (presets && selection) { cancelConfirm?.(); presetKey = ""; presets.update({ presets: presetList, plan: sourceDraft() }); } },
+      setPresets(next) { presetList = Array.isArray(next) ? next : []; if (presets && selection) { cancelConfirm?.(); const plan = sourceDraft(); presetKey = JSON.stringify(window.PlanPresets.capture(plan)); presets.update({ presets: presetList, plan }); } },
       setDraft(next) {
         const isV2 = selection?.raw?.v === 2;
         if (!selection || !next || typeof next !== "object" || !next.defaults || (isV2 ? !next.inputs : !next.vars) || !next.steps || !next.reviewer) throw new Error("A complete plan setup draft is required.");

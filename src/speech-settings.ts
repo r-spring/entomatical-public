@@ -101,7 +101,7 @@ const CLOUD_MODEL_OWNERS: ReadonlyArray<[keyof typeof PROVIDERS, RegExp]> = [
  * Guard cloud `speech.model` against stale model names left over from another cloud provider:
  * if `configured` clearly belongs to a different cloud provider's model family, return `""` so the
  * selected provider uses its own default instead of failing with HTTP 400/404, while preserving the
- * user's stored setting on disk (CLAUDE.md rule 8).
+ * user's stored setting on disk (AGENTS.md rule 8).
  */
 export function cloudSpeechModel(provider: SpeechProvider, configured: string): string {
   const model = configured.trim();
@@ -159,7 +159,7 @@ async function buildSpeechOptions(config: vscode.WorkspaceConfiguration, secrets
   const local = isLocal ? (prefound ?? localSelection(config, provider)) : { executable: "", folder: "", modelPath: "", models: [] };
   if (isLocal && local.folder && !local.models.some(m => m.path === local.modelPath)) throw new Error(`Choose a ${provider === "parakeet" ? "Parakeet" : "Whisper"} model in Speech settings.`);
   return { provider, executable: local.executable, modelPath: local.modelPath,
-    language: config.get<string>("language", "en"), model: isLocal ? config.get<string>("model", "") : cloudSpeechModel(provider, config.get<string>("model", "")),
+    language: config.get<string>("language", "en"), model: isLocal ? "" : cloudSpeechModel(provider, config.get<string>("model", "")),
     silenceSeconds: config.get<number>("silenceSeconds", 4),
     parakeet: provider === "parakeet" ? {
       threads: config.get<number>("parakeetThreads", 4), useGpu: config.get<boolean>("parakeetUseGpu", true),
@@ -286,7 +286,7 @@ export function registerSpeechSettings(context: vscode.ExtensionContext) {
       const config = vscode.workspace.getConfiguration(PREFIX), chosen = engineOf(config, engine);
       discoverCache.clear();
       const items = localSelection(config, chosen).models.map(m => ({ label: m.label, description: m.path, path: m.path }));
-      if (!items.length) return vscode.commands.executeCommand("entomatical.configureLocalSpeech", chosen);
+      if (!items.length) { await vscode.commands.executeCommand("entomatical.configureLocalSpeech", chosen); return; }
       const selected = await vscode.window.showQuickPick(items, { title: chosen === "parakeet" ? "Parakeet model" : "Whisper model" });
       if (selected) await setWhisperModel(selected.path, chosen);
     }),

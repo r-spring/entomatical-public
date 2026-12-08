@@ -37,27 +37,28 @@ const vaultLine = (t) => t.vaultStatus ? el("div", { className: t.vault?.state =
 // A card's muted line. Its own function so the timer below can redraw just this text.
 const meta = (t, byId = renderTasksById) => {
   const parent = t.parentId ? (byId.get(t.parentId) ?? state.tasks.find((p) => p.id === t.parentId)) : undefined;
-  return [t.id, t.account || "~/.claude", modelText(t), t.effort && `${t.effort} effort`, t.permission && permissionLabel(t.provider, t.permission), t.adopted && "found running", t.merged && "merged", t.asana && `Asana: ${t.asana.name}`, t.obsidian && `Obsidian: ${t.obsidian.note}`, parent && `↳ ${parent.title}`, `started ${clock(t.createdAt)}`, ago(t.updatedAt)].filter(Boolean).join(" · ");
+  const agyOrch = typeof agyOrchestratorSummary === "function" ? agyOrchestratorSummary(t.agyOrchestrator) : "";
+  return [t.id, t.account || "~/.claude", modelText(t), t.effort && `${t.effort} effort`, agyOrch, t.permission && permissionLabel(t.provider, t.permission), t.adopted && "found running", t.merged && "merged", t.asana && `Asana: ${t.asana.name}`, t.obsidian && `Obsidian: ${t.obsidian.note}`, parent && `↳ ${parent.title}`, `started ${clock(t.createdAt)}`, ago(t.updatedAt)].filter(Boolean).join(" · ");
 };
 // The Quiet chip each task had when its summary or full card was last drawn (cardChips records it; null: none). The timer below compares
 // against it, because a summary row draws no chips and a card can be off screen, so the page itself cannot say what was shown.
 const quietShown = new Map();
 // An idle board posts nothing, so update the card ages each minute.
 setInterval(() => {
-  if (copyOnSelect?.holding()) { renderHeld = true; return; }
+  if (copyOnSelect?.holding()) { redrawHeld = true; return; }
   const byId = new Map(state.tasks.map((t) => [t.id, t]));
   paintAges(boardRoot);
   for (const cardEl of boardRoot.querySelectorAll(".card[data-task]")) {
     const t = byId.get(cardEl.dataset.task), m = t && cardEl.querySelector(".meta");
     if (m) m.textContent = meta(t, byId);
   }
-  // The Quiet chip (F80) counts up in place; appearing or going needs the card drawn again (render keeps focus and selection).
+  // The Quiet chip (F80) counts up in place; appearing, going, or crossing QUIET_LATE needs the card drawn again (render keeps focus and selection).
   let redraw = false;
   for (const [id, shown] of quietShown) {
     const t = byId.get(id), fresh = t ? quietChip(t) : null;
     if (!t) quietShown.delete(id);
     // Forgotten until drawn again, so a task no look draws asks for one redraw, not one a minute.
-    else if (!!shown !== !!fresh) { quietShown.delete(id); redraw = true; }
+    else if (!!shown !== !!fresh || (fresh && fresh.classList.contains("late") && fresh.textContent !== shown)) { quietShown.delete(id); redraw = true; }
     else if (fresh && fresh.textContent !== shown) {
       const escaped = typeof CSS !== "undefined" && CSS.escape ? CSS.escape(id) : id;
       for (const chip of boardRoot.querySelectorAll(`[data-id="${escaped}"] .chip.quiet, .card[data-task="${escaped}"] .d-meta .chip.quiet`)) {
@@ -66,10 +67,7 @@ setInterval(() => {
       quietShown.set(id, fresh.textContent);
     }
   }
-  if (redraw) {
-    if (copyOnSelect?.holding()) { redrawHeld = true; return; }
-    render();
-  }
+  if (redraw) render();
 }, 60_000);
 // UI-067: smooth 1-second updates for live-line elapsed seconds without rebuilding the DOM.
 function paintLiveSeconds(root) {
@@ -82,10 +80,13 @@ function paintLiveSeconds(root) {
 }
 setInterval(() => { if (typeof boardRoot !== "undefined") paintLiveSeconds(boardRoot); }, 1000);
 
-// F91 (hook/hook.js refusalStop): a headless Claude run stops itself when the same call is refused twice in one prompt, or 8 in a row.
-const REFUSAL_STOP_TIP = "This headless run needed approval. Open the session to give another instruction, or use Resume with Bypass.";
-const REFUSAL_RESUME_TIP = "Set this card to Bypass permissions and continue the same session: the calls refused before are allowed now.";
 const RUN_PLAN_NOW_TIP = "Run the plan this card wrote. It shows the steps first; nothing starts until you press Run.";
+// Plan first (F78; redesigned 8 December 2026): the planner's run on a card that was added and not started (planningOf, card-parts.js).
+const SHOW_PLANNING_TIP = "Bring back the planner's tab: what it was sent, each file it reads, its thinking and its answer as they stream in";
+const CANCEL_PLANNING_TIP = "Stop the planner. No plan file is written, and the card keeps Plan again and Start.";
+const PLAN_AGAIN_TIP = "Run the planner on this task again, in its own tab. A new plan replaces this card's earlier one, which moves to workflows/archive/.";
+const PLAN_ANSWERS_TIP = "Run the planner again with these answers, in its own tab.";
+const START_UNPLANNED_TIP = "Start this task as an ordinary session, without a plan. A planner still working on it is stopped.";
 const FINISH_TIP = "Close the session, commit, merge into the target branch (pushing to its remote first when one is configured), then delete the worktree. Stops the card's own work if it is still running, never another card's. Shows the plan first; stops and keeps the worktree if a step fails, and if a remote does not accept it, asks the task's session whether to fix the cause.";
 // F131: the card's conversation runs in an extension panel (Task.providerPanel), not in a terminal.
 const inProviderPanel = (t) => isAcpTask(t) && !!t.providerPanel && !t.cardTerminalStarted;
@@ -96,13 +97,14 @@ const REOPEN_TERMINAL_TIP = "Open this card's conversation again in a terminal o
 // The keys of the card's native right-click menu (package.json webview/context), read from the nearest data-vscode-context. The More
 // button opens the same menu.
 function cardContext(t) {
-  const canCreatePr = (columnOf(t) === "review" || columnOf(t) === "done") && !!t.branch && !t.discarded && !t.adopted && (!!state.github?.available || state.contextSource === "github");
-  return JSON.stringify({ webviewSection: "entomaticalTask", taskId: t.id, entomaticalDone: t.status === "done", entomaticalCanSwitch: t.status !== "done", entomaticalAsana: !!state.asana && t.status !== "done", entomaticalObsidian: (!!state.obsidian && state.contextSource === "obsidian" || !!t.obsidian) && t.status !== "done", entomaticalCanMerge: !!t.worktree && !t.adopted && !renderLiveSet.has(t.id), entomaticalCanFinish: !!t.worktree && !t.adopted, entomaticalCanCreatePr: canCreatePr,
+  const canCreatePr = (turnEnded(t) || columnOf(t) === "done") && !!t.branch && !t.discarded && !t.adopted && (!!state.github?.available || state.contextSource === "github");
+  return JSON.stringify({ webviewSection: "entomaticalTask", taskId: t.id, entomaticalDone: t.status === "done", entomaticalCanSwitch: t.status !== "done", entomaticalAsana: (!!state.asana || !!t.asana) && t.status !== "done", entomaticalObsidian: (!!state.obsidian && state.contextSource === "obsidian" || !!t.obsidian) && t.status !== "done", entomaticalCanMerge: !!t.worktree && !t.adopted && !renderLiveSet.has(t.id), entomaticalCanFinish: !!t.worktree && !t.adopted, entomaticalCanCreatePr: canCreatePr,
     entomaticalMaster: !!t.run, entomaticalPaused: !!t.paused,
     // F117: Make orchestrator, for a card of the user's own that is not one yet (Board.makeOrchestratorRefusal asks the same and decides).
     entomaticalCanOrchestrate: state.orchestratorEnabled !== false && !t.orchestrator && !t.openedBy && !t.planRun && !t.workflow && !t.role && !t.council && !t.governedBy && t.status !== "done",
     // F129: Write handoff, on any card whose session has started and that is not Done (the host refuses a Done card too).
     entomaticalCanAsk: !!t.sessionId && t.status !== "done",
+    entomaticalCanHandoffContinue: t.status !== "done" && !t.pendingHandoff && (!!t.sessionId || !!t.providerPanel || !!t.cardTerminalStarted),
     preventDefaultContextMenuItems: true });
 }
 
@@ -116,9 +118,17 @@ function statusLine(t) {
   if (t.memoryOom) return line("err", `A command was ended at the memory limit (${t.memoryOom.size})`);
   if (t.checks?.status === "error") return line("err", `Check failed: ${firstLine(t.checks.error)}`, `Check failed: ${t.checks.error}`);
   if (t.selfFinish?.error) return line("err", firstLine(t.selfFinish.error), t.selfFinish.error);
-  if (t.refusalStop && t.status === "needs-input") return line("warn", `Stopped after ${t.refusalStop.n} refused calls`);
+  if (t.repeatStop && t.status === "needs-input") return line("warn", `Paused: repeating ${t.repeatStop.tool} ×${t.repeatStop.n}`);
   if (t.plan && !t.approved) return line("warn", "Plan ready to approve");
   if (t.stepHold && t.status !== "done") return line("warn", `Needs you: ${t.stepHold}`);
+  // Plan first (F78): where the card's planner stands, while the task itself has not started.
+  const planning = planningOf(t);
+  if (planning === "failed") return line("err", `Planning failed: ${firstLine(t.planHelp.error)}`, `Planning failed: ${t.planHelp.error}`);
+  if (planning === "questions") return line("warn", "The planner asked you something");
+  if (planning === "written" && t.planReady) return line("warn", "Plan ready to run");
+  if (planning === "running") return line("live", "Planning in its own tab");
+  if (planning === "cancelled") return line("plain", "Planning cancelled");
+  if (planning === "written") return line("plain", "Its plan file is no longer in workflows/");
   if (t.waiting) return line("warn", `Waiting for ${providerLabel(t)} to start: answer the prompt in its terminal (Focus)`);
   if (t.takeoverAsk) return line("warn", `takeover asked by ${t.takeoverAsk.by}`);
   if (t.profile?.mode === "strict" && t.profileBlocked) return line("warn", `Profile ${t.profile.snapshot.name} r${t.profile.snapshot.revision} · blocked`);
@@ -138,6 +148,8 @@ function statusLine(t) {
   if (column === "running") return line("plain", "Working");
   if (column === "review") return t.reply ? line("plain", firstLine(t.reply), t.reply) : line("plain", "Turn ended");
   if (column === "queued") return line("plain", "Not started");
+  // Plan first (F78): a card whose plan was run went to Done without a session; it names the plan's own card.
+  if (t.planHelp?.ran && !t.reply) { const run = renderTasksById.get(t.planHelp.ran); return run ? line("plain", `Its plan runs as: ${run.title}`) : line("plain", "Its plan was run"); }
   return t.reply ? line("plain", firstLine(t.reply), t.reply) : line("plain", "Finished");
 }
 // The status line as the full card draws it: the alert icon on a warning or an error, the spinner while the session works.
@@ -157,7 +169,7 @@ function cardActions(t, full) {
   // A Codex first turn in the background can only be stopped: its conversation opens in Codex's editor when the turn ends.
   const firstTurn = renderFirstTurnSet.has(t.id);
   const panelFirstTurn = renderPanelFirstTurnSet.has(t.id);
-  const review = columnOf(t) === "review";
+  const review = turnEnded(t);
   const reviewEditor = review && t.codexEditor && t.sessionId && t.worktree && !t.headless && !t.cardTerminal && !firstTurn;
   // Buttons by weight: primary is the one thing to do next, danger ends something, the rest are secondary (board.css).
   // sentAt: the extension logs how long a Focus click waited before it was taken (3 December 2026).
@@ -181,14 +193,18 @@ function cardActions(t, full) {
   // the same conversation again (t.agyTerminal names it once the board has read it).
   const terminalResume = isAcpTask(t) && !!t.cardTerminalStarted && !!t.worktree && !live && !t.cancelled;
   const inPanel = inProviderPanel(t);
+  // Plan first (F78): "" unless the card was added with Plan first and has not started; then its planner's state.
+  const planning = planningOf(t);
   // A checks-only plan card runs no session (F72): the board runs its steps and merges them into it; Finish is its one action.
   if (t.status !== "done" && !t.sessionId && !live && t.planRun?.review !== "checks" && !terminalResume && !inPanel) {
     const choice = !t.headless && !t.orchestrator && !t.openedBy && !t.workflow && !t.cardTerminal && (t.launchIn || hasProviderPanel(t.provider)) ? launchChoice() : null;
+    // On a planning card Start is a lesser action ("startTask" is never the main one): the planner's own actions come first.
+    const startKey = planning ? "startTask" : "start", startTip = planning ? START_UNPLANNED_TIP : "";
     if (choice) {
       choice.value = startIn.get(t.id) ?? t.launchIn ?? "panel";
       choice.onchange = () => startIn.set(t.id, choice.value);
-      add("start", Object.assign(button("Start", () => { send("start", { id: t.id, launchIn: choice.value }); startIn.delete(t.id); }), { className: "primary" }), choice);
-    } else add("start", act("Start", "start", "primary"));
+      add(startKey, Object.assign(button("Start", () => { send("start", { id: t.id, launchIn: choice.value }); startIn.delete(t.id); }, startTip), { className: "primary" }), choice);
+    } else add(startKey, Object.assign(act("Start", "start", "primary"), { title: startTip }));
     // FR-20: optional explicit "Schedule after reset" on queued cards when the selected account has a known future reset time.
     if (full && t.status === "queued" && !t.waitsForReset?.scheduled && typeof accountHeadroomFor === "function") {
       const hr = accountHeadroomFor(t.account || state.activeAccount);
@@ -202,15 +218,15 @@ function cardActions(t, full) {
     : "Continue this card in a new terminal on the same worktree. The provider's earlier terminal conversation is not reopened."), { className: "secondary" }));
   if ((t.openedBy || t.orchestrator) && !live && !t.cancelled && !t.sessionId) add("cancel", act("Cancel card", "cancel"));
   // codexEditorTurn: a turn only Codex's editor holds (after a crash it never ends); Stop then moves the card to Review, Interrupted.
-  const stop = own || (t.codexPanelControls || t.codexEditorTurn) && (t.status === "running" || t.status === "needs-input") ? dress(act("Stop", "stop", "danger"), "b-danger", "stop") : null;
+  // A working planner (F78) has Cancel planning where a working session has Stop.
+  const stop = planning === "running" ? dress(Object.assign(button("Cancel planning", () => send("cancelPlanning", { id: t.id }), CANCEL_PLANNING_TIP), { className: "danger" }), "b-danger", "stop")
+    : own || (t.codexPanelControls || t.codexEditorTurn) && (t.status === "running" || t.status === "needs-input") ? dress(act("Stop", "stop", "danger"), "b-danger", "stop") : null;
   if (inPanel) {
     // F131: Focus opens the conversation in its panel.
     if (!live && !review) add("focus", act("Focus", "open"));
   } else if (t.sessionId && t.worktree && isAcpTask(t)) {
     // Keep this branch so legacy ACP sessionId cards do not fall through to Claude/Codex Resume.
   } else if (t.sessionId && t.worktree && (!live || reviewEditor || t.idleBackground || t.interrupted && t.status === "review" || t.resuming)) {
-    // F91: a headless run its own hook stopped after refused calls continues in the same session with Bypass permissions.
-    if (t.refusalStop && !live) add("resumeBypass", Object.assign(button("Resume with Bypass", () => send("resumeBypass", { id: t.id }), REFUSAL_RESUME_TIP), { className: "primary" }));
     // F132: an orchestrator the user added on a Claude account resumes in a terminal or in the Claude Code panel. The choice beside
     // Resume starts on Panel (the user, 3 December 2026) and Resume always sends it (the host: resumeTask).
     const where = panelChoice(t) ? openInChoice("Where the card resumes") : null;
@@ -221,7 +237,13 @@ function cardActions(t, full) {
     add("resume", resume, where);
   }
   // F99: the plan file this card wrote, while it is still in workflows/ (the host checks); the host runs it as Run a plan… does.
-  if (t.planReady && t.status !== "running") add("runPlan", Object.assign(button("Run this plan now", () => send("runPlan", { id: t.id }), RUN_PLAN_NOW_TIP), { className: "primary" }));
+  // Not while its planner writes a new one, and not once this card's Run has started it (planHelp.ran, F78).
+  if (t.planReady && t.status !== "running" && planning !== "running" && !t.planHelp?.ran) add("runPlan", Object.assign(button("Run this plan now", () => send("runPlan", { id: t.id }), RUN_PLAN_NOW_TIP), { className: "primary" }));
+  // Plan first (F78). Working: its tab. Its questions: answered in the card's Plan section, which a summary opens. Ended: Plan again,
+  // whose right-click picks the planner's provider, model and effort (F102).
+  if (planning === "running") add("showPlanning", button("Show planning", () => send("showHelper", { requestId: t.planHelp.requestId }), SHOW_PLANNING_TIP));
+  else if (planning === "questions") { if (!full) add("answerPlanner", button("Answer the planner", () => openCard(t.id), "Open the card: its Plan section has a box for each of the planner's questions")); }
+  else if (planning) add("planAgain", pickable(button("Plan again", () => send("planCard", { id: t.id })), "plan", () => t.account, PLAN_AGAIN_TIP));
   // One press: close the session, commit, merge with the remote, push, update the local branch, delete the worktree. The extension confirms the plan first.
   // Never greyed out (the user, 6 November 2026): work still under way is stopped, after a warning in that dialog.
   if (t.worktree && !t.adopted) {
@@ -229,11 +251,17 @@ function cardActions(t, full) {
     finish.classList.add("secondary");
     add("finish", finish);
   }
-  const canCreatePr = (columnOf(t) === "review" || columnOf(t) === "done") && !!t.branch && !t.discarded && !t.adopted && (!!state.github?.available || state.contextSource === "github");
+  const canCreatePr = (turnEnded(t) || columnOf(t) === "done") && !!t.branch && !t.discarded && !t.adopted && (!!state.github?.available || state.contextSource === "github");
   if (full && canCreatePr) {
     const pr = button("Create PR", () => send("createPr", { id: t.id }), "Preview and create a GitHub pull request for this branch");
     pr.classList.add("secondary");
     add("createPr", pr);
+  }
+  if (full && t.status !== "done" && (t.sessionId || t.providerPanel || t.cardTerminalStarted)) {
+    const ho = button("Handoff & switch", () => send("handoffContinue", { id: t.id }), "Ask this session to write a handoff doc, then continue in a fresh session or on another account.");
+    ho.classList.add("secondary");
+    ho.disabled = !!t.pendingHandoff;
+    add("handoffContinue", ho);
   }
 
   // Takes an action out of the list for main, its button dressed; null when the card has none.
@@ -251,24 +279,23 @@ function cardActions(t, full) {
   // A summary takes the two answers to a failed check from the card's Done when section.
   const rule = full ? null : completionRule(t);
   const checks = rule ? checksButtons(t, rule) : {};
-  const main = (t.refusalStop && t.status === "needs-input" ? pick("resume") : null)
+  const main = (t.repeatStop && t.status === "needs-input" ? pick("resume") : null)
     || (!full && t.plan && !t.approved ? [dress(button("Open plan", () => openCard(t.id)), "b-pri")] : null)
     || (checks.fix ? [dress(checks.fix, "b-pri"), dress(checks.retry, "b-sec")] : null)
     // In Review, Focus with Finish beside it comes before resuming an ended terminal; outside Review, Resume continues an ended terminal
     // and Focus opens a card at rest in its provider's panel.
-    || pick("runPlan") || pick("start")
+    || pick("runPlan") || pick("showPlanning") || pick("answerPlanner") || pick("planAgain") || pick("start")
     || (review ? reviewMain() : null)
     || pick("terminalResume")
     || (inPanel ? pick("focus") : null)
     || pick("focus") || pick("resume") || pick("cancel", "b-sec") || [];
-  const rest = !full ? [] : actions.flatMap(({ key, els }) => els.map((e) => e.tagName !== "BUTTON" ? e
-    : key === "resumeBypass" ? dress(e, "b-bypass", "shield") : dress(e, "b-sec")));
+  const rest = !full ? [] : actions.flatMap(({ els }) => els.map((e) => e.tagName !== "BUTTON" ? e : dress(e, "b-sec")));
   return { main, rest, stop };
 }
 
-// A chip's kind (contract 5.2): Not done is an error; a chip that asks for attention (today's .asks chips, Repeating, Unsure, a late
-// Quiet, a takeover request) is a warning; the rest are plain.
-const chipKindOf = (c) => c.classList.contains("verdict-not-done") ? "err" : c.matches(".warn, .asks, .repeating, .verdict-unsure") ? "warn" : "";
+// A chip's kind (contract 5.2): Not done and .err are errors; a chip that asks for attention (today's .asks chips, Repeating, Unsure, a late
+// Quiet, a takeover request, .warn) is a warning; the rest are plain.
+const chipKindOf = (c) => c.matches(".err, .verdict-not-done") ? "err" : c.matches(".warn, .asks, .repeating, .verdict-unsure") ? "warn" : "";
 // Chips of a run (F69, F71, F75, F76): who opened the card, how it runs, and what the board did to it. Fresh elements on each call.
 function cardChips(t) {
   const quiet = quietChip(t);
@@ -293,6 +320,7 @@ function cardChips(t) {
     waitingOn.get(t.id) === 1 ? el("span", { className: "chip", textContent: "Waiting on 1 card", title: "This card's own turn ended, but a card under it is still queued or working" }) : null,
     waitingOn.get(t.id) > 1 ? el("span", { className: "chip", textContent: `Waiting on ${waitingOn.get(t.id)} cards`, title: "This card's own turn ended, but cards under it are still queued or working" }) : null,
     t.switchedTo ? el("span", { className: "chip", textContent: `switched to ${t.switchedTo}` }) : null,
+    t.pendingHandoff ? el("span", { className: "chip", textContent: "Handing off…" }) : null,
     t.waitsForReset ? el("span", { className: "chip", textContent: `waits for reset ${clock(new Date(t.waitsForReset.at).toISOString())}` }) : null,
     (() => {
       if (t.status === "done" || !t.account || typeof accountLimit !== "function") return null;
@@ -308,7 +336,6 @@ function cardChips(t) {
     columnOf(t) === "needs-input" && typeof waitingAgeMs === "function" && waitingAgeMs(t) >= STALE_WAIT_MS
       ? el("span", { className: "chip warn", textContent: `Waiting ${shortAge(t.statusAt || t.updatedAt)}`, title: "Staleness is informational only and never stops work or marks it complete." }) : null,
     // F78 to F80: plan mode in force, a reply that asked something, the same tool call over and over, and a long silence. Hints only.
-    ...specChips(t),
     // A blocked profile's reason opens from its chip by keyboard too (F110 finding F5: it was only a mouse-over).
     // With its setting off (F130) the chip stays, not collapsible, and the reason is its mouse-over.
     ...(t.profile?.mode === "strict" && t.profileBlocked && !shows("blockedProfile") ? [el("span", { className: "chip asks", textContent: `Profile ${t.profile.snapshot.name} r${t.profile.snapshot.revision} · blocked`, title: t.profileBlocked })] : []),
@@ -318,15 +345,20 @@ function cardChips(t) {
       title: t.profileAttested
         ? `Pinned ${t.profile.snapshot.id} r${t.profile.snapshot.revision}; attested ${t.profileAttested.at} (hash ${t.profileAttested.hash.slice(0, 12)}, CLI ${t.profileAttested.cliVersion}). Checked after the first turn, so a mismatch is found late, not prevented. A strict session resumed outside the board loads everything.`
         : `Pinned ${t.profile.snapshot.id} r${t.profile.snapshot.revision}; later edits of the profile do not change this card. Checked after the first turn, so a mismatch is found late, not prevented. A strict session resumed outside the board loads everything.` })] : []),
-    t.planFirst && t.status !== "done" ? el("span", { className: "chip", textContent: "Plan", title: t.provider === "codex" ? "Planning on Astra at ultra effort, until the first turn ends" : "Claude's plan mode, until the first turn ends or its plan is approved" }) : null,
+    t.mcpHealth?.needsAuth?.length ? el("span", { className: "chip warn", textContent: `MCP needs auth (${t.mcpHealth.needsAuth.join(", ")})`, title: `MCP servers waiting for authentication in this session: ${t.mcpHealth.needsAuth.join(", ")}` }) : null,
+    t.mcpHealth?.failed?.length ? el("span", { className: "chip err", textContent: `MCP failed (${t.mcpHealth.failed.join(", ")})`, title: `MCP servers failed to connect in this session: ${t.mcpHealth.failed.join(", ")}` }) : null,
+    t.planFirst && t.status === "queued" && !t.sessionId ? el("span", { className: "chip", textContent: "Plan first", title: "Added with Plan first: the task has not started. A planner writes a plan file for it, and the card then offers Run this plan now." }) : null,
     t.asks && t.status === "review" ? el("span", { className: "chip asks", textContent: "Asked you something", title: "The last reply ends with a question or a list of options to choose from" }) : null,
     t.pressureError ? el("span", { className: "chip asks", textContent: "watcher needs attention", title: t.pressureError }) : null,
     t.role ? el("span", { className: "chip", ...(ROLE_CHIPS[t.role] ?? { textContent: t.role }) }) : null,
     t.judged ? el("span", { className: "chip", textContent: `judged: ${t.judged}` }) : null,
-    t.repeating ? el("span", { className: "chip repeating", textContent: `Repeating ${t.repeating.tool} ×${t.repeating.n}`, title: "The same tool call with the same input, this many times in a row in this prompt" }) : null,
-    t.refusalStop && t.status === "needs-input" ? el("span", { className: "chip asks", textContent: `Stopped after ${t.refusalStop.n} refused calls`, title: REFUSAL_STOP_TIP + (t.refusalStop.desc ? ` Last refused: ${t.refusalStop.desc}` : "") }) : null,
+    !(t.repeatStop && t.status === "needs-input") && t.repeating ? el("span", { className: "chip repeating", textContent: `Repeating ${t.repeating.tool} ×${t.repeating.n}`, title: "The same tool call with the same input, this many times in a row in this prompt" }) : null,
+    t.repeatStop && t.status === "needs-input" ? el("span", { className: "chip asks", textContent: `Paused: repeating ${t.repeatStop.tool} ×${t.repeatStop.n}`, title: t.repeatStop.desc || "Paused after identical consecutive tool calls" }) : null,
     quiet,
     governedChip(t),
+    t.metaLordMuted ? el("span", { className: "chip", textContent: "Meta Lord muted", title: "Meta Lord will not nudge or escalate this card" }) : null,
+    t.metaLordState?.parkedKey ? el("span", { className: "chip", textContent: "Meta Lord verified", title: "Meta Lord verified this card is legitimately waiting on you" }) : null,
+    t.metaLordState?.rounds > 0 ? el("span", { className: "chip", textContent: `Meta Lord ×${t.metaLordState.rounds}`, title: `Meta Lord intervened on this card ${t.metaLordState.rounds} time(s)` }) : null,
     // The run's measured budget (F76): points of the 5-hour window its cards moved, against caps.points; unmeasured cards are named, not counted as 0.
     t.run?.budget ? el("span", { className: "chip", textContent: `budget ${t.run.budget.percent}% used`,
       title: `${t.run.budget.used} of ${t.run.budget.cap} points of the 5-hour window, measured from the readings at the start and end of each card's runs; ${t.run.budget.unknown.length} cards have no measurable reading and count as unknown` }) : null,
@@ -335,7 +367,7 @@ function cardChips(t) {
   return chips;
 }
 // A summary's chips: at most three of the card's, errors first, then warnings, then the rest; a master's folded run; Bypass.
-// A chip that says what the status line already says (Stopped after n refused calls, Asked you something) is left out.
+// A chip that says what the status line already says (Asked you something) is left out.
 function summaryChips(t, line = statusLine(t)) {
   const chips = cardChips(t).filter((c) => c.textContent !== line.text);
   const kids = foldedKids(t);
@@ -353,7 +385,7 @@ function summaryOf(t) {
 }
 
 // Every prompt the session got, newest first, each numbered in the order it was sent.
-const promptsOf = (t) => (t.prompts || [{ text: t.prompt }]).map((p, i) => ({ ...p, n: i + 1 })).reverse();
+const promptsOf = (t) => (t.prompts?.length ? t.prompts : [{ text: t.prompt || "" }]).map((p, i) => ({ ...p, n: i + 1 })).reverse();
 // Every prompt the session got, in full, each with the answer it got (its readout). Collapsed it shows the latest one's first line.
 // Newest first; expanded shows the latest RECENT, "Show all" reveals the rest.
 function promptListView(t, prompts) {
@@ -376,7 +408,7 @@ function promptListView(t, prompts) {
 }
 // The latest answer, or the one being written. The quote look comes from the mock's detail (card.css).
 function replyView(t, prompts) {
-  const partial = prompts[0].replyStatus === "partial" ? prompts[0].reply : undefined;
+  const partial = prompts[0]?.replyStatus === "partial" ? prompts[0].reply : t.replyStatus === "partial" ? t.partialReply : undefined;
   return partial ? el("div", { className: "reply quote", textContent: `Partial reply: ${partial}`, title: "Partial reply; the turn has not completed (first 600 characters)" })
     : t.reply ? el("div", { className: "reply quote", textContent: `↩ ${t.reply}`, title: "Latest answer (first line)" }) : null;
 }
@@ -440,9 +472,8 @@ function nowBlocks(t) {
 // FR-05: compact review evidence beside Merge/Finish (changed files, diff action, check status, limitations).
 function reviewEvidenceView(t, live) {
   if (!t.worktree || t.adopted) return null;
-  const col = columnOf(t);
   const edited = (t.activity?.touchedFiles || []).filter((f) => f.ops.includes("edit"));
-  if (col !== "review" && !t.checks && !(t.notInMain > 0) && !edited.length) return null;
+  if (!turnEnded(t) && !t.checks && !(t.notInMain > 0) && !edited.length) return null;
   const filesSummary = edited.length === 1 ? "1 file edited" : edited.length > 1 ? `${edited.length} files edited`
     : t.notInMain === 1 ? "1 unmerged change" : t.notInMain > 1 ? `${t.notInMain} unmerged changes`
     : "No changed files observed yet";
@@ -451,6 +482,18 @@ function reviewEvidenceView(t, live) {
     : t.checks?.status === "running" ? "Checks: running"
     : t.completion?.commands?.length ? "Checks: not run yet"
     : "Checks: none configured";
+  const receipt = t.checkReceipt;
+  const receiptScope = receipt?.commands?.length
+    ? (receipt.clean === false ? "uncommitted" : receipt.revision ? `on ${receipt.revision.slice(0, 7)}` : "")
+    : "";
+  const receiptItems = receipt?.commands?.length
+    ? receipt.commands.map((c) => {
+        const line = c.passed ? `${c.command} · passed`
+          : c.timedOut ? `${c.command} · timed out`
+          : `${c.command} · exit ${c.exitCode ?? "?"}`;
+        return el("li", { textContent: line });
+      })
+    : [];
   const limits = ["Review, Done and delivery stay separate; Finish and Merge confirm before changing git."];
   const diffBtn = button("View diff", () => send("changes", { id: t.id }), "Open the worktree diff in an editor tab");
   diffBtn.className = "secondary";
@@ -461,7 +504,9 @@ function reviewEvidenceView(t, live) {
   return el("div", { className: "review-ev" },
     el("div", { className: "review-ev-h" }, el("strong", { textContent: "Review evidence" }),
       el("span", { className: "chip", textContent: filesSummary }),
-      el("span", { className: t.checks?.status === "error" ? "chip err" : "chip", textContent: checkText })),
+      el("span", { className: t.checks?.status === "error" ? "chip err" : "chip", textContent: checkText }),
+      receiptScope ? el("span", { className: "chip", textContent: receiptScope }) : null),
+    receiptItems.length ? el("ul", { className: "review-files" }, ...receiptItems) : null,
     shownFiles.length ? el("ul", { className: "review-files" },
       ...shownFiles.map((f) => el("li", { textContent: f.path })),
       edited.length > 5 ? el("li", { className: "muted", textContent: `+${edited.length - 5} more` }) : null) : null,
@@ -542,6 +587,50 @@ function activityView(t) {
         el("span", { className: "chip", textContent: f.ops.join("/") }), " ", el("span", { className: "act-path", textContent: f.path }))))));
   }
   return el("div", { className: "activity" }, ...parts);
+}
+// Plan first (F78; redesigned 8 December 2026): what the planner did for a card that was added and not started: that it works, the
+// plan it wrote, its questions with a box for each answer, or why it stopped. Its buttons are the card's own (cardActions), except
+// Plan with these answers, which sits under the boxes it sends. Nothing on any other card.
+const planAnswerDrafts = new Map(); // card id -> { requestId, values }: what was typed in the answer boxes of that run, kept across redraws
+function planFirstView(t) {
+  const p = t.planHelp, phase = planningOf(t);
+  if (!p || !phase) { planAnswerDrafts.delete(t.id); return null; }
+  const by = [p.model, p.effort ? `${p.effort} effort` : "", p.account].filter(Boolean).join(" · ");
+  const parts = [];
+  if (phase === "running") {
+    parts.push(el("div", { className: "muted", role: "status", textContent: `The planner is working in its own tab since ${clock(p.at)}. It shows what it was sent, each file it reads, its thinking and its answer.` }));
+  } else if (phase === "failed") {
+    parts.push(el("div", { role: "alert", textContent: `Planning failed: ${p.error}` }));
+  } else if (phase === "cancelled") {
+    parts.push(el("div", { className: "muted", textContent: "Planning was cancelled. No plan file was written." }));
+  } else if (phase === "written") {
+    parts.push(t.planReady ? el("div", { className: "waiting", textContent: `Plan ready: ${p.steps} step${p.steps === 1 ? "" : "s"} in ${p.file}. Run a plan… lists it too.` })
+      : el("div", { className: "muted", textContent: `The plan file ${p.file} is no longer in workflows/: it was run, moved or deleted.` }));
+    parts.push(p.committed ? el("div", { className: "muted", textContent: `Committed on main (${p.committed}), not pushed.` })
+      : el("div", { className: "waiting", textContent: `Not committed: ${p.uncommitted}` }));
+  }
+  if (p.summary && (phase === "written" || phase === "questions")) parts.push(el("div", { className: "readout", textContent: p.summary }));
+  if (phase === "questions") {
+    const saved = planAnswerDrafts.get(t.id), drafts = saved?.requestId === p.requestId ? saved.values : [];
+    planAnswerDrafts.set(t.id, { requestId: p.requestId, values: drafts });
+    const boxes = (p.questions || []).map((q, i) => {
+      // Each box starts on the planner's suggested answer, as Refine draft's do; an emptied box lets the planner decide.
+      const box = el("textarea", { rows: 2, value: drafts[i] ?? q.suggested ?? "", ariaLabel: q.question });
+      box.dataset.focusKey = `planq:${t.id}:${i}`;
+      box.oninput = () => { drafts[i] = box.value; };
+      parts.push(el("label", {}, q.question, el("p", { className: "muted", textContent: q.reason }), box));
+      return box;
+    });
+    const answer = pickable(dress(button("Plan with these answers", () => send("planCard", { id: t.id, answers: boxes.map((b) => b.value) })), "b-pri"), "plan", () => t.account, PLAN_ANSWERS_TIP);
+    answer.dataset.focusKey = `planq:${t.id}:go`;
+    parts.push(el("p", { className: "muted", textContent: "The answers are sent as shown, suggested ones included. Empty a box to let the planner decide." }), el("div", { className: "row" }, answer));
+  }
+  if (phase === "written" || phase === "questions") for (const a of p.assumptions || []) parts.push(el("p", { className: "muted", textContent: `Assumption: ${a}` }));
+  if (phase === "written" && p.dropped) parts.push(el("div", { className: "waiting", textContent: p.dropped }));
+  if (p.answered?.length) parts.push(el("details", {}, el("summary", { textContent: "Your answers to the planner" }),
+    ...p.answered.flatMap((a) => [el("p", { className: "muted", textContent: a.question }), el("p", { textContent: a.answer })])));
+  if (by) parts.push(el("div", { className: "muted", textContent: `Planner: ${by}` }));
+  return el("div", { className: "plan-first" }, ...parts);
 }
 // The plan-approval row of a master card while its plan waits for the user, or nothing (its draft is dropped then).
 function planRowView(t) {
@@ -746,7 +835,12 @@ function card(t, opts = {}) {
     el("div", { className: "d-meta" }, agentTag(t, "full"), chips.length ? el("div", { className: "chips" }, ...chips) : null));
 
   const { main, rest, stop } = cardActions(t, true);
-  const acts = actionRow(main, rest, stop);
+  const mlMuteBtn = state.metaLord?.config?.enabled && !t.metaLord && t.status !== "done"
+    ? (t.metaLordMuted
+        ? dress(button("Unmute Meta Lord", () => send("metaLordMuteCard", { id: t.id, muted: false }), "Let Meta Lord watch this card again"), "b-sec")
+        : dress(button("Mute Meta Lord", () => send("metaLordMuteCard", { id: t.id, muted: true }), "Stop Meta Lord from acting on this card"), "b-sec"))
+    : null;
+  const acts = actionRow(main, mlMuteBtn ? [...rest, mlMuteBtn] : rest, stop);
   for (const b of acts.querySelectorAll("button")) b.dataset.focusKey = `act:${t.id}:${b.getAttribute("aria-label") || b.textContent}`;
 
   const showTerminal = cardShowsTerminal(t);
@@ -759,7 +853,7 @@ function card(t, opts = {}) {
   const detailsSec = cardSection("details", el("h3", { textContent: "Details" }), ...detailsBlocks(t, live));
   const body = el("div", { className: "d-body" },
     cardSection("now", el("h3", { textContent: "Now" }), ...nowBlocks(t)),
-    cardSection("plan", el("h3", { textContent: "Plan" }), planRowView(t), step),
+    cardSection("plan", el("h3", { textContent: "Plan" }), planRowView(t), planFirstView(t), step),
     cardSection("run", el("h3", { textContent: "Cards in this run" }), ...runBlocks(t)),
     cardSection("reply", el("h3", { textContent: "Latest reply" }), replyView(t, prompts)),
     cardSection("terminal", null, showTerminal ? cardTerminals?.view(t) : null),

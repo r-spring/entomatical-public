@@ -9,7 +9,8 @@
 // <repo>/.entomatical/launch/<session id>.txt for later resumes. Each file starts with three lines: the task's worktree, its
 // account config folder (empty = ~/.claude) and its hooks settings file (which also carries the task's model and effort).
 // That session runs in the worktree, with CLAUDE_CONFIG_DIR set (or cleared for the main account) and
-// --settings <hooks file> added. pending.txt adds the first-prompt file and the session name (--name).
+// --settings <hooks file> added. pending.txt adds the first-prompt file and the session name (--name). With a first prompt and
+// no name, the panel is told the title Claude generates, so its tab shows it (transcriptTitle below).
 // A sixth line can set the Linux scope's memory limit for either kind of start.
 // pending.txt is taken only when its seventh line names the one-time key the board made for it in ~/.entomatical/launch-keys
 // (launchKey below); the key is deleted with the claim. A window that still runs a build from before 4 December 2026 writes no
@@ -466,16 +467,15 @@ function usageFromEvent(info) {
   return Object.keys(out).length ? out : undefined;
 }
 
-function recordAllowedRateLimit(dir, key, info, now) {
+function recordAllowedRateLimit(dir, key, info, now, configDir) {
   if (!info || (info.status !== "allowed" && info.status !== "allowed_warning")) return;
   try {
     const limitsPath = path.join(dir, "limits.json");
     if (!fs.existsSync(limitsPath)) return; // only write newer-evidence clears when limits.json already exists
     let login = key;
     try {
-      const configDir = process.env.CLAUDE_CONFIG_DIR || "";
       const normDir = (p) => process.platform === "win32" ? path.resolve(p || path.join(os.homedir(), ".claude")).toLowerCase() : path.resolve(p || path.join(os.homedir(), ".claude"));
-      const want = normDir(configDir);
+      const want = normDir(configDir || "");
       const statuses = JSON.parse(fs.readFileSync(path.join(dir, "auth-status.json"), "utf8"));
       const hit = Array.isArray(statuses) ? statuses.find((s) => s && s.loggedIn && typeof s.email === "string" && normDir(s.configDir || "") === want) : undefined;
       if (hit && hit.email) login = hit.email.trim().toLowerCase();
@@ -483,9 +483,11 @@ function recordAllowedRateLimit(dir, key, info, now) {
     const model = SCOPED_WINDOWS[info.rateLimitType] ? SCOPED_WINDOWS[info.rateLimitType].toLowerCase() : undefined;
     let store = { v: 1, refusals: [], successes: [] };
     try {
-      const parsed = JSON.parse(fs.readFileSync(limitsPath, "utf8"));
+      const parsed = JSON.parse(retry(() => fs.readFileSync(limitsPath, "utf8")));
       if (parsed && typeof parsed === "object") store = { v: 1, refusals: Array.isArray(parsed.refusals) ? parsed.refusals : [], successes: Array.isArray(parsed.successes) ? parsed.successes : [] };
-    } catch { /* start fresh */ }
+    } catch (e) {
+      if (e && e.code !== "ENOENT" && !(e instanceof SyntaxError)) return;
+    }
     const sKey = (s) => `${s.provider}\0${s.login}\0${s.model || ""}`;
     const entry = { provider: "claude", login, ...(model ? { model } : {}), at: now, kind: "rate_limit_allowed" };
     const target = sKey(entry);
@@ -493,15 +495,19 @@ function recordAllowedRateLimit(dir, key, info, now) {
     store.successes = store.successes.filter((s) => sKey(s) !== target && now - s.at < 8 * 86_400_000);
     store.successes.push(entry);
     const tmp = `${limitsPath}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(store, null, 2));
-    retry(() => fs.renameSync(tmp, limitsPath));
+    try {
+      fs.writeFileSync(tmp, JSON.stringify(store, null, 2));
+      retry(() => fs.renameSync(tmp, limitsPath));
+    } catch {
+      try { fs.rmSync(tmp, { force: true }); } catch { /* gone */ }
+    }
   } catch { /* best effort */ }
 }
 
 // The CLI prints one of these after each reply in stream mode; the status line never runs there.
 // Written in the same shape as hook/statusline.js so the board reads both alike. Merged into the last reading, so an
 // event that names one window keeps the other window's reading.
-function noteRateLimit(line, key, m) {
+function noteRateLimit(line, key, m, configDir) {
   if (!line.startsWith('{"type":"rate_limit_event"')) return;
   let usage, session, info;
   try {
@@ -514,7 +520,7 @@ function noteRateLimit(line, key, m) {
   }
   const now = Date.now();
   const dir = process.env.ENTOMATICAL_USAGE_DIR || path.join(os.homedir(), ".entomatical", "usage");
-  recordAllowedRateLimit(dir, key, info, now);
+  recordAllowedRateLimit(dir, key, info, now, configDir);
   if (!usage) return;
   // Best effort: a failure here is logged, because the session must go on.
   try {
@@ -642,6 +648,56 @@ function notePanelControlIn(line, eventsFile, seen, pendingControls) {
   }
 }
 
+// The panel tab's title for a card whose first prompt this wrapper sends (the user, 8 December 2026). Claude Code tells the panel a
+// session's name (system/session_title_changed: --name, /rename, a rename by the host), and the panel puts that on its tab. It does
+// not tell the panel the title it generates itself, which it only writes into the transcript as an ai-title record, and the panel
+// makes a title of its own only for a prompt typed into it (Claude Code 2.1.339). So such a card's tab had no title. The wrapper
+// reads the title from the transcript once it is there and tells the panel in Claude's own message.
+const TITLE_EVERY_MS = 1000, TITLE_TRIES = 90, TITLE_FILE_CAP = 32 << 20, TITLE_LINE_CAP = 4096, TITLE_MAX = 200;
+const INIT_SESSION = /"session_id":"([0-9a-fA-F-]{8,64})"/;
+
+/** The session id of claude's system/init line; undefined for any other line. */
+function initSession(line) {
+  return line.includes('"subtype":"init"') && line.includes('"type":"system"') ? INIT_SESSION.exec(line)?.[1] : undefined;
+}
+
+/** Where Claude Code keeps a session's transcript: <config>/projects/<the folder, every other character than a letter or digit as "-">/<id>.jsonl. */
+function transcriptFile(configDir, cwd, sessionId) {
+  return path.join(configDir || path.join(os.homedir(), ".claude"), "projects", cwd.replace(/[^a-zA-Z0-9]/g, "-"), `${sessionId}.jsonl`);
+}
+
+/** The session's title in its transcript: the last rename (custom-title), else the last title Claude generated (ai-title). */
+function transcriptTitle(file) {
+  let text;
+  try {
+    if (fs.statSync(file).size > TITLE_FILE_CAP) return undefined;
+    text = fs.readFileSync(file, "utf8");
+  } catch {
+    return undefined; // not written yet
+  }
+  let custom, generated;
+  for (let from = 0, nl; from < text.length; from = nl + 1) {
+    nl = text.indexOf("\n", from);
+    if (nl < 0) nl = text.length;
+    if (nl - from > TITLE_LINE_CAP) continue; // a title record is one short line
+    const line = text.slice(from, nl);
+    if (!line.includes('"custom-title"') && !line.includes('"ai-title"')) continue;
+    try {
+      const o = JSON.parse(line);
+      if (o.type === "custom-title" && typeof o.customTitle === "string" && o.customTitle.trim()) custom = o.customTitle.trim();
+      else if (o.type === "ai-title" && typeof o.aiTitle === "string" && o.aiTitle.trim()) generated = o.aiTitle.trim();
+    } catch {
+      // a line still being written: the next read has it whole
+    }
+  }
+  return custom || generated;
+}
+
+/** Claude's own message for a session name, as one line. */
+function titleMessage(sessionId, title) {
+  return JSON.stringify({ type: "system", subtype: "session_title_changed", title: title.slice(0, TITLE_MAX), uuid: getCrypto().randomUUID(), session_id: sessionId }) + "\n";
+}
+
 function main() {
   const argv = process.argv.slice(2);
   if (!argv.length) {
@@ -738,7 +794,7 @@ function main() {
       });
     }
   };
-  let inPending = "";
+  let inPending = "", inSkipping = false;
   process.stdin.on("data", (b) => {
     const nl = inject ? b.indexOf(10) : -1;
     if (nl >= 0) {
@@ -750,16 +806,21 @@ function main() {
     writeChild(b);
     if (run.eventsFile && pendingControls.size) {
       inPending += b.toString("utf8");
-      if (inPending.length > LINE_CAP) inPending = "";
-      else {
-        let from = 0;
-        for (let idx; (idx = inPending.indexOf("\n", from)) >= 0; from = idx + 1) {
+      let from = 0;
+      for (let idx; (idx = inPending.indexOf("\n", from)) >= 0; from = idx + 1) {
+        if (!inSkipping && idx - from <= LINE_CAP) {
           notePanelControlIn(inPending.slice(from, idx), run.eventsFile, seen, pendingControls);
         }
-        inPending = from > 0 ? inPending.slice(from) : inPending;
+        inSkipping = false;
       }
-    } else if (inPending) {
+      inPending = from > 0 ? inPending.slice(from) : inPending;
+      if (inPending.length > LINE_CAP) {
+        inPending = "";
+        inSkipping = true;
+      }
+    } else if (inPending || inSkipping) {
       inPending = "";
+      inSkipping = false;
     }
   });
   process.stdin.on("end", () => child.stdin.end());
@@ -771,14 +832,44 @@ function main() {
   // "Edit automatically" (Claude Code 2.1.335, 3 December 2026). Right after claude's first system/init line comes claude's own
   // message for a mode change, naming the mode init reported; the picker then shows it, as after a change made in the panel.
   let announce = run.announceMode === true, head = [], headSize = 0, outPaused = false;
+  let lastByte = 10; // the last byte passed on: a line of the wrapper's own goes in only after a whole line (10)
   const out = (b) => {
-    if (!b.length || process.stdout.write(b) || outPaused) return;
+    if (!b.length) return;
+    lastByte = b[b.length - 1];
+    if (process.stdout.write(b) || outPaused) return;
     outPaused = true;
     child.stdout.pause();
     process.stdout.once("drain", () => {
       outPaused = false;
       child.stdout.resume();
     });
+  };
+  // The tab's title (transcriptTitle above): only for a first prompt sent from here, and not when the card has a name (--name).
+  const title = { wanted: firstPrompt !== undefined && !args.includes("--name"), session: undefined, timer: undefined, tries: 0, line: undefined };
+  const titleDone = () => {
+    title.wanted = false;
+    clearInterval(title.timer);
+  };
+  const titleOut = () => {
+    if (!title.line || lastByte !== 10) return; // claude is in the middle of a line: after it (stdout's data handler)
+    const line = title.line;
+    title.line = undefined;
+    out(line);
+  };
+  const titleCheck = () => {
+    const found = transcriptTitle(transcriptFile(run.env.CLAUDE_CONFIG_DIR, run.cwd, title.session));
+    if (!found && ++title.tries < TITLE_TRIES) return;
+    titleDone();
+    if (!found) return log(`no session title in the transcript after ${TITLE_TRIES} looks: the panel tab keeps its own`);
+    title.line = Buffer.from(titleMessage(title.session, found));
+    log(`panel told the session's title: ${found}`);
+    titleOut();
+  };
+  const titleWatch = (line) => {
+    title.session = initSession(line);
+    if (!title.session) return;
+    title.timer = setInterval(titleCheck, TITLE_EVERY_MS);
+    title.timer.unref();
   };
   _StringDecoder ??= require("string_decoder").StringDecoder;
   const decoder = new _StringDecoder("utf8");
@@ -809,6 +900,7 @@ function main() {
     } else {
       out(raw);
     }
+    titleOut();
     const text = decoder.write(raw);
     let from = 0;
     for (let nl; (nl = text.indexOf("\n", from)) >= 0; from = nl + 1) { // only the new text is searched
@@ -816,8 +908,9 @@ function main() {
         const tail = text.slice(from, nl);
         if (pendingLen + tail.length <= LINE_CAP) {
           const line = parts.length ? (parts.push(tail), parts.join("")) : tail;
+          if (title.wanted && !title.session) titleWatch(line);
           noteSession(line, seen);
-          noteRateLimit(line, key, seen);
+          noteRateLimit(line, key, seen, run.env.CLAUDE_CONFIG_DIR);
           notePanelControlOut(line, run.eventsFile, seen, pendingControls);
         }
       }
@@ -865,6 +958,7 @@ function main() {
     stop("SIGTERM");
   });
   child.on("close", (code, signal) => {
+    titleDone();
     if (stopping) killGroup("SIGKILL"); // a tool child left in claude's group that ignored the signal
     cleanStrictMcp(); // the strict card's MCP file goes with its session (strictArgs)
     // Exit once VSCodium has everything claude printed: process.exit drops what is still queued.

@@ -4,7 +4,8 @@ import { projectContext } from "./jobs";
 
 /** Most characters of project context a refinement sends. Keeps the helper call small. */
 export const CONTEXT_LIMIT = 6000;
-const NOTE_FILES = ["CLAUDE.md", "README.md"];
+// The project's rules are AGENTS.md where a repository has one: its CLAUDE.md is then a one-line import of it, or a second copy.
+const NOTE_FILES = ["AGENTS.md", "CLAUDE.md", "README.md"];
 const NOTE_CHARS = 1500;
 
 /** The receiving session named in both the board's helper prompt and its downstream comparison. */
@@ -35,13 +36,14 @@ function opening(file: string, repo: string): string {
 /**
  * Read-only project context for the refinement helper, so it can answer what the folder already makes clear instead of
  * asking: the tracked-file inventory and package scripts (projectContext, as the completion rule gets), the opening of
- * CLAUDE.md and README.md. The helper itself still runs without tools. The notes keep their place; the inventory gets what is
+ * AGENTS.md (CLAUDE.md where there is none) and README.md. The helper itself still runs without tools. The notes keep their place; the inventory gets what is
  * left (a big package.json used to push them out past the limit). The board's other open tasks are no longer sent
  * (25 November 2026).
  */
 export function refinementContext(repo: string): string {
   const notes: string[] = [];
   for (const file of NOTE_FILES) {
+    if (file === "CLAUDE.md" && notes.length) continue; // AGENTS.md was read: the rules are sent once
     const text = opening(path.join(repo, file), repo);
     if (text) notes.push(`${file} (opening):\n${text.slice(0, NOTE_CHARS)}${text.length > NOTE_CHARS ? "\n[truncated]" : ""}`);
   }

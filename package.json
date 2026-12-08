@@ -3,17 +3,21 @@
   "displayName": "Entomatical",
   "description": "Manage Claude Code, Codex, Grok and Antigravity tasks in Git worktrees, with checks, orchestration and optional dictation.",
   "publisher": "r-spring",
-  "version": "0.10.2",
-  "license": "SEE LICENSE IN LICENSE",
+  "version": "0.11.0",
+  "license": "GPL-3.0-only",
   "repository": {
     "type": "git",
     "url": "https://github.com/r-spring/entomatical-public.git"
   },
-  "homepage": "https://github.com/r-spring/entomatical-public#readme",
+  "homepage": "https://entomati.com",
   "bugs": {
     "url": "https://github.com/r-spring/entomatical-public/issues"
   },
+  "sponsor": {
+    "url": "https://github.com/sponsors/r-spring"
+  },
   "categories": [
+    "AI",
     "Other"
   ],
   "keywords": [
@@ -99,6 +103,10 @@
       {
         "command": "entomatical.task.writeHandoff",
         "title": "Write handoff"
+      },
+      {
+        "command": "entomatical.task.handoffContinue",
+        "title": "Handoff & switch"
       },
       {
         "command": "entomatical.task.switchAccount",
@@ -273,6 +281,28 @@
         "icon": "$(layout)"
       },
       {
+        "command": "entomatical.newTask",
+        "category": "Entomatical",
+        "title": "New task"
+      },
+      {
+        "command": "entomatical.searchCards",
+        "category": "Entomatical",
+        "title": "Search cards",
+        "icon": "$(search)"
+      },
+      {
+        "command": "entomatical.newTaskInTab",
+        "category": "Entomatical",
+        "title": "New task"
+      },
+      {
+        "command": "entomatical.searchCardsInTab",
+        "category": "Entomatical",
+        "title": "Search cards",
+        "icon": "$(search)"
+      },
+      {
         "command": "entomatical.openSettings",
         "category": "Entomatical",
         "title": "Settings",
@@ -327,6 +357,11 @@
             "type": "boolean",
             "default": true,
             "description": "The account, model, effort and permission menus under the new-task box start on what the last Add task in this workspace used, also after the workspace is closed and opened again. Off: they start on the defaults (the active account, the account's default model and effort, Bypass permissions)."
+          },
+          "entomatical.prompts.checkLeads": {
+            "type": "boolean",
+            "default": true,
+            "description": "After a prompt button (Fix, Build, Review, Investigate) writes its prompt, one call to Claude Opus at low effort says which of the related cards, register sections, recorded decisions and backlog rows the board found by matching words really bear on the request, and only those are added. About five seconds and 7,000 tokens a press; the prompt itself lands at once. Off: the word matches are added at once, unchecked."
           },
           "entomatical.memory": {
             "type": "object",
@@ -477,6 +512,26 @@
         }
       },
       {
+        "title": "Meta Lord",
+        "properties": {
+          "entomatical.metaLord.look": {
+            "type": "string",
+            "enum": [
+              "crown",
+              "drawer",
+              "dock"
+            ],
+            "enumDescriptions": [
+              "Watchtower Crown Card: dedicated Meta Lord bar above the lanes with a Bring Forward modal for chat, reports and parameters.",
+              "Top-Bar Pill + Right Drawer: compact On/Off pill in the top bar that slides open a right-hand drawer.",
+              "Persistent Bottom Command Dock: collapsible bottom telemetry bar that expands into a split chat and report console."
+            ],
+            "default": "crown",
+            "description": "How Meta Lord appears on the board."
+          }
+        }
+      },
+      {
         "title": "Terminal",
         "properties": {
           "entomatical.terminal.autoTrustFolder": {
@@ -508,6 +563,12 @@
             "default": false,
             "description": "Reveal the VS Code Terminal panel when Antigravity starts and keep keyboard focus where it was.",
             "order": 4
+          },
+          "entomatical.terminal.bypassGuardrail": {
+            "type": "boolean",
+            "default": true,
+            "description": "Blocks catastrophic deletes, force-push, pipe-to-shell, and secret reads in Bypass/terminal sessions.",
+            "order": 5
           }
         }
       },
@@ -1080,6 +1141,13 @@
             "maximum": 43200,
             "description": "Minutes a card may wait in Review or Needs you before it counts as long-waiting (Filters: Stale or long-waiting).",
             "order": 15
+          },
+          "entomatical.cards.repeatStopAfter": {
+            "type": "number",
+            "default": 10,
+            "minimum": 0,
+            "description": "Pause a running card and move it to Needs you after this many identical consecutive tool calls; 0 disables.",
+            "order": 16
           }
         }
       },
@@ -1280,6 +1348,11 @@
           "group": "entomatical@2"
         },
         {
+          "command": "entomatical.task.handoffContinue",
+          "when": "webviewId =~ /^entomatical\\.board/ && webviewSection == 'entomaticalTask' && entomaticalCanHandoffContinue",
+          "group": "entomatical@2"
+        },
+        {
           "command": "entomatical.task.switchAccount",
           "when": "webviewId =~ /^entomatical\\.board/ && webviewSection == 'entomaticalTask' && entomaticalCanSwitch",
           "group": "entomatical@2"
@@ -1371,6 +1444,10 @@
         },
         {
           "command": "entomatical.task.writeHandoff",
+          "when": "false"
+        },
+        {
+          "command": "entomatical.task.handoffContinue",
           "when": "false"
         },
         {
@@ -1484,35 +1561,63 @@
         {
           "command": "entomatical.githubRefresh",
           "when": "config.entomatical.contextSource == 'github'"
+        },
+        {
+          "command": "entomatical.newTaskInTab",
+          "when": "false"
+        },
+        {
+          "command": "entomatical.searchCardsInTab",
+          "when": "false"
         }
       ],
       "view/title": [
         {
+          "command": "entomatical.newTask",
+          "when": "view == 'entomatical.board' && config.entomatical.theme != 'inbox' && config.entomatical.theme != 'focus' && config.entomatical.theme != 'table'",
+          "group": "navigation@1"
+        },
+        {
+          "command": "entomatical.searchCards",
+          "when": "view == 'entomatical.board' && config.entomatical.theme != 'inbox' && config.entomatical.theme != 'focus' && config.entomatical.theme != 'table'",
+          "group": "navigation@2"
+        },
+        {
           "command": "entomatical.openBoardTab",
           "when": "view == 'entomatical.board'",
-          "group": "navigation@1"
+          "group": "navigation@3"
         },
         {
           "command": "entomatical.chooseTheme",
           "when": "view == 'entomatical.board'",
-          "group": "navigation@2"
+          "group": "navigation@4"
         },
         {
           "command": "entomatical.openSettings",
           "when": "view == 'entomatical.board'",
-          "group": "navigation@3"
+          "group": "navigation@5"
         }
       ],
       "editor/title": [
         {
+          "command": "entomatical.newTaskInTab",
+          "when": "activeWebviewPanelId == 'entomatical.boardTab' && config.entomatical.theme != 'inbox' && config.entomatical.theme != 'focus' && config.entomatical.theme != 'table'",
+          "group": "navigation@1"
+        },
+        {
+          "command": "entomatical.searchCardsInTab",
+          "when": "activeWebviewPanelId == 'entomatical.boardTab' && config.entomatical.theme != 'inbox' && config.entomatical.theme != 'focus' && config.entomatical.theme != 'table'",
+          "group": "navigation@2"
+        },
+        {
           "command": "entomatical.chooseTheme",
           "when": "activeWebviewPanelId == 'entomatical.boardTab'",
-          "group": "navigation@1"
+          "group": "navigation@3"
         },
         {
           "command": "entomatical.openSettings",
           "when": "activeWebviewPanelId == 'entomatical.boardTab'",
-          "group": "navigation@2"
+          "group": "navigation@4"
         }
       ]
     }

@@ -58,12 +58,20 @@ export function detectHandoff(draft: string, read: (file: string) => string = (f
   }
   const file = draft.trim().replace(/^"(.+)"$/, "$1").replace(/^'(.+)'$/, "$1");
   if (!file || /[\r\n]/.test(file) || !/\.md$/i.test(file) || !path.isAbsolute(file)) return undefined;
-  const folders = path.resolve(file).split(/[\\/]+/).slice(0, -1).map((s) => s.toLowerCase());
-  if (!folders.some((s, i) => s === "docs" && folders[i + 1] === "handoffs")) return undefined;
+  const inHandoffs = (target: string) => {
+    const folders = target.split(/[\\/]+/).slice(0, -1).map((s) => s.toLowerCase());
+    return folders.some((s, i) => s === "docs" && folders[i + 1] === "handoffs");
+  };
+  const resolved = path.resolve(file);
+  if (!inHandoffs(resolved)) return undefined;
   let text: string;
-  try { if (!fs.statSync(file).isFile()) return undefined; text = read(file); } catch { return undefined; }
-  const draftText = handoffPrompt(file, text);
-  return { path: file.replace(/\\/g, "/"), name: path.basename(file), text, draft: draftText };
+  try {
+    const real = fs.realpathSync(resolved);
+    if (!inHandoffs(real) || !fs.statSync(real).isFile()) return undefined;
+    text = read(real);
+  } catch { return undefined; }
+  const draftText = handoffPrompt(resolved, text);
+  return { path: resolved.replace(/\\/g, "/"), name: path.basename(resolved), text, draft: draftText };
 }
 
 /**
@@ -89,9 +97,14 @@ const longDay = (d: Date) => d.toLocaleDateString("en-GB", { day: "numeric", mon
  * that folder, is README.md, or is gone (archived already, by hand or by another card).
  */
 export function archiveHandoffFile(repo: string, file: string, card: { id: string; title: string }, now = new Date()): { from: string; to: string; committed?: string; skipped?: string } | undefined {
+  if (!path.isAbsolute(file)) return undefined;
   const abs = path.resolve(file), dir = handoffDir(repo);
   if (!samePath(path.dirname(abs), dir) || !/\.md$/i.test(abs) || path.basename(abs).toLowerCase() === "readme.md") return undefined;
-  try { if (!fs.lstatSync(abs).isFile()) return undefined; } catch { return undefined; }
+  try {
+    if (!fs.lstatSync(abs).isFile()) return undefined;
+    const realRepo = fs.realpathSync(repo), realDir = fs.realpathSync(dir);
+    if (!samePath(realDir, path.join(realRepo, "docs", "handoffs")) || !samePath(fs.realpathSync(abs), path.join(realDir, path.basename(abs)))) return undefined;
+  } catch { return undefined; }
   const archive = path.join(dir, "archive");
   fs.mkdirSync(archive, { recursive: true });
   if (!fs.lstatSync(archive).isDirectory()) return undefined;
@@ -99,11 +112,22 @@ export function archiveHandoffFile(repo: string, file: string, card: { id: strin
   const relOf = (f: string) => path.relative(repo, f).split(path.sep).join("/");
   const from = relOf(path.join(dir, name));
   // A doc never committed is untracked: only a tracked old path goes into the commit's pathspec, or git refuses it.
-  const tracked = git(repo, ["ls-files", "--error-unmatch", "--", from]).ok;
-  const text = fs.readFileSync(abs, "utf8"), eol = text.includes("\r\n") ? "\r\n" : "\n", lines = text.split(/\r?\n/);
+  const tracked = git(repo, ["--literal-pathspecs", "ls-files", "--error-unmatch", "--", from]).ok;
+  const raw = fs.readFileSync(abs, "utf8");
+  const bom = raw.startsWith("\uFEFF") ? "\uFEFF" : "";
+  const text = bom ? raw.slice(1) : raw;
+  const eol = text.includes("\r\n") ? "\r\n" : "\n", lines = text.split(/\r?\n/);
   const note = `**Archived ${longDay(now)} by Entomatical: card ${card.id} (${card.title.replace(/\s+/g, " ").trim()}), started from this handoff, is Done.**`;
-  const out = /^#\s/.test(lines[0]) ? [lines[0], "", note, ...(lines[1]?.trim() ? [""] : []), ...lines.slice(1)] : [note, "", ...lines];
-  const content = out.join(eol);
+  let bodyStart = 0;
+  if (lines[0] === "---") {
+    const close = lines.findIndex((l, idx) => idx > 0 && (l === "---" || l === "..."));
+    if (close > 0) bodyStart = close + 1;
+  }
+  const front = lines.slice(0, bodyStart), rest = lines.slice(bodyStart);
+  const inserted = rest.length && /^#\s/.test(rest[0])
+    ? [rest[0], "", note, ...(rest[1]?.trim() ? [""] : []), ...rest.slice(1)]
+    : [note, ...(rest.length && (rest.length > 1 || rest[0] !== "") ? (rest[0]?.trim() === "" ? [] : [""]) : []), ...rest];
+  const content = bom + [...front, ...inserted].join(eol);
   const stamp = stampOf(now);
   let target: string | undefined;
   for (let n = 0; n <= 1000; n++) {
@@ -126,11 +150,11 @@ export function archiveHandoffFile(repo: string, file: string, card: { id: strin
   const why = noCommit(repo);
   if (why) return { from, to, skipped: why };
   const paths = tracked ? [from, to] : [to];
-  const add = git(repo, ["add", "-A", "--", ...paths]);
+  const add = git(repo, ["--literal-pathspecs", "add", "-A", "--", ...paths]);
   if (!add.ok) return { from, to, skipped: `git add failed: ${add.out}` };
-  if (git(repo, ["diff", "--cached", "--quiet", "--", ...paths]).ok) return { from, to };
+  if (git(repo, ["--literal-pathspecs", "diff", "--cached", "--quiet", "--", ...paths]).ok) return { from, to };
   const msg = `Archive handoff ${from} (card ${card.id})\n\nMoved to ${to} by Entomatical (F129) when the card started from it was Done, so Load handoff no longer lists it.`;
-  const done = git(repo, ["commit", "-q", "-m", msg, "--", ...paths]);
+  const done = git(repo, ["--literal-pathspecs", "commit", "-q", "-m", msg, "--", ...paths]);
   if (!done.ok) return { from, to, skipped: `git commit failed: ${done.out}` };
   const sha = git(repo, ["rev-parse", "--short", "HEAD"]);
   return { from, to, committed: sha.ok ? sha.out : "?" };

@@ -224,10 +224,12 @@ if (!(args[0] === "agent" && args.includes("stdio"))) { // --version, login and 
     s.waiting = false;
   };
   const closeSession = (id, s) => {
-    try { s.server?.close(); } catch { /* closing */ }
     const file = path.join(dir, `${id}.json`), sock = path.join(dir, `${id}.sock`);
+    let ownsSock = false;
+    try { ownsSock = s.ino !== undefined && fs.statSync(sock).ino === s.ino; } catch { /* gone */ }
+    try { if (ownsSock) s.server?.close(); else s.server?.unref(); } catch { /* closing */ }
     try { if (JSON.parse(fs.readFileSync(file, "utf8")).pid === process.pid) fs.rmSync(file); } catch { /* gone */ }
-    try { if (s.ino !== undefined && fs.statSync(sock).ino === s.ino) fs.rmSync(sock); } catch { /* gone */ }
+    try { if (ownsSock && fs.statSync(sock).ino === s.ino) fs.rmSync(sock); } catch { /* gone */ }
   };
   const evictSessions = () => {
     if (sessions.size < MAX_SESSIONS) return;
@@ -262,6 +264,7 @@ if (!(args[0] === "agent" && args.includes("stdio"))) { // --version, login and 
   let stop;
   const command = (id, line, c) => {
     const answer = (o) => { if (!c.destroyed) c.write(JSON.stringify(o) + "\n"); };
+    if (stopping) return answer({ error: "This Grok relay is shutting down." });
     const m = parse(line), s = sessions.get(id);
     if (!s) return answer({ error: "This Grok session is no longer carried by this relay." });
     if (m.op === "prompt" && typeof m.text === "string") {
@@ -311,7 +314,7 @@ if (!(args[0] === "agent" && args.includes("stdio"))) { // --version, login and 
   const arm = () => { clearTimeout(quiet); quiet = setTimeout(launch, quietMs); };
 
   lines(process.stdin, (line) => {
-    if (pendingUserRequests.size > 0 && line.includes('"id"') && !line.includes('"method"')) {
+    if (pendingUserRequests.size > 0 && line.includes('"id"')) {
       const m = parse(line);
       if (!("method" in m) && m.id !== undefined) {
         const key = JSON.stringify(m.id);
@@ -427,7 +430,6 @@ if (!(args[0] === "agent" && args.includes("stdio"))) { // --version, login and 
   stop = (sig) => {
     if (stopping) return;
     stopping = true;
-    cleanup();
     if (win) {
       killGroup(sig);
       process.exit(128 + (os.constants.signals[sig] ?? 0));

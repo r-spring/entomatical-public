@@ -8,7 +8,7 @@
 .vs .accounts header .age { flex: 1 1 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: right; }
 .vs .accounts footer { flex-wrap: wrap; border-top: 1px solid var(--hair); }
 /* Add account and the Sync models row's provider menu: one height, no stray margin from board.css's global select rule. */
-.vs .accounts footer select { flex: 0 1 auto; height: 28px; margin: 0; padding: 0 6px; }
+.vs .accounts footer select { flex: 0 1 auto; height: 24px; margin: 0; padding: 0 6px; }
 .vs .accounts footer .row { gap: 8px; }
 .vs .accounts .row > label { display: flex; align-items: center; gap: var(--s1); } /* Sync models' "Models" and its provider menu */
 .vs .accounts .account { display: flex; flex-direction: column; gap: 4px; padding: 7px 10px; border-top: 1px solid var(--hair); border-left: 3px solid var(--p, transparent); }
@@ -42,7 +42,7 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .accounts .accou
 .vs .ac-mod.capped .ac-mod-n { text-decoration: line-through; }
 .vs .ac-mod.capped small { font-size: 10px; opacity: 0.9; }
 .vs .ac-tabs { display: flex; flex-wrap: wrap; gap: 4px; padding: 4px 10px 6px; border-top: 1px solid var(--hair); }
-.vs .ac-tab { display: inline-flex; align-items: center; height: 22px; padding: 0 8px; border: 1px solid var(--hair2); border-radius: 11px;
+.vs .ac-tab { display: inline-flex; align-items: center; height: 22px; padding: 0 6px; border: 1px solid var(--hair2); border-radius: 11px;
   background: none; color: var(--muted); font: inherit; font-size: 11px; font-weight: 500; cursor: pointer; }
 .vs .ac-tab:hover { background: var(--sec); color: var(--fg); }
 .vs .ac-tab.on { background: color-mix(in srgb, var(--p, var(--strong)) 16%, transparent); border-color: color-mix(in srgb, var(--p, var(--strong)) 55%, transparent); color: var(--p, var(--strong)); font-weight: 600; }
@@ -65,7 +65,7 @@ body.vscode-high-contrast .provider, body.vscode-high-contrast-light .provider {
 /* Live Provider Strip: replaces the single-account usage button + static agentLegend across looks.
    Provider color stays on the dot/name/border; stacked micro-bars inside use traffic-light green/yellow/red tokens. */
 .vs .usage-strip { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; max-width: 100%; }
-.vs .up-pill { display: inline-flex; align-items: center; gap: 6px; height: 24px; min-height: 24px; padding: 0 8px;
+.vs .up-pill { display: inline-flex; align-items: center; gap: 4px; height: 24px; min-height: 24px; padding: 0 6px;
   border: 1px solid color-mix(in srgb, var(--p) 38%, transparent); border-radius: 6px;
   background: color-mix(in srgb, var(--p) 10%, transparent); color: var(--fg); font: inherit; font-size: 12px; line-height: 16px;
   cursor: pointer; white-space: nowrap; flex: none; box-sizing: border-box; }
@@ -99,7 +99,7 @@ body.vscode-high-contrast .provider, body.vscode-high-contrast-light .provider {
 .vs .ib-usage { margin-top: auto; display: flex; flex-direction: column; gap: 4px; padding-top: 8px; border-top: 1px solid var(--hair); }
 .vs .ib-usage h3 { font-size: 12px; font-weight: 600; color: var(--muted); }
 .vs .ib-usage .lnk { align-self: flex-start; font-size: 12px; margin-top: 2px; }
-.vs .ib-usage .up-pill.rail-pill { width: 100%; justify-content: flex-start; padding: 0 7px; }
+.vs .ib-usage .up-pill.rail-pill { width: 100%; justify-content: flex-start; padding: 0 6px; }
 .vs .ib-usage .up-pill.rail-pill .up-name { flex: 1; text-align: left; overflow: hidden; text-overflow: ellipsis; }
 .vs .ib-usage .up-pill.rail-pill .up-bars { width: 34px; }
 

@@ -105,7 +105,7 @@ export function verifyOperator(raw: Record<string, unknown>, nonce: string, toke
     if (Math.abs(now - seenAt) > OPERATOR_SKEW_MS) seenNonces.delete(k);
   }
   if (seenNonces.has(nonce)) return false;
-  seenNonces.set(nonce, now);
+  seenNonces.set(nonce, at);
   while (seenNonces.size > MAX_SEEN_NONCES) seenNonces.delete(seenNonces.keys().next().value!);
   return true;
 }
@@ -113,8 +113,9 @@ export function verifyOperator(raw: Record<string, unknown>, nonce: string, toke
 const ID = /^[0-9a-f]{6}$/;
 /** The operator request's own small schema: unknown fields refused, as for a card's requests. */
 export function validateOperatorRequest(raw: Record<string, unknown>): { request: OperatorRequest } | { error: string } {
+  if (typeof raw.op !== "string") return { error: `The operator may ${OPERATOR_OPS.join(", ")}; not ${String(raw.op)} (Discard and Finish stay on the card)` };
   const op = (raw.op === "handoff" ? "transfer" : raw.op) as OperatorOp; // transfer was handoff until 27 November 2026; the old name still works
-  if (!(OPERATOR_OPS as readonly string[]).includes(String(op))) return { error: `The operator may ${OPERATOR_OPS.join(", ")}; not ${String(raw.op)} (Discard and Finish stay on the card)` };
+  if (!(OPERATOR_OPS as readonly string[]).includes(op)) return { error: `The operator may ${OPERATOR_OPS.join(", ")}; not ${raw.op} (Discard and Finish stay on the card)` };
   for (const k of Object.keys(raw)) if (!["v", "op", "by", "session", "at", "mac", "id", "text", "to", "reason"].includes(k)) return { error: `Unknown field "${k}" for ${op}` };
   if (typeof raw.id !== "string" || !ID.test(raw.id)) return { error: "id is not a card id" };
   const request: OperatorRequest = { op, id: raw.id };

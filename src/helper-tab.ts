@@ -5,15 +5,15 @@ import { hostClock } from "./local-time";
 import { copyText as toClipboard } from "./copy-text";
 
 /**
- * Refine draft, Improve prompt and a card's Review each run in their own editor tab beside the board (the user, 4 November 2026).
+ * Refine draft, a card's Review and Plan first's planner (8 December 2026) each run in their own editor tab beside the board (the user, 4 November 2026).
  * They used to run as hidden processes with one status line on the board. The tab shows what was sent, the activity of each provider
  * call, each model's thinking and answer as they stream in, how long it has run, and the result. The board keeps the result and its
  * Apply, answers, Restore and Keep buttons exactly as before; the tab only shows. Everything here lives in memory: nothing is written to disk.
  */
-export type HelperKind = "refine" | "improve" | "work";
+export type HelperKind = "refine" | "work" | "plan";
 /** A model's live output: its thinking and its answer, in the order they arrived. */
 interface Segment { source: string; stream: "thinking" | "answer"; text: string }
-/** What the tab shows as the result; the host formats it (refineView and improveView below). */
+/** What the tab shows as the result; the host formats it (refineView below). */
 /** done: the Done when the same call proposed, drawn as a list in the tab; lines are the notes that say the same in words (the tab
  *  page leaves those out, "Open in editor" keeps them). */
 export interface ResultView { text: string; notes: string[]; done?: { goal: string; conditions: { text: string; evidence: string; check: string; basis: string; note: string }[]; lines: string[]; where: string } }
@@ -50,7 +50,7 @@ function buildDisplay(chunks: Segment[]): DisplayState {
   for (const chunk of chunks) foldDisplay(state, chunk.source, chunk.stream, chunk.text);
   return state;
 }
-const LABEL: Record<HelperKind, [string, string]> = { refine: ["Refine draft", "Refine"], improve: ["Improve prompt", "Improve"], work: ["Review work", "Review"] };
+const LABEL: Record<HelperKind, [string, string]> = { refine: ["Refine draft", "Refine"], work: ["Review work", "Review"], plan: ["Plan first", "Plan"] };
 /** The tab title: the button's name for the new-task box, or the short form and the task title for a card's box. */
 export function helperTitle(kind: HelperKind, taskTitle?: string) {
   if (!taskTitle) return LABEL[kind][0];
@@ -67,7 +67,7 @@ export class HelperTabs implements vscode.Disposable {
   private shown = new Map<string, number[]>(); // lengths at the last post; invalidated whenever the window slides
   private shownLog = new Map<string, number>(); // logVersion at the last post, so unchanged logs are not re-cloned every 150 ms
   private display = new Map<string, DisplayState>(); // incrementally grouped segments; invalidated on eviction/retire/close
-  constructor(private readonly extensionUri: vscode.Uri) {}
+  constructor(private readonly extensionUri: vscode.Uri, private readonly beforeShowReadOnly?: () => void) {}
 
   /** Opens (or reuses) the tab beside the board without taking focus, so typing on the board carries on. */
   start(key: string, run: Omit<Run, "startedAt" | "status" | "log" | "logVersion" | "segments">, boardKey?: number) {
@@ -140,7 +140,7 @@ export class HelperTabs implements vscode.Disposable {
     };
     return {
       output,
-      /** generateText's and compileDraft's progress: the packet sent, and the call's output. */
+      /** generateText's progress: the packet sent, and the call's output. */
       prompt: (text: string) => {
         const entry = live();
         if (entry) { entry.prompt = text; this.post(key); }
@@ -182,7 +182,7 @@ export class HelperTabs implements vscode.Disposable {
       return;
     }
     if (run.status !== "running" && typeof run.boardKey === "number") {
-      // Refresh LRU position and cap retained closed non-running runs per board so refine/improve history cannot grow unbounded.
+      // Refresh LRU position and cap retained closed non-running runs per board so helper history cannot grow unbounded.
       this.runs.delete(key);
       this.runs.set(key, run);
       this.pruneClosedForBoard(run.boardKey);
@@ -249,7 +249,13 @@ export class HelperTabs implements vscode.Disposable {
       if (m.type === "open" && (m.what === "sent" || m.what === "result")) {
         const content = m.what === "sent" ? sentText(current) : current.result ? [current.result.text, ...current.result.notes].join("\n\n") : undefined;
         // Loaded when used, so this module still loads where vscode is a stand-in (the tests).
-        if (content) void (require("./readonly-docs") as typeof import("./readonly-docs")).showReadOnly(`${current.title} · ${m.what === "sent" ? "what was sent" : "result"}.md`, content);
+        if (content) {
+          this.beforeShowReadOnly?.();
+          void Promise.resolve(
+            (require("./readonly-docs") as typeof import("./readonly-docs"))
+              .showReadOnly(`${current.title} · ${m.what === "sent" ? "what was sent" : "result"}.md`, content),
+          ).catch((e) => vscode.window.showErrorMessage(`Entomatical: ${e instanceof Error ? e.message : String(e)}`));
+        }
       }
     });
     // Closing the tab does not stop the run: the board's Show progress brings it back, its Cancel stops it.
@@ -340,27 +346,10 @@ export function usageNote(usage: any): string | undefined {
   const cost = typeof usage?.totalCostUsd === "number" ? ", CLI estimate " + "$" + usage.totalCostUsd.toFixed(2) : "";
   return "Used " + total.toLocaleString("en") + " tokens (" + n("output_tokens").toLocaleString("en") + " written" + cost + ").";
 }
-/** At most n items in one line, then how many more (the receipt keeps the whole list). */
-const firstOf = (list: string[], n = 20) => list.slice(0, n).join(", ") + (list.length > n ? `, and ${list.length - n} more` : "");
 /** Refine draft's result, as the board shows it. */
 export function refineView(value: any): ResultView {
   const apply = "The result is also on the board under the new-task box: apply it, or answer the questions, there.";
   if (value.kind === "unchanged") return { text: "Your draft is already clear.", notes: [apply] };
   if (value.kind === "questions") return { text: value.questions.map((q: any) => [q.question, `Why: ${q.reason}`, q.suggested ? `Suggested answer: ${q.suggested}` : ""].filter(Boolean).join("\n")).join("\n\n"), notes: [apply] };
   return { text: value.revision, notes: [...(value.assumptions || []).map((a: string) => `Assumption: ${a}`), apply] };
-}
-/** Improve prompt's result: the execution prompt, or the contradictions that left it unfinished. */
-export function improveView(result: any): ResultView {
-  if (!result.rendered) return { text: (result.record?.conflicts || []).map((k: any) => `Earlier: ${k.earlier}\nLater: ${k.later}\nWhy: ${k.why}`).join("\n\n"),
-    notes: ["Clarification is unfinished: a consequential contradiction remains. Edit the draft to resolve it, then improve it again."] };
-  const t = result.tally;
-  return { text: result.rendered.text, notes: [
-    ...(t ? [`${t.requirements} requirements · ${t.criteria} checks · ${t.quarantined ?? 0} held back because the model assumed them · ${t.assumed} assumed facts sent as unconfirmed · ${t.mustAsk} questions to ask first`] : []),
-    ...(result.quarantined || []).map((q: any) => `The model assumed this; not sent (${q.kind}): ${q.text}`),
-    // One line per list: a pasted log gave hundreds of anchors, one paragraph each (Linux machine, 4 November 2026).
-    ...(result.dropped?.length ? [`Possibly not carried into the prompt: ${firstOf(result.dropped)}`] : []),
-    ...(result.sourceOnly?.length ? [`Only in pasted material, not as an instruction: ${firstOf(result.sourceOnly)}`] : []),
-    ...(result.oversize ? [`This prompt is ${result.oversize.chars} characters, over the ${result.oversize.limit}-character limit: the board will not apply it.`] : []),
-    ...(result.lint || []).map((f: any) => `Check: ${f.message} (${f.text})`),
-    `The improved prompt is also on the board under the new-task box: ${result.oversize ? "copy what you need from it there" : "apply it there"}.`] };
 }

@@ -20,7 +20,7 @@ import * as os from "os";
 import * as path from "path";
 
 export type Level = "error" | "warn" | "info";
-export type Action = "review" | "finish" | "start";
+export type Action = "review" | "finish" | "start" | "plan";
 export type Outcome = "failed" | "runner-error" | "limit" | "timeout" | "refused" | "remote-refused" | "invalid-reply" | "cancelled"
   | "interrupted" | "waiting" | "fallback";
 export interface LogEntry {
@@ -133,9 +133,24 @@ function setRotateBackoff(file: string, until: number) {
 /** Rotate: errors.jsonl becomes errors.1.jsonl, each older one moves up one, and the one past rotatedFiles is deleted. */
 function rotate(file: string) {
   const keep = settings.rotatedFiles;
-  fs.rmSync(rotatedFile(file, keep), { force: true });
-  for (let n = keep - 1; n >= 1; n--) if (fs.existsSync(rotatedFile(file, n))) fs.renameSync(rotatedFile(file, n), rotatedFile(file, n + 1));
-  fs.renameSync(file, rotatedFile(file, 1));
+  const staged = `${file}.${process.pid}.${++tmpSeq}.rot`;
+  fs.renameSync(file, staged);
+  const shifted: number[] = [];
+  try {
+    fs.rmSync(rotatedFile(file, keep), { force: true });
+    for (let n = keep - 1; n >= 1; n--) if (fs.existsSync(rotatedFile(file, n))) {
+      fs.renameSync(rotatedFile(file, n), rotatedFile(file, n + 1));
+      shifted.push(n);
+    }
+    fs.renameSync(staged, rotatedFile(file, 1));
+  } catch (e) {
+    for (let i = shifted.length - 1; i >= 0; i--) {
+      const n = shifted[i];
+      try { if (fs.existsSync(rotatedFile(file, n + 1)) && !fs.existsSync(rotatedFile(file, n))) fs.renameSync(rotatedFile(file, n + 1), rotatedFile(file, n)); } catch { /* */ }
+    }
+    try { if (fs.existsSync(staged) && !fs.existsSync(file)) fs.renameSync(staged, file); } catch { /* */ }
+    throw e;
+  }
 }
 
 /**
@@ -341,11 +356,11 @@ export function logInterrupted(boardDir: string, alive: (pid: number) => boolean
     try { fs.renameSync(file, claim); } catch { continue; } // another window claimed or removed it first
     try {
       const started = Date.parse(r.startedAt);
-      const action: Action = r.action === "finish" || r.action === "start" ? r.action : "review";
+      const action: Action = r.action === "finish" || r.action === "start" || r.action === "plan" ? r.action : "review";
       logged.push(appendEntry(boardDir, { level: "warn", action, outcome: "interrupted", stage: r.stage, card: r.card ?? { id: "", title: "" },
         provider: r.provider, account: r.account, model: r.model, effort: r.effort, permission: r.permission, receipt: r.receipt, file: r.file,
         ...(Number.isFinite(started) ? { durationMs: Date.now() - started } : {}),
-        message: `The ${{ finish: "Finish", start: "Start", review: "review" }[action]} was cut off when its window reloaded or closed (extension host ${r.pid} is gone).` }));
+        message: `The ${{ finish: "Finish", start: "Start", review: "review", plan: "planner" }[action]} was cut off when its window reloaded or closed (extension host ${r.pid} is gone).` }));
     } finally {
       try { fs.rmSync(claim, { force: true }); } catch { /* */ }
     }

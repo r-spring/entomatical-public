@@ -29,7 +29,7 @@ export class HeadlessActivity implements vscode.Disposable, vscode.TextDocumentC
       this.contents.delete(doc.uri.path);
       this.stamps.delete(doc.uri.path);
       this.fresh.delete(doc.uri.path);
-      this.syncTimer(false);
+      this.syncTimer(this.activeDocs().refreshUris.some((u) => u.path !== doc.uri.path));
     });
     // Start the 3s poller lazily in VS Code when an activity document is visible; keep eager timer for minimal test doubles without visibleTextEditors.
     this.lazyTimer = Array.isArray(vscode.window?.visibleTextEditors);

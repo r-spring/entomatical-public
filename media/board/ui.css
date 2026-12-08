@@ -78,22 +78,20 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) {
 /* Buttons. The global button rules of media/board.css still reach every button here, so each class below sets again every property
    they set, and the kinds use two classes (.b.b-pri) to win over button.primary:hover and button.danger:hover whatever order the
    stylesheets load in. A label wider than its row wraps inside the button instead of pushing past the edge. */
-.vs .b { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 28px; max-width: 100%; box-sizing: border-box;
-  padding: 4px 12px; border: 1px solid transparent; border-radius: 4px; background: none; color: var(--fg); cursor: pointer;
+.vs .b { display: inline-flex; align-items: center; justify-content: center; gap: 4px; min-height: 24px; max-width: 100%; box-sizing: border-box;
+  padding: 2px 6px; border: 1px solid transparent; border-radius: 4px; background: none; color: var(--fg); cursor: pointer;
   font: inherit; font-size: 13px; font-weight: 500; line-height: 18px; text-align: center; flex: none; }
 .vs .b.b-pri { background: var(--btn); color: var(--btn-fg); }
 .vs .b.b-pri:enabled:hover { background: var(--btn-hover); }
 .vs .b.b-sec { background: var(--sec); border-color: var(--sec-b); color: var(--strong); }
 .vs .b.b-sec:enabled:hover { background: color-mix(in srgb, var(--fg) 8%, var(--sec)); }
-.vs .b.b-ghost { background: none; color: var(--fg); padding-inline: 8px; }
+.vs .b.b-ghost { background: none; color: var(--fg); }
 .vs .b.b-ghost:enabled:hover { background: var(--sec); }
 .vs .b.b-danger { background: none; border-color: color-mix(in srgb, var(--err) 55%, transparent); color: var(--err); }
 .vs .b.b-danger:enabled:hover { background: color-mix(in srgb, var(--err) 12%, transparent); }
 .vs .b.b-warn { background: none; border-color: color-mix(in srgb, var(--needs) 55%, transparent); color: var(--needs); }
 .vs .b.b-warn:enabled:hover { background: color-mix(in srgb, var(--needs) 12%, transparent); }
-.vs .b.b-bypass { background: none; border-color: color-mix(in srgb, var(--bypass) 55%, transparent); color: var(--bypass); }
-.vs .b.b-bypass:enabled:hover { background: color-mix(in srgb, var(--bypass) 12%, transparent); }
-.vs .b.b-ico { width: 28px; padding: 0; }
+.vs .b.b-ico { width: 24px; padding: 0; }
 .vs .b:disabled { opacity: .5; cursor: default; }
 /* A main button and its arrow (helpers.js withArrow): one shape, the arrow 24 px wide, a thin line between them. */
 .vs .split { display: inline-flex; flex: none; max-width: 100%; }
@@ -170,8 +168,8 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) {
 
 /* Filter chips wrap onto a second line in a narrow panel rather than scroll sideways out of sight. */
 .vs .fchips { display: flex; flex-wrap: wrap; gap: 4px; flex: none; }
-.vs .fc { display: inline-flex; align-items: center; gap: 6px; min-height: 28px; box-sizing: border-box; padding: 0 10px; border: 1px solid var(--hair2);
-  border-radius: 14px; background: none; color: var(--fg); cursor: pointer; font: inherit; font-size: 12px; white-space: nowrap; flex: none; }
+.vs .fc { display: inline-flex; align-items: center; gap: 4px; min-height: 24px; box-sizing: border-box; padding: 2px 6px; border: 1px solid var(--hair2);
+  border-radius: 12px; background: none; color: var(--fg); cursor: pointer; font: inherit; font-size: 12px; white-space: nowrap; flex: none; }
 .vs .fc-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--c); flex: none; }
 .vs .fc:hover { background: var(--sec); }
 .vs .fc > b { font-weight: 600; color: var(--muted); }
@@ -192,8 +190,7 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) {
 /* The top row and its New task bar. The row wraps in a very narrow panel instead of squeezing the bar to nothing. */
 .vs .l-top { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 .vs[data-mode="narrow"] .l-top { gap: 4px; }
-.vs[data-mode="narrow"] .l-top > .b-pri { padding-inline: 10px; }
-.vs .newbar { flex: 0 0 auto; display: inline-flex; align-items: center; gap: 6px; min-height: 28px; box-sizing: border-box; padding: 0 10px;
+.vs .newbar { flex: 0 0 auto; display: inline-flex; align-items: center; gap: 4px; min-height: 24px; box-sizing: border-box; padding: 2px 6px;
   border: 1px solid var(--inb); border-radius: 4px; background: var(--input); color: var(--fg); cursor: pointer;
   font: inherit; font-weight: 500; text-align: left; white-space: nowrap; }
 .vs .newbar:hover { background: var(--sec); color: var(--strong); }
@@ -262,7 +259,6 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) {
 body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs :is(.b-pri, .b-sec) { border-color: var(--vscode-contrastBorder); }
 body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .b-danger { border-color: var(--err); }
 body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .b-warn { border-color: var(--needs); }
-body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .b-bypass { border-color: var(--bypass); }
 body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .chip.bypass { background: transparent; }
 body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .chip:is(.warn, .err) { border-color: currentColor; }
 body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .pill { background: none; border: 1px solid var(--c); }

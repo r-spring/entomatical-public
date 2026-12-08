@@ -15,7 +15,7 @@ import { git, gitHead, gitRaw, gitWorktreeState, porcelainZ } from "./git";
 import { retryMatchingUntracked } from "./finish-untracked";
 import { alive } from "./sessions";
 import { claudeModelId, exactModel } from "./models";
-import { claudeBinary, environment, textJob, type TextVia } from "./worker";
+import { claudeBinary, claudeCommand, environment, textJob, type TextVia } from "./worker";
 import { codexTextPath } from "./codex";
 import { programPath } from "./program";
 
@@ -68,19 +68,20 @@ function unquoteCString(text: string): string {
         continue;
       }
     }
-    for (const b of Buffer.from(ch, "utf8")) bytes.push(b);
+    const cp = text.codePointAt(i)!;
+    const unit = cp > 0xffff ? (i++, String.fromCodePoint(cp)) : ch;
+    for (const b of Buffer.from(unit, "utf8")) bytes.push(b);
   }
   return Buffer.from(bytes).toString("utf8");
 }
 
 function stripPorcelainRename(body: string, isRename: boolean): string {
-  if (!isRename && !body.includes(" -> ")) return body;
+  if (!isRename) return body;
   if (body.startsWith('"')) {
     for (let i = 1; i < body.length; i++) {
       if (body[i] === "\\" && i + 1 < body.length) { i++; continue; }
       if (body[i] === '"') {
-        if (body.slice(i + 1, i + 5) === " -> ") return body.slice(i + 5);
-        break;
+        return body.slice(i + 1, i + 5) === " -> " ? body.slice(i + 5) : body;
       }
     }
   }
@@ -170,11 +171,11 @@ export async function landedIn(repo: string, branch: string, plan: FinishPlan): 
 /** Uncommitted tracked files in the main checkout, and those of them the task branch or its worktree also changes. */
 export async function overlapWith(repo: string, worktree: string, branch: string, target: string): Promise<{ mainDirty: string[]; overlap: string[] }> {
   // Tracked files only, deliberately: an untracked file in the main checkout is not someone's work that a merge would refuse to update.
-  const mainDirty = porcelainZ(await gitRaw(repo, ["-c", "core.quotePath=false", "status", "--porcelain", "--untracked-files=no", "-z"])).map((e) => e.path);
+  const mainDirty = porcelainZ(await gitRaw(repo, ["-c", "core.quotePath=false", "status", "--porcelain", "--untracked-files=no", "--no-renames", "-z"])).map((e) => e.path);
   if (!mainDirty.length) return { mainDirty, overlap: [] };
   // target...branch: the diff from their merge base, in one spawn instead of merge-base then diff; the worktree's status runs alongside.
-  const [changed, local] = await Promise.all([gitRaw(repo, ["-c", "core.quotePath=false", "diff", "--no-ext-diff", "--no-textconv", "--name-only", "-z", `${target}...${branch}`, "--"]),
-    worktree && checkedOut(worktree) ? gitRaw(worktree, ["-c", "core.quotePath=false", "status", "--porcelain", "--untracked-files=all", "-z"]) : ""]);
+  const [changed, local] = await Promise.all([gitRaw(repo, ["-c", "core.quotePath=false", "diff", "--no-ext-diff", "--no-textconv", "--name-only", "--no-renames", "-z", `${target}...${branch}`, "--"]),
+    worktree && checkedOut(worktree) ? gitRaw(worktree, ["-c", "core.quotePath=false", "status", "--porcelain", "--untracked-files=all", "--no-renames", "-z"]) : ""]);
   const touched = new Set([...nulList(changed), ...porcelainZ(local).map((e) => e.path)].map(same));
   return { mainDirty, overlap: mainDirty.filter((f) => touched.has(same(f))) };
 }
@@ -382,7 +383,7 @@ export async function integrate(worktree: string, branch: string, plan: FinishPl
   let base = plan.target;
   let mergeRef = plan.target;
   if (plan.remote) {
-    try { await git(worktree, ["fetch", "-q", plan.remote, plan.remoteBranch!]); }
+    try { await git(worktree, ["fetch", "-q", "--", plan.remote, plan.remoteBranch!]); }
     catch (e) {
       const said = (e as Error).message;
       throw new RemoteRefused(`Could not fetch ${plan.remote}/${plan.remoteBranch}: ${said.split("\n").slice(0, 4).join(" ")}`, said, `${plan.remote}/${plan.remoteBranch}`);
@@ -393,9 +394,10 @@ export async function integrate(worktree: string, branch: string, plan: FinishPl
       if (!(await ok(git(worktree, ["rev-parse", "--verify", "-q", "FETCH_HEAD"])))) return base;
       mergeRef = "FETCH_HEAD";
     } else {
-      // A remote branch that does not exist yet (fresh repo) leaves nothing to merge.
-      if (!(await ok(git(worktree, ["rev-parse", "--verify", "-q", `refs/remotes/${base}`])))) return base;
-      mergeRef = base;
+      const fetched = await git(worktree, ["rev-parse", "--verify", "-q", "FETCH_HEAD"]).catch(() => "");
+      if (!fetched) return base;
+      const tracking = await git(worktree, ["rev-parse", "--verify", "-q", `refs/remotes/${base}`]).catch(() => "");
+      mergeRef = tracking === fetched ? base : "FETCH_HEAD";
     }
   }
   await assertTaskCheckout(worktree, branch, false);
@@ -477,7 +479,7 @@ export async function pushTask(worktree: string, plan: FinishPlan, source = "HEA
   try {
     // Audit of 4 December 2026, finding 3: a submodule commit made in the worktree lives only in its Git folder, which goes with it.
     // "check" refuses a pointer to a commit that is on no remote; unlike "on-demand", whatever push.recurseSubmodules says, it pushes no submodule.
-    await git(worktree, ["push", "-q", "--recurse-submodules=check", plan.remote!, `${source}:refs/heads/${plan.remoteBranch}`]);
+    await git(worktree, ["push", "-q", "--recurse-submodules=check", "--", plan.remote!, `${source}:refs/heads/${plan.remoteBranch}`]);
     return true;
   } catch (e) {
     const said = (e as Error).message;
@@ -502,8 +504,15 @@ export async function updateLocal(repo: string, branch: string, plan: FinishPlan
   if ((await git(repo, ["rev-parse", "--abbrev-ref", "HEAD"])) !== plan.target) throw new Error(`The main checkout moved off ${plan.target}.`);
   const urlRemote = !!plan.remote && await isUrlRemote(repo, plan.remote);
   const from = plan.remote ? `${plan.remote}/${plan.remoteBranch}` : branch;
-  if (plan.remote) await git(repo, ["fetch", "-q", plan.remote, plan.remoteBranch!]);
-  const source = delivery?.head ?? (urlRemote ? "FETCH_HEAD" : from);
+  if (plan.remote) await git(repo, ["fetch", "-q", "--", plan.remote, plan.remoteBranch!]);
+  let source = delivery?.head ?? (urlRemote ? "FETCH_HEAD" : from);
+  if (plan.remote && !delivery?.head && !urlRemote) {
+    const [fetched, tracking] = await Promise.all([
+      git(repo, ["rev-parse", "--verify", "-q", "FETCH_HEAD"]).catch(() => ""),
+      git(repo, ["rev-parse", "--verify", "-q", `refs/remotes/${from}`]).catch(() => ""),
+    ]);
+    if (fetched && tracking !== fetched) source = "FETCH_HEAD";
+  }
   const [head, tip] = (await git(repo, ["rev-parse", "HEAD", `${source}^{commit}`])).split(/\r?\n/);
   if (await ok(git(repo, ["merge-base", "--is-ancestor", tip, head]))) return `${plan.target} already has it.`;
   // Both read-only, so at once; the merge in progress is still refused after the checked-target test, as before.
@@ -657,7 +666,8 @@ export function headlessClaude(worktree: string, configDir: string, sessionId: s
     ...(run.effort ? ["--effort", run.effort] : []), "--permission-mode", run.permission || "acceptEdits", "--disallowedTools", ...HELPER_DENIED, "--allowedTools", ...helperTools()];
   return new Promise((resolve, reject) => {
     const detachedPosix = process.platform !== "win32";
-    const child = spawn(claudeBinary(), args, { cwd: worktree, env, windowsHide: true, detached: detachedPosix });
+    const cmd = claudeCommand(claudeBinary(), args, env);
+    const child = spawn(cmd.file, cmd.args, { cwd: worktree, env, windowsHide: true, detached: detachedPosix, ...(cmd.verbatim ? { windowsVerbatimArguments: true } : {}) });
     let output = "", settled = false;
     let killTimer: ReturnType<typeof setTimeout> | undefined;
     let exitTimer: ReturnType<typeof setTimeout> | undefined;
@@ -777,7 +787,8 @@ export function confirmationFor(r: Readiness, push = false) {
     action: r.action, card: r.card, run: r.run, candidate: r.candidate,
     destination: r.destination && { ...r.destination },
     target: t && { ref: t.ref, sha: t.sha, remote: t.remote, remoteName: t.remoteName, remoteRef: t.remoteRef,
-      ...(push && { pushIdentity: t.pushIdentity, remoteSha: t.remoteSha }) },
+      ...(push && { pushIdentity: t.pushIdentity, remoteSha: t.remoteSha }),
+      ...(t.vault && { vault: { ...t.vault } }) },
     acknowledged: r.reasons.filter(x => x.ack).map(x => ({ ...x })).sort((a, b) => a.ack!.localeCompare(b.ack!)),
   };
 }
@@ -788,6 +799,7 @@ export function confirmationProblem(r: Readiness, confirmed: EffectConfirmation,
   const { destination: d, target: t } = r;
   const current = [`Run ${r.run ?? "unavailable"}, card ${r.card}, candidate ${r.candidate ?? "unavailable"}.`,
     d && `Destination ${d.card}, ${d.branch} at ${d.head}.`, t && `Target ${t.ref} at ${t.sha}.`,
+    t?.vault && `Vault ${t.vault.name} (${t.vault.display}).`,
     t?.remote && `Upstream ${t.remote}${push ? ` at ${t.remoteSha === null ? "no branch" : t.remoteSha ?? "unknown"} (push destination ID ${t.pushIdentity ?? "unknown"})` : ""}.`,
     ...r.reasons.map(x => x.text)].filter(Boolean).join("\n");
   return `This confirmation has expired. Review the current details and choose ${r.action === "integrate" ? "Integrate" : "Finish"} again.\n${current}`;
@@ -804,7 +816,7 @@ export const isAncestor = (cwd: string, a: string, b: string) => ok(git(cwd, ["m
 export const mergeInProgress = (cwd: string) => ok(git(cwd, ["rev-parse", "-q", "--verify", "MERGE_HEAD"]));
 /** The remote branch's sha as the remote says now (ls-remote), null when it has no such branch; throws when the remote cannot be read. */
 export async function remoteSha(cwd: string, remote: string, branch: string): Promise<string | null> {
-  const out = await git(cwd, ["ls-remote", remote, `refs/heads/${branch}`]);
+  const out = await git(cwd, ["ls-remote", "--", remote, `refs/heads/${branch}`]);
   return out.split(/\s+/)[0] || null;
 }
 

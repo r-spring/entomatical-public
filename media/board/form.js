@@ -22,7 +22,7 @@ const defaultChoice = (account, unknown = "Default model") => ["", state.default
 const hiddenMark = (m, text) => m.hidden ? `${text} · hidden` : text;
 const codexChoices = () => (state.codex?.models || []).map((m) => [m.model, hiddenMark(m, m.label && m.label !== m.model ? `${m.label} (${m.model})` : m.model)]);
 // Every Grok model menu (the user, 3 December 2026: "Anytime we're selecting Grok anything, we have to have a selection between its
-// different models", the task form, unattended or not, Refine draft, Improve prompt, Title, Review, Finish and the plan setup): what the
+// different models", the task form, unattended or not, Refine draft, Title, Review, Finish and the plan setup): what the
 // account last advertised in a session (state.acpCatalogs, with Grok's own names), then every other id `grok models` lists for its profile
 // (state.grokModels). The two name the same ids, so a pick runs in a terminal and over ACP alike; a Grok menu is never Default alone
 // because no session of the account has opened yet.
@@ -41,6 +41,34 @@ const AGY_EFFORT_IN_ID = /-(low|medium|high|xhigh|max)$/;
 const AGY_EFFORT_ORDER = ["low", "medium", "high", "xhigh", "max"];
 const AGY_EFFORT_LABELS = { low: "Low", medium: "Medium", high: "High", xhigh: "Extra High", max: "Max" };
 const AGY_FIXED_EFFORT_TIP = "Not adjustable for this model: Antigravity manages its effort automatically.";
+const AGY_ORCH_EFFORT_TIP = "Orchestrator uses separate Planner and Executor settings below.";
+const isAgyOrchestrator = (model) => !!model && /^gemini-pro-orchestrator(?:-[a-z0-9-]+)?$/i.test(String(model).trim());
+const agyOrchData = () => state.antigravityOrchestrator || {
+  planners: [
+    { id: "gemini-4-neon", label: "Gemini 4 Neon", efforts: ["low", "medium", "high", "xhigh"] },
+    { id: "gemini-4-carbon", label: "Gemini 4 Carbon", efforts: ["low", "medium", "high"] },
+    { id: "claude-opus-5-5", label: "Claude Opus 5.5", efforts: ["low", "medium", "high"] },
+  ],
+  executors: [
+    { id: "gemini-4-hydrogen", label: "Gemini 4 Hydrogen", efforts: ["low", "medium", "high", "xhigh"] },
+    { id: "gemini-4-neon", label: "Gemini 4 Neon", efforts: ["low", "medium", "high", "xhigh"] },
+    { id: "claude-sonnet-5-5", label: "Claude Sonnet 5.5", efforts: ["low", "medium", "high"] },
+  ],
+  defaultPlannerFor: { "gemini-pro-orchestrator-neon": "gemini-4-neon", "gemini-pro-orchestrator": "gemini-4-carbon" },
+  defaultExecutor: "gemini-4-hydrogen",
+};
+const agyOrchModelShort = (id) => {
+  const m = agyOrchData();
+  const entry = m.planners.find((p) => p.id === id) || m.executors.find((e) => e.id === id);
+  return (entry?.label || id).replace(/^Gemini \d+(?:\.\d+)? |^Claude /, "");
+};
+const agyOrchestratorSummary = (cfg) => {
+  if (!cfg || typeof cfg !== "object") return "";
+  const parts = [];
+  if (cfg.planner || cfg.plannerEffort) parts.push(`Planner: ${[cfg.planner ? agyOrchModelShort(cfg.planner) : "default", cfg.plannerEffort].filter(Boolean).join(" ")}`);
+  if (cfg.executor || cfg.executorEffort) parts.push(`Executor: ${[cfg.executor ? agyOrchModelShort(cfg.executor) : "default", cfg.executorEffort].filter(Boolean).join(" ")}`);
+  return parts.join(" · ");
+};
 const agyEffortLabel = (v, fallback) => AGY_EFFORT_LABELS[v] || fallback || v;
 const agyListedSplit = () => {
   const named = new Map(state.antigravityModels || []), models = new Map();
@@ -117,6 +145,19 @@ const acpCatalog = (account) => state.acpCatalogs?.[account];
 const codexModel = (model) => (state.codex?.models || []).find((m) => m.model === model);
 const modelBox = Object.assign(choose("Model for new task", []), { id: "new-model" });
 const effortBox = Object.assign(choose("Effort for new task", []), { id: "new-effort" });
+const agyPlannerBox = Object.assign(choose("Orchestrator planner model", []), { id: "new-agy-planner" });
+const agyPlannerEffortBox = Object.assign(choose("Orchestrator planner effort", []), { id: "new-agy-planner-effort" });
+const agyExecutorBox = Object.assign(choose("Orchestrator executor model", []), { id: "new-agy-executor" });
+const agyExecutorEffortBox = Object.assign(choose("Orchestrator executor effort", []), { id: "new-agy-executor-effort" });
+function agyOrchestratorValue() {
+  if (externalProvider(accountBox.value) !== "antigravity" || !isAgyOrchestrator(modelBox.value)) return undefined;
+  const out = {};
+  if (agyPlannerBox.value) out.planner = agyPlannerBox.value;
+  if (!agyPlannerEffortBox.disabled && agyPlannerEffortBox.value) out.plannerEffort = agyPlannerEffortBox.value;
+  if (agyExecutorBox.value) out.executor = agyExecutorBox.value;
+  if (!agyExecutorEffortBox.disabled && agyExecutorEffortBox.value) out.executorEffort = agyExecutorEffortBox.value;
+  return Object.keys(out).length ? out : undefined;
+}
 // Permission modes per provider (PERMISSIONS in src/board.ts, CODEX_PERMISSIONS in src/codex.ts, ANTIGRAVITY_PERMISSIONS and GROK_PERMISSIONS in src/acp.ts).
 const PERMISSION_CHOICES = [["ask", "Ask permissions"], ["edits", "Accept edits"], ["auto", "Auto mode"], ["bypass", "Bypass permissions"]];
 const CODEX_PERMISSION_CHOICES = [["ask", "Ask for approvals"], ["auto", "Approve for me"], ["bypass", "Full access"]];
@@ -220,11 +261,14 @@ function syncChoices() {
   const limitsSig = activeLimitsKey(now);
   const cRefs = [
     accountBox.value, modelBox.value, modelBox.dataset.want, effortBox.dataset.want, permissionBox.dataset.want,
+    agyPlannerBox.value, agyPlannerEffortBox.value, agyExecutorBox.value, agyExecutorEffortBox.value,
+    agyPlannerBox.dataset.want, agyPlannerEffortBox.dataset.want, agyExecutorBox.dataset.want, agyExecutorEffortBox.dataset.want,
     modelBox.dataset.choices, effortBox.dataset.choices, permissionBox.dataset.choices,
+    agyPlannerBox.dataset.choices, agyPlannerEffortBox.dataset.choices, agyExecutorBox.dataset.choices, agyExecutorEffortBox.dataset.choices,
     orchestrator.box.checked, planFirst.box.checked, cardTerminal.box.checked, cardTerminal.box.disabled, !!selectedPlan,
     state.codex, state.claudeModels, state.claudeEfforts, state.defaultModels, state.externalProviders,
-    state.acpCatalogs, state.grokModels, state.grokEfforts, state.antigravityModels, state.antigravityEfforts, state.antigravityListed,
-    state.autoStart, state.orchestratorEnabled, state.providerPanels, state.nativePanels, state.planningPrompt, state.planningPromptCodex,
+    state.acpCatalogs, state.grokModels, state.grokEfforts, state.antigravityModels, state.antigravityEfforts, state.antigravityListed, state.antigravityOrchestrator,
+    state.autoStart, state.orchestratorEnabled, state.providerPanels, state.nativePanels, state.planningPrompt,
     limitsSig, state.hostTimezone, state.hostTimeOffsets,
   ];
   if (sameRefs(cRefs, lastChoicesRefs)) {
@@ -257,34 +301,38 @@ function syncChoices() {
     });
   };
   let agyFixedEffort = false;
+  let agyOrchUi = false;
+  let agyOrchCustom = false;
   let unattendedEfforts = [];
   if (unattended) {
     const list = annotateModels(accountBox.value, [defaultChoice(accountBox.value, !unattendedModels.length ? "Default model (none seen yet)" : undefined), ...unattendedModels], false);
     setChoices(modelBox, list);
     unattendedEfforts = acp === "grok" ? grokEffortChoices(accountBox.value, modelBox.value) : agyEffortChoices(accountBox.value, modelBox.value);
-    if (acp === "antigravity" && agyModelHasFixedEffort(accountBox.value, modelBox.value)) {
+    if (acp === "antigravity" && isAgyOrchestrator(modelBox.value)) {
+      agyOrchUi = true;
+      agyFixedEffort = true;
+      setChoices(effortBox, [["", "Configured below"]]);
+    } else if (acp === "antigravity" && agyModelHasFixedEffort(accountBox.value, modelBox.value)) {
       agyFixedEffort = true;
       setChoices(effortBox, [["", "Not adjustable"]]);
     } else {
       setChoices(effortBox, [["", !unattendedEfforts.length ? "Default effort (none seen yet)" : "Default effort"], ...unattendedEfforts]);
     }
-    // Ask runs it in the mode its agent advertised as asking first (askMode in src/acp.ts); an account that advertised none offers no Ask.
-    setChoices(permissionBox, permissionChoicesFor(acp, true).filter(([p]) => p !== "ask" || seen?.ask !== null), "bypass");
   } else if (acp === "antigravity") {
     setChoices(modelBox, annotateModels(accountBox.value, agyModels(), false), agyModels()[0][0]);
-    const agyEfforts = agyEffortsOf(modelBox.value);
-    if (agyEfforts.length) {
-      setChoices(effortBox, agyEfforts.map((e) => [e, agyEffortLabel(e)]), agyEfforts.includes("high") ? "high" : agyEfforts[0]);
-    } else {
+    if (isAgyOrchestrator(modelBox.value)) {
+      agyOrchUi = true;
       agyFixedEffort = true;
-      setChoices(effortBox, [["", "Not adjustable"]]);
+      setChoices(effortBox, [["", "Configured below"]]);
+    } else {
+      const agyEfforts = agyEffortsOf(modelBox.value);
+      if (agyEfforts.length) {
+        setChoices(effortBox, agyEfforts.map((e) => [e, agyEffortLabel(e)]), agyEfforts.includes("high") ? "high" : agyEfforts[0]);
+      } else {
+        agyFixedEffort = true;
+        setChoices(effortBox, [["", "Not adjustable"]]);
+      }
     }
-  } else if (codex && planFirst.box.checked && !orchestrator.box.checked) {
-    // Plan first on Codex (the user, 12 November 2026): the newest Astra at ultra effort (src/board.ts add), shown and fixed while ticked.
-    // The picks stay in data-want, so unticking brings them back.
-    const astra = codexShort("astra");
-    setChoices(modelBox, [["astra", astra ? `${astra.label} (${astra.id})` : "Astra (none listed)"]], "astra");
-    setChoices(effortBox, [["ultra", "ultra effort"]], "ultra");
   } else {
     // A Grok terminal card: every Grok model (grokChoices; the host passes the pick as --model) and the picked model's effort levels
     // (--reasoning-effort, since 3 December 2026). On Claude, models at a usage limit on the selected account are greyed out (FR-26),
@@ -313,6 +361,45 @@ function syncChoices() {
     setChoices(effortBox, [["", "Default effort"], ...(acp ? grokEffortChoices(acct, modelBox.value, true) : efforts.map((e) => [e, `${e} effort`]))]);
     if (modelLimited && !effortBox.dataset.want && effortBox.value) effortBox.value = "";
   }
+  if (agyOrchUi) {
+    const orch = agyOrchData();
+    const defPlannerId = orch.defaultPlannerFor?.[modelBox.value] || "";
+    const defPlanner = orch.planners.find((p) => p.id === defPlannerId);
+    const defExecutor = orch.executors.find((e) => e.id === orch.defaultExecutor) || orch.executors[0];
+    setChoices(agyPlannerBox, [["", defPlanner ? `Default (${defPlanner.label})` : "Default"], ...orch.planners.map((p) => [p.id, p.label])]);
+    const activePlanner = orch.planners.find((p) => p.id === agyPlannerBox.value) || defPlanner;
+    if (activePlanner?.efforts?.length) {
+      agyPlannerEffortBox.disabled = false;
+      setChoices(agyPlannerEffortBox, [["", "Default (High)"], ...activePlanner.efforts.map((e) => [e, agyEffortLabel(e)])]);
+    } else {
+      agyPlannerEffortBox.disabled = true;
+      setChoices(agyPlannerEffortBox, [["", "Pick a Planner first"]]);
+    }
+    setChoices(agyExecutorBox, [["", defExecutor ? `Default (${defExecutor.label})` : "Default"], ...orch.executors.map((e) => [e.id, e.label])]);
+    const activeExecutor = orch.executors.find((e) => e.id === agyExecutorBox.value) || defExecutor;
+    if (activeExecutor?.efforts?.length) {
+      agyExecutorEffortBox.disabled = false;
+      setChoices(agyExecutorEffortBox, [["", "Default (High)"], ...activeExecutor.efforts.map((e) => [e, agyEffortLabel(e)])]);
+    } else {
+      agyExecutorEffortBox.disabled = true;
+      setChoices(agyExecutorEffortBox, [["", "Not adjustable"]]);
+    }
+    agyOrchCustom = !!agyOrchestratorValue();
+  }
+  if (unattended) {
+    // Ask runs it in the mode its agent advertised as asking first (askMode in src/acp.ts); an account that advertised none offers no Ask.
+    // Custom Antigravity Orchestrator runs via agy -p, which requires Bypass permissions.
+    setChoices(permissionBox, permissionChoicesFor(acp, true).filter(([p]) => p !== "ask" || (!agyOrchCustom && seen?.ask !== null)), "bypass");
+  }
+  if (typeof agyOrchRow !== "undefined") agyOrchRow.hidden = !agyOrchUi;
+  if (typeof agyOrchNote !== "undefined") {
+    const note = !agyOrchCustom ? ""
+      : unattended ? "Custom Orchestrator settings run unattended via agy print mode (Bypass permissions)."
+      : state.providerPanels?.antigravity ? "Custom Orchestrator settings open in the agy terminal instead of the Antigravity panel."
+      : "";
+    agyOrchNote.textContent = note;
+    agyOrchNote.hidden = !note;
+  }
   if (!modelLimited) delete modelBox.dataset.limited;
   if (typeof modelLimitNote !== "undefined") {
     if (modelLimitNote.textContent !== modelNoteText) modelLimitNote.textContent = modelNoteText;
@@ -320,15 +407,13 @@ function syncChoices() {
   }
   // Every provider starts on its most permissive mode (F81, F88), using each provider's own permission labels.
   if (!unattended) setChoices(permissionBox, permissionChoicesFor(acp || (codex ? "codex" : "claude")), "bypass");
-  const astraPlan = codex && planFirst.box.checked && !orchestrator.box.checked;
-  modelBox.disabled = astraPlan;
-  effortBox.disabled = astraPlan || agyFixedEffort;
-  modelBox.title = astraPlan ? PLAN_FIRST_ASTRA : !unattended ? "Model for new task" : seen?.models.length ? `Models ${accountBox.value} last advertised, ${stamp(seen.at)}${acp === "grok" ? ", and the others grok models lists" : ", and the others agy models lists"}` : unattendedModels.length ? (acp === "grok" ? "Models grok models lists for this profile" : "Models agy models lists") : `${name} lists no models until a session of this account has opened.`;
-  effortBox.title = astraPlan ? PLAN_FIRST_ASTRA : agyFixedEffort ? AGY_FIXED_EFFORT_TIP : !unattended ? "Effort for new task" : seen?.efforts.length ? `Effort levels ${accountBox.value} last advertised, ${stamp(seen.at)}` : acp === "antigravity" && unattendedEfforts.length ? "Effort levels agy models lists" : `${name} lists no effort levels until a session of this account has opened.`;
-  permissionBox.title = unattended ? "Permission mode for an unattended Grok or Antigravity card (orchestrator, plan step or worker). A card opened in the provider's own terminal uses that provider's permissions." + " " + (seen?.ask ? `Ask runs it in the agent's advertised mode ${seen.ask}.` : seen?.ask === null ? `${accountBox.value} advertises no mode that asks for approval, so Ask is not offered.` : "Ask runs it in a mode the agent advertises as asking first; an account that advertises none refuses Ask.") : "Permission mode for new task";
-  // Plan first (F78): Claude's plan mode, or Astra at ultra effort on Codex; greyed out with the reason for a Grok or Antigravity account.
-  planFirst.box.disabled = !!acp;
-  planFirst.label.title = acp ? PLAN_FIRST_ACP : codex ? PLAN_FIRST_CODEX : PLAN_FIRST_TIP;
+  effortBox.disabled = agyFixedEffort;
+  modelBox.title = !unattended ? "Model for new task" : seen?.models.length ? `Models ${accountBox.value} last advertised, ${stamp(seen.at)}${acp === "grok" ? ", and the others grok models lists" : ", and the others agy models lists"}` : unattendedModels.length ? (acp === "grok" ? "Models grok models lists for this profile" : "Models agy models lists") : `${name} lists no models until a session of this account has opened.`;
+  effortBox.title = agyOrchUi ? AGY_ORCH_EFFORT_TIP : agyFixedEffort ? AGY_FIXED_EFFORT_TIP : !unattended ? "Effort for new task" : seen?.efforts.length ? `Effort levels ${accountBox.value} last advertised, ${stamp(seen.at)}` : acp === "antigravity" && unattendedEfforts.length ? "Effort levels agy models lists" : `${name} lists no effort levels until a session of this account has opened.`;
+  permissionBox.title = unattended ? (agyOrchCustom ? "Unattended Antigravity Orchestrator cards with custom planner/executor settings require Bypass permissions." : "Permission mode for an unattended Grok or Antigravity card (orchestrator, plan step or worker). A card opened in the provider's own terminal uses that provider's permissions." + " " + (seen?.ask ? `Ask runs it in the agent's advertised mode ${seen.ask}.` : seen?.ask === null ? `${accountBox.value} advertises no mode that asks for approval, so Ask is not offered.` : "Ask runs it in a mode the agent advertises as asking first; an account that advertises none refuses Ask.")) : "Permission mode for new task";
+  // Plan first (F78): a planner helper on any provider. Greyed, with the reason, only while Allow delegation is on: a delegating card
+  // plans its own run. Its mouse-over is drawn with Title's (drawHelperToggles).
+  planFirst.box.disabled = planSplit.arrow.disabled = orchestrator.box.checked && state.orchestratorEnabled !== false;
   // Titles and the Orchestrator tickbox are offered for every provider: the host names and writes with Claude where the provider has no such model.
   // Title's ▾ opens the F102 menu for every provider (the user, 28 November 2026); only Auto-start off greys it, with its reason.
   autoTitle.box.disabled = state.autoStart === false;
@@ -343,21 +428,24 @@ function syncChoices() {
   if (termOnly && !cardTerminal.box.disabled) { cardTerminal.box.dataset.was = String(cardTerminal.box.checked); cardTerminal.box.checked = true; cardTerminal.box.disabled = true; }
   else if (!termOnly && cardTerminal.box.disabled) { cardTerminal.box.checked = cardTerminal.box.dataset.was === "true"; cardTerminal.box.disabled = false; }
   cardTerminal.label.title = termOnly ? "Grok runs in the card's terminal." : providerPanel ? `Run this task in a terminal inside its card instead of ${providerPanel}.` : acp === "antigravity" && !unattended ? "Run agy inside the card. Leave unchecked to open agy in an editor tab." : CARD_TERMINAL_TIP;
-  launchBox.hidden = (orchestrator.box.checked && state.orchestratorEnabled !== false) || !!selectedPlan || cardTerminal.box.checked || !hasProviderPanel(acp || (codex ? "codex" : undefined));
+  launchBox.hidden = (orchestrator.box.checked && state.orchestratorEnabled !== false) || !!selectedPlan || cardTerminal.box.checked || agyOrchCustom || !hasProviderPanel(acp || (codex ? "codex" : undefined));
   syncPlanPrompt();
   syncPermissionHint();
   if (typeof syncAccountColor === "function") syncAccountColor();
   lastChoicesRefs = [
     accountBox.value, modelBox.value, modelBox.dataset.want, effortBox.dataset.want, permissionBox.dataset.want,
+    agyPlannerBox.value, agyPlannerEffortBox.value, agyExecutorBox.value, agyExecutorEffortBox.value,
+    agyPlannerBox.dataset.want, agyPlannerEffortBox.dataset.want, agyExecutorBox.dataset.want, agyExecutorEffortBox.dataset.want,
     modelBox.dataset.choices, effortBox.dataset.choices, permissionBox.dataset.choices,
+    agyPlannerBox.dataset.choices, agyPlannerEffortBox.dataset.choices, agyExecutorBox.dataset.choices, agyExecutorEffortBox.dataset.choices,
     orchestrator.box.checked, planFirst.box.checked, cardTerminal.box.checked, cardTerminal.box.disabled, !!selectedPlan,
     state.codex, state.claudeModels, state.claudeEfforts, state.defaultModels, state.externalProviders,
-    state.acpCatalogs, state.grokModels, state.grokEfforts, state.antigravityModels, state.antigravityEfforts, state.antigravityListed,
-    state.autoStart, state.orchestratorEnabled, state.providerPanels, state.nativePanels, state.planningPrompt, state.planningPromptCodex,
+    state.acpCatalogs, state.grokModels, state.grokEfforts, state.antigravityModels, state.antigravityEfforts, state.antigravityListed, state.antigravityOrchestrator,
+    state.autoStart, state.orchestratorEnabled, state.providerPanels, state.nativePanels, state.planningPrompt,
     limitsSig, state.hostTimezone, state.hostTimeOffsets,
   ];
 }
-// Beside Add task: Haiku names the task. A task's Done when comes from Refine draft or Improve prompt, applied with the draft (below);
+// Beside Add task: Haiku names the task. A task's Done when comes from Refine draft, applied with the draft (below);
 // the Done When toggle that wrote one at Add task was removed on 28 November 2026 (plan "Redesign Done when", step 4).
 // Each toggle is drawn as a toggle button (.toggle in board.css, the user, 11 November 2026): filled when on, outlined when off, its explanation
 // on mouse-over. The checkbox inside stays for the keyboard, screen readers and saved drafts; only its drawing is hidden.
@@ -408,12 +496,12 @@ function helperToggle(t, action, name, def, text) {
 const titleSplit = helperToggle(autoTitle, "title", "Title", { model: "haiku", effort: "low", codex: "luna" },
   (name, effort) => effort === "low" ? `Title: ${name}` : `Title: ${name}·${effort}`);
 let lastHelperToggleRefs = null;
-/** Title's mouse-over, after a pick, an account change or the host's state. */
+/** Title's and Plan first's mouse-overs, after a pick, an account change, Allow delegation or the host's state. */
 function drawHelperToggles() {
   const hRefs = [
     accountBox.value, state.autoStart, state.actionPicks, state.accounts, state.codex, state.claudeModels,
     state.externalProviders, state.acpCatalogs, state.grokModels, state.antigravityModels, state.antigravityEfforts, state.antigravityListed,
-    activeLimitsKey(),
+    activeLimitsKey(), planSplit.arrow.disabled, state.helperModels,
   ];
   if (sameRefs(hRefs, lastHelperToggleRefs)) return;
   lastHelperToggleRefs = hRefs;
@@ -421,6 +509,10 @@ function drawHelperToggles() {
   // other providers' tasks, so the mouse-over keeps naming it.
   titleSplit.draw(state.autoStart === false ? "Auto-start is off (entomatical.autoStart), so an untitled task is not named automatically. Type a title, or use Generate title with Haiku from the card's menu." : AUTO_TITLE_TIP,
     providerOf(accountBox.value) === "claude" ? "Title: Claude Code" : undefined);
+  // Plan first names its planner as Refine draft names its model (helperUses): the pick's, else the provider's most capable one.
+  const planner = helperProvider("plan", accountBox.value);
+  planSplit.draw(planSplit.arrow.disabled ? PLAN_FIRST_DELEGATING : planner === "grok" || planner === "antigravity" ? `${PLAN_FIRST_TIP} ${PLAN_FIRST_NO_READS}` : PLAN_FIRST_TIP,
+    `Plan first: ${helperUses("plan", accountBox.value)}`);
 }
 /** The provider the helper runs on for the form's account: its pick's account's. */
 function helperProvider(action, own) {
@@ -457,14 +549,16 @@ function startOnLastUsed() {
   if (!used || promptBox.value.trim() || selectedPlan) return;
   if (draftAccount !== null) draftAccount = undefined;
   delete accountBox.dataset.names; // render picks the account again
-  for (const [box, value] of [[modelBox, used.model], [effortBox, used.effort], [permissionBox, used.permission]]) { box.dataset.want = value || ""; delete box.dataset.choices; }
+  for (const [box, value] of [[modelBox, used.model], [effortBox, used.effort], [permissionBox, used.permission],
+    [agyPlannerBox, used.agyOrchestrator?.planner], [agyPlannerEffortBox, used.agyOrchestrator?.plannerEffort],
+    [agyExecutorBox, used.agyOrchestrator?.executor], [agyExecutorEffortBox, used.agyOrchestrator?.executorEffort]]) { box.dataset.want = value || ""; delete box.dataset.choices; }
 }
 // The Orchestrator tickbox (F69): the card gets the brief in its first message and may open cards of its own; a Claude one runs in a board terminal, the others headless. Never remembered: it is unticked after Add task.
 const ORCHESTRATOR_TIP = "After plan approval this card can open and manage child cards on any supported provider within the run limits.";
 const orchestrator = toggle("orchestrator", "Allow delegation", ORCHESTRATOR_TIP);
 orchestrator.box.checked = false;
-// Ticking Orchestrator switches a Grok or Antigravity account between its terminal choices and its unattended ones.
-orchestrator.box.addEventListener("change", () => { syncChoices(); updateBindingNotes(); });
+// Ticking Orchestrator switches a Grok or Antigravity account between its terminal choices and its unattended ones, and greys Plan first.
+orchestrator.box.addEventListener("change", () => { syncChoices(); drawHelperToggles(); });
 // F132 (the user, 27 November 2026): where an orchestrator on a Claude account opens. Terminal is the terminal on its card, where the
 // board types its notices. Panel is the Claude Code panel, where its session hears them through board.js listen. Shown beside
 // Allow delegation while that is ticked on a Claude account (syncChoices), and beside Resume on such a card.
@@ -482,24 +576,26 @@ const startIn = new Map();
 // A card whose Resume offers the choice, and what the user picked there before pressing Resume (a redraw keeps it).
 const panelChoice = (t) => !!t.orchestrator && !t.provider && !t.headless && !t.openedBy && !t.planRun && !t.role && !t.council;
 const resumeIn = new Map();
-// Plan first (F78): the first turn runs in Claude's plan mode (permissions.defaultMode "plan" in the task's --settings file, src/board.ts
-// writeHooks), and the next turns in the permission mode picked above. Remembered like the tickboxes beside it; off by default.
-const PLAN_FIRST_TIP = "The task is sent the planning prompt shown below and starts in Claude's plan mode: it reads and proposes a plan, and asks you to approve it before it changes anything. Then it writes a plan file to workflows/, where Run a plan… lists it, or does a one-step plan itself. The next turns use the permission mode picked above.";
-const PLAN_FIRST_CODEX = "Codex has no plan mode, so on a Codex account the task runs on the newest Astra at ultra effort, whatever model is picked. It is sent the planning prompt shown below: it proposes a plan and waits for your approval, then writes a plan file to the main checkout's workflows/, where Run a plan… lists it, or does a one-step plan itself.";
-const PLAN_FIRST_ASTRA = "Plan first on Codex runs the newest Astra at ultra effort. Untick Plan first to pick another model.";
-const PLAN_FIRST_ACP = "Grok and Antigravity have no plan mode here, so Plan first is for Claude accounts.";
+// Plan first (F78; redesigned 8 December 2026, the user: "I don't want it to start a task … it actually creates a plan that goes in to
+// the run a plan folder"): Add task makes the card and starts nothing. A planner helper writes a plan file for the task in its own
+// tab (src/plan-helper.ts), and the card then offers Run this plan now. A split switch like Title: ▾ and a right-click open the F102
+// menu of the provider, model and effort the planner runs on. Remembered like the switches beside it; off by default.
+const PLAN_FIRST_TIP = "Add task makes the card without starting it. A planner then writes a plan for the task in its own tab beside the board, where you see what it was sent, each file it reads, its thinking and its answer. The plan is saved to workflows/, where Run a plan… lists it, and the card gets a Run this plan now button. If the planner needs an answer first, its questions appear on the card. The plan's steps run on the account, model, effort and permission mode picked above.";
+const PLAN_FIRST_NO_READS = "A Grok or Antigravity planner cannot read the project's files here: it plans from a project summary.";
+const PLAN_FIRST_DELEGATING = "Plan first is off while Allow delegation is on: a delegating card plans its own run and waits for your approval.";
 const planFirst = toggle("planFirst", "Plan first", PLAN_FIRST_TIP);
-// On a Codex account it also fixes the model and effort menus (syncChoices).
-planFirst.box.addEventListener("change", () => { syncChoices(); updateBindingNotes(); });
+// Its mouse-over names the planner itself (drawHelperToggles passes it), so the defaults and the namer here are never drawn.
+const planSplit = helperToggle(planFirst, "plan", "Plan first", { model: "fable", effort: "max", codex: "astra" }, (name) => name);
+planFirst.box.addEventListener("change", () => syncChoices());
 // Plan first's planning prompt (F99; the user, 11 November 2026: "I would like that to be printed in line so I can inspect it"), shown
-// under the form while Plan first is ticked: the host's text (docs/orchestrator/PLANNER.md, its paths filled, src/extension.ts
-// plannerPrompt) with the task as typed in place of {{task}}, which is what the card is sent.
-const PLAN_PROMPT_TIP = "What a Plan first card is sent: this text with your task in it. A plan of two or more steps goes to workflows/ as a file, so Run a plan… lists it.";
+// under the form while Plan first is on: the planner's method (docs/orchestrator/PLANNER.md) with this project's check names filled
+// in (src/extension.ts plannerPrompt) and the task as typed in place of {{task}}. The planner's own tab shows the exact text of a run.
+const PLAN_PROMPT_TIP = "What the planner is sent: its method, this project's checks, and your task last. The planner's own tab shows the exact text of each run.";
 const planPromptBox = el("textarea", { readOnly: true, rows: 12, ariaLabel: "Planning prompt" });
 const planPromptView = el("details", { className: "plan-prompt", hidden: true, open: true }, el("summary", { textContent: "Planning prompt", title: PLAN_PROMPT_TIP }), planPromptBox);
 function syncPlanPrompt() {
-  const template = isCodex(accountBox.value) ? state.planningPromptCodex : state.planningPrompt;
-  const on = planFirst.box.checked && !planFirst.box.disabled && !orchestrator.box.checked && typeof template === "string";
+  const template = state.planningPrompt;
+  const on = planFirst.box.checked && !planFirst.box.disabled && !orchestrator.box.checked && typeof template === "string" && !!template;
   planPromptView.hidden = !on;
   if (!on) return;
   const text = template.split("{{task}}").join(promptBox.value.trim());
@@ -642,12 +738,16 @@ function paintContextSource() {
   contextSourceBox.title = (state.contextSource === "obsidian" ? o?.error : state.contextSource === "github" ? g?.error : a?.error) || "Choose an Asana project or Obsidian folder for new cards";
 }
 // What Add task sends with `create`.
-const newTaskFields = () => ({ title: pendingTitle, prompt: promptBox.value, account: accountBox.value, model: modelBox.value, effort: effortBox.value, permission: permissionBox.value, profile: profileBox.hidden ? "" : profileBox.value, parentId, helpers: helperChain("new"),
-  autoTitle: autoTitle.box.checked && !autoTitle.box.disabled,
-  mayOpen: orchestrator.box.checked && state.orchestratorEnabled !== false, openIn: openInBox.hidden ? "terminal" : openInBox.value, planFirst: planFirst.box.checked && !planFirst.box.disabled, cardTerminal: cardTerminal.box.checked && !cardTerminal.box.disabled,
-  ...(launchBox.hidden ? {} : { launchIn: launchBox.value }),
-  asana: asanaBox.hidden ? "" : asanaBox.value, asanaProject: state.asana?.project, asanaGeneration: state.asana?.generation, obsidian: obsidianBox.hidden ? "" : obsidianBox.value,
-  ...(githubControls.hidden || !githubBox.value ? {} : { githubIssue: Number(githubBox.value) }) });
+const newTaskFields = () => {
+  const agyOrchestrator = agyOrchestratorValue();
+  return { title: pendingTitle, prompt: promptBox.value, account: accountBox.value, model: modelBox.value, effort: effortBox.value, permission: permissionBox.value, profile: profileBox.hidden ? "" : profileBox.value, parentId, helpers: helperChain("new"),
+    ...(agyOrchestrator ? { agyOrchestrator } : {}),
+    autoTitle: autoTitle.box.checked && !autoTitle.box.disabled,
+    mayOpen: orchestrator.box.checked && state.orchestratorEnabled !== false, openIn: openInBox.hidden ? "terminal" : openInBox.value, planFirst: planFirst.box.checked && !planFirst.box.disabled, cardTerminal: cardTerminal.box.checked && !cardTerminal.box.disabled,
+    ...(launchBox.hidden ? {} : { launchIn: launchBox.value }),
+    asana: asanaBox.hidden ? "" : asanaBox.value, asanaProject: state.asana?.project, asanaGeneration: state.asana?.generation, obsidian: obsidianBox.hidden ? "" : obsidianBox.value,
+    ...(githubControls.hidden || !githubBox.value ? {} : { githubIssue: Number(githubBox.value) }) };
+};
 /** Sends the form as `create` and clears it; the box always empties; the host refuses an empty prompt and a refusal puts the text back. */
 const MAX_SAVED_CREATES = 10;
 const PENDING_CREATE_TTL_MS = 10 * 60 * 1000;
@@ -666,7 +766,7 @@ let latestCreate = pendingCreates.has(savedDrafts.latestCreate) ? savedDrafts.la
 // Compare the operator's draft choices. Snapshot-derived menu defaults can differ while the view loads.
 const createFormKey = () => JSON.stringify([
   promptBox.value, pendingTitle, parentId, draftAccount, draftProfile,
-  ...[modelBox, effortBox, permissionBox, asanaBox, obsidianBox, githubBox].map((box) => box.dataset.want || ""),
+  ...[modelBox, effortBox, permissionBox, agyPlannerBox, agyPlannerEffortBox, agyExecutorBox, agyExecutorEffortBox, asanaBox, obsidianBox, githubBox].map((box) => box.dataset.want || ""),
   ...[autoTitle, planFirst, orchestrator].map(({ box }) => box.checked),
   cardTerminal.box.disabled ? cardTerminal.box.dataset.was === "true" : cardTerminal.box.checked,
   helperChain("new"),
@@ -674,16 +774,16 @@ const createFormKey = () => JSON.stringify([
 const submitTask = (type) => {
   if (taskButton.disabled) return;
   const fields = newTaskFields();
-  const helpers = { compilation: compilations.get("new"), refinement: refinements.get("new") };
+  const helpers = { refinement: refinements.get("new") };
   fields.createId = latestCreate = newRequestId();
   fields.profileRevision = shownProfile()?.revision;
-  // F140: the picks, not what a fixed menu shows (Plan first on Codex); a used-up model saves what actually ran.
-  const astraPlan = isCodex(accountBox.value) && planFirst.box.checked && !orchestrator.box.checked;
-  fields.lastUsed = { model: astraPlan ? modelBox.dataset.want || "" : modelBox.value, effort: astraPlan ? effortBox.dataset.want || "" : effortBox.value, permission: permissionBox.dataset.want || "" };
+  // F140: a used-up model saves what actually ran.
+  const usedAgyOrch = agyOrchestratorValue();
+  fields.lastUsed = { model: modelBox.value, effort: effortBox.value, permission: permissionBox.dataset.want || "", ...(usedAgyOrch ? { agyOrchestrator: usedAgyOrch } : {}) };
   const filled = promptBox.value.trim(); promptBox.value = ""; grow(promptBox);
   // A Mic still running went with the task (the user, 3 December 2026): it is stopped, and its late text stays out of the emptied box.
   if (recording) { dropDictation = true; liveText = ""; send("dictateCancel"); }
-  if (filled) { pendingTitle = ""; parentId = ""; draftAccount = draftProfile = undefined; asanaBox.value = asanaBox.dataset.want = ""; obsidianBox.value = obsidianBox.dataset.want = ""; githubBox.value = githubBox.dataset.want = ""; orchestrator.box.checked = false; openInBox.value = launchBox.value = "panel"; clearRefinement("new"); clearCompilation("new"); }
+  if (filled) { pendingTitle = ""; parentId = ""; draftAccount = draftProfile = undefined; asanaBox.value = asanaBox.dataset.want = ""; obsidianBox.value = obsidianBox.dataset.want = ""; githubBox.value = githubBox.dataset.want = ""; orchestrator.box.checked = false; openInBox.value = launchBox.value = "panel"; clearRefinement("new"); }
   pendingCreates.set(latestCreate, { message: { type, ...fields }, ...helpers, emptyForm: createFormKey(), at: Date.now() });
   capMap(pendingCreates);
   saveDrafts(); // Save the cleared composer and its pending submission together before dispatch.

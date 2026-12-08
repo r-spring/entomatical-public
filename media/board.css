@@ -39,7 +39,7 @@ input:focus-visible, textarea:focus-visible { outline: 1px solid var(--vscode-fo
 
 /* Buttons by weight. The default is secondary; .primary is the one thing to do next; .danger ends something. */
 button { color: var(--vscode-button-secondaryForeground, var(--vscode-button-foreground)); background: var(--vscode-button-secondaryBackground, var(--vscode-button-background));
-  border: 1px solid transparent; border-radius: 2px; padding: 2px var(--s2); cursor: pointer; font: inherit; }
+  border: 1px solid transparent; border-radius: 2px; padding: 2px 6px; cursor: pointer; font: inherit; }
 /* Every button and toggle is one size, 2 px under the text around it (the user, 14 November 2026). */
 button, .toggle { font-size: calc(var(--fs-base) - 2px); }
 button:hover { background: var(--vscode-button-secondaryHoverBackground, var(--vscode-button-hoverBackground)); }
@@ -62,7 +62,7 @@ h3 { font-size: var(--fs-small); text-transform: uppercase; letter-spacing: 0.04
 /* Toggle buttons (the user, 11 November 2026): every on/off choice (Title: Haiku, Plan first, Card terminal, Orchestrator,
    Watchers) is a button, outlined with a hollow dot when off and filled with a solid dot when on. The checkbox
    inside keeps keyboard focus and state; it is just not drawn. The explanation is the label's title (mouse-over). */
-.toggle { position: relative; display: inline-flex; align-items: center; gap: 6px; cursor: pointer; user-select: none; padding: 2px var(--s2);
+.toggle { position: relative; display: inline-flex; align-items: center; gap: 4px; cursor: pointer; user-select: none; padding: 2px 6px;
   border: 1px solid var(--vscode-checkbox-border, var(--vscode-input-border, var(--text-muted))); border-radius: 2px; color: var(--text-muted); background: transparent; }
 .toggle::before { content: ""; width: 7px; height: 7px; border-radius: 50%; border: 1px solid currentColor; flex: none; }
 .toggle:hover { color: var(--text); background: var(--vscode-toolbar-hoverBackground, transparent); }

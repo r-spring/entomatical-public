@@ -31,7 +31,7 @@ const SECRET_VALUE: [RegExp, string][] = [[/\bsk-[A-Za-z0-9_-]{16,}/g, REDACTED_
   [/\bxox[abprs]-[A-Za-z0-9-]{10,}/g, REDACTED_], [/\bAKIA[0-9A-Z]{16}\b/g, REDACTED_], [/\bAIza[0-9A-Za-z_-]{35}/g, REDACTED_], [/\bgsk_[A-Za-z0-9]{20,}/g, REDACTED_], [/\bxai-[A-Za-z0-9_-]{20,}/g, REDACTED_],
   [/\bBearer\s+[A-Za-z0-9._~+/-]{8,}=*/gi, REDACTED_], [/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g, REDACTED_],
   // URL user info (https://user:pass@host) and NAME=value assignments of secret-named variables keep their names, not their values.
-  [/(\/\/)[^\s/:@]+:[^\s/@]+@/g, `$1${REDACTED_}@`], [/\b([A-Z][A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD))(\s*=\s*)[^\s"']+/g, `$1$2${REDACTED_}`]];
+  [/(\/\/)[^\s/:@]+:[^\s/@]+@/g, `$1${REDACTED_}@`], [/\b([A-Z][A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD))(\s*=\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s"']+)/g, `$1$2${REDACTED_}`]];
 export const REDACTED = REDACTED_;
 /** A deep copy with secret-named string fields and secret-shaped substrings replaced. */
 export function redact<T>(v: T, key = ""): T {
@@ -74,7 +74,6 @@ export function evidenceOf(dir: string, cards: Task[], ops: Operation[], eventsF
   const ids = new Set(cards.map((t) => t.id));
   for (const t of cards) {
     add("events", eventsFile(t.id), t.id, !!t.sessionId);
-    for (const r of t.spec?.revisions ?? []) if (r.receipt) add("helper-receipt", r.receipt, t.id, true);
     if (t.doneReview?.receipt) add("helper-receipt", t.doneReview.receipt, t.id, true);
     for (const r of t.governed?.council?.rounds ?? []) add("council-package", r.file, t.id, true);
     if (t.checks?.run) add("checks", t.checks.run, t.id, false);
@@ -234,19 +233,16 @@ export function strictPinnedCardsOf(cards: Task[]) {
 const profileId = (t: Task) => !t.profile ? { mode: "provider-defaults", recorded: false } : t.profile.mode === "provider-defaults" ? { mode: "provider-defaults", recorded: true }
   : { mode: "strict", ref: `${t.profile.snapshot.id}@${t.profile.snapshot.revision}`, hash: t.profile.snapshot.hash, pinnedAt: t.profile.pinnedAt, ...(t.profileAttested ? { attested: t.profileAttested } : {}) };
 
-/** The exact identities that reconstruct one card: specification, execution configuration, profile, harness, source revisions and reviews. */
+/** The exact identities that reconstruct one card: execution configuration, profile, harness, source revisions and reviews. */
 export function identityOf(t: Task, role: Role, harness: HarnessOf) {
-  const spec = t.spec, last = spec?.revisions.at(-1), gov = t.governed, h = t.sessionId ? harness(t.sessionId, t.provider ?? "claude", t.transcript) : undefined;
+  const gov = t.governed, h = t.sessionId ? harness(t.sessionId, t.provider ?? "claude", t.transcript) : undefined;
   // In v1, execution.permission is the saved card setting. Derive the managed judge policy separately.
-  const judge = t.role === "judge" && t.headless ? standingJudgePermission(t.provider ?? "claude", t.permission) : undefined;
+  const judge = t.role === "judge" && (t.headless || t.openedBy) ? standingJudgePermission(t.provider ?? "claude", t.permission) : undefined;
   return {
     id: t.id, title: t.title, role, status: t.status, createdAt: t.createdAt, statusAt: t.statusAt ?? null, openedBy: t.openedBy ?? null, governedBy: t.governedBy ?? null,
     execution: { provider: t.provider ?? "claude", account: t.account ?? null, model: t.model ?? null, effort: t.effort ?? null,
       permission: t.permission ?? null, ...(judge && { effectiveJudgePolicy: judge }),
       headless: !!t.headless, panel: !!t.panel },
-    spec: spec ? { specId: spec.specId, version: spec.version, revision: last?.revision ?? null, inputSha256: last?.inputSha256 ?? null, outputSha256: last?.outputSha256 ?? null,
-      promptVersion: last?.promptVersion ?? null, rendererVersion: last?.rendererVersion ?? null, requirements: last?.ids.requirements ?? [], acceptance: last?.ids.acceptance ?? [],
-      capabilities: spec.execution.capabilities, launches: spec.launches.map((l) => ({ at: l.at, kind: l.kind, revision: l.revision, replay: l.replay, promptSha256: l.promptSha256, drift: l.drift })) } : null,
     profile: profileId(t),
     harness: { provider: t.provider ?? "claude", session: t.sessionId ?? null, cli: h?.version ?? null, entrypoint: h?.entrypoint ?? null,
       ...(t.sessionId && !h?.version ? { unknown: h?.unknown ?? (t.provider ? `${t.provider}: no harness reader for this provider` : "claude: unknown") } : {}) },
@@ -316,13 +312,8 @@ export function measureRun(root: Task, cards: Task[], o: { ops: Operation[]; hel
     total.sessions += m.sessions; total.noSession.push(...m.noSession); total.pointsUnknown.push(...m.pointsUnknown);
     for (const [k, v] of Object.entries(m.points)) total.points[k] = Math.round(((total.points[k] ?? 0) + v) * 10) / 10;
   }
-  // Requirement coverage: the root's accepted specification against what accepted children's submissions say they cover.
-  const ids = root.spec?.revisions.at(-1)?.ids, accepted = new Set(card.filter((c) => c.outcome === "accepted").map((c) => c.id));
-  const covered = new Set<string>(), claimed = new Set<string>();
-  for (const t of cards) for (const id of t.submission?.covers ?? []) (accepted.has(t.id) ? covered : claimed).add(id);
-  const all = ids ? [...ids.requirements, ...ids.acceptance] : [];
-  const requirements = ids && !cards.some((t) => t.submission) ? { unknown: "no card handed in a submission naming what it covers (legacy or plan run), so coverage was not recorded" } : ids ? { total: all.length, covered: all.filter((x) => covered.has(x)), claimedNotAccepted: all.filter((x) => claimed.has(x) && !covered.has(x)), uncovered: all.filter((x) => !covered.has(x)) }
-    : { unknown: "the root has no accepted specification (raw prompt), so coverage cannot be computed" };
+  // Requirement coverage needed numbered requirement ids, which only Improve prompt's specification gave (removed 8 December 2026).
+  const requirements = { unknown: "the root has no numbered requirements (raw prompt), so coverage cannot be computed" };
   const rounds = root.governed?.council?.rounds ?? [];
   const integrate = o.ops.filter((x) => x.kind === "integrate"), target = o.ops.filter((x) => x.kind === "target");
   const rootOutcome = card.find((c) => c.id === root.id)!;
@@ -444,7 +435,7 @@ export function readOps(m: Manifest, evidenceDir?: string): Operation[] {
 /** The measurements as Markdown lines (the archived run's report and tools/run-export.js --text): unknown stays "unknown", never 0. */
 export function measuresText(m: RunMeasures): string[] {
   const pts = (r: RoleMeasure) => (Object.entries(r.points).map(([k, v]) => `${k} ${v} pp`).join(", ") || (r.pointsUnknown.length ? "unknown" : "none")) + (Object.keys(r.points).length && r.pointsUnknown.length ? ` (${r.pointsUnknown.length} card(s) unknown)` : "");
-  const req = "unknown" in m.requirements ? `unknown (${m.requirements.unknown})` : `${m.requirements.covered.length} of ${m.requirements.total} covered by accepted work${m.requirements.uncovered.length ? `; uncovered: ${m.requirements.uncovered.join(", ")}` : ""}`;
+  const req = `unknown (${m.requirements.unknown})`;
   return [`Outcome: ${m.outcomes.root} (${m.outcomes.basis}); cards accepted ${m.outcomes.accepted}, failed ${m.outcomes.failed}, unverified ${m.outcomes.unverified}, open ${m.outcomes.open}, review cards ${m.outcomes.reviews}`,
     `Requirements: ${req}`, `Time to accepted result: ${m.time.toAcceptedMs !== undefined ? `${Math.round(m.time.toAcceptedMs / 60000)} min` : `unknown (${m.time.unknown})`}`,
     `Rework: ${m.rework.followUps} follow-ups, ${m.rework.autoRounds} automatic rounds, ${m.rework.councilRounds} council rounds (${m.rework.councilNotPassed} not passed); reassignments: ${m.reassignments.transfers} transfers, ${m.reassignments.accountSwitches} account switches`,

@@ -109,8 +109,8 @@ export interface RecordInput {
   repeating?: { tool: string; n: number };
 }
 
-/** F91: "Stopped after 8 refused calls (last: Write a.txt)", what a card its hook stopped is doing, so its parent's notice says it. */
-export const refusalText = (stop: NonNullable<Task["refusalStop"]>) => `Stopped after ${stop.n} refused calls${stop.desc ? ` (last: ${stop.desc})` : ""}`;
+/** F185: "Paused: repeating Bash ×10 (last: Bash rm)", what a card the loop circuit breaker paused is doing. */
+export const repeatStopText = (stop: NonNullable<Task["repeatStop"]>) => `Paused: repeating ${stop.tool} ×${stop.n}${stop.desc ? ` (last: ${stop.desc})` : ""}`;
 
 /** A session id is allocated before dispatch. Only a matching card-level provider event confirms startup. */
 export function launchState(task: Task, events: HookEvent[]) {
@@ -128,11 +128,11 @@ export function launchState(task: Task, events: HookEvent[]) {
 /** The status record of a card now. */
 export function statusRecord(task: Task, input: RecordInput): StatusRecord {
   const now = input.now ?? Date.now();
-  const stopped = task.status === "needs-input" && task.refusalStop ? refusalText(task.refusalStop) : undefined;
-  const live = stopped ? { text: stopped } : ["running", "needs-input"].includes(task.status) ? liveLine(input.events) : undefined;
+  const repeatPaused = task.status === "needs-input" && task.repeatStop ? repeatStopText(task.repeatStop) : undefined;
+  const live = repeatPaused ? { text: repeatPaused } : ["running", "needs-input"].includes(task.status) ? liveLine(input.events) : undefined;
   const chips: string[] = [];
   if (task.status === "needs-input") chips.push("needs input");
-  if (stopped) chips.push("refused calls");
+  if (repeatPaused) chips.push("repeat paused");
   // A cancelled card is closed on purpose: it is not interrupted work (F95 live check: cancelling one raised "needs you").
   if (task.interrupted && task.status === "review" && !task.cancelled) chips.push("interrupted");
   if (task.headless) chips.push("headless");

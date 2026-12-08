@@ -1,4 +1,4 @@
-// The helper tab (src/helper-tab.ts) for Refine draft, Improve prompt and a card's Review. DOM calls only, no innerHTML, so draft and
+// The helper tab (src/helper-tab.ts) for Refine draft and a card's Review. DOM calls only, no innerHTML, so draft and
 // model text are never parsed as HTML. It shows one run: its status and clock, each model's thinking and answer as they stream in,
 // the activity lines, what was sent, and the result. Nothing is applied from here; the board keeps Apply and the answer boxes.
 const vscode = acquireVsCodeApi();

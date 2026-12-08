@@ -5,10 +5,11 @@
 import { claudeModelOk, tryResolve, type ModelProvider } from "./models";
 import type { CodexModel } from "./codex";
 
-/** The actions a pick belongs to: Refine draft, Improve prompt (and Improve with these answers), a card's Review, a card's Finish, and
- *  the add-task form's Title toggle (the user, 28 November 2026, card 59eb1b: all four providers, not Claude only). The Done When toggle
- *  was removed from the form the same day (plan "Redesign Done when"): a Done when comes from Refine draft or Improve prompt. */
-export const PICK_ACTIONS = ["refine", "improve", "review", "finish", "title"] as const;
+/** The actions a pick belongs to: Refine draft, a card's Review, a card's Finish, the add-task form's Title toggle (the user,
+ *  28 November 2026, card 59eb1b: all four providers, not Claude only) and its Plan first toggle (the planner, 8 December 2026). The
+ *  Done When toggle was removed from the form on 28 November (plan "Redesign Done when"): a Done when comes from Refine draft. A pick
+ *  kept under the removed Improve prompt's "improve" key is dropped unread (readPicks skips an action this build does not know). */
+export const PICK_ACTIONS = ["refine", "review", "finish", "title", "plan"] as const;
 export type ActionKey = (typeof PICK_ACTIONS)[number];
 /**
  * account: run on this signed-in account instead of the action's own (the form's account, or the card's). provider: the provider the

@@ -3,15 +3,15 @@ const refinements = new Map((savedDrafts.refinements || []).filter(([id]) => id 
   // A "Use answers" round interrupted by a reload gives its questions and typed answers back (F59-6 in session 3482f4's review).
   : r.previous ? { ...r.previous, notice: "Refinement interrupted. Your answers are kept; send them again." }
   : { ...r, pending: false, error: "Refinement interrupted. Your draft is preserved; try again." }]));
-// target -> compile state. A compilation never edits the task box until the user applies it; the box text is always authoritative.
-// A Review prompt result saved before that command was removed (26 November 2026) is dropped: it has no improved prompt to show.
-const compilations = new Map((savedDrafts.compilations || []).filter(([id, c]) => id === "new" && c?.kind !== "review").map(([id, { deep, ...c }]) => [id, c.pending ? { ...c, pending: false,
-  error: "Improvement interrupted. Your draft is preserved; try again." } : c]));
 promptBox.value = savedDrafts.prompt || "";
 pendingTitle = typeof savedDrafts.title === "string" ? savedDrafts.title : "";
 modelBox.dataset.want = savedDrafts.model || "";
 effortBox.dataset.want = savedDrafts.effort || "";
 permissionBox.dataset.want = savedDrafts.permission || "";
+agyPlannerBox.dataset.want = savedDrafts.agyPlanner || "";
+agyPlannerEffortBox.dataset.want = savedDrafts.agyPlannerEffort || "";
+agyExecutorBox.dataset.want = savedDrafts.agyExecutor || "";
+agyExecutorEffortBox.dataset.want = savedDrafts.agyExecutorEffort || "";
 syncChoices();
 promptBox.dataset.draftTarget = "new";
 // Use VS Code's Cut, Copy and Paste in the draft.
@@ -30,6 +30,10 @@ function draftSnapshot() {
     model: selectedPlan ? selectedPlan.model : modelBox.dataset.want,
     effort: selectedPlan ? selectedPlan.effort : effortBox.dataset.want,
     permission: selectedPlan ? selectedPlan.permission : permissionBox.dataset.want,
+    agyPlanner: agyPlannerBox.dataset.want,
+    agyPlannerEffort: agyPlannerEffortBox.dataset.want,
+    agyExecutor: agyExecutorBox.dataset.want,
+    agyExecutorEffort: agyExecutorEffortBox.dataset.want,
     accountsOpen: accountsChoice,
     autoTitle: autoTitle.box.checked,
     planFirst: selectedPlan ? selectedPlan.planFirst : planFirst.box.checked,
@@ -42,6 +46,7 @@ function draftFieldsEqual(a, b) {
   return a.prompt === b.prompt && a.title === b.title && a.parentId === b.parentId && a.account === b.account
     && (a.profile === b.profile || (a.profile != null && b.profile != null && a.profile.ref === b.profile.ref && a.profile.revision === b.profile.revision))
     && a.planSetupOpen === b.planSetupOpen && a.model === b.model && a.effort === b.effort && a.permission === b.permission
+    && a.agyPlanner === b.agyPlanner && a.agyPlannerEffort === b.agyPlannerEffort && a.agyExecutor === b.agyExecutor && a.agyExecutorEffort === b.agyExecutorEffort
     && a.accountsOpen === b.accountsOpen && a.autoTitle === b.autoTitle && a.planFirst === b.planFirst
     && a.cardTerminal === b.cardTerminal && a.latestCreate === b.latestCreate;
 }
@@ -49,6 +54,7 @@ function saveDrafts(onlyIfFieldsChanged = false) {
   clearTimeout(saveDraftsTimer); saveDraftsTimer = undefined;
   syncPlanPrompt();
   paintRefusedCreates();
+  if (typeof paintPromptNote === "function") paintPromptNote(); // F180: the note leaves with the prompt it describes
   const snap = draftSnapshot();
   if (onlyIfFieldsChanged && draftFieldsEqual(snap, lastSavedDraft)) return;
   lastSavedDraft = snap;
@@ -56,7 +62,7 @@ function saveDrafts(onlyIfFieldsChanged = false) {
   vscode.setState?.({
     ...snap,
     pendingCreates: [...pendingCreates], refusedCreates: [...refusedCreates],
-    refinements: [...refinements], compilations: [...compilations],
+    refinements: [...refinements],
     // The board's own choices (open card, composer, tab, filter; shell.js) share this state and must survive a drafts save.
     boardUi: typeof savedBoardUi === "function" ? savedBoardUi() : savedDrafts.boardUi,
   });
@@ -73,13 +79,13 @@ const flushPendingDrafts = () => { if (saveDraftsTimer) saveDrafts(); };
 window.addEventListener("pagehide", flushPendingDrafts);
 window.addEventListener("beforeunload", flushPendingDrafts);
 promptBox.addEventListener("blur", flushPendingDrafts);
-promptBox.addEventListener("input", () => { scheduleSaveDrafts(); updateBindingNotes(); });
-for (const box of [modelBox, effortBox, permissionBox]) box.addEventListener("change", () => { box.dataset.want = box.value; });
-permissionBox.addEventListener("change", () => { saveDrafts(); updateBindingNotes(); });
+promptBox.addEventListener("input", scheduleSaveDrafts);
+for (const box of [modelBox, effortBox, permissionBox, agyPlannerBox, agyPlannerEffortBox, agyExecutorBox, agyExecutorEffortBox]) box.addEventListener("change", () => { box.dataset.want = box.value; });
+permissionBox.addEventListener("change", () => saveDrafts());
 accountBox.addEventListener("change", () => {
   if (!accountBox.value) return;
   const replacing = draftAccount === null;
   draftAccount = accountBox.value;
   if (replacing) render();
 });
-for (const box of [accountBox, modelBox, effortBox]) box.addEventListener("change", () => { syncChoices(); saveDrafts(); updateRefinementControls(); drawHelperToggles(); updateBindingNotes(); });
+for (const box of [accountBox, modelBox, effortBox, agyPlannerBox, agyPlannerEffortBox, agyExecutorBox, agyExecutorEffortBox]) box.addEventListener("change", () => { syncChoices(); saveDrafts(); updateRefinementControls(); drawHelperToggles(); });

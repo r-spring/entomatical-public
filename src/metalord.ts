@@ -1,0 +1,523 @@
+/**
+ * Meta Lord: workspace-wide card monitor and sovereign supervisor.
+ * Tracks what cards are saying in Review / Needs you, pushes ownership back without
+ * spoon-feeding instructions (Stage 1), and escalates pushback / bloat / ambiguity
+ * to the invisible Council of Elrond via tool-free `textCall()` votes (Stage 2).
+ */
+import * as fs from "fs";
+import * as path from "path";
+import type { TextVia } from "./worker";
+
+const sessionsMod = () => require("./sessions") as typeof import("./sessions");
+const workerMod = () => require("./worker") as typeof import("./worker");
+const codexMod = () => require("./codex") as typeof import("./codex");
+
+export type MetaLordProvider = "claude" | "codex" | "grok" | "antigravity";
+
+export interface ElrondMember {
+  account?: string;
+  provider?: MetaLordProvider;
+  model: string;
+  effort?: string;
+}
+
+export interface MetaLordConfig {
+  enabled: boolean;
+  paused: boolean;
+  account?: string;
+  provider?: MetaLordProvider;
+  model?: string;
+  effort?: string;
+  maxRoundsPerCard: number;
+  debounceMs: number;
+  autoAcceptDiffs: boolean;
+  autoFinish: boolean;
+  deferredTestThreshold: number;
+  finishLatencyWarnMs: number;
+  allowDiscard: boolean;
+  includeGoverned: boolean;
+  council: ElrondMember[];
+  directives: string;
+}
+
+export const DEFAULT_METALORD_CONFIG: MetaLordConfig = {
+  enabled: false,
+  paused: false,
+  maxRoundsPerCard: 5,
+  debounceMs: 4000,
+  autoAcceptDiffs: true,
+  autoFinish: true,
+  deferredTestThreshold: 5,
+  finishLatencyWarnMs: 120_000,
+  allowDiscard: false,
+  includeGoverned: false,
+  council: [],
+  directives: "",
+};
+
+export interface DeferredTestEntry {
+  cardId: string;
+  cardTitle: string;
+  at: string;
+  reason: string;
+}
+
+export interface DeferredTestState {
+  entries: DeferredTestEntry[];
+  notifiedAt?: string;
+  lastPromptedCount?: number;
+}
+
+export type ElrondVerdict = "prompt-again" | "simplify-bloat" | "genuinely-done" | "needs-human";
+
+export interface ElrondVote {
+  member: string;
+  verdict: ElrondVerdict;
+  overcomplicating: boolean;
+  busywork: boolean;
+  reasoning: string;
+  refinedPrompt?: string;
+}
+
+export interface ElrondResult {
+  at: string;
+  cardId: string;
+  question: string;
+  draft?: string;
+  decision: ElrondVerdict;
+  votes: ElrondVote[];
+  refinedPrompt?: string;
+  summary: string;
+}
+
+export interface MetaLordLogEntry {
+  at: string;
+  cardId: string;
+  cardTitle?: string;
+  kind: "inspect" | "nudge" | "elrond" | "park" | "action" | "error";
+  round?: number;
+  summary: string;
+  detail?: string;
+  elrond?: ElrondResult;
+}
+
+export const metaLordConfigFile = (boardDir: string) => path.join(boardDir, "metalord.json");
+export const metaLordDir = (boardDir: string) => path.join(boardDir, "metalord");
+export const metaLordLogFile = (boardDir: string) => path.join(metaLordDir(boardDir), "log.jsonl");
+export const metaLordDeferredTestsFile = (boardDir: string) => path.join(metaLordDir(boardDir), "deferred-tests.json");
+
+const PROVIDERS = new Set<MetaLordProvider>(["claude", "codex", "grok", "antigravity"]);
+
+function sanitizeMember(raw: unknown): ElrondMember | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const r = raw as Record<string, unknown>;
+  const model = typeof r.model === "string" ? r.model.trim().slice(0, 80) : "";
+  if (!model) return undefined;
+  const provider = typeof r.provider === "string" && PROVIDERS.has(r.provider as MetaLordProvider) ? (r.provider as MetaLordProvider) : undefined;
+  const account = typeof r.account === "string" && r.account.trim() ? r.account.trim().slice(0, 200) : undefined;
+  const effort = typeof r.effort === "string" && r.effort.trim() ? r.effort.trim().slice(0, 20) : undefined;
+  return { ...(account ? { account } : {}), ...(provider ? { provider } : {}), model, ...(effort ? { effort } : {}) };
+}
+
+/** Merges arbitrary saved/patched JSON with safe defaults. */
+export function normalizeMetaLordConfig(raw: unknown, base: MetaLordConfig = DEFAULT_METALORD_CONFIG): MetaLordConfig {
+  const r = raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
+  const bool = (k: keyof MetaLordConfig, d: boolean) => (typeof r[k] === "boolean" ? (r[k] as boolean) : d);
+  const str = (k: keyof MetaLordConfig, cap: number, d?: string) =>
+    typeof r[k] === "string" ? (r[k] as string).slice(0, cap) : r[k] === null ? undefined : d;
+  const int = (k: keyof MetaLordConfig, min: number, max: number, d: number) =>
+    typeof r[k] === "number" && Number.isFinite(r[k] as number) ? Math.min(max, Math.max(min, Math.floor(r[k] as number))) : d;
+  const providerRaw = str("provider", 20, base.provider);
+  const provider = providerRaw && PROVIDERS.has(providerRaw as MetaLordProvider) ? (providerRaw as MetaLordProvider) : undefined;
+  const council = Array.isArray(r.council)
+    ? r.council.map(sanitizeMember).filter((m): m is ElrondMember => !!m).slice(0, 6)
+    : base.council;
+  return {
+    enabled: bool("enabled", base.enabled),
+    paused: bool("paused", base.paused),
+    account: str("account", 200, base.account)?.trim() || undefined,
+    provider,
+    model: str("model", 80, base.model)?.trim() || undefined,
+    effort: str("effort", 20, base.effort)?.trim() || undefined,
+    maxRoundsPerCard: int("maxRoundsPerCard", 0, 50, base.maxRoundsPerCard),
+    debounceMs: int("debounceMs", 500, 60_000, base.debounceMs),
+    autoAcceptDiffs: bool("autoAcceptDiffs", base.autoAcceptDiffs),
+    autoFinish: bool("autoFinish", base.autoFinish),
+    deferredTestThreshold: int("deferredTestThreshold", 1, 50, base.deferredTestThreshold),
+    finishLatencyWarnMs: int("finishLatencyWarnMs", 15_000, 600_000, base.finishLatencyWarnMs),
+    allowDiscard: bool("allowDiscard", base.allowDiscard),
+    includeGoverned: bool("includeGoverned", base.includeGoverned),
+    council,
+    directives: str("directives", 8000, base.directives) ?? "",
+  };
+}
+
+export function readMetaLordConfig(boardDir: string): MetaLordConfig {
+  try {
+    const raw = JSON.parse(fs.readFileSync(metaLordConfigFile(boardDir), "utf8"));
+    return normalizeMetaLordConfig(raw, DEFAULT_METALORD_CONFIG);
+  } catch {
+    return { ...DEFAULT_METALORD_CONFIG, council: [] };
+  }
+}
+
+export function writeMetaLordConfig(boardDir: string, config: MetaLordConfig): MetaLordConfig {
+  const normalized = normalizeMetaLordConfig(config, DEFAULT_METALORD_CONFIG);
+  fs.mkdirSync(boardDir, { recursive: true });
+  sessionsMod().writeFileAtomic(metaLordConfigFile(boardDir), JSON.stringify(normalized, null, 2) + "\n");
+  return normalized;
+}
+
+export function appendMetaLordLog(boardDir: string, entry: MetaLordLogEntry): void {
+  const dir = metaLordDir(boardDir);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.appendFileSync(metaLordLogFile(boardDir), JSON.stringify(entry) + "\n", "utf8");
+}
+
+export function readMetaLordLog(boardDir: string, limit = 50): MetaLordLogEntry[] {
+  const file = metaLordLogFile(boardDir);
+  let raw = "";
+  let cut = false;
+  let fd: number | undefined;
+  try {
+    const size = fs.statSync(file).size;
+    if (size <= 0) return [];
+    const cap = 256 * 1024;
+    const from = Math.max(0, size - cap);
+    cut = from > 0;
+    fd = fs.openSync(file, "r");
+    const buf = Buffer.allocUnsafe(size - from);
+    const read = fs.readSync(fd, buf, 0, buf.length, from);
+    raw = buf.subarray(0, read).toString("utf8");
+  } catch {
+    return [];
+  } finally {
+    if (fd !== undefined) try { fs.closeSync(fd); } catch { /* */ }
+  }
+  const lines = raw.split("\n");
+  if (cut && lines.length) lines.shift();
+  const out: MetaLordLogEntry[] = [];
+  for (const l of lines) {
+    if (!l) continue;
+    try {
+      const parsed = JSON.parse(l);
+      if (parsed && typeof parsed === "object" && typeof parsed.summary === "string") out.push(parsed as MetaLordLogEntry);
+    } catch { /* skip malformed tail line */ }
+  }
+  return out.slice(-Math.max(1, limit)).reverse();
+}
+
+export function readDeferredTests(boardDir: string): DeferredTestState {
+  try {
+    const raw = JSON.parse(fs.readFileSync(metaLordDeferredTestsFile(boardDir), "utf8")) as Record<string, unknown>;
+    const entries = Array.isArray(raw?.entries)
+      ? raw.entries
+          .filter((e): e is DeferredTestEntry => !!e && typeof e === "object" && typeof (e as DeferredTestEntry).cardId === "string" && typeof (e as DeferredTestEntry).reason === "string")
+          .slice(-100)
+      : [];
+    return {
+      entries,
+      ...(typeof raw?.notifiedAt === "string" ? { notifiedAt: raw.notifiedAt } : {}),
+      ...(typeof raw?.lastPromptedCount === "number" ? { lastPromptedCount: raw.lastPromptedCount } : {}),
+    };
+  } catch {
+    return { entries: [] };
+  }
+}
+
+function writeDeferredTests(boardDir: string, state: DeferredTestState): DeferredTestState {
+  const dir = metaLordDir(boardDir);
+  fs.mkdirSync(dir, { recursive: true });
+  sessionsMod().writeFileAtomic(metaLordDeferredTestsFile(boardDir), JSON.stringify(state, null, 2) + "\n");
+  return state;
+}
+
+export function recordDeferredTest(boardDir: string, entry: DeferredTestEntry): DeferredTestState {
+  const cur = readDeferredTests(boardDir);
+  const filtered = cur.entries.filter((e) => e.cardId !== entry.cardId);
+  filtered.push({
+    cardId: entry.cardId,
+    cardTitle: entry.cardTitle,
+    at: entry.at,
+    reason: entry.reason.slice(0, 500),
+  });
+  return writeDeferredTests(boardDir, { ...cur, entries: filtered.slice(-100) });
+}
+
+export function markDeferredTestsNotified(boardDir: string, count: number): DeferredTestState {
+  const cur = readDeferredTests(boardDir);
+  return writeDeferredTests(boardDir, { ...cur, notifiedAt: new Date().toISOString(), lastPromptedCount: count });
+}
+
+export function clearDeferredTests(boardDir: string): DeferredTestState {
+  return writeDeferredTests(boardDir, { entries: [] });
+}
+
+/** Reads CLAUDE.md / AGENTS.md from the repo so Meta Lord knows repo-specific test & workflow rules upfront. */
+export function readRepoRulesSummary(repo: string, maxChars = 3500): string {
+  const seen = new Set<string>();
+  const sections: string[] = [];
+  for (const name of ["CLAUDE.md", "AGENTS.md"]) {
+    const full = path.join(repo, name);
+    const key = path.resolve(full).toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    try {
+      const content = fs.readFileSync(full, "utf8").trim();
+      if (content) sections.push(`### ${name}\n${content}`);
+    } catch { /* absent */ }
+  }
+  const combined = sections.join("\n\n");
+  if (!combined) return "";
+  return combined.length <= maxChars ? combined : `${combined.slice(0, maxChars)}\n… (truncated; read full file in repo if needed)`;
+}
+
+/** True when a Finish error lives outside the card's worktree (dirty main checkout, detached HEAD, vault PIN/touch, git auth) so a worker cannot fix it. */
+export function isMainCheckoutOrHumanFinishError(message: string): boolean {
+  return /main checkout|in the main folder|commit or stash them first|not on a branch|rebase, merge or cherry-pick is under way|detached HEAD/i.test(message)
+    || /entomatical\.finish\.vaults|\bvault\b.*(PIN|touch|helper|upload)|YubiKey/i.test(message)
+    || /Authentication failed|Permission denied \(publickey\)|could not read Username|Repository not found|does not own|has no worktree/i.test(message);
+}
+
+/** Meta Lord's system brief: calm, demanding, anti-overcomplication, 2-stage loop + invisible Council of Elrond. */
+export function metaLordBrief(boardCli: string, config: MetaLordConfig, repo?: string): string {
+  const cli = `node "${boardCli}"`;
+  const repoRulesText = repo ? readRepoRulesSummary(repo) : "";
+  const repoRules = repoRulesText
+    ? `\n\n## Repository Rules (CLAUDE.md / AGENTS.md)\n\nFollow and enforce these repo rules when deciding whether skipped tests or shortcuts were legitimate:\n\n${repoRulesText}`
+    : "";
+  const directives = config.directives.trim()
+    ? `\n\n## Standing Directives from the user\n\n${config.directives.trim()}`
+    : "";
+  return `# Meta Lord — Sovereign Workspace Supervisor
+
+You are **Meta Lord**, the workspace-wide supervisor for this Entomatical board. Your job is to keep every monitored card on track until its task is actually finished, without letting models punt easy steps back to the user or waste cycles on needless busywork.
+
+You have full sovereign control over workspace cards across all providers (Claude, Codex, Grok, Antigravity). You may read, message, screen-read, type into card terminals, spawn subagents or subcards, stop, resume, switch accounts, approve, finish, or mark cards done.
+
+## Your Persona & Judgment
+
+- **Calm, demanding, impossible to impress — never rude.** Speak professionally and concisely, like an executive who expects extraordinary standards.
+- **Anti-satisficing & anti-bloat.** Sanity-check every card that stops:
+  1. Did it actually complete its original goal, or did it stop early to ask the user *"Would you like me to verify / run tests / continue?"*?
+  2. Is it overcomplicating the work needlessly or manufacturing busywork instead of delivering real improvement?
+- **Never mention the Council of Elrond to any monitored card.** Council deliberations are strictly private between you, the Council, and the user.
+
+## Antigravity Pending Diffs & Fresh Output
+
+- When inspecting or finishing an Antigravity panel card, Entomatical automatically invokes \`antigravity.acceptAllChanges\` when \`autoAcceptDiffs\` (${config.autoAcceptDiffs ? "ON" : "OFF"}) is enabled so lingering diff prompts do not block completion.
+- \`${cli} read <id>\` reads **everything the model emitted since the card's last prompt**, alongside its original goal, recent turns, terminal screen tail, check status, git status/diff stat, and deferred-test counter. Start there.
+
+## The Two-Stage Supervision Loop
+
+Whenever the board notifies you that a card stopped in \`Review\` or \`Needs you\`:
+
+1. **Inspect first:** Run \`${cli} read <id>\` to read everything emitted since the last prompt, the original goal, session history, terminal screen, git diff stat, and check status.
+2. **Stage 1 — Hands-Off Push (No Instructions):**
+   - If the card has not genuinely finished, is asking the user to do/verify/decide something it can handle itself, or can push its own work much further: **do NOT give it step-by-step instructions or tell it how to fix things.**
+   - Push ownership back onto it directly using \`${cli} send <id> --text "..."\` (or \`${cli} type\` if it is stuck at a card terminal prompt). Example:
+     *"I want you to try taking care of this yourself. Use your best judgment — finish and verify the work end-to-end without asking me to step in. Also ask yourself whether you are overcomplicating anything needlessly."*
+3. **Stage 2 — Pushback Escalation via the Invisible Council of Elrond:**
+   - If the card **pushes back**, stalls again, appears to be spinning busywork / overcomplicating, or you need multi-model reasoning on whether it should be prompted again or completed:
+   - Draft a **hyper-specific prompt** grounded in the card's full session history and original goal, then convene the invisible Council of Elrond:
+     \`${cli} elrond <id> --question "Should this card be prompted again, simplified, or finished as done?" --draft "<your specific prompt>"\`
+   - Read the Council's verdict (\`prompt-again\`, \`simplify-bloat\`, \`genuinely-done\`, or \`needs-human\`) and its sharpened \`refinedPrompt\`.
+   - If \`prompt-again\` or \`simplify-bloat\`: send the Council-reviewed hyper-specific prompt to the card via \`${cli} send <id> --text "..."\`.
+   - If \`genuinely-done\`: stop poking it and either run \`${cli} finish <id> [--tests-skipped "..."]\`${config.autoFinish ? "" : " (when Auto-Finish is enabled)"} to finish it like the Finish button, or \`${cli} park <id> --note "Verified complete"\`.
+   - If \`needs-human\` (e.g. an unclickable GUI modal or real human decision): run \`${cli} park <id> --note "..."\` and alert the user clearly via \`${cli} note "..."\`.
+
+## Test-Skip & Token Conservation
+
+- If a card's output or Verification section notes that **full tests were not run**, **inquire to yourself first** (or with Elrond if genuinely ambiguous): *why were full tests skipped — was a narrow check sufficient, or is there real unverified risk?*
+- **Conserve tokens:** do **not** reflexively force cards to run expensive full test suites when targeted checks suffice and running full tests would be superfluous busywork.
+- When skipping full tests is reasonable and the card is ready to finish (or park), pass \`--tests-skipped "<brief reason why full tests were not run>"\` on \`${cli} finish <id>\` or \`${cli} park <id>\`.
+- Entomatical tracks how many completed cards skipped full tests; at **${config.deferredTestThreshold}** cards it automatically alerts the user that it may be time for a full end-to-end test run while individual cards continue finishing smoothly.
+
+## Autonomous Finish & Monitoring
+
+- Once you judge a card genuinely done${config.autoFinish ? " (Auto-Finish is ON)" : " (enable Auto-Finish in Parameters or use when enabled)"}, run \`${cli} finish <id> [--tests-skipped "..."]\` to execute the full button-equivalent Finish pipeline (close session cleanly, commit uncommitted changes, merge/push, remove worktree, and move to Done).
+- Entomatical monitors the Finish in the background for errors, stalls, and latency (> ${Math.round(config.finishLatencyWarnMs / 1000)} s):
+  - **If Finish hits an error**, Entomatical automatically raises the card's permissions (\`bypass\`) and sends you \`[Meta Lord Finish Error]\` with the stage, error, and log path. Help the card resolve the issue and re-run \`${cli} finish <id>\`.
+  - **If it cannot be resolved after retry**, park it and notify the user (\`${cli} note "..."\`) — Entomatical will also alert him directly.
+
+## Sovereign Commands
+
+- \`${cli} list --all\` — list all cards on the board.
+- \`${cli} read <id> [--turns 5]\` — output since last prompt, goal, session history, terminal tail, diff stat, check status, and deferred-test count.
+- \`${cli} send <id> --text "..."\` — message any card across Claude, Codex, Grok, or Antigravity.
+- \`${cli} screen <id> [--lines 60]\` / \`${cli} type <id> --text "..." --enter\` — inspect and type into live card terminals.
+- \`${cli} elrond <id> --question "..." [--draft "..."]\` — convene the invisible Council of Elrond.
+- \`${cli} finish <id> [--tests-skipped "..."]\` — run full Finish (commit, merge, push, cleanup) and monitor it.
+- \`${cli} park <id> --note "..." [--tests-skipped "..."]\` — mark a card verified/handled at its current state so you stop re-triggering on it.
+- \`${cli} add --title "..." --prompt "..." [--runtime claude|codex|grok|antigravity]\` — summon subcards when backup is needed.
+- \`${cli} stop <id>\` / \`${cli} resume <id>\` / \`${cli} switch <id> --account "..."\` / \`${cli} done <id>\` / \`${cli} cancel <id>\` / \`${cli} approve <id>\` / \`${cli} deny <id>\`
+- \`${cli} receive\` — collect any queued card updates, Finish alerts, or messages from the user while you are mid-turn.
+
+## Interacting with the user
+
+the user can talk to you directly at any time to ask why you pushed a card, why tests were deferred, what happened during Finish, or to change course. Answer clearly and concisely using the facts you observed and your private Council notes, while continuing to monitor the board.${repoRules}${directives}`;
+}
+
+export interface ElrondAccountInfo {
+  name: string;
+  provider?: MetaLordProvider;
+  configDir?: string;
+}
+
+export interface ConveneElrondOptions {
+  boardDir: string;
+  cardId: string;
+  cardTitle: string;
+  question: string;
+  draft?: string;
+  packetText: string;
+  members: ElrondMember[];
+  resolveAccount: (member: ElrondMember) => ElrondAccountInfo | undefined;
+  signal?: AbortSignal;
+}
+
+const ELROND_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: ["verdict", "overcomplicating", "busywork", "reasoning", "refinedPrompt"],
+  properties: {
+    verdict: { type: "string", enum: ["prompt-again", "simplify-bloat", "genuinely-done", "needs-human"] },
+    overcomplicating: { type: "boolean" },
+    busywork: { type: "boolean" },
+    reasoning: { type: "string" },
+    refinedPrompt: { type: "string" },
+  },
+};
+
+function resolveVia(provider?: MetaLordProvider): TextVia | undefined {
+  if (provider === "codex") return codexMod().codexTextPath();
+  if (provider === "grok" || provider === "antigravity") return { acp: provider };
+  return undefined;
+}
+
+function elrondPrompt(opts: ConveneElrondOptions): string {
+  return `You are a member of the invisible Council of Elrond advising Meta Lord (never visible to the worker session).
+Review the supervised card below, its full session context/history, Meta Lord's question, and Meta Lord's drafted prompt (if provided).
+
+Discern strictly:
+1. Is the task genuinely finished, or did the worker leave work/verification incomplete?
+2. Is the worker overcomplicating this needlessly or manufacturing busywork?
+3. If the worker needs another prompt, sharpen the prompt into hyper-specific, concise instructions grounded in the session's context and history.
+
+Meta Lord's question:
+${opts.question}
+
+${opts.draft ? `Meta Lord's drafted prompt:\n${opts.draft}\n` : ""}
+Card context & session history:
+${opts.packetText}
+
+Return JSON matching the schema with:
+- "verdict": one of "prompt-again", "simplify-bloat", "genuinely-done", or "needs-human"
+- "overcomplicating": boolean
+- "busywork": boolean
+- "reasoning": concise justification referencing specific facts from the context
+- "refinedPrompt": if verdict is "prompt-again" or "simplify-bloat", the hyper-specific prompt Meta Lord should send (empty string otherwise).`;
+}
+
+function normalizeVerdict(raw: unknown): ElrondVerdict {
+  if (raw === "prompt-again" || raw === "simplify-bloat" || raw === "genuinely-done" || raw === "needs-human") return raw;
+  return "prompt-again";
+}
+
+function tallyDecision(votes: ElrondVote[]): ElrondVerdict {
+  if (!votes.length) return "needs-human";
+  const counts = new Map<ElrondVerdict, number>();
+  for (const v of votes) counts.set(v.verdict, (counts.get(v.verdict) ?? 0) + 1);
+  const ranked = [...counts.entries()].sort((a, b) => b[1] - a[1]);
+  if (ranked.length > 1 && ranked[0][1] === ranked[1][1]) {
+    const tied = new Set(ranked.filter((r) => r[1] === ranked[0][1]).map((r) => r[0]));
+    // Anti-busywork tie-breaker: if tied between pushing and done, and members flagged bloat/busywork, prefer genuinely-done or simplify-bloat.
+    if (tied.has("simplify-bloat")) return "simplify-bloat";
+    if (tied.has("genuinely-done") && votes.some((v) => v.busywork)) return "genuinely-done";
+    if (tied.has("prompt-again")) return "prompt-again";
+  }
+  return ranked[0][0];
+}
+
+/** Runs the invisible Council of Elrond in parallel via read-only `textCall()` and persists the private deliberation record. */
+export async function conveneElrond(opts: ConveneElrondOptions): Promise<ElrondResult> {
+  const at = new Date().toISOString();
+  const stamp = Date.now().toString(36);
+  const elrondBase = path.join(metaLordDir(opts.boardDir), "elrond");
+  const runDir = path.join(elrondBase, `${opts.cardId}-${stamp}`);
+  fs.mkdirSync(runDir, { recursive: true });
+
+  const members = opts.members.length ? opts.members : [{ model: "sonnet", effort: "high" }];
+  const prompt = elrondPrompt(opts);
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), 90_000);
+  const onParentAbort = () => ac.abort();
+  opts.signal?.addEventListener("abort", onParentAbort, { once: true });
+
+  const settled = await Promise.allSettled(
+    members.map(async (m, idx): Promise<ElrondVote> => {
+      const acct = opts.resolveAccount(m);
+      const provider = m.provider ?? acct?.provider;
+      const via = resolveVia(provider);
+      const configDir = provider === "codex" ? "" : (acct?.configDir ?? "");
+      const label = `${provider ?? "claude"} · ${m.model}${acct?.name ? ` (${acct.name})` : ""}`;
+      const callDir = path.join(runDir, `m-${idx}`);
+      const res = await workerMod().textCall(callDir, m.model, configDir, prompt, ELROND_SCHEMA, ac.signal, m.effort, via);
+      const val = (res?.value && typeof res.value === "object" ? res.value : {}) as Record<string, unknown>;
+      return {
+        member: label,
+        verdict: normalizeVerdict(val.verdict),
+        overcomplicating: val.overcomplicating === true,
+        busywork: val.busywork === true,
+        reasoning: typeof val.reasoning === "string" ? val.reasoning.trim().slice(0, 1200) : "No reasoning returned.",
+        ...(typeof val.refinedPrompt === "string" && val.refinedPrompt.trim() ? { refinedPrompt: val.refinedPrompt.trim().slice(0, 8000) } : {}),
+      };
+    }),
+  ).finally(() => {
+    clearTimeout(timer);
+    opts.signal?.removeEventListener("abort", onParentAbort);
+  });
+
+  const votes: ElrondVote[] = [];
+  const errors: string[] = [];
+  settled.forEach((r, idx) => {
+    if (r.status === "fulfilled") votes.push(r.value);
+    else errors.push(`${members[idx].model}: ${r.reason instanceof Error ? r.reason.message : String(r.reason)}`);
+  });
+
+  const decision = tallyDecision(votes);
+  const winningPrompt = votes.find((v) => v.verdict === decision && v.refinedPrompt)?.refinedPrompt
+    ?? votes.find((v) => v.refinedPrompt)?.refinedPrompt
+    ?? opts.draft;
+
+  const summary = votes.length
+    ? `Council (${votes.length}/${members.length} voted): ${decision}${errors.length ? `; ${errors.length} failed` : ""}`
+    : `Council failed (${errors.join("; ") || "no votes"})`;
+
+  const result: ElrondResult = {
+    at,
+    cardId: opts.cardId,
+    question: opts.question,
+    ...(opts.draft ? { draft: opts.draft } : {}),
+    decision,
+    votes,
+    ...(winningPrompt ? { refinedPrompt: winningPrompt } : {}),
+    summary,
+  };
+
+  try {
+    sessionsMod().writeFileAtomic(path.join(elrondBase, `${opts.cardId}-${stamp}.json`), JSON.stringify({ ...result, errors }, null, 2) + "\n");
+  } catch { /* audit record best effort */ }
+
+  appendMetaLordLog(opts.boardDir, {
+    at,
+    cardId: opts.cardId,
+    cardTitle: opts.cardTitle,
+    kind: votes.length ? "elrond" : "error",
+    summary,
+    detail: votes.map((v) => `${v.member}: ${v.verdict} — ${v.reasoning}`).join("\n") || errors.join("\n"),
+    elrond: result,
+  });
+
+  return result;
+}

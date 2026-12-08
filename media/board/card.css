@@ -37,26 +37,26 @@ body.vscode-high-contrast .vs .quote, body.vscode-high-contrast-light .vs .quote
 /* The action row: a long label wraps inside its button instead of pushing the row past a narrow host. When the row wraps, More stays
    at the right edge of the last line, where it sits on a wide card. */
 .vs .card .acts .b, .vs .card .acts .split { max-width: 100%; }
-.vs .card .acts .b { height: auto; min-height: 28px; white-space: normal; }
+.vs .card .acts .b { height: auto; min-height: 24px; white-space: normal; }
 .vs .card .acts > :last-child { margin-left: auto; }
 
-/* Today's blocks inside the card, in the card's own pieces: fields and selects 28 px high on the input colours, buttons in the shape of
+/* Today's blocks inside the card, in the card's own pieces: fields and selects 24 px high on the input colours, buttons in the shape of
    the secondary button (the primary colour for .primary), rows 8 px apart, code in the editor font on the code colour. */
 .vs .card .d-body :is(input:not([type="checkbox"]), select, textarea), .vs .card .acts select { box-sizing: border-box; margin: 0;
   border: 1px solid var(--inb); border-radius: 4px; background: var(--input); color: var(--fg); font: inherit; font-size: 13px; }
-.vs .card .d-body :is(input:not([type="checkbox"]), select), .vs .card .acts select { height: 28px; min-height: 28px; padding: 0 8px; }
+.vs .card .d-body :is(input:not([type="checkbox"]), select), .vs .card .acts select { height: 24px; min-height: 24px; padding: 0 6px; }
 .vs .card .d-body select { flex: 0 1 auto; padding: 0 4px; }
 .vs .card .acts select { flex: none; padding: 0 4px; }
 .vs .card .d-body textarea { display: block; padding: 6px 8px; line-height: 18px; }
 .vs .card .d-body button:not(.b, .tt, .k-open, .grp-btn, .link, .lnk, .card-terminal *) { display: inline-flex; align-items: center;
-  justify-content: center; gap: 6px; min-height: 28px; max-width: 100%; box-sizing: border-box; padding: 4px 12px; border: 1px solid var(--sec-b);
+  justify-content: center; gap: 4px; min-height: 24px; max-width: 100%; box-sizing: border-box; padding: 2px 6px; border: 1px solid var(--sec-b);
   border-radius: 4px; background: var(--sec); color: var(--strong); font: inherit; font-size: 13px; font-weight: 500; line-height: 18px; }
 .vs .card .d-body button:not(.b, .tt, .k-open, .grp-btn, .link, .lnk, .card-terminal *):enabled:hover { background: color-mix(in srgb, var(--fg) 8%, var(--sec)); }
 .vs .card .d-body button.primary:not(.b, .card-terminal *) { border-color: transparent; background: var(--btn); color: var(--btn-fg); }
 .vs .card .d-body button.primary:not(.b, .card-terminal *):enabled:hover { background: var(--btn-hover); }
 body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .card .d-body button:not(.b, .tt, .k-open, .grp-btn, .link, .lnk, .card-terminal *) {
   border-color: var(--vscode-contrastBorder); }
-.vs .card .d-body .toggle { min-height: 28px; border-radius: 4px; }
+.vs .card .d-body .toggle { min-height: 24px; border-radius: 4px; }
 .vs .card .d-body .row { gap: 8px; }
 .vs .card pre { margin: 4px 0 0; padding: 8px 10px; border-radius: 4px; background: var(--code); color: var(--fg); font-family: var(--font-mono);
   font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -142,6 +142,11 @@ body.vscode-high-contrast-light .chip:is(.asks, .repeating, .quiet.late, .verdic
 .plan pre { max-height: 300px; overflow-y: auto; }
 /* A fieldset is min-content wide by default, so the Governed run section was cut off in a narrow side bar (F111, W1). */
 .plan fieldset { min-inline-size: 0; }
+/* Plan first (F78): the planner's run in the card's Plan section: its lines, its questions with a box each, its answers so far. */
+.vs .card .plan-first { display: flex; flex-direction: column; gap: 6px; }
+.vs .card .plan-first > * { margin: 0; }
+.vs .card .plan-first > details > summary { cursor: pointer; color: var(--muted); }
+.vs .card .plan-first > details > p { margin: 4px 0 0; }
 .vs .card .governed { display: flex; flex-direction: column; gap: 8px; margin: 0; padding: 8px 12px 12px; border: 1px solid var(--hair2); border-radius: 6px; }
 .vs .card .governed > * { margin: 0; }
 .vs .card .governed > legend { padding: 0 4px; font-size: 12px; font-weight: 600; color: var(--muted); }

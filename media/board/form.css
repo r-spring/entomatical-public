@@ -12,6 +12,7 @@
 .vs .cmp > div:empty { display: none; }
 /* A note that holds Add task back (draftContextNote) and a blocked capability profile read as warnings. */
 .vs .cmp > .cmp-warn, .vs .cmp > .profile-note.asks { color: var(--needs); }
+.vs .cmp > .cmp-inst-warn { display: flex; flex-wrap: wrap; gap: 4px; }
 
 /* The subtask line (board.js fills it): "Subtask of <title>" with its × beside the title's first line (a grid, so a long title wraps
    instead of pushing the × onto a line of its own; the explanation spans the 1fr column, so it never widens the title's), the
@@ -20,8 +21,8 @@
   font-size: 13px; line-height: 20px; color: var(--fg); }
 .vs .cmp > .cmp-sub > span { grid-column: 1 / -1; font-size: 12px; line-height: 16px; color: var(--muted); }
 .vs .cmp > .cmp-sub > button { display: inline-flex; align-items: center; justify-content: center; vertical-align: middle; box-sizing: border-box;
-  min-height: 28px; margin: 0; padding: 0 12px; border: 1px solid var(--sec-b); border-radius: 4px; background: var(--sec); color: var(--strong);
-  font: inherit; font-size: 13px; font-weight: 500; }
+  min-height: 24px; margin: 0; padding: 2px 6px; border: 1px solid var(--sec-b); border-radius: 4px; background: var(--sec); color: var(--strong);
+  font: inherit; font-size: 13px; font-weight: 500; line-height: 18px; }
 .vs .cmp > .cmp-sub > button:hover { background: color-mix(in srgb, var(--fg) 8%, var(--sec)); }
 .vs .cmp > .cmp-sub > button:not(:only-child) { width: 24px; height: 24px; min-height: 24px; margin-block: -2px; padding: 0; border-color: transparent;
   background: none; color: var(--fg); }
@@ -52,11 +53,14 @@
 .vs .cmp-tools { flex: 1 1 auto; display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 4px; padding: 0 4px 0 0;
   font-size: 12px; color: var(--muted); }
 .vs .cmp-tools > .prompt-row { gap: 4px; }
-/* FR-06: compact task-type template row inside the prompt box footer. */
+/* F180: the Prompts row (Fix, Build, Review, Investigate) inside the prompt box footer, and under it the note that names what a
+   written prompt holds, each part a chip that removes it (.cmp-built). */
 .vs .cmp-tpl { flex: 1 1 100%; display: flex; flex-wrap: wrap; align-items: center; gap: 3px 4px; padding: 3px 6px 0; border-top: 1px solid var(--hair);
   font-size: 12px; color: var(--muted); }
 .vs .cmp-tpl > button { border: 1px solid var(--hair2); padding: 0 6px; color: var(--muted); }
 .vs .cmp-tpl > button:hover { color: var(--strong); border-color: var(--sec-b); }
+.vs .cmp-tpl > .cmp-checking { font-style: italic; }
+.vs .cmp-tpl > .warn { color: var(--needs); }
 .vs .fld .cmp-headroom { margin: 0; font-size: 11px; color: var(--muted); line-height: 1.3; }
 .vs .fld .cmp-headroom.warn, .vs .fld .cmp-limit-note { color: var(--needs); font-size: 11px; line-height: 1.3; margin: 0; }
 
@@ -64,6 +68,10 @@
    A column is at least 9em (~117 px), so all five selects (Account, Model, Effort, Permissions, Context source) sit on one row in a wide composer
    and two columns in a 300 px side bar. */
 .vs .cmp-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(9em, 100%), 1fr)); gap: 4px 6px; }
+.vs .cmp-orch { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(9em, 100%), 1fr)); gap: 4px 6px; padding: 5px 6px;
+  border: 1px solid var(--hair); border-radius: 4px; background: color-mix(in srgb, var(--sec) 45%, transparent); }
+.vs .cmp-orch[hidden] { display: none; }
+.vs .cmp-orch-note { margin: 0; font-size: 11px; color: var(--muted); }
 .vs .fld { display: flex; flex-direction: column; gap: 2px; }
 .vs .fld:not(:has(> :not(label, [hidden]))) { display: none; }
 .vs .fld > label { font-size: 11px; line-height: 14px; color: var(--muted); }
@@ -78,7 +86,7 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .fld[data-provid
 /* When an Asana task or Obsidian note select is active above the context-source dropdown, keep the switcher compact underneath it. */
 .vs .fld.asana-bar:has(> select:not(.ctx-source):not([hidden])) > .ctx-source { height: 22px; font-size: 11px; color: var(--muted); }
 
-/* Refine draft, Improve prompt and Add task on one compact action line (helpers.css draws any result boxes under it). */
+/* Refine draft and Add task on one compact action line (helpers.css draws any result boxes under it). */
 .vs .cmp-help { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
 
 /* The switches. Each is still a label.toggle around its checkbox (F100); here it is drawn as a track and a knob, and keyboard
@@ -96,19 +104,19 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .fld[data-provid
 body.vscode-high-contrast .vs .cmp .sw input:checked + .sw-t, body.vscode-high-contrast-light .vs .cmp .sw input:checked + .sw-t {
   border-color: var(--vscode-contrastActiveBorder); }
 @media (prefers-reduced-motion: reduce) { .vs .cmp .sw-t::after { transition: none; } }
-/* Auto title's ▾ sits after its switch as a small borderless button. Only this split: the dressed arrows of Refine draft, Improve
-   prompt and Finish are ui.css's .split. */
+/* Auto title's ▾ sits after its switch as a small borderless button. Only this split: the dressed arrows of Refine draft and Finish
+   are ui.css's .split. */
 .vs .cmp-opts > .split { align-items: center; gap: 2px; }
 .vs .cmp-opts > .split > .split-arrow { display: inline-flex; align-items: center; justify-content: center; width: 24px; height: 24px; padding: 0;
   border: 0; border-radius: 4px; background: none; color: var(--muted); }
 .vs .cmp-opts > .split > .split-arrow:hover { background: var(--sec); color: var(--fg); }
 
-/* Add task sits on the same line as Refine draft and Improve prompt (.cmp-actions in helpers.js), right-aligned with Panel/Terminal.
+/* Add task sits on the same line as Refine draft (.cmp-actions in helpers.js), right-aligned with Panel/Terminal.
    An empty prompt only dims it; syncDraftBlock alone disables Add task. */
 .vs .cmp .add { flex: 0 1 auto; flex-wrap: wrap; row-gap: 6px; margin-left: auto; }
 .vs .cmp:not(.has-text) .add { opacity: 0.45; }
 .vs .cmp:not(.has-text) .add .b { cursor: not-allowed; }
-.vs .cmp .add > select { flex: none; width: auto; height: 28px; margin: 0; padding: 0 6px; border: 1px solid var(--inb); border-left: 0;
+.vs .cmp .add > select { flex: none; width: auto; height: 24px; margin: 0; padding: 0 4px; border: 1px solid var(--inb); border-left: 0;
   border-radius: 0 4px 4px 0; background: var(--input); color: var(--fg); font-size: 12px; }
 /* Add task keeps both rounded corners while neither menu shows beside it. */
 .vs .cmp .add:not(:has(> select:not([hidden]))) > .b-pri { border-radius: 4px; }

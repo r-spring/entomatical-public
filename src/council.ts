@@ -9,6 +9,7 @@ import * as fs from "fs";
 import * as path from "path";
 import type { Selection as ProfileSelection } from "./profiles";
 import { writeFileAtomic } from "./sessions";
+import { withLock } from "./jobs";
 
 export const COUNCIL_FILE = "councils.json";
 export const COUNCIL_FILE_VERSION = 1;
@@ -108,11 +109,13 @@ export function readCouncils(file: string): Council[] {
     const o = only(c, ["id", "archived", "revisions"], `councils[${i}]`);
     if (typeof o.id !== "string" || !UUID.test(o.id) || seen.has(o.id)) throw new Error(`councils[${i}].id must be a distinct lower-case UUID`);
     seen.add(o.id);
+    if (o.archived !== undefined && typeof o.archived !== "boolean") throw new Error(`council ${o.id}: archived must be a boolean`);
     if (!Array.isArray(o.revisions) || !o.revisions.length) throw new Error(`council ${o.id} has no revisions`);
     let last = 0;
     for (const [j, r] of o.revisions.entries()) {
       const x = r as Record<string, unknown>;
       if (!Number.isInteger(x?.revision) || (x.revision as number) <= last) throw new Error(`council ${o.id}: revision numbers must rise`);
+      if (x.hash !== undefined && (typeof x.hash !== "string" || !/^[0-9a-f]{64}$/.test(x.hash))) throw new Error(`council ${o.id}: invalid revision hash`);
       last = x.revision as number;
       validCouncil(r, `council ${o.id} revisions[${j}]`);
     }
@@ -126,17 +129,21 @@ export function readCouncils(file: string): Council[] {
 }
 /** A new revision (or a new council); earlier revisions are copied unchanged, so a pinned run never sees an edit. Returns the ref. */
 export function saveCouncilRevision(file: string, content: unknown, id?: string): { ref: string; revision: number } {
-  const councils = readCouncils(file), c = validCouncil(content, "the new revision");
-  const bare = id ? id.replace(/^workspace:/, "") : crypto.randomUUID();
-  let x = councils.find((y) => y.id === bare);
-  if (id && !x) throw new Error(`No council ${id}.`);
-  if (!x) councils.push(x = { id: bare, revisions: [] });
-  const revision = (x.revisions.at(-1)?.revision ?? 0) + 1;
-  x.revisions.push({ revision, ...c, hash: councilHash(c) });
+  const c = validCouncil(content, "the new revision");
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  writeFileAtomic(file, JSON.stringify({ version: COUNCIL_FILE_VERSION, councils }, null, 2) + "\n");
-  councilCache.delete(file);
-  return { ref: `workspace:${bare}`, revision };
+  return withLock(file, () => {
+    councilCache.delete(file);
+    const councils = readCouncils(file);
+    const bare = id ? id.replace(/^workspace:/, "") : crypto.randomUUID();
+    let x = councils.find((y) => y.id === bare);
+    if (id && !x) throw new Error(`No council ${id}.`);
+    if (!x) councils.push(x = { id: bare, revisions: [] });
+    const revision = (x.revisions.at(-1)?.revision ?? 0) + 1;
+    x.revisions.push({ revision, ...c, hash: councilHash(c) });
+    writeFileAtomic(file, JSON.stringify({ version: COUNCIL_FILE_VERSION, councils }, null, 2) + "\n");
+    councilCache.delete(file);
+    return { ref: `workspace:${bare}`, revision };
+  });
 }
 export interface CouncilEntry { ref: string; name: string; revision: number; members: number; providers: string; archived: boolean; altered: boolean }
 export function councilCatalog(file: string): { entries: CouncilEntry[]; error?: string } {
@@ -154,10 +161,15 @@ export function pinCouncil(file: string, ref: string, pinProfile: (id: string) =
   if (rev !== undefined && Number(rev) !== r.revision) throw new Error(`Council ${ref} is unavailable; ${bare} is at revision ${r.revision}.`);
   if (r.hash && r.hash !== hash) throw new Error(`Council ${ref} r${r.revision} was edited in place; save a new revision instead.`);
   if (!r.hash) { // written by hand: sealed now, at its first pin, so any later edit in place is refused
-    const doc = JSON.parse(fs.readFileSync(file, "utf8"));
-    doc.councils.find((x: Council) => x.id === bare).revisions.at(-1).hash = hash;
-    writeFileAtomic(file, JSON.stringify(doc, null, 2) + "\n");
-    councilCache.delete(file);
+    withLock(file, () => {
+      const doc = JSON.parse(fs.readFileSync(file, "utf8"));
+      const target = doc.councils?.find((x: Council) => x.id === bare)?.revisions?.find((rev: CouncilRevision) => rev.revision === r.revision);
+      if (target && !target.hash && councilHash(target) === hash) {
+        target.hash = hash;
+        writeFileAtomic(file, JSON.stringify(doc, null, 2) + "\n");
+        councilCache.delete(file);
+      }
+    });
   }
   const profiles: Record<string, ProfileSelection> = {};
   for (const m of r.members) {
@@ -177,7 +189,7 @@ export const diversity = (providers: (string | undefined)[]) => { const p = [...
 
 export interface PackageContent {
   v: 1; checkpoint: Checkpoint; run: string;
-  spec: { revision: number; hash: string } | { prompt: string };
+  spec: { prompt: string }; // the root prompt's hash (an older package may hold an Improve revision's, which no longer matches)
   plan?: { file: string; hash: string };
   governance: { revision: number };
   council: { id: string; revision: number; hash: string };
