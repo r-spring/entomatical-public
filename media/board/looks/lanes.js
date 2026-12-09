@@ -189,7 +189,19 @@ function updateLanesBody(model, mode, slots) {
       if (w.railBadge.textContent !== doneCount) w.railBadge.textContent = doneCount;
       colEls.push(w.rail);
     }
-    syncChildren(w.cols, colEls);
+    if (colEls.some((lane) => lane.matches(".col:is(.s-running, .s-review)"))) {
+      const firstOpen = colEls.findIndex((lane) => lane.classList.contains("col"));
+      const before = colEls.slice(0, firstOpen);
+      const after = colEls.slice(firstOpen);
+      // Keep the open lanes together without putting keyboard focus in a different order.
+      syncChildren(w.cols, [
+        ...before,
+        ...after.filter((lane) => lane.classList.contains("col")),
+        ...after.filter((lane) => lane.classList.contains("rail")),
+      ]);
+    } else {
+      syncChildren(w.cols, colEls);
+    }
     syncChildren(slots.body, [w.cols]);
     return;
   }

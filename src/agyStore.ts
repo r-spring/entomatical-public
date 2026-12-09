@@ -14,6 +14,7 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import { normalFolder } from "./providerPanel";
+import { closingQuestion } from "./metalord-question";
 import { sqlite } from "./providerUsage";
 
 /** The store of the server the Antigravity extension runs for a window: the panel's conversations. */
@@ -188,10 +189,12 @@ export function agyLogConversation(log: string): string | undefined {
 
 export interface AgyTurnOutput {
   prompt?: string;
+  promptAt?: number;
   output: string;
   errors: string[];
   waiting?: string;
   activity?: string;
+  closingQuestion?: string;
 }
 
 const TRANSCRIPT_TAIL_BYTES = 512 * 1024;
@@ -292,8 +295,14 @@ export function agySinceLastPrompt(store: string, id: string, home?: string): Ag
     let output = texts.join("\n\n").slice(-12_000);
     if (!output && activity) output = `[Turn active or interrupted before final reply: ${activity}]`;
     const waiting = waitingNotes.length ? waitingNotes.join("; ").slice(0, 800) : undefined;
+    const ending = after.at(-1);
+    const question = lastUser >= 0 && !waiting && !errors.length && ending?.type === "PLANNER_RESPONSE"
+      && typeof ending.content === "string" && !(Array.isArray(ending.tool_calls) ? ending.tool_calls.length : ending.tool_calls)
+      ? closingQuestion(ending.content) : undefined;
     if (!output && !errors.length && !waiting && !activity) return undefined;
-    return { ...(prompt ? { prompt } : {}), output, errors, ...(waiting ? { waiting } : {}), ...(activity ? { activity } : {}) };
+    const created = lastUser >= 0 ? entries[lastUser].created_at : undefined;
+    const promptAt = typeof created === "string" ? Date.parse(created) : NaN;
+    return { ...(prompt ? { prompt } : {}), ...(Number.isFinite(promptAt) ? { promptAt } : {}), output, errors, ...(waiting ? { waiting } : {}), ...(activity ? { activity } : {}), ...(question ? { closingQuestion: question } : {}) };
   } catch { return undefined; }
   finally { if (fd !== undefined) fs.closeSync(fd); }
 }

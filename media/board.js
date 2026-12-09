@@ -182,7 +182,9 @@ function render(fromHost = false) {
   placeFilters();
 }
 
+let pendingMetaLordSettings = false;
 window.addEventListener("message", (e) => {
+  if (e.data.type === "metaLordConfigSaved") { mlConfigSaved(e.data); return; }
   // A card terminal asks for focus (its Focus button, or the host): open its card first, so the terminal is drawn before it is focused.
   if (e.data.type === "terminalFocus" && e.data.id !== boardUi.sel && openCard(e.data.id)) {
     requestAnimationFrame(() => cardTerminals?.message(e.data));
@@ -210,7 +212,11 @@ window.addEventListener("message", (e) => {
     return;
   }
   if (e.data.boardAction) { // a button on the title bar of the view or tab (New task, Search cards), or Filters in the host's search box
-    if (e.data.boardAction === "newTask") openComposer();
+    if (e.data.boardAction === "metaLordSettings") {
+      if (snapshotReady) mlOpenPanel("params");
+      else pendingMetaLordSettings = true;
+    }
+    else if (e.data.boardAction === "newTask") openComposer();
     else if (e.data.boardAction === "search") openSearch();
     else if (e.data.boardAction === "filters" && hostSearch) setUi({ filtersOpen: !boardUi.filtersOpen, accounts: false });
     return;
@@ -224,7 +230,7 @@ window.addEventListener("message", (e) => {
   if (e.data.accountActionComplete) { switchingAccount = undefined; renderAccounts(); return; }
   if (e.data.selectedPlan) {
     if (!planSetup) return;
-    selectedPlan ||= { draft: promptBox.value, account: accountBox.value, model: modelBox.dataset.want, effort: effortBox.dataset.want, permission: permissionBox.dataset.want, orchestrator: orchestrator.box.checked, planFirst: planFirst.box.checked, cardTerminal: cardTerminal.box.disabled ? cardTerminal.box.dataset.was === "true" : cardTerminal.box.checked, profile: profileBox.dataset.want };
+    selectedPlan ||= { draft: promptBox.value, account: accountBox.value, model: modelBox.dataset.want, effort: effortBox.dataset.want, permission: permissionBox.dataset.want, orchestrator: orchestrator.box.checked, planFirst: planFirst.box.checked, cardTerminal: cardTerminal.box.checked, profile: profileBox.dataset.want };
     // openComposer focuses plan setup, since the form is hidden by then.
     try { planSetup.load(e.data.selectedPlan, state); delete planSetup.element.dataset.choices; taskForm.hidden = true; saveDrafts(); openComposer(); }
     catch (error) { send("cancelPlan"); leavePlan(); errorBox.textContent = `Cannot load this plan: ${error.message}`; syncNotice(); }
@@ -329,6 +335,10 @@ window.addEventListener("message", (e) => {
   forgetDeleted();
   document.body.classList.toggle("no-dictation", !state.dictation);
   render(true);
+  if (pendingMetaLordSettings && snapshotReady) {
+    pendingMetaLordSettings = false;
+    mlOpenPanel("params");
+  }
   let prunedCreates = false;
   if (pendingCreates.size) {
     const cutoff = Date.now() - PENDING_CREATE_TTL_MS;

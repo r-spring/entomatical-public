@@ -148,10 +148,10 @@ and exits 1: the board answered and did not carry the request out. Write verbs o
 | `council` | governed root with a council only: `convene <checkpoint>`, `reconcile <checkpoint> --file F.json`, `retry <checkpoint> <member>`, `show [<checkpoint>]` | `board.js council convene final` |
 | `overview` | governed run only: `[<root>\|self]`, `--since <seq>`; JSON brief, project state and the material events after your cursor | `board.js overview --since 42` |
 | `read` | `<id>`, `[--turns N]`; card goal, recent turns, last reply, terminal tail, diff stat and check status | `board.js read 5c41bc --turns 5` |
-| `elrond` | Meta Lord only: `<id>`, `--question T` (or `--question-file`), `[--draft T]`; invisible Council of Elrond review | `board.js elrond 5c41bc --question "Needs another prompt?"` |
-| `park` | Meta Lord only: `<id>`, `[--note T]`, `[--tests-skipped T]`; mark card verified/handled so Meta Lord stops re-poking it | `board.js park 5c41bc --note "Verified complete"` |
-| `approve` / `deny` | `<id>`; approve a plan preview or a takeover request that waits on the user, or deny a takeover request. Any card, when the user tells it to (F188): never its own run's request, and not in or into a governed run; it need not hold the card. Meta Lord answers as before | `board.js approve 5c41bc` |
-| `discard` | `<id>`: always refused to agents (unless Meta Lord with Allow Discard enabled); ask the user | — |
+| `elrond` | Meta Lord can ask the Council an evidence question with `<id>`, `--question T` (or `--question-file`), and `[--draft T]` when **Allow Council consultations** is on. Votes and unavailable seats appear in the report. | `board.js elrond 5c41bc --question "Which requested deliverable is missing?"` |
+| `park` | Meta Lord records the settled outcome with `--reason ready\|needs-human\|provider-blocked` and `--note T`. For ready, Done, or Finish, cite the latest worker result with `--evidence T` or `--evidence-file F` when the board has no current completion receipt. Only a human decision raises a popup. | `board.js park 5c41bc --reason needs-human --note "The draft is ready for your approval to send."` |
+| `approve` / `deny` | `<id>` answers a pending plan or takeover. Under F188 an ordinary card can relay the user's explicit instruction outside its own run and governed runs. Meta Lord leaves these decisions in the card's approval control. | `board.js approve 5c41bc` |
+| `discard` | With **Allow discard** enabled, Meta Lord can request confirmation. The board asks the user before discarding the worktree and branch. | — |
 | `reload-windows` | — (reloads every Entomatical window and ends their sessions; only when told to) | `board.js reload-windows` |
 
 A `--rule-file` holds `{ "commands": ["test"], "doneWhen": "…", "goal": "…" }`; each command must be a `workflows/checks.json` name

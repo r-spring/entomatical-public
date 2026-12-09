@@ -200,11 +200,12 @@ function cardActions(t, full) {
   const planning = planningOf(t);
   // A checks-only plan card runs no session (F72): the board runs its steps and merges them into it; Finish is its one action.
   if (t.status !== "done" && !t.sessionId && !t.cardTerminalStarted && !live && t.planRun?.review !== "checks" && !terminalResume && !inPanel) {
-    const choice = !t.headless && !t.orchestrator && !t.openedBy && !t.workflow && !t.cardTerminal && (t.launchIn || hasProviderPanel(t.provider)) ? launchChoice() : null;
+    const choice = !t.headless && !t.orchestrator && !t.openedBy && !t.workflow && !t.cardTerminal && (t.launchIn || hasProviderPanel(t.provider)) ? launchChoice(t.provider) : null;
     // On a planning card Start is a lesser action ("startTask" is never the main one): the planner's own actions come first.
     const startKey = planning ? "startTask" : "start", startTip = planning ? START_UNPLANNED_TIP : "";
     if (choice) {
-      choice.value = startIn.get(t.id) ?? t.launchIn ?? "panel";
+      const wanted = startIn.get(t.id) ?? t.launchIn;
+      if (wanted && [...choice.options].some(o => o.value === wanted)) choice.value = wanted;
       choice.onchange = () => startIn.set(t.id, choice.value);
       add(startKey, Object.assign(button("Start", () => { send("start", { id: t.id, launchIn: choice.value }); startIn.delete(t.id); }, startTip), { className: "primary" }), choice);
     } else add(startKey, Object.assign(act("Start", "start", "primary"), { title: startTip }));
@@ -300,6 +301,48 @@ function cardActions(t, full) {
 // Quiet, a takeover request, .warn) is a warning; the rest are plain.
 const chipKindOf = (c) => c.matches(".err, .verdict-not-done") ? "err" : c.matches(".warn, .asks, .repeating, .verdict-unsure") ? "warn" : "";
 // Chips of a run (F69, F71, F75, F76): who opened the card, how it runs, and what the board did to it. Fresh elements on each call.
+const ML_COVERAGE_LABEL = {
+  muted: "Muted", stopped: "Stopped by you", governed: "Managed by its run", completing: "Card action in progress",
+  landed: "Already delivered", ready: "Ready for review", "needs-human": "Needs your decision",
+  "provider-blocked": "Provider blocked", parked: "Parked", "delivery-failed": "Delivery failed",
+  "retry-limit": "Retry limit reached", "awaiting-delivery": "Waiting for worker", unstarted: "Waiting to start",
+  "usage-reset": "Waiting for usage reset", dependency: "Waiting for dependency", "provider-prompt": "Provider prompt waiting",
+  "stale-running": "Running without recent activity",
+  reopened: "Reopened · waiting for your next instruction",
+};
+const ML_DELIVERY_LABEL = {
+  queued: "Follow-up queued", sending: "Sending follow-up", sent: "Waiting for worker acknowledgement",
+  acknowledged: "Worker resumed", superseded: "Follow-up superseded", failed: "Delivery failed",
+};
+function mlCoverageOf(t) {
+  return state.metaLord?.cardCoverage?.[t.id] || (t.metaLordMuted ? "muted" : t.metaLordState?.parkedKey ? t.metaLordState.parkReason || "parked" : "");
+}
+function mlCardStatusChip(t) {
+  const mode = mlCoverageOf(t);
+  if (!mode || (mode === "unstarted" || mode === "completing" || mode === "landed") || (!state.metaLord?.config?.enabled && !t.metaLordMuted)) return null;
+  const text = mode === "awaiting-delivery" ? ML_DELIVERY_LABEL[t.metaLordDelivery?.state] : ML_COVERAGE_LABEL[mode];
+  const title = (mode === "delivery-failed" || mode === "awaiting-delivery") ? t.metaLordDelivery?.reason
+    : mode !== "reopened" && t.metaLordState?.parkedKey ? t.metaLordState.lastNote : undefined;
+  return el("span", { className: `chip${["needs-human", "delivery-failed", "retry-limit", "provider-blocked"].includes(mode) ? " warn" : ""}`,
+    textContent: `Meta Lord · ${text || mode}`, title: title || text || mode });
+}
+function mlCardDecision(t) {
+  if (t.metaLord || (!t.metaLordDelivery && !t.metaLordState?.parkedKey && !mlCoverageOf(t))) return null;
+  const mode = mlCoverageOf(t);
+  const delivery = t.metaLordDelivery;
+  const note = mode !== "reopened" && t.metaLordState?.parkedKey ? t.metaLordState.lastNote : "";
+  const status = ML_COVERAGE_LABEL[mode] || ML_DELIVERY_LABEL[delivery?.state];
+  if (!status || (!state.metaLord?.config?.enabled && !note && !delivery)) return null;
+  return el("div", { className: "ml-report-item" },
+    el("strong", { textContent: `Meta Lord · ${status}` }),
+    note ? el("div", { textContent: note }) : null,
+    delivery ? el("details", {},
+      el("summary", { textContent: `Last follow-up · ${ML_DELIVERY_LABEL[delivery.state] || delivery.state}` }),
+      delivery.question ? el("div", { textContent: delivery.question }) : null,
+      el("div", { textContent: delivery.text }),
+      delivery.reason ? el("div", { textContent: delivery.reason }) : null,
+      delivery.retryAt ? el("div", { textContent: `Retry scheduled for ${stamp(delivery.retryAt)}` }) : null) : null);
+}
 function cardChips(t) {
   const quiet = quietChip(t);
   quietShown.set(t.id, quiet ? quiet.textContent : null);
@@ -359,10 +402,9 @@ function cardChips(t) {
     t.repeatStop && t.status === "needs-input" ? el("span", { className: "chip asks", textContent: `Paused: repeating ${t.repeatStop.tool} ×${t.repeatStop.n}`, title: t.repeatStop.desc || "Paused after identical consecutive tool calls" }) : null,
     quiet,
     governedChip(t),
-    t.metaLordMuted ? el("span", { className: "chip", textContent: "Meta Lord muted", title: "Meta Lord will not nudge or escalate this card" }) : null,
-    t.metaLordState?.parkedKey ? el("span", { className: "chip", textContent: "Meta Lord verified", title: "Meta Lord verified this card is legitimately waiting on you" }) : null,
-    // the user, 8 December 2026: the chip shows the round limit too ("×2/5"), so a card about to be given up on is visible.
-    t.metaLordState?.rounds > 0 ? el("span", { className: "chip", textContent: state.metaLord?.config?.maxRoundsPerCard ? `Meta Lord ×${t.metaLordState.rounds}/${state.metaLord.config.maxRoundsPerCard}` : `Meta Lord ×${t.metaLordState.rounds}`, title: `Meta Lord intervened on this card ${t.metaLordState.rounds} time(s)` }) : null,
+    mlCardStatusChip(t),
+    t.metaLordRetry?.attempts > 0 ? el("span", { className: "chip", textContent: `Retries ${t.metaLordRetry.attempts}${state.metaLord?.config?.maxRoundsPerCard ? "/" + state.metaLord.config.maxRoundsPerCard : ""}`, title: "Attempts against the current obstacle" })
+      : t.metaLordState?.rounds > 0 ? el("span", { className: "chip", textContent: `Meta Lord ×${t.metaLordState.rounds}`, title: "Recorded follow-up rounds on this card" }) : null,
     // The run's measured budget (F76): points of the 5-hour window its cards moved, against caps.points; unmeasured cards are named, not counted as 0.
     t.run?.budget ? el("span", { className: "chip", textContent: `budget ${t.run.budget.percent}% used`,
       title: `${t.run.budget.used} of ${t.run.budget.cap} points of the 5-hour window, measured from the readings at the start and end of each card's runs; ${t.run.budget.unknown.length} cards have no measurable reading and count as unknown` }) : null,
@@ -846,9 +888,19 @@ function card(t, opts = {}) {
     : null;
   // the user, 8 December 2026: ask Meta Lord about this card in its chat.
   const mlAskBtn = state.metaLord?.config?.enabled && !t.metaLord && t.status !== "done"
-    ? dress(button("Ask Meta Lord", () => send("metaLordSend", { text: `What's going on with card ${t.id} (${t.title}), and what will you do next about it?` }), "Ask Meta Lord about this card in its chat"), "b-sec")
+    ? dress(button("Ask Meta Lord", () => {
+      mlOpenPanel("chat");
+      send("metaLordSend", { text: `What's going on with card ${t.id} (${t.title}), and what will you do next about it?` });
+    }, "Ask Meta Lord about this card in its chat"), "b-sec")
     : null;
-  const acts = actionRow(main, [...rest, ...[mlAskBtn, mlMuteBtn].filter(Boolean)], stop);
+  const reviewableByMonitor = state.metaLord?.config?.enabled && !state.metaLord.config.paused && !t.metaLord
+    && !t.cancelled && ["review", "needs-input"].includes(t.status)
+    && !["muted", "governed", "completing", "landed", "awaiting-delivery"].includes(mlCoverageOf(t));
+  const mlReviewBtn = reviewableByMonitor
+    ? dress(button("Review again", () => send("metaLordResetCard", { id: t.id }), t.metaLordReopenedAt
+      ? "Inspect this reopened card while it waits for your next instruction" : "Clear the previous Metalord decision and inspect this card again"), "b-sec")
+    : null;
+  const acts = actionRow(main, [...rest, ...[mlReviewBtn, mlAskBtn, mlMuteBtn].filter(Boolean)], stop);
   for (const b of acts.querySelectorAll("button")) b.dataset.focusKey = `act:${t.id}:${b.getAttribute("aria-label") || b.textContent}`;
 
   const showTerminal = cardShowsTerminal(t);
@@ -866,7 +918,7 @@ function card(t, opts = {}) {
     cardSection("reply", el("h3", { textContent: "Latest reply" }), replyView(t, prompts)),
     cardSection("terminal", null, showTerminal ? cardTerminals?.view(t) : null),
     cardSection("completion", el("h3", { textContent: "Checks" }), completionView(t)),
-    cardSection("review", el("h3", { textContent: "Review" }), reviewEvidenceView(t, live), selfFinishView(t)),
+    cardSection("review", el("h3", { textContent: "Review" }), mlCardDecision(t), reviewEvidenceView(t, live), selfFinishView(t)),
     cardSection("agents", el("h3", { textContent: "Agents" }), agentsView(t, live)),
     brief ? null : promptsSec,
     cardSection("usage", el("h3", { textContent: "Usage" }), costView(t)),

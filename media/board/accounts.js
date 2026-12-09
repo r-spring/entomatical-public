@@ -60,7 +60,7 @@ const usageButton = el("button", {
 usageButton.setAttribute("aria-expanded", "false");
 // The Task button leads the strip (the user, 8 December 2026): it left the view's title bar for this row. Inbox, Focus and Table have
 // their own New task button, so only Lanes shows it.
-const taskPill = el("button", { type: "button", className: "task-pill", title: "New task", ariaLabel: "New task", onclick: () => openComposer() },
+const taskPill = el("button", { type: "button", className: "task-pill task-btn", title: "New task", ariaLabel: "New task", onclick: () => openComposer() },
   icon("plus"), el("span", { textContent: "Task" }));
 taskPill.dataset.focusKey = "new";
 const showTaskPill = () => !["inbox", "focus", "table"].includes(currentLook());

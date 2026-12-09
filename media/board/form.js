@@ -265,7 +265,7 @@ function syncChoices() {
     agyPlannerBox.dataset.want, agyPlannerEffortBox.dataset.want, agyExecutorBox.dataset.want, agyExecutorEffortBox.dataset.want,
     modelBox.dataset.choices, effortBox.dataset.choices, permissionBox.dataset.choices,
     agyPlannerBox.dataset.choices, agyPlannerEffortBox.dataset.choices, agyExecutorBox.dataset.choices, agyExecutorEffortBox.dataset.choices,
-    orchestrator.box.checked, planFirst.box.checked, cardTerminal.box.checked, cardTerminal.box.disabled, !!selectedPlan,
+    orchestrator.box.checked, planFirst.box.checked, cardTerminal.box.checked, !!selectedPlan,
     state.codex, state.claudeModels, state.claudeEfforts, state.defaultModels, state.externalProviders,
     state.acpCatalogs, state.grokModels, state.grokEfforts, state.antigravityModels, state.antigravityEfforts, state.antigravityListed, state.antigravityOrchestrator,
     state.autoStart, state.orchestratorEnabled, state.providerPanels, state.nativePanels, state.planningPrompt,
@@ -421,11 +421,9 @@ function syncChoices() {
   // F131: where this window opens the provider's cards in an extension panel (state.providerPanels: Antigravity's extension, or Grok's
   // through the Grok relay), Card terminal is a free choice for them too: ticked keeps the card in its terminal.
   const providerPanel = acp && !unattended ? state.providerPanels?.[acp] : undefined;
-  const termOnly = acp === "grok" && !unattended && !providerPanel;
-  if (termOnly && !cardTerminal.box.disabled) { cardTerminal.box.dataset.was = String(cardTerminal.box.checked); cardTerminal.box.checked = true; cardTerminal.box.disabled = true; }
-  else if (!termOnly && cardTerminal.box.disabled) { cardTerminal.box.checked = cardTerminal.box.dataset.was === "true"; cardTerminal.box.disabled = false; }
-  cardTerminal.label.title = termOnly ? "Grok runs in the card's terminal." : providerPanel ? `Run this task in a terminal inside its card instead of ${providerPanel}.` : acp === "antigravity" && !unattended ? "Run agy inside the card. Leave unchecked to open agy in an editor tab." : CARD_TERMINAL_TIP;
-  launchBox.hidden = (orchestrator.box.checked && state.orchestratorEnabled !== false) || !!selectedPlan || cardTerminal.box.checked || !hasProviderPanel(acp || (codex ? "codex" : undefined));
+  cardTerminal.label.title = acp === "grok" && !unattended ? "Run Grok inside the card. Leave unchecked to use the selected session location." : providerPanel ? `Run this task in a terminal inside its card instead of ${providerPanel}.` : acp === "antigravity" && !unattended ? "Run agy inside the card. Leave unchecked to open agy in an editor tab." : CARD_TERMINAL_TIP;
+  setChoices(launchBox, launchOptions(acp));
+  launchBox.hidden = (orchestrator.box.checked && state.orchestratorEnabled !== false) || !!selectedPlan || cardTerminal.box.checked || (acp !== "grok" && !hasProviderPanel(acp || (codex ? "codex" : undefined)));
   syncPlanPrompt();
   syncPermissionHint();
   if (typeof syncAccountColor === "function") syncAccountColor();
@@ -435,7 +433,7 @@ function syncChoices() {
     agyPlannerBox.dataset.want, agyPlannerEffortBox.dataset.want, agyExecutorBox.dataset.want, agyExecutorEffortBox.dataset.want,
     modelBox.dataset.choices, effortBox.dataset.choices, permissionBox.dataset.choices,
     agyPlannerBox.dataset.choices, agyPlannerEffortBox.dataset.choices, agyExecutorBox.dataset.choices, agyExecutorEffortBox.dataset.choices,
-    orchestrator.box.checked, planFirst.box.checked, cardTerminal.box.checked, cardTerminal.box.disabled, !!selectedPlan,
+    orchestrator.box.checked, planFirst.box.checked, cardTerminal.box.checked, !!selectedPlan,
     state.codex, state.claudeModels, state.claudeEfforts, state.defaultModels, state.externalProviders,
     state.acpCatalogs, state.grokModels, state.grokEfforts, state.antigravityModels, state.antigravityEfforts, state.antigravityListed, state.antigravityOrchestrator,
     state.autoStart, state.orchestratorEnabled, state.providerPanels, state.nativePanels, state.planningPrompt,
@@ -566,7 +564,8 @@ const OPEN_IN_TIP = "Where this card's session opens. Terminal: a terminal on th
 const openInChoice = (label) => Object.assign(choose(label, OPEN_IN), { title: OPEN_IN_TIP, className: "open-in" });
 const openInBox = openInChoice("Where the new task opens");
 const hasProviderPanel = (provider) => provider === "grok" || provider === "antigravity" ? !!state.providerPanels?.[provider] : !!state.nativePanels?.[provider ?? "claude"];
-const launchChoice = () => Object.assign(choose("Where the task opens", OPEN_IN), { className: "open-in" });
+const launchOptions = (provider) => provider === "grok" ? (hasProviderPanel(provider) ? [OPEN_IN[1], OPEN_IN[0]] : [OPEN_IN[1]]) : OPEN_IN;
+const launchChoice = (provider) => Object.assign(choose("Where the task opens", launchOptions(provider)), { className: "open-in" });
 const launchBox = launchChoice();
 launchBox.value = "panel";
 const startIn = new Map();
@@ -599,7 +598,7 @@ function syncPlanPrompt() {
   if (planPromptBox.value !== text) { planPromptBox.value = text; planPromptBox.rows = Math.min(24, text.split("\n").length + 2); }
 }
 // Card terminal (F89): the Claude or Codex session runs in a terminal on its card. Its parent cards can read it and type in it, and are
-// told when you type there. Grok without a provider panel always runs there.
+// told when you type there.
 const CARD_TERMINAL_TIP = "Run this task in a terminal inside its card instead of a VS Code terminal or the Claude panel. Its parent card (and theirs) can read that terminal and type into it, and is told when you type there.";
 const cardTerminal = toggle("cardTerminal", "Card terminal", CARD_TERMINAL_TIP);
 cardTerminal.box.addEventListener("change", syncChoices);
@@ -740,7 +739,7 @@ const newTaskFields = () => {
   return { title: pendingTitle, prompt: promptBox.value, account: accountBox.value, model: modelBox.value, effort: effortBox.value, permission: permissionBox.value, profile: profileBox.hidden ? "" : profileBox.value, parentId, helpers: helperChain("new"),
     ...(agyOrchestrator ? { agyOrchestrator } : {}),
     autoTitle: autoTitle.box.checked && !autoTitle.box.disabled,
-    mayOpen: orchestrator.box.checked && state.orchestratorEnabled !== false, openIn: openInBox.hidden ? "terminal" : openInBox.value, planFirst: planFirst.box.checked && !planFirst.box.disabled, cardTerminal: cardTerminal.box.checked && !cardTerminal.box.disabled,
+    mayOpen: orchestrator.box.checked && state.orchestratorEnabled !== false, openIn: openInBox.hidden ? "terminal" : openInBox.value, planFirst: planFirst.box.checked && !planFirst.box.disabled, cardTerminal: cardTerminal.box.checked,
     ...(launchBox.hidden ? {} : { launchIn: launchBox.value }),
     asana: asanaBox.hidden ? "" : asanaBox.value, asanaProject: state.asana?.project, asanaGeneration: state.asana?.generation, obsidian: obsidianBox.hidden ? "" : obsidianBox.value,
     ...(githubControls.hidden || !githubBox.value ? {} : { githubIssue: Number(githubBox.value) }) };
@@ -765,7 +764,7 @@ const createFormKey = () => JSON.stringify([
   promptBox.value, pendingTitle, parentId, draftAccount, draftProfile,
   ...[modelBox, effortBox, permissionBox, agyPlannerBox, agyPlannerEffortBox, agyExecutorBox, agyExecutorEffortBox, asanaBox, obsidianBox, githubBox].map((box) => box.dataset.want || ""),
   ...[autoTitle, planFirst, orchestrator].map(({ box }) => box.checked),
-  cardTerminal.box.disabled ? cardTerminal.box.dataset.was === "true" : cardTerminal.box.checked,
+  cardTerminal.box.checked,
   helperChain("new"),
 ]);
 const submitTask = (type) => {
@@ -780,7 +779,7 @@ const submitTask = (type) => {
   const filled = promptBox.value.trim(); promptBox.value = ""; grow(promptBox);
   // A Mic still running went with the task (the user, 3 December 2026): it is stopped, and its late text stays out of the emptied box.
   if (recording) { dropDictation = true; liveText = ""; send("dictateCancel"); }
-  if (filled) { pendingTitle = ""; parentId = ""; draftAccount = draftProfile = undefined; asanaBox.value = asanaBox.dataset.want = ""; obsidianBox.value = obsidianBox.dataset.want = ""; githubBox.value = githubBox.dataset.want = ""; orchestrator.box.checked = false; openInBox.value = launchBox.value = "panel"; clearRefinement("new"); }
+  if (filled) { pendingTitle = ""; parentId = ""; draftAccount = draftProfile = undefined; asanaBox.value = asanaBox.dataset.want = ""; obsidianBox.value = obsidianBox.dataset.want = ""; githubBox.value = githubBox.dataset.want = ""; orchestrator.box.checked = false; openInBox.value = "panel"; launchBox.selectedIndex = 0; clearRefinement("new"); }
   pendingCreates.set(latestCreate, { message: { type, ...fields }, ...helpers, emptyForm: createFormKey(), at: Date.now() });
   capMap(pendingCreates);
   saveDrafts(); // Save the cleared composer and its pending submission together before dispatch.

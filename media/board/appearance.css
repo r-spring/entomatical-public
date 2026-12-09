@@ -51,7 +51,7 @@ body[data-density="spacious"] .vs .card .d-body button:not(.b, .tt, .k-open, .gr
 
 /* Corner radius: cards and lists take --r-card, buttons, chips and fields --r-ctl, pop-ups and drawers --r-pop. */
 body[data-radius] .vs :is(.tile, .card, .rows, .srows, .kids, .note, .review-ev, .governed, .ctr, .rail, .quote, .cmp-box) { border-radius: var(--r-card) !important; }
-body[data-radius] .vs :is(.b, .chip, .newbar, .find, .badge, .ac-mod, .setup-opt, .setup-url, .dock-set, .up-pill, .usage-btn, select, input, textarea) { border-radius: var(--r-ctl) !important; }
+body[data-radius] .vs :is(.b, .chip, .newbar, .task-btn, .find, .badge, .ac-mod, .setup-opt, .setup-url, .dock-set, .up-pill, .usage-btn, select, input, textarea) { border-radius: var(--r-ctl) !important; }
 body[data-radius] .vs .cmp-box textarea { border-radius: var(--r-card) var(--r-card) 0 0 !important; }
 body[data-radius] .vs .split > .b:has(~ :not([hidden])) { border-top-right-radius: 0 !important; border-bottom-right-radius: 0 !important; }
 body[data-radius] .vs .split > :is(.b.split-arrow, select) { border-top-left-radius: 0 !important; border-bottom-left-radius: 0 !important; }

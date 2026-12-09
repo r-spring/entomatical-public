@@ -25,6 +25,12 @@ Until you open it, a card is a short summary: its title, how long ago it changed
 
 The settings under Settings › Entomatical › Cards choose which parts the open card shows. They are all on unless you turned one off.
 
+### Let Meta Lord handle routine follow-ups
+
+Open **Entomatical: Meta Lord settings** from the Command Palette. Settings apply to the current workspace. Turn on supervision and **Answer routine closing questions** to let a worker that ends with “Want me to draft it?” receive a short yes when drafting is already in scope. The worker can look up routine answers itself. Interactive questions and approvals stay on the card for you.
+
+**Continue unfinished cards** lets the monitor prompt a worker when the original task still has work left. **Auto-finish verified cards** separately lets it run Finish after checking delivery. You can leave Auto-finish off and still have the monitor answer questions and keep work moving. The report shows whether the worker received the instruction, what evidence supported Finish, and which cards need attention. Open **Advanced settings** for timing, retry limits and Council settings.
+
 ### The top of the board
 
 - **New task** opens the composer (see [Create a task](#create-a-task)). In Focus it is the bar docked at the bottom. In Lanes it is on the title bar of the board view and of the board tab, not on the board.

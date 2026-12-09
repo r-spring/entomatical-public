@@ -917,8 +917,9 @@ async function writeVerb(argv, repo, env, timeoutMs, home) {
     }
     case "park": {
       const note = readArgText(argv.slice(2), "--note-file", "--note");
+      const parkReason = opt(argv, "--reason");
       const testsSkipped = opt(argv, "--tests-skipped");
-      body = { op: "park", id, ...(note ? { note } : {}), ...(testsSkipped ? { testsSkipped } : {}) };
+      body = { op: "park", id, ...(note ? { note } : {}), ...(parkReason ? { parkReason } : {}), ...(testsSkipped ? { testsSkipped } : {}) };
       break;
     }
     default: {
@@ -929,6 +930,10 @@ async function writeVerb(argv, repo, env, timeoutMs, home) {
       if (action === "rename" && (!title || !title.trim())) throw new Error('rename needs --title "<new name>".');
       body = { op: "ui", id, action, ...(action === "rename" ? { title } : {}), ...(action === "switchAccount" && account ? { account } : {}) };
     }
+  }
+  if (["done", "park", "finish"].includes(verb) && body.id) {
+    const evidence = readArgText(argv.slice(2), "--evidence-file", "--evidence");
+    if (evidence) body.outcomeEvidence = evidence;
   }
   return submitRequest(repo, body, env, timeoutMs ?? (verb === "elrond" ? 120_000 : undefined), token);
 }
@@ -1475,7 +1480,16 @@ async function main(argv, io = { cwd: process.cwd(), env: process.env, write: (s
       if (verb === "readiness") { io.write(JSON.stringify(result.readiness, null, 2) + "\n"); return 0; }
       if (verb === "council") { io.write(JSON.stringify(result.council ?? result, null, 2) + "\n"); return 0; }
       if (verb === "read") { io.write((result.text ?? JSON.stringify(result.packet ?? result, null, 2)) + "\n"); return 0; }
-      if (verb === "elrond") { io.write(JSON.stringify(result.elrond ?? result, null, 2) + "\n"); return 0; }
+      if (verb === "elrond") {
+        const council = result.elrond;
+        if (!council) { io.write(JSON.stringify(result, null, 2) + "\n"); return 0; }
+        // Seats vote on a verdict. Their individual proposed worker instructions belong in the board report.
+        const split = {};
+        for (const vote of council.votes || []) split[vote.verdict] = (split[vote.verdict] || 0) + 1;
+        io.write(JSON.stringify({ decision: council.decision, summary: council.summary, votes: split,
+          failedSeats: council.failedSeats, evidence: "See the Council decision details in Metalord's Report." }, null, 2) + "\n");
+        return 0;
+      }
       io.write(`${result.id ? result.id : "ok"}${result.note ? `  ${result.note}` : ""}\n`); return result.launchError ? 1 : 0;
     }
   }

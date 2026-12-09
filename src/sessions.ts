@@ -7,6 +7,7 @@ import { execFile } from "child_process";
 import { promisify } from "util";
 import type { Account, Status } from "./board";
 import { findProgram, programCommand, programPath } from "./program";
+import { closingQuestion } from "./metalord-question";
 
 export interface LiveSession {
   pid: number;
@@ -1637,10 +1638,10 @@ export function readUsage(configDir: string, dir = USAGE_DIR, key = usageKey(con
   return parseUsageFile(path.join(dir, `${legacy}.json`));
 }
 
-const replyCache = new Map<string, { key: string; text: string | undefined }>();
+const replyCache = new Map<string, { key: string; text?: string; closing?: string }>();
 
 /** First line of the latest assistant text in a transcript, capped at 160 characters. Reads only the tail, and only when the file changed. */
-export function lastAssistantText(file: string): string | undefined {
+export function lastAssistantText(file: string, part: "text" | "closing" = "text"): string | undefined {
   const st0 = statInPass(file);
   if (!st0) {
     replyCache.delete(file);
@@ -1648,7 +1649,7 @@ export function lastAssistantText(file: string): string | undefined {
   }
   const key0 = `${st0.size}:${st0.mtimeMs}`;
   const hit0 = lruGet(replyCache, file);
-  if (hit0?.key === key0) return hit0.text;
+  if (hit0?.key === key0) return hit0[part];
   let fd: number;
   try {
     fd = fs.openSync(file, "r");
@@ -1659,27 +1660,36 @@ export function lastAssistantText(file: string): string | undefined {
   try {
     const { size, mtimeMs } = fs.fstatSync(fd);
     const key = `${size}:${mtimeMs}`;
-    if (hit0?.key === key) return hit0.text;
+    if (hit0?.key === key) return hit0[part];
     const length = Math.min(size, 256 * 1024);
     const buffer = Buffer.allocUnsafe(length);
     const count = fs.readSync(fd, buffer, 0, length, size - length);
     const lines = buffer.subarray(0, count).toString("utf8").split("\n");
     let reply: string | undefined;
+    let closing: string | undefined;
+    let newerTurn = false;
     for (let i = lines.length - 1; i >= 0; i--) {
-      if (!lines[i].includes('"type":"assistant"')) continue;
+      if (!lines[i].includes('"type":"assistant"') && !lines[i].includes('"type":"user"')) continue;
       try {
         const e = JSON.parse(lines[i]);
-        const text = Array.isArray(e.message?.content) ? e.message.content.find((p: { type: string }) => p.type === "text")?.text : undefined;
+        if (e.isSidechain || e.isMeta) continue;
+        if (e.type === "user") { newerTurn = true; continue; }
+        if (e.type !== "assistant") continue;
+        const content = e.message?.content;
+        const text = Array.isArray(content) ? content.filter((p: { type: string }) => p.type === "text").map(p => p.text).join("\n") : undefined;
+        if (Array.isArray(content) && content.some(p => p.type === "tool_use")) newerTurn = true;
         if (typeof text === "string" && text.trim()) {
           reply = text.trim().split("\n")[0].slice(0, 160);
+          if (!newerTurn && e.message?.stop_reason === "end_turn") closing = closingQuestion(text);
           break;
         }
       } catch {
         // a cut-off first line of the tail, or still being written
       }
     }
-    lruSet(replyCache, file, { key, text: reply }, REPLY_CACHE_LIMIT);
-    return reply;
+    const entry = { key, text: reply, closing };
+    lruSet(replyCache, file, entry, REPLY_CACHE_LIMIT);
+    return entry[part];
   } finally {
     fs.closeSync(fd);
   }

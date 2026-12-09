@@ -10,7 +10,7 @@ export function renameCardTab(tab: vscode.Terminal, name: string) {
   renames.get(tab)?.fire(name);
 }
 
-/** Display the board-owned PTY in a terminal editor. Its generation identifies this specific launch. */
+/** Stream the board-owned PTY into VS Code's Terminal panel. Its generation identifies this specific launch. */
 export function cardTerminalTab(terms: CardTerminals, id: string, generation: string, name: string) {
   const write = new vscode.EventEmitter<string>(), exit = new vscode.EventEmitter<number | void>(), rename = new vscode.EventEmitter<string>();
   const subscriptions: vscode.Disposable[] = [write, exit, rename];
@@ -23,21 +23,22 @@ export function cardTerminalTab(terms: CardTerminals, id: string, generation: st
   const dispose = () => { for (const sub of subscriptions.splice(0)) sub.dispose(); };
   try {
     const tab = vscode.window.createTerminal({
-      name, location: { viewColumn: vscode.ViewColumn.Active }, isTransient: true,
+      name, location: vscode.TerminalLocation.Panel, isTransient: true,
       pty: {
         onDidWrite: write.event, onDidClose: exit.event, onDidChangeName: rename.event,
         open(size: vscode.TerminalDimensions | undefined) {
           let snapshot;
           try { snapshot = terms.attach(id); } catch { exit.fire(); dispose(); return; }
-          if (!snapshot || snapshot.generation !== generation || snapshot.state === "exited") {
+          if (!snapshot || snapshot.generation !== generation) {
             exit.fire(); dispose(); return;
           }
+          write.fire(snapshot.snapshot);
+          if (snapshot.state === "exited") { exit.fire(snapshot.exitCode); dispose(); return; }
           subscriptions.push(terms.onData(e => {
             if (e.id === id && e.generation === generation) write.fire(e.data);
           }), terms.onState(e => {
             if (e.id === id && e.generation === generation && e.state === "exited") { exit.fire(e.exitCode); dispose(); }
           }));
-          write.fire(snapshot.snapshot);
           if (size && snapshot.state === "running") resize(size);
         },
         handleInput(data: string) {

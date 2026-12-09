@@ -11,6 +11,7 @@ import { CodexWsl, fromWsl, rememberCodexHome, toWsl, WSL_PREFIX, wslCommand, ws
 import { isTempRoot } from "./workspace";
 import { Exchange, inRepo, inside, LiveSession, lruGet, lruSet, perPass, readUsage, REPLY_CAP, Subagent, Usage, USAGE_DIR, usageKey, UsageWindow, writeFileAtomic } from "./sessions";
 import { exactModel } from "./models";
+import { closingQuestion } from "./metalord-question";
 import { argvFits } from "./cardTerminal";
 import { codexShellEnv, programPath } from "./program";
 
@@ -757,7 +758,10 @@ export interface Rollout {
   model?: string;
   /** The user's messages, each with the final message of the turn that answered it. */
   exchanges: Exchange[];
+  lastUserPromptAt?: number;
   lastReply?: string;
+  /** Request in the current final answer, which can follow this preview's 600-character limit. */
+  closingQuestion?: string;
   /** The last turn's state: running until task_complete or turn_aborted. */
   turn?: "running" | "review";
   /** Lifecycle events for an older turn must not end a newer resumed turn. */
@@ -853,11 +857,17 @@ function apply(s: Rollout, r: any) {
   } else if (r.type === "turn_context") {
     if (typeof p.model === "string") s.model = p.model;
   } else if (r.type === "event_msg") {
-    if (p.type === "task_started") { s.turn = "running"; s.turnId = p.turn_id; s.turns++; s.done = false; s.pending.clear(); }
+    if (p.type === "task_started") { s.turn = "running"; s.turnId = p.turn_id; s.turns++; s.done = false; s.closingQuestion = undefined; s.pending.clear(); }
     else if (p.type === "task_complete") {
       if (p.turn_id && s.turnId && p.turn_id !== s.turnId) return;
       s.turn = "review"; s.done = true; s.pending.clear();
-      if (typeof p.last_agent_message === "string") { const reply = p.last_agent_message.trim().slice(0, REPLY_CAP); s.lastReply = reply; const last = s.exchanges.at(-1); if (last) last.reply = reply; }
+      if (typeof p.last_agent_message === "string" && p.last_agent_message.trim()) {
+        s.closingQuestion = closingQuestion(p.last_agent_message);
+        const reply = p.last_agent_message.trim().slice(0, REPLY_CAP);
+        s.lastReply = reply;
+        const last = s.exchanges.at(-1);
+        if (last) last.reply = reply;
+      }
     }
     else if (p.type === "turn_aborted") {
       if (p.turn_id && s.turnId && p.turn_id !== s.turnId) return;
@@ -870,7 +880,10 @@ function apply(s: Rollout, r: any) {
       const item = p.item;
       if (item?.type === "UserMessage") {
         const text = (Array.isArray(item.content) ? item.content : []).filter((c: any) => c?.type === "text" && typeof c.text === "string").map((c: any) => c.text).join("\n");
-        if (text.trim()) s.exchanges.push({ text });
+        if (text.trim()) {
+          s.exchanges.push({ text });
+          s.lastUserPromptAt = Date.parse(r.timestamp) || undefined;
+        }
       } else if (item?.type === "AgentMessage") {
         const text = (Array.isArray(item.content) ? item.content : []).find((c: any) => typeof c?.text === "string")?.text;
         if (text?.trim()) s.doing = firstLine(text);
@@ -888,6 +901,9 @@ function apply(s: Rollout, r: any) {
       }
     }
   } else if (r.type === "response_item") {
+    if (p.type === "message" && p.role === "assistant" && p.phase === "final_answer" && Array.isArray(p.content)) {
+      s.closingQuestion = closingQuestion(p.content.filter((c: any) => c?.type === "output_text" && typeof c.text === "string").map((c: any) => c.text).join("\n"));
+    }
     if ((p.type === "custom_tool_call" || p.type === "function_call") && typeof p.call_id === "string") {
       const input = typeof p.input === "string" ? p.input : typeof p.arguments === "string" ? p.arguments : "";
       s.steps++;

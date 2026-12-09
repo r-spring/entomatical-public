@@ -4,7 +4,7 @@ const errorBox = el("p");
 // the prompt a button last put in the box (the board's builtPrompt message), with its parts and the draft it replaced, and its note.
 let builtPrompt;
 const promptNote = el("div", { className: "cmp-tpl cmp-built", role: "status", hidden: true });
-const taskButton =Object.assign(button("Add task", addTask, "Ctrl+Enter"), { className: "primary b b-pri", disabled: true });
+const taskButton =Object.assign(button("Add task", addTask, "Ctrl+Enter"), { className: "primary b b-pri task-btn", disabled: true });
 const addGroup = el("span", { className: "split add" }, taskButton, launchBox, openInBox);
 const newRefinement = el("div", {}, refinementControls("new"));
 const draftContextNote = el("p", { className: "cmp-warn", role: "alert", hidden: true });
@@ -27,12 +27,12 @@ function restoreCreate({ message, issue, refinement }) {
   }
   orchestrator.box.checked = (message.mayOpen ?? message.orchestrator) === true;
   openInBox.value = message.openIn === "terminal" ? "terminal" : "panel";
-  if (message.launchIn) launchBox.value = message.launchIn;
   planFirst.box.checked = message.planFirst;
-  if (cardTerminal.box.disabled) cardTerminal.box.dataset.was = String(!!message.cardTerminal);
-  else cardTerminal.box.checked = !!message.cardTerminal;
+  cardTerminal.box.checked = !!message.cardTerminal;
   if (refinement && !refinements.has("new")) refinements.set("new", refinement);
-  grow(promptBox); render(); saveDrafts(); refreshRefinement("new");
+  grow(promptBox); render();
+  if (message.launchIn && [...launchBox.options].some(o => o.value === message.launchIn)) launchBox.value = message.launchIn;
+  saveDrafts(); refreshRefinement("new");
 }
 function paintRefusedCreates() {
   if (!refusedCreates.size && refusedCreateBox.hidden) return;
@@ -97,7 +97,7 @@ function leavePlan() {
     [agyPlannerBox, previous.agyPlanner], [agyPlannerEffortBox, previous.agyPlannerEffort],
     [agyExecutorBox, previous.agyExecutor], [agyExecutorEffortBox, previous.agyExecutorEffort]]) { box.dataset.want = value || ""; box.dataset.choices = ""; }
   orchestrator.box.checked = previous.orchestrator; planFirst.box.checked = previous.planFirst;
-  cardTerminal.box.disabled = false; cardTerminal.box.checked = previous.cardTerminal;
+  cardTerminal.box.checked = previous.cardTerminal;
   profileBox.dataset.want = previous.profile || ""; profileBox.dataset.choices = "";
   if (planSetup) { planSetup.clear(); delete planSetup.element.dataset.choices; }
   taskForm.hidden = false;

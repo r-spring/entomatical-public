@@ -103,6 +103,7 @@ function updateTableBody(model, mode, slots) {
 
 function tableNewTask() {
   const b = dress(button("New task", openComposer), "b-pri");
+  b.classList.add("task-btn");
   b.dataset.focusKey = "new";
   return b;
 }

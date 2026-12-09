@@ -248,8 +248,22 @@ export function grokTerminalStatus(grokHome: string, cwd: string, platform: Node
 }
 
 /** Latest assistant reply text from a Grok session's `chat_history.jsonl` for `cwd`. Returns `undefined` if unavailable. */
-export function grokLastAssistantMessage(grokHome: string, cwd: string, platform: NodeJS.Platform = process.platform): string | undefined {
+export function grokLastAssistantMessage(grokHome: string, cwd: string, platform: NodeJS.Platform = process.platform, currentTurnOnly = false): string | undefined {
   const history = newestGrokSessionFile(grokHome, cwd, "chat_history.jsonl", platform);
+  return grokHistoryTail(history, "assistant", currentTurnOnly);
+}
+
+/** The most recent user turn of the bound conversation. An unknown or missing history cannot acknowledge a send. */
+export function grokLastUserPrompt(grokHome: string, cwd: string, session: string | undefined, includeIndex = false): string | undefined {
+  if (!session || !/^[a-zA-Z0-9_-]+$/.test(session)) return undefined;
+  for (const dir of grokSessionDirs(grokHome, cwd)) {
+    const prompt = grokHistoryTail(path.join(dir, session, "chat_history.jsonl"), "user", false, includeIndex);
+    if (prompt) return prompt;
+  }
+  return undefined;
+}
+
+function grokHistoryTail(history: string | undefined, role: "user" | "assistant", currentTurnOnly: boolean, includeIndex = false): string | undefined {
   if (!history) return undefined;
   let fd: number | undefined;
   try {
@@ -262,13 +276,20 @@ export function grokLastAssistantMessage(grokHome: string, cwd: string, platform
     const start = n < size ? 1 : 0;
     for (let i = lines.length - 1; i >= start; i--) {
       if (!lines[i]) continue;
+      if (role === "user") {
+        const prompt = parseGrokPromptLine(lines[i]);
+        if (prompt) return includeIndex ? JSON.stringify([JSON.parse(lines[i]).prompt_index, prompt]) : prompt;
+        continue;
+      }
       let j: any;
       try { j = JSON.parse(lines[i]); } catch { continue; }
+      if (currentTurnOnly && (j?.type !== "assistant" || j.tool_calls?.length)) return undefined;
       if (j?.type !== "assistant") continue;
       const parts = typeof j.content === "string" ? [j.content]
         : Array.isArray(j.content) ? j.content.map((c: any) => (typeof c?.text === "string" ? c.text : "")) : [];
       const text = parts.join("\n").trim();
-      if (text) return text.slice(0, 12_000);
+      if (text) return currentTurnOnly ? text : text.slice(0, 12_000);
+      if (currentTurnOnly) return undefined;
     }
     return undefined;
   } catch { return undefined; }

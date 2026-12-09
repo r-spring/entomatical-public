@@ -8,10 +8,11 @@
 .vs[data-look="lanes"] .l-body { flex: 1 0 auto; display: flex; flex-direction: column; gap: 8px; }
 
 /* Wide: Queued, Running, Review, Needs you and Done in a row, the same at every width from 720 px. A lane with cards (and Done
-   while it is open) shares the width with the others, up to 480 px each, so one lane alone does not stretch across the board; an
-   empty lane and the folded Done are rails (the user, 8 December 2026). */
+   while it is open) shares the width with the others. When Running or Review is open, the lanes use the full space between the
+   rails. Otherwise each lane is capped at 480 px. */
 .vs[data-look="lanes"] .cols { display: flex; gap: 10px; align-items: flex-start; }
 .vs[data-look="lanes"] .cols > .col { flex: 1 1 0; min-width: 0; max-width: 480px; }
+.vs[data-look="lanes"] .cols:has(> .col:is(.s-running, .s-review)) > .col { max-width: none; }
 .vs[data-look="lanes"] .cols > .rail { flex: none; }
 .vs[data-look="lanes"] .col { display: flex; flex-direction: column; gap: 6px; contain: layout style; }
 .vs[data-look="lanes"] .col-h { display: flex; align-items: center; gap: 6px; height: 24px; font-size: 13px; font-weight: 600; color: var(--strong); }

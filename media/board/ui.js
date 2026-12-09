@@ -264,6 +264,7 @@ const actionRow = (main, rest, stop) => el("div", { className: "acts" }, ...main
 
 function emptyState() {
   const add = dress(button("New task", () => openComposer()), "b-pri");
+  add.classList.add("task-btn");
   add.dataset.focusKey = "new";
   const handoff = dress(button("Load handoff", () => send("loadHandoff"), "Pick a handoff doc from docs/handoffs/ and put its text in the prompt box. Nothing starts."), "b-sec");
   return el("div", { className: "empty" }, el("h3", { textContent: "No cards yet" }),

@@ -10,6 +10,7 @@ import type { CheckFailure } from "./jobs";
 import type { ActionPick } from "./action-picks";
 import type { Outcome as LogOutcome, RunLog } from "./error-log";
 import type { Delivery } from "./deliver";
+import { metaLordPromptMatches, metaLordWorkerPrompt, pendingMetaLordDelivery, type MetaLordDelivery } from "./metalord-delivery";
 import type { FinishPlan, EffectConfirmation, Authorization, EffectAction, Readiness, Reason, VaultDestination, VaultOutcome, VaultQuestion, VaultRecord, VaultRun, VaultRunner, CleanupRecord, Writer } from "./finish";
 import { ChildProcess, execFile, execFileSync, spawn } from "child_process";
 import { createInterface } from "readline";
@@ -102,6 +103,9 @@ const providerUsageMod = lazy(() => require("./providerUsage") as typeof import(
 const limitsMod = lazy(() => require("./limits") as typeof import("./limits"));
 const folderTrustMod = lazy(() => require("./folder-trust") as typeof import("./folder-trust"));
 const metalordMod = lazy(() => require("./metalord") as typeof import("./metalord"));
+const metalordQuestionMod = lazy(() => require("./metalord-question") as typeof import("./metalord-question"));
+const metalordTargetMod = lazy(() => require("./metalord-target") as typeof import("./metalord-target"));
+const metalordAuthorityMod = lazy(() => require("./metalord-authority") as typeof import("./metalord-authority"));
 const loopBreakerMod = lazy(() => require("./loop-breaker") as typeof import("./loop-breaker"));
 
 export type Status = "queued" | "running" | "needs-input" | "review" | "done";
@@ -146,6 +150,7 @@ export interface Task {
   memoryOom?: { scope?: string; count: number; size: string };
   /** This card has started a separate interactive provider terminal conversation. */
   cardTerminalStarted?: boolean;
+  /** Grok's PTY is displayed in VS Code's Terminal panel (older versions used an editor tab). */
   cliEditorTab?: boolean;
   vscodeTerminal?: boolean;
   /**
@@ -384,8 +389,18 @@ export interface Task {
   metaLord?: true;
   /** Per-card Meta Lord mute toggle ("Hands off"). */
   metaLordMuted?: boolean;
+  /** A deliberate Stop holds automation until the worker runs again or the user chooses Review again. */
+  metaLordUserStopped?: boolean;
+  /** Done was reopened by a person. The preceding turn cannot justify another automated action. */
+  metaLordReopenedAt?: number;
+  /** Grok histories identify submissions by prompt rather than timestamp. */
+  metaLordReopenedGrokPrompt?: string;
+  /** Acknowledged continuations against the same observable obstacle. Lifetime round totals are for the report only. */
+  metaLordRetry?: { key: string; attempts: number; exhausted?: boolean };
+  /** Last continuation requested by the monitor, kept across reloads until a worker turn acknowledges it. */
+  metaLordDelivery?: MetaLordDelivery;
   /** Meta Lord supervision state for this card (pushback rounds, parked status key, and autonomous Finish retries). */
-  metaLordState?: { rounds: number; parkedKey?: string; lastNote?: string; lastAt?: string; finishFixAttempts?: number };
+  metaLordState?: { rounds: number; parkedKey?: string; parkReason?: Request["parkReason"]; parkProgress?: string; outcomeEvidence?: string; lastNote?: string; lastAt?: string; finishFixAttempts?: number };
   /** On a master: the run is paused (F75): no card opens, settle notices are held. "budget": the board paused it at 100 % of caps.points (F76). */
   paused?: boolean | "budget";
   /** Automatic watchers pause after a failed watcher until the run owner resumes them. */
@@ -1693,6 +1708,9 @@ export class Board implements vscode.Disposable {
       void this.processInbox().catch((e) => console.error("Entomatical: inbox", e));
       this.guard(() => this.checkResets());
       this.guard(() => this.reclaimAllPanelNotices()); // F132: before the retry below, which then carries what a gone listener left
+      for (const t of this.tasks) if (pendingMetaLordDelivery(t.metaLordDelivery)) {
+        this.guard(() => this.reconcileMetaLordDelivery(t));
+      }
       for (const id of [...this.pendingNotices.keys()]) this.guard(() => this.deliverNotices(id)); // a watcher that was still ending at the first try
       return;
     }
@@ -1748,6 +1766,16 @@ export class Board implements vscode.Disposable {
   private adopt(tasks: Task[]): Task[] {
     if (movedMod().rerootTasks(tasks, this.dir)) this.rerooted = true;
     Board.unhide(tasks);
+    for (const t of tasks) {
+      // Old Reopen wrote an untyped park on the finished, removed worktree.
+      // Keep it actionable after upgrading, with the original time as the fresh-input boundary.
+      if (t.status === "review" && !t.cancelled && t.merged && !t.worktree && !t.metaLordReopenedAt
+          && t.metaLordState?.parkedKey && !t.metaLordState.parkReason) {
+        t.metaLordReopenedAt = Date.parse(t.statusAt ?? t.updatedAt) || Date.now();
+        t.metaLordState = { rounds: t.metaLordState.rounds };
+        t.metaLordRetry = undefined;
+      }
+    }
     if (tasks.length && (this.shipped ??= this.gitTracksCardFile())) {
       for (const t of tasks) {
         delete t.held;
@@ -2457,6 +2485,15 @@ export class Board implements vscode.Disposable {
       if (this.noteSettle(p.t, p.r)) settled.push(p.t);
       this.scheduleMetaLord(p.t, p.r);
     }
+    // A waiting card need not change its own column when the card it depends on finishes.
+    if (pending.some(p => p.t.status === "done" || p.t.cancelled || !!p.t.launchError)) {
+      const changedDependencies = new Set(pending.filter(p => p.t.status === "done" || p.t.cancelled || !!p.t.launchError).map(p => p.id));
+      for (const card of this.tasks) {
+        if (card.status === "review" && card.dependsOn?.some(id => changedDependencies.has(id))) {
+          this.scheduleMetaLord(card, this.statusOf(card));
+        }
+      }
+    }
     for (const t of settled) this.deliverNotices(t.watchedBy ?? t.openedBy!);
     // Phase 3: a governed card's status change is a material event of its run (board.js overview --since), then the run's snapshot.
     let governed = false;
@@ -2706,7 +2743,7 @@ export class Board implements vscode.Disposable {
     // Grok's permission (F88; antigravityArgs and grokArgs throw otherwise).
     // F132: the panel is Claude's, and only for an orchestrator the user adds himself.
     const inPanel = !!step?.orchestrator?.panel && !found?.provider && !step.headless && !step.openedBy;
-    const unattended = !!(step?.headless || step?.orchestrator || step?.openedBy);
+    const unattended = !step?.metaLord && !!(step?.headless || step?.orchestrator || step?.openedBy);
     const agyOrchestrator = acpMod().normalizeAgyOrchestrator(step?.agyOrchestrator);
     if (agyOrchestrator) {
       if (found?.provider !== "antigravity") throw new Error("Orchestrator planner/executor settings apply only to Antigravity cards.");
@@ -2765,7 +2802,7 @@ export class Board implements vscode.Disposable {
       // the user, 18 November 2026: a Claude or Codex orchestrator he adds runs in its card terminal, where he sees it, the board types
       // its notices (canDeliver) and the start-up watch reads its screen (cardTerminal.ts autoAnswer). the user, 8 December 2026: so does
       // every Claude or Codex card a run opens (managedRoute); a Grok or Antigravity one stays headless for now.
-      headless: step?.headless || (step?.orchestrator && !step.openedBy && acp) ? managedRoute(found?.provider).headless : undefined,
+      headless: !step?.metaLord && (step?.headless || (step?.orchestrator && !step.openedBy && acp)) ? managedRoute(found?.provider).headless : undefined,
       unattended: !acp && (step?.headless || step?.unattended || step?.openedBy) ? managedRoute(found?.provider).unattended : undefined,
       permission: step?.permission || undefined,
       // Plan first (F78) is for a card the user adds himself, on any provider: an orchestrator plans by its brief, and a card a run or a
@@ -2778,7 +2815,7 @@ export class Board implements vscode.Disposable {
       // card only), and one a run opens (--may-open) none. F131: an ordinary Grok or Antigravity card keeps the tick, which holds it in
       // its terminal where its provider's extension panel is the default (startsInProviderPanel).
       // the user, 8 December 2026: a Claude or Codex card the board runs by itself (headless asked for, or opened by a run) gets one too.
-      cardTerminal: acp ? (step?.cardTerminal && !unattended ? true : undefined)
+      cardTerminal: step?.metaLord ? true : acp ? (step?.cardTerminal && !unattended ? true : undefined)
         : (step?.headless || step?.openedBy) ? managedRoute(found?.provider).cardTerminal
         : (step?.cardTerminal || step?.orchestrator) && !inPanel ? true : undefined,
       ...(step?.orchestrator?.panel && !inPanel ? { orchestrator: { ...step.orchestrator, panel: undefined } } : {}), // asked for where there is no panel
@@ -3350,9 +3387,10 @@ export class Board implements vscode.Disposable {
     // F131: one that runs, or is about to start, in its provider's extension panel is on the panel route.
     // A start in the card's terminal names its own route (startCardTerminal).
     if (provider === "grok" || provider === "antigravity") {
+      if (task.metaLord) return { provider, mode: "in-card" };
       if (unattended) return { provider, mode: "headless" };
       if (mode === "panel" || (!mode && !task.cardTerminalStarted && (task.providerPanel || task.launchIn === "panel"))) return { provider, mode: "panel" };
-      return { provider, mode: mode ?? (agyInVsCodeTerminal(task) ? "terminal" : "in-card") };
+      return { provider, mode: mode ?? (agyInVsCodeTerminal(task) || grokInTerminalPanel(task) ? "terminal" : "in-card") };
     }
     if (mode) return { provider, mode };
     if (task.cardTerminal) return { provider, mode: "in-card" };
@@ -4906,6 +4944,7 @@ export class Board implements vscode.Disposable {
         if (old) next.retiringChecks = [...(task.retiringChecks ?? []), old];
       }
       next.checks = undefined; next.deliveryReady = undefined; next.launchError = undefined; next.startRetryAt = undefined;
+      if (next.metaLordUserStopped) next.metaLordUserStopped = undefined;
       if (next.metaLordState?.parkedKey && !("metaLordState" in patch)) next.metaLordState = { ...next.metaLordState, parkedKey: undefined };
     }
     Object.assign(next, patch, { updatedAt: now }, patch.status === "running" || patch.status === "done" ? { interrupted: undefined }
@@ -4920,8 +4959,16 @@ export class Board implements vscode.Disposable {
     // the user, 8 December 2026: a card the board runs has a live session in its card terminal, so Done, a cancel or a discard ends it
     // (endManagedSession), whoever started it; one that settles in Review ends a few seconds later (endSettledSessions).
     const prevBranch = task.branch;
+    const providerRecovered = task.metaLordState?.parkReason === "provider-blocked" && !!task.metaLordState.parkedKey
+      && (("waitsForReset" in patch && patch.waitsForReset !== task.waitsForReset)
+        || ("launchError" in patch && patch.launchError !== task.launchError)
+        || ("account" in patch && patch.account !== task.account)
+        || ("sessionId" in patch && patch.sessionId !== task.sessionId));
     const ends =(patch.status === "done" && from !== "done") || (!!patch.cancelled && !task.cancelled) || (!!patch.discarded && !task.discarded);
     this.save(this.tasks, { task, next });
+    if (providerRecovered && task.status === "review") {
+      this.scheduleMetaLord(task, this.statusOf(task));
+    }
     // A Grok card's CLI editor tab carries the title, which the Title helper sends after the start (8 December 2026).
     if (retitled) cardTerminalTabMod().renameCardTab(retitled, cardTerminalTabMod().cardTabName(next.provider, next.title));
     if (prevChecks) this.checks.stop({ ...task, checks: prevChecks });
@@ -4934,18 +4981,24 @@ export class Board implements vscode.Disposable {
     if (ends) this.endManagedSession(task);
   }
 
-  /** Reopens a Done card into Review, clearing stale completion/discard flags and parking Meta Lord until a new turn starts. */
+  /** Preserve the conversation and historical delivery, but invalidate decisions about the finished turn. */
   reopenTask(task: Task): void {
+    if (task.status !== "done") return;
     const reset: Partial<Task> = {
       status: "review",
       discarded: undefined,
       finishAsked: undefined,
       selfFinish: undefined,
       deliveryReady: undefined,
+      asks: undefined,
     };
-    if (!task.metaLord && (task.metaLordState || this.metaLordConfig().enabled)) {
-      const parkedKey = orchestratorMod().settleKey(this.statusOf({ ...task, ...reset, interrupted: undefined }));
-      reset.metaLordState = { ...(task.metaLordState ?? { rounds: 0 }), parkedKey };
+    if (!task.metaLord) {
+      reset.metaLordReopenedAt = Date.now();
+      const grokPrompt = task.provider === "grok" ? this.metaLordNativePrompt(task, true) : undefined;
+      reset.metaLordReopenedGrokPrompt = grokPrompt ? councilMod().sha(grokPrompt) : undefined;
+      reset.metaLordState = task.metaLordState ? { rounds: task.metaLordState.rounds } : undefined;
+      reset.metaLordRetry = undefined;
+      reset.metaLordDelivery = undefined;
     }
     this.update(task, reset);
   }
@@ -5118,6 +5171,7 @@ export class Board implements vscode.Disposable {
   private forgetNotified(id: string): boolean {
     let dropped = this.notified.delete(id);
     dropped = this.notified.delete(`quiet:${id}`) || dropped;
+    dropped = this.notified.delete(`metalord:${id}`) || dropped;
     for (const key of [...this.notified.keys()]) {
       if (key.startsWith(`cannot-start:${id}:`) || (key.startsWith("cannot-start:") && key.endsWith(`:${id}`))) {
         this.notified.delete(key);
@@ -6296,13 +6350,16 @@ export class Board implements vscode.Disposable {
 
   recordDeveloperFollowUp(task: Task, text: string) {
     const scope = task.reviewScope ?? { additions: [], waivers: [] };
-    if (!scope.additions.includes(text)) this.update(task, { reviewScope: { ...scope, additions: [...scope.additions, text] } }, undefined, true);
+    if (!scope.additions.includes(text) || task.metaLordUserStopped) {
+      const additions = scope.additions.includes(text) ? scope.additions : [...scope.additions, text];
+      this.update(task, { reviewScope: { ...scope, additions }, metaLordUserStopped: undefined }, undefined, true);
+    }
   }
 
   /** Unknown transcript input remains in scope. A known board dispatch accounts for one echo only. */
-  reviewFollowUps(task: Task): string[] {
+  reviewFollowUps(task: Task, replyCap = Infinity): string[] {
     const boardPrompts = [...(task.boardPrompts ?? [])];
-    return this.prompts(task, Infinity).flatMap(({ text: recorded }, i) => {
+    return this.prompts(task, replyCap).flatMap(({ text: recorded }, i) => {
       let text = recorded.trim();
       if (!text || sessionsMod().notTyped(text)) return [];
       if (i === 0 && (text === task.prompt.trim() || (text.startsWith(`Your Entomatical card is ${task.id} (`) && text.includes(`\n\n${task.prompt.trim()}`)))) return [];
@@ -6498,6 +6555,8 @@ export class Board implements vscode.Disposable {
     const task = this.get(id);
     if (!task || task.status === "done" || task.cancelled) return;
     const raw = this.readEvents(id);
+    // A late provider receipt can clear an acknowledgement timeout, even after a reload.
+    if (task.metaLordDelivery?.state === "failed") this.reconcileMetaLordDelivery(task);
     if (process.platform === "linux") this.recordMemoryOom(task, raw);
     const cardEvents = finishEvents(task, raw);
     const replacement = clearedSession(task, cardEvents);
@@ -6682,6 +6741,7 @@ export class Board implements vscode.Disposable {
         const asks = s === "review" && last?.hook_event_name === "Stop" && asked ? true : undefined;
         const planFile = s === "review" && last?.hook_event_name === "Stop" ? this.writtenPlan(task, last.last_assistant_message) : undefined;
         this.update(task, { status: s, asks,
+          ...(task.provider === "codex" && last?.hook_event_name === "Interrupt" && !last.source ? { metaLordUserStopped: true } : {}),
           ...(submitted ? { selfFinish: undefined, autoRounds: 0, mergeRetries: 0 } : {}), ...(planFile ? { planFile } : {}) },
           fable || (limited && !task.provider ? LIMIT_NOTE : !repeatPaused && last?.hook_event_name === "StopFailure" ? String(last.error ?? "API error") : undefined), !repeatPaused && last?.hook_event_name === "Interrupt");
         this.applied.set(id, last!.t);
@@ -6959,6 +7019,8 @@ export class Board implements vscode.Disposable {
   /** the user typed in a card terminal (F89). After 2 s without more keys the card says so and its ancestors get one notice. */
   private userTyped(id: string, enter = false) {
     if (!this.ownsNow()) return;
+    const task = this.get(id);
+    if (task && pendingMetaLordDelivery(task.metaLordDelivery)) this.setMetaLordDelivery(task, "superseded", "the user took over in the terminal.");
     if (enter) this.turnTyped(this.get(id));
     this.terminalUser.set(id, Date.now());
     clearTimeout(this.typingTimers.get(id));
@@ -7093,7 +7155,7 @@ export class Board implements vscode.Disposable {
     if (task.metaLord) {
       const cfg = this.metaLordConfig();
       const directives = cfg.directives.trim() ? `\n\nStanding directives:\n${cfg.directives.trim()}` : "";
-      return `Your Entomatical card is ${task.id} (Meta Lord); runtime: ${task.provider ?? "claude"}; permissions: bypass. Parameters: autoFinish=${cfg.autoFinish ? "on" : "off"}, maxRoundsPerCard=${cfg.maxRoundsPerCard || "unlimited"}, deferredTestThreshold=${cfg.deferredTestThreshold}, allowDiscard=${cfg.allowDiscard ? "on" : "off"}, includeGoverned=${cfg.includeGoverned ? "on" : "off"}. Supervise workspace cards with node "${cli}" (read, send, elrond, finish, park, list, receive, add). Close every stopped-card inspection with a concrete action (send, finish, park, or done) unless the card is actively running or finishing; decide questions yourself or via elrond instead of asking the user.${directives}`;
+      return `Your Entomatical card is ${task.id} (Meta Lord). Use node "${cli}" read <id> for the current turn or --turns 5 for history. ${metalordMod().metaLordTurnPolicy(cfg)}${directives}`;
     }
     const opener = task.openedBy ? this.get(task.openedBy) : undefined;
     const openedByMetaLord = !!opener?.metaLord;
@@ -7143,7 +7205,8 @@ export class Board implements vscode.Disposable {
     const pending = this.pendingNotices.get(task.id);
     if (pending?.size) this.promptMessages.set(task.id, new Map(pending));
     const out = [this.runContext(task), delegation, sessions, this.continuations.get(task.id) ?? (task.continued ? `${task.prompt}\n\n${CONTINUE_NOTE}` : task.prompt),
-      linkedContext, pending?.size ? `Pending board messages:\n${[...pending.values()].join("\n\n")}` : ""].filter(Boolean).join("\n\n");
+      linkedContext, pending?.size ? `Pending board messages:\n${[...pending].map(([key, body]) =>
+        key.startsWith("metalord-msg:") && !task.metaLord ? metaLordWorkerPrompt(body) : body).join("\n\n")}` : ""].filter(Boolean).join("\n\n");
     return this.codexAttachments(task, out);
   }
   /** A coordinator's brief, as an `add --may-open` child's first prompt carries it; F189 sends it to a card its first `add` made one. */
@@ -9025,12 +9088,12 @@ export class Board implements vscode.Disposable {
   }
 
   /** Open a started task's session in a Claude Code panel, resuming it in its worktree and account. */
-  openInPanel(task: Task, historyDir = sessionsMod().DEFAULT_DIR, prompt?: string) { return this.launchStep(task, () => this.openInPanelNow(task, historyDir, prompt)); }
-  private async openInPanelNow(task: Task, historyDir = sessionsMod().DEFAULT_DIR, prompt?: string) {
+  openInPanel(task: Task, historyDir = sessionsMod().DEFAULT_DIR, prompt?: string, beforeSend?: () => void) { return this.launchStep(task, () => this.openInPanelNow(task, historyDir, prompt, beforeSend)); }
+  private async openInPanelNow(task: Task, historyDir = sessionsMod().DEFAULT_DIR, prompt?: string, beforeSend?: () => void) {
     if (!task.sessionId) throw new Error("Not started yet.");
     if (!task.worktree && (task.status === "done" || task.adopted)) throw new Error("This task is finished; its worktree was removed.");
     this.mustOwn(); // it launches a session (and may link its transcript): not from a window that does not own the board
-    const check = this.launchGuard(task);
+    const check = this.launchGuard(task, beforeSend);
     this.gate(task, "panel");
     await this.settle(task);
     check();
@@ -9093,6 +9156,7 @@ export class Board implements vscode.Disposable {
 
   /** Create the worktree, start the session in a terminal and send the first prompt once the session reports ready. */
   start(task: Task): Promise<vscode.Terminal | undefined> {
+    if (providerTerminalSupervisor(task)) return this.startCardTerminal(task, !!task.cardTerminalStarted).then(() => undefined);
     return this.once(task, () => this.startNow(task));
   }
 
@@ -9284,21 +9348,24 @@ export class Board implements vscode.Disposable {
   /** How long the board waits for a pasted prompt's turn to start before sending one more Enter (see confirmSubmitted). Tests shorten it. */
   submitCheckMs = 15_000;
 
-  resume(task: Task, prompt?: string): Promise<vscode.Terminal | undefined> { return this.launchStep(task, () => this.resumeNow(task, prompt)); }
+  resume(task: Task, prompt?: string, beforeSend?: () => void): Promise<vscode.Terminal | undefined> {
+    if (providerTerminalSupervisor(task)) return this.startCardTerminal(task, !!task.cardTerminalStarted, prompt, beforeSend).then(() => undefined);
+    return this.launchStep(task, () => this.resumeNow(task, prompt, beforeSend));
+  }
   private checkEditorTerminalResume(task: Task, threadId: string) {
     const confirmed = confirmedCodexThread(task);
     const known = confirmed ? confirmed === threadId : this.events(task.id).some((e) => e.hook_event_name === "SessionStart" && e.session_id === threadId);
     if (this.get(task.id) !== task || task.sessionId !== threadId || !task.codexEditor || !known) throw new Error("Cannot confirm the saved Codex thread. Open its history to identify it before resuming.");
     if (this.live().includes(task.id)) throw new Error("This Codex thread is active. Stop its current turn before resuming it in a terminal.");
   }
-  private async resumeNow(task: Task, prompt?: string): Promise<vscode.Terminal | undefined> {
+  private async resumeNow(task: Task, prompt?: string, beforeSend?: () => void): Promise<vscode.Terminal | undefined> {
     if (prompt) prompt = this.codexAttachments(task, prompt);
     if (task.providerPanel) throw new Error("Use Focus to open this card's provider panel.");
     if (!task.sessionId) throw new Error("Not started yet.");
     if (!task.worktree && (task.status === "done" || task.adopted)) throw new Error("This task is finished; its worktree was removed.");
     this.mustOwn(); // it launches a session: not from a window that does not own the board
     if (task.provider === "grok" || task.provider === "antigravity") throw new Error(task.providerPanel ? "Use Focus to open this card's provider panel." : "This card has no terminal to resume.");
-    const check = this.launchGuard(task);
+    const check = this.launchGuard(task, beforeSend);
     this.gate(task);
     if (task.planStep || task.planRun || (task.openedBy && this.get(task.openedBy)?.planRun)) {
       const limitWhy = this.limitRefusal(task.account, task.model);
@@ -9511,7 +9578,7 @@ export class Board implements vscode.Disposable {
     // An unattended card keeps its ACP choices (acpSelections) and its Ask or Bypass. A terminal card moved to Antigravity starts on its
     // default (Opus, its newest version, at high) unless it already carries one of Antigravity's own choices (F88). Claude's opus is
     // Antigravity's opus too (fix 11).
-    const agy = target.provider === "antigravity", unattended = !!(task.openedBy || task.orchestrator);
+    const agy = target.provider === "antigravity", unattended = !task.metaLord && !!(task.openedBy || task.orchestrator);
     const codexRuns = codex && task.model ? modelsMod().tryResolve("codex", task.model, this.codexModelIds(), this.codexHiddenIds()) : undefined;
     const model = agy && !unattended ? (acpMod().antigravityModelOk(task.model) ? modelsMod().modelName("antigravity", task.model!) : acpMod().antigravityDefault().model)
       // A Claude card's exact id stays also while the binary's list is not in yet (or no longer has it): dropping it here would save
@@ -9529,6 +9596,7 @@ export class Board implements vscode.Disposable {
     this.repeatStoppedPrompt.delete(task.id);
     this.repeatStoppedLen.delete(task.id);
     this.update(task, { ...this.sessionResetPatch(), account: target.name, configDir, provider: target.provider, model, effort, permission, agyOrchestrator: keepAgyOrch,
+      ...(task.metaLord ? { cardTerminal: true, headless: undefined } : {}),
       ...(clearManagedAcp ? { headless: undefined, pendingPermission: undefined } : {}),
       ...(acp ? { controller: undefined, takenOver: undefined } : {}),
       // F131: a conversation in an extension panel stays there; the new session is told the earlier work is in the worktree, as after any session.
@@ -9616,11 +9684,11 @@ export class Board implements vscode.Disposable {
     return true;
   }
 
-  private async panelAction(task: Task, action: PanelAction, text?: string, newWork = false) {
+  private async panelAction(task: Task, action: PanelAction, text?: string, newWork = false, beforeSend?: () => void) {
     this.mustOwn();
     if (text !== undefined) text = this.codexAttachments(task, text);
     const threadId = task.sessionId!;
-    const guard = action === "stop" ? () => this.mustOwn() : this.launchGuard(task);
+    const guard = action === "stop" ? () => this.mustOwn() : this.launchGuard(task, beforeSend);
     const turn = () => {
       const observed = this.panelTurns.get(threadId);
       if (observed) return observed;
@@ -10829,12 +10897,20 @@ export class Board implements vscode.Disposable {
    * cut off, as with the relay off (stopEditorTurn): Review, Interrupted.
    */
   async userStop(task: Task): Promise<void> {
-    if (this.stopEditorTurn(task)) return;
+    const prior = task.metaLordUserStopped;
+    this.update(task, { metaLordUserStopped: true });
+    this.clearQueuedMetaLordWatch(task.id);
     const controlled = this.panelControlsCard(task);
-    await this.noteClosingNow(task);
-    try { await this.stop(task, true); } catch (e) {
+    try {
+      if (this.stopEditorTurn(task)) return;
+      await this.noteClosingNow(task);
+      await this.stop(task, true);
+    } catch (e) {
       const gone = controlled && /no active turn/i.test(e instanceof Error ? e.message : String(e));
-      if (!gone || this.get(task.id) !== task || !this.markStoppedEditorTurn(task)) throw e;
+      if (!gone || this.get(task.id) !== task || !this.markStoppedEditorTurn(task)) {
+        if (this.get(task.id) === task) this.update(task, { metaLordUserStopped: prior });
+        throw e;
+      }
       this.update(task, { status: "review", interrupted: true }, undefined, true);
     }
     if (this.get(task.id) === task && !this.disposed) {
@@ -10854,20 +10930,20 @@ export class Board implements vscode.Disposable {
   }
 
   /** Automatic repair waits for submission. Other callers may schedule terminal input synchronously. */
-  send(task: Task, text: string, newWork = true, confirmation?: TerminalSubmission): Promise<unknown> | undefined {
+  send(task: Task, text: string, newWork = true, confirmation?: TerminalSubmission, beforeSend?: () => void): Promise<unknown> | undefined {
     text = this.codexAttachments(task, text);
-    if (this.panelControlsCard(task)) return this.panelAction(task, "followUp", text, newWork);
+    if (this.panelControlsCard(task)) return this.panelAction(task, "followUp", text, newWork, beforeSend);
     if (this.codexRuns.has(task.id)) throw new Error("Codex is on its first turn in the background. Follow up in Codex's editor once it opens.");
     if (this.codexPanelStarts.has(task.id) || this.codexPanelRuns.has(task.id)) throw new Error("Follow up in Codex's panel while its first turn runs.");
     const term = this.terminal(task);
-    if (!term && this.isManaged(task) && task.sessionId) return this.followUpManaged(task, text, newWork);
+    if (!term && this.isManaged(task) && task.sessionId) return this.followUpManaged(task, text, newWork, beforeSend);
     if (!term) throw new Error("No live session. Resume it first.");
     this.gate(task); // a follow-up is a dispatch too
     // Keystrokes sent into a permission menu could pick an option, so follow-ups wait until it is answered.
     const blocked = this.terminalSendBlocked(task, term, confirmation);
     if (blocked) throw new Error(typeof blocked === "string" ? blocked : "The session is waiting on a prompt. Answer it in the terminal first.");
     if (!confirmation && newWork) this.invalidateDelivery(task);
-    const submitted = this.typeInto(task, term, text, confirmation);
+    const submitted = this.typeInto(task, term, text, confirmation, beforeSend);
     if (confirmation && newWork) return Promise.resolve(submitted).then(() => this.invalidateDelivery(task));
     return submitted;
   }
@@ -10901,7 +10977,8 @@ export class Board implements vscode.Disposable {
       || !!live && sessionsMod().statusOf(live) !== "review" && (live.statusUpdatedAt ?? Infinity) >= last.t;
   }
   /** Types a message into the task's terminal and sends it, as a follow-up is sent. */
-  private typeInto(task: Task, term: vscode.Terminal, text: string, confirmation?: TerminalSubmission) {
+  private typeInto(task: Task, term: vscode.Terminal, text: string, confirmation?: TerminalSubmission, beforeSend?: () => void) {
+    beforeSend?.();
     const check = confirmation === "automatic-submit" ? this.launchGuard(task) : undefined;
     if (task.provider === "codex" && process.platform === "win32") {
       // Codex on Windows reads a paste as a fast burst of keys and takes an Enter within 120 ms of it as a new line (codex-rs
@@ -10912,6 +10989,7 @@ export class Board implements vscode.Disposable {
       term.sendText(paste(text).slice(0, -1), false);
       const enter = () => {
         if (this.disposed) return false;
+        beforeSend?.();
         check?.();
         const current = this.get(task.id);
         if (current !== task || current.sessionId !== session || this.terminal(current) !== term) return false;
@@ -10920,7 +10998,7 @@ export class Board implements vscode.Disposable {
         term.sendText("\r", false);
         return true;
       };
-      if (confirmation) return sleep(this.codexEnterMs).then(() => {
+      if (confirmation || beforeSend) return sleep(this.codexEnterMs).then(() => {
         if (!enter()) throw new Error("Enter was withheld because the follow-up terminal closed, changed, or is waiting for input.");
       });
       this.scheduleTimer(() => { enter(); }, this.codexEnterMs);
@@ -11201,9 +11279,9 @@ export class Board implements vscode.Disposable {
   readonly onRun = this.runEvents.event;
   readonly metaLordEvents = new vscode.EventEmitter<MetaLordHostEvent>();
   /** Extension-supplied full button-equivalent Finish runner for Meta Lord autonomous completions. */
-  metaLordFinishRunner?: (task: Task, onProgress: (stage: string) => void) => Promise<string[]>;
+  metaLordFinishRunner?: (task: Task, onProgress: (stage: string) => void, confirm: FinishConfirm) => Promise<string[]>;
   /** Extension-supplied delivery/resume helper when Meta Lord messages a card whose session is closed. */
-  metaLordDeliverClosed?: (task: Task, text: string) => Promise<void>;
+  metaLordDeliverClosed?: (task: Task, text: string, beforeSend?: () => void) => Promise<void>;
   private inboxWatcher?: fs.FSWatcher;
   private inboxBusy = false;
   private inboxPending = false;
@@ -11358,7 +11436,8 @@ export class Board implements vscode.Disposable {
     const sending = this.delivering.get(id);
     const messages = [...(this.pendingNotices.get(id) ?? [])].filter(([key, text]) => sending?.get(key) !== text);
     this.acknowledgeMessages(id, new Map(messages));
-    return messages.sort(([a], [b]) => Number(b.startsWith("message:")) - Number(a.startsWith("message:"))).map(([, text]) => text);
+    const { watchPriority } = metalordQuestionMod();
+    return messages.sort(([a, aText], [b, bText]) => watchPriority(b, bText) - watchPriority(a, aText)).map(([, text]) => text);
   }
   private acknowledgeMessages(id: string, sent: Map<string, string>) {
     const current = this.pendingNotices.get(id);
@@ -11511,7 +11590,7 @@ export class Board implements vscode.Disposable {
    * Otherwise (Grok, whose CLI names no such flag, or a conversation that cannot be
    * found) a new terminal on the same card and worktree gets the task prompt behind CARD_TERMINAL_RESUME_NOTE.
    */
-  startCardTerminal(task: Task, resume = false, editorTab = resume && !!task.cliEditorTab, followUpPrompt?: string): Promise<void> {
+  startCardTerminal(task: Task, resume = false, followUpPrompt?: string, beforeSend?: (wirePrompt?: string) => void): Promise<void> {
     return this.once(task, async () => {
       if (task.provider !== "grok" && task.provider !== "antigravity") throw new Error("Choose Grok or Antigravity for a terminal card.");
       if (task.providerPanel) throw new Error("This card runs in its provider panel and cannot be switched to a terminal.");
@@ -11520,9 +11599,10 @@ export class Board implements vscode.Disposable {
       if ((task.orchestrator || task.openedBy) && !task.metaLord) throw new Error("An orchestrator or worker card runs unattended: use Start, not the provider's terminal.");
       if (this.live().includes(task.id)) throw new Error("The session is already running. Stop it first.");
       this.mustOwnActive();
-      const check = this.launchGuard(task);
+      const check = this.launchGuard(task, beforeSend);
       const native = agyInVsCodeTerminal(task);
-      const mode = native ? "terminal" : "in-card";
+      const terminalPanel = grokInTerminalPanel(task);
+      const mode = native || terminalPanel ? "terminal" : "in-card";
       this.gate(task, mode);
       const provider = task.provider, configDir = task.configDir;
       // The model is always an exact id (the user, 17 November 2026), resolved before the worktree and branch exist, so a refused
@@ -11540,7 +11620,7 @@ export class Board implements vscode.Disposable {
       const followUp = followUpPrompt?.trim();
       const composePrompt = (isReopen: boolean) => {
         if (isReopen) return followUp ? `${followUp}\n\n${cardTerminalTurnNote(this.boardCli)}` : "";
-        const body = followUp ? `${this.promptFor(task)}\n\nFollow-up from Meta Lord:\n${followUp}` : this.promptFor(task);
+        const body = followUp ? `${this.promptFor(task)}\n\n${followUp}` : this.promptFor(task);
         return `${resume ? `${CARD_TERMINAL_RESUME_NOTE}\n\n` : ""}${body}\n\n${cardTerminalTurnNote(this.boardCli)}`;
       };
       const preflightPrompt = composePrompt(reopens);
@@ -11569,7 +11649,7 @@ export class Board implements vscode.Disposable {
       else if (provider === "antigravity") this.trustFolderFor("antigravity", task.worktree!, { agyStore: agyStoreMod().AGY_CLI_STORE });
       // A reopened conversation waits for the user: Review (no longer Interrupted), with its terminal live.
       // RT-13: sentModel is persisted only inside `record` after launch succeeds.
-      const parkMetaLord = reopen && !prompt && !task.metaLord && (task.metaLordState || this.metaLordConfig().enabled)
+      const parkMetaLord = reopen && !prompt && !task.metaLord && !task.metaLordReopenedAt && (task.metaLordState || this.metaLordConfig().enabled)
         ? { metaLordState: { ...(task.metaLordState ?? { rounds: 0 }), parkedKey: orchestratorMod().settleKey(this.statusOf({ ...task, status: "review", interrupted: undefined })) } }
         : {};
       const record: Partial<Task> = { cardTerminalStarted: true, ...(model !== undefined ? { sentModel: model } : {}),
@@ -11577,6 +11657,7 @@ export class Board implements vscode.Disposable {
         status: reopen && !prompt ? "review" : "running", interrupted: undefined, held: undefined, controller: undefined, takenOver: undefined, repeatStop: undefined,
         ...parkMetaLord };
       const request = { id: task.id, provider, cwd: task.worktree!, configDir, prompt, env: { ...blankOpToken, ...env }, extraArgs, ...choices };
+      beforeSend?.(prompt);
       if (native) {
         const file = acpMod().acpBinary("antigravity");
         const args = [...acpMod().antigravityArgs(choices), ...extraArgs, ...(prompt ? [`--prompt-interactive=${prompt}`] : [])];
@@ -11592,13 +11673,13 @@ export class Board implements vscode.Disposable {
       const session = this.cardTerminals.start(request);
       let tab: vscode.Terminal | undefined;
       try {
-        if (editorTab) {
+        if (terminalPanel) {
           this.cliTabs.get(task.id)?.dispose();
           tab = cardTerminalTabMod().cardTerminalTab(this.cardTerminals, task.id, session.generation, cardTerminalTabMod().cardTabName(provider, task.title));
           this.cliTabs.set(task.id, tab);
           tab.show();
         }
-        this.update(task, { ...record, cliEditorTab: editorTab || undefined, vscodeTerminal: undefined });
+        this.update(task, { ...record, cliEditorTab: terminalPanel || undefined, vscodeTerminal: undefined });
       } catch (error) {
         if (tab) {
           if (this.cliTabs.get(task.id) === tab) this.cliTabs.delete(task.id);
@@ -11642,6 +11723,7 @@ export class Board implements vscode.Disposable {
    */
   startsInProviderPanel(task: Task): boolean {
     if (task.provider !== "grok" && task.provider !== "antigravity") return false;
+    if (task.provider === "grok" && task.launchIn !== "panel") return false;
     if (task.launchIn === "terminal" || task.cardTerminal || task.cardTerminalStarted || task.sessionId || task.providerPanel || task.headless || task.orchestrator || task.openedBy || task.workflow) return false;
     return this.providerPanelStart(task.provider) && !!this.providerPanel(task.provider);
   }
@@ -11720,7 +11802,7 @@ export class Board implements vscode.Disposable {
   }
 
   /** A follow-up typed into the card's conversation in its extension panel and sent there. */
-  sendToProviderPanel(task: Task, text: string): Promise<void> {
+  sendToProviderPanel(task: Task, text: string, beforeSend?: () => void): Promise<void> {
     const run = this.providerPanelRuns.then(() => this.launchStep(task, async () => {
       const panel = this.panelOf(task), conversation = task.providerPanel?.conversation;
       if (!task.worktree && (task.status === "done" || task.adopted)) throw new Error("This task is finished; its worktree was removed.");
@@ -11732,6 +11814,7 @@ export class Board implements vscode.Disposable {
         await this.beforeStart(task);
       }
       check();
+      beforeSend?.();
       await panel.send(conversation, text, task.worktree, task.model, task.effort, task.agyOrchestrator);
       task.judged = undefined; task.judgedRevision = undefined; task.judgeReady = undefined; // new work, as a headless follow-up's
       this.repeatStoppedLen.delete(task.id);
@@ -11890,6 +11973,7 @@ export class Board implements vscode.Disposable {
    * the plan start never wait for the session to come up; Claude's first prompt is pasted in the background once it is up.
    */
   async startManaged(task: Task): Promise<vscode.Terminal | undefined> {
+    if (providerTerminalSupervisor(task)) return this.start(task);
     return this.once(task, () => this.startManagedNow(task));
   }
 
@@ -12050,12 +12134,21 @@ export class Board implements vscode.Disposable {
    * with the text as its prompt (as Resume does), or, when the text is too long for a command line, resumed and the text pasted once
    * it is up (as resumeAndSend). The card is Running when this returns, and its events from before it cannot move it back.
    */
-  followUpManaged(task: Task, text: string, newWork = true): Promise<vscode.Terminal | undefined> { return this.launchStep(task, () => this.followUpManagedNow(task, text, newWork)); }
-  private async followUpManagedNow(task: Task, text: string, newWork = true): Promise<vscode.Terminal | undefined> {
+  async followUpManaged(task: Task, text: string, newWork = true, beforeSend?: () => void): Promise<vscode.Terminal | undefined> {
+    if (providerTerminalSupervisor(task)) {
+      if (!this.cardTerminals.has(task.id)) return this.resume(task, text, beforeSend);
+      if (!this.cardTerminals.takesInput(task.id)) throw new Error("The supervisor terminal is closing. Retry when it is idle.");
+      const why = await this.terminalType(task, task, { text, enter: true });
+      if (why) throw new Error(why);
+      return undefined;
+    }
+    return this.launchStep(task, () => this.followUpManagedNow(task, text, newWork, beforeSend));
+  }
+  private async followUpManagedNow(task: Task, text: string, newWork = true, beforeSend?: () => void): Promise<vscode.Terminal | undefined> {
     if (!task.sessionId) throw new Error("Not started yet.");
     if (!task.worktree && task.adopted) throw new Error("This task is finished; its worktree was removed.");
     const acp = task.provider === "grok" || task.provider === "antigravity";
-    let check = this.launchGuard(task);
+    let check = this.launchGuard(task, beforeSend);
     this.gate(task);
     if (task.planStep || task.planRun || (task.openedBy && this.get(task.openedBy)?.planRun)) {
       const limitWhy = this.limitRefusal(task.account, task.model);
@@ -12095,14 +12188,16 @@ export class Board implements vscode.Disposable {
     if (!acp) {
       if (!task.cardTerminal || task.headless) {
         this.update(task, { ...managedRoute(task.provider), headless: undefined });
-        check = this.launchGuard(task);
+        check = this.launchGuard(task, beforeSend);
       }
       await this.managedComing.get(task.id); // no second follow-up is typed into a session still coming up
+      beforeSend?.();
       // A session the board is ending (its turn settled, endSettledSessions; Done) has gone before the next turn starts.
       if (this._cardTerminals?.has(task.id) && !this._cardTerminals.takesInput(task.id)) await this._cardTerminals.stopAndWait(task.id);
       // Codex's input box kept a pasted multi-line follow-up without sending it (live check, 8 December 2026): a settled Codex
       // session in the card's terminal is ended, and the follow-up resumes the thread with the text as its start argument.
       if (task.provider === "codex" && task.status !== "running" && this._cardTerminals?.takesInput(task.id) && this.terminal(task) instanceof cardTerminalMod().CardSessionTerminal) {
+        beforeSend?.();
         this.managedTerms.delete(task.id);
         if (task.sessionId) this.ending.set(task.sessionId, Date.now());
         await this._cardTerminals.stopAndWait(task.id);
@@ -12124,8 +12219,9 @@ export class Board implements vscode.Disposable {
       if (live) {
         this.headlessStartedAt.set(task.id, Date.now()); // its events from before now cannot move it back (syncStatus)
         const sentAt = this.events(task.id).length;
-        this.typeInto(task, live, prompt);
-        if (task.provider !== "codex") this.confirmSubmitted(task, live, sentAt);
+        const submitted = this.typeInto(task, live, prompt, undefined, beforeSend);
+        if (beforeSend) await submitted;
+        if (!beforeSend && task.provider !== "codex") this.confirmSubmitted(task, live, sentAt);
         term = live;
       } else {
         this.forgetStopped(task.sessionId);
@@ -12134,7 +12230,8 @@ export class Board implements vscode.Disposable {
         const before = this.events(task.id).length;
         term = this.launchManaged(task, true, fits ? prompt : undefined);
         if (task.codexEditor) this.update(task, { codexEditor: undefined, codexEditorPolicy: { threadId: task.sessionId! } });
-        this.comingUp(task, fits ? this.waitUp(task, term, before) : this.pasteWhenUp(task, term, before, prompt));
+        if (!fits && beforeSend) await this.pasteWhenUp(task, term, before, prompt, beforeSend);
+        else this.comingUp(task, fits ? this.waitUp(task, term, before) : this.pasteWhenUp(task, term, before, prompt));
       }
       this.update(task, { status: "running", interrupted: undefined, repeatStop: undefined }); // F185: the next prompt clears a stop
       this.noticeRetry.delete(task.id); // the session takes prompts again: a notice waiting after a failure need not wait longer
@@ -12174,17 +12271,24 @@ export class Board implements vscode.Disposable {
   /** How long a resumed Codex terminal gets before a long follow-up is pasted into it (pasteWhenUp). Tests shorten it. */
   codexPasteMs = 5_000;
   /** resumeAndSend's paste, for a managed follow-up whose text is too long for the command line. */
-  private async pasteWhenUp(task: Task, term: vscode.Terminal, before: number, prompt: string): Promise<void> {
+  private async pasteWhenUp(task: Task, term: vscode.Terminal, before: number, prompt: string, beforeSend?: () => void): Promise<void> {
     // Codex reports a resumed session's SessionStart only with its first prompt (launch), so its input box gets a fixed wait.
     if (task.provider === "codex") await sleep(this.codexPasteMs);
     else {
-      if (!await this.waitUp(task, term, before)) return;
+      if (!await this.waitUp(task, term, before)) {
+        if (beforeSend) throw new Error("The worker terminal did not resume for this continuation.");
+        return;
+      }
       await sleep(this.pasteDelayMs); // as start(): let the input box render
     }
-    if (this.disposed || this.terminal(task) !== term) return;
+    if (this.disposed || this.terminal(task) !== term) {
+      if (beforeSend) throw new Error("The worker terminal changed before the continuation was sent.");
+      return;
+    }
     const sentAt = this.events(task.id).length;
-    this.typeInto(task, term, prompt);
-    if (task.provider !== "codex") this.confirmSubmitted(task, term, sentAt);
+    const submitted = this.typeInto(task, term, prompt, undefined, beforeSend);
+    if (beforeSend) await submitted;
+    if (!beforeSend && task.provider !== "codex") this.confirmSubmitted(task, term, sentAt);
   }
 
   /** A resumed worker invalidates its own acceptance and its ancestors' acceptance, never an ordinary unrelated card's. */
@@ -12220,7 +12324,7 @@ export class Board implements vscode.Disposable {
   }
 
   /** Awaited worktree/model preparation may outlive a cancel, reassignment or pause. Recheck at the provider boundary. */
-  private launchGuard(task: Task) {
+  private launchGuard(task: Task, beforeSend?: () => void) {
     const { openedBy, watchedBy, controller, status, sessionId, transfers, provider, account, configDir } = task;
     const loginId = provider === "antigravity" ? this.antigravityLoginId() : undefined;
     const managed = !!(openedBy || task.orchestrator);
@@ -12228,6 +12332,7 @@ export class Board implements vscode.Disposable {
     const reopen = status === "done" && !!sessionId && priorRoot?.status === "done";
     const check = () => {
       this.mustOwn();
+      beforeSend?.();
       if (this.get(task.id) !== task || task.provider !== provider || task.account !== account || task.configDir !== configDir ||
           (provider === "antigravity" && this.antigravityLoginId() !== loginId) ||
           task.openedBy !== openedBy || task.watchedBy !== watchedBy || task.controller !== controller ||
@@ -12414,10 +12519,27 @@ export class Board implements vscode.Disposable {
           ? acpMod().antigravityEffortsFor(req.model)
         : acp ? acpIds("thought_level", req.effort) : EFFORTS,
       permissions: Object.keys(account?.provider === "codex" ? codexMod().CODEX_PERMISSIONS : acp ? ACP_PERMISSIONS : PERMISSIONS),
-      metaLord: (() => {
-        const c = this.metaLordConfig();
-        return { allowDiscard: c.allowDiscard, autoFinish: c.autoFinish, includeGoverned: c.includeGoverned };
-      })(),
+      metaLord: this.get(req.by)?.metaLord ? {
+        ...this.metaLordConfig(),
+        closingQuestion: (t) => this.metaLordClosingQuestion(t),
+        instructionRefusal: (text, target) => {
+          const { attributedApprovalRefusal, reservedActionRefusal } = metalordAuthorityMod();
+          const attribution = attributedApprovalRefusal(text, quote => {
+            const hash = crypto.createHash("sha256").update(quote).digest("hex");
+            return !!target && this.metaLordLog().some(row => row.event === "user-instruction" && row.instructionHash === hash
+              && ((row.instructionSource === "operator-send" && row.cardId === target.id)
+                || (row.instructionSource === "monitor-chat" && row.cardId === req.by && quote.toLowerCase().includes(target.title.toLowerCase()))));
+          });
+          if (attribution || !target) return attribution;
+          // Transcript text can preserve a restriction. Only the independently recorded user messages above can attest a quotation.
+          const instructions = [target.reviewPromptText ?? target.prompt, ...(target.reviewScope?.additions ?? []), ...this.reviewFollowUps(target, 0)];
+          return reservedActionRefusal(instructions, this.metaLordClosingQuestion(target), text, this.finalReply(target));
+        },
+        waitingForApproval: (t) => {
+          const waits = this.approvalWaits(t);
+          return waits.session || waits.children.length > 0;
+        },
+      } : undefined,
     };
   }
 
@@ -12533,7 +12655,7 @@ export class Board implements vscode.Disposable {
     const target = req.id ? this.get(req.id)! : undefined;
     // F153: a card that does not hold the target acts as the user's own terminal does, and the target's holder is told who did it.
     if (target && orchestratorMod().ANY_CARD_OPS.includes(req.op) && !orchestratorMod().isOwn(by, target, this.tasks)) {
-      const result = await this.handleOperator({ op: req.op, id: target.id });
+      const result = await this.handleOperator({ op: req.op, id: target.id }, !by.metaLord);
       const holder = target.watchedBy ?? target.openedBy;
       if (!("error" in result) && holder && holder !== by.id) {
         const did = req.op === "stop" ? "stopped" : req.op === "resume" ? "started" : "cancelled";
@@ -12661,27 +12783,7 @@ export class Board implements vscode.Disposable {
           if (this.completing.has(target!.id) || this.metaLordFinishing.has(target!.id)) {
             return { error: `send: Finish is already running on ${target!.id}; wait for it to complete.` };
           }
-          const prev = target!.metaLordState ?? { rounds: 0 };
-          const rounds = prev.rounds + 1;
-          this.update(target!, {
-            metaLordState: { rounds, lastNote: req.text!.trim().slice(0, 200), lastAt: new Date().toISOString() },
-            ...(orchestratorMod().isOwn(by, target!, this.tasks) ? { followUps: (target!.followUps ?? 0) + 1, deliveryReady: undefined, reported: undefined } : {}),
-          });
-          this.metaLordNotified.delete(target!.id);
-          this.clearQueuedMetaLordWatch(target!.id);
-          const delivered = await this.deliverMetaLordMessage(target!, req.text!);
-          metalordMod().appendMetaLordLog(this.dir, {
-            at: new Date().toISOString(),
-            cardId: target!.id,
-            cardTitle: target!.title,
-            kind: "nudge",
-            round: rounds,
-            summary: `Sent prompt (round ${rounds})`,
-            detail: req.text!.trim().slice(0, 1200),
-          });
-          return delivered
-            ? { ok: true, note: `Delivered to ${target!.id} (round ${rounds}).` }
-            : { ok: true, queued: true, note: `Queued for ${target!.id} (round ${rounds}): not delivered yet. It waits in the card's inbox until its session can take a prompt.` };
+          return this.queueMetaLordContinuation(target!, req.text!, req.nonce, by.id, req.session);
         }
         // CORE-GOV-01: only the target's holder reopens it; anyone else's message waits in its inbox and leaves Done and delivery as they are.
         if (orchestratorMod().isOwn(by, target!, this.tasks)) {
@@ -12706,13 +12808,12 @@ export class Board implements vscode.Disposable {
       case "resume": return this.restartCard(target!);
       case "integrate": case "done": {
         if (by.metaLord && req.op === "done") {
+          if (target!.openedBy && target!.openedBy !== by.id) return { error: "The card's opener must accept its work. Park it as ready once its result is verified." };
           if (this.completing.has(target!.id) || this.metaLordFinishing.has(target!.id)) {
             return { error: `done: Finish is already running on ${target!.id}; wait for it to complete.` };
           }
-          this.clearQueuedMetaLordWatch(target!.id);
-          this.update(target!, { status: "done" });
-          metalordMod().appendMetaLordLog(this.dir, { at: new Date().toISOString(), cardId: target!.id, cardTitle: target!.title, kind: "action", summary: `Marked ${target!.id} Done` });
-          return { ok: true, note: `${target!.id} is Done.` };
+          const problem = await this.metaLordCompletionProblem(target!, this.metaLordCompletionKey(target!), req);
+          if (problem) return { error: problem };
         }
         if (req.op === "integrate" && orchestratorMod().governedRootOf(by, this.tasks)) {
           try { return await this.integrate(target!, by.id); } catch (e) { return { error: e instanceof Error ? e.message : String(e) }; }
@@ -12728,7 +12829,7 @@ export class Board implements vscode.Disposable {
           openedBy: target!.openedBy, watchedBy: target!.watchedBy, lastEvent: this.events(target!.id).at(-1),
           judge: target!.judge, judged: target!.judged, judgedRevision: target!.judgedRevision, stepHold: target!.stepHold });
         const checked = acceptance();
-        if (!this.everReady(target!)) return { error: "Not started: cancel this card instead of marking it Done." };
+        if (!by.metaLord && !this.everReady(target!)) return { error: "Not started: cancel this card instead of marking it Done." };
         // Phase 3: a governed card is accepted against its submission, which must still be its worktree's clean HEAD.
         if (orchestratorMod().governedRootOf(target!, this.tasks)) { const stale = await this.submissionStale(target!); if (stale) return { error: stale }; }
         if (target!.judge && (!target!.worktree || !await gitMod().isClean(target!.worktree) || await gitMod().git(target!.worktree, ["rev-parse", "HEAD"]) !== target!.judgedRevision)) return { error: "The card changed after judgment; judge it again." };
@@ -12760,6 +12861,10 @@ export class Board implements vscode.Disposable {
           if (stale) return { error: stale };
         }
         this.update(target!, { status: "done", ...(receipt ? { integrated: receipt } : {}) });
+        if (by.metaLord) {
+          this.clearQueuedMetaLordWatch(target!.id);
+          metalordMod().appendMetaLordLog(this.dir, { at: new Date().toISOString(), cardId: target!.id, cardTitle: target!.title, kind: "action", summary: "Marked Done after checking completion", detail: this.metaLordOutcomeReceipt(target!, req) });
+        }
         { const plan = orchestratorMod().masterOf(target!, this.tasks); if (plan?.planRun) this.queueScribeMilestone(plan); }
         if (target!.openedBy === by.id || target!.watchedBy === by.id) void this.closeAccepted(target!, by).catch((e) => console.error("Entomatical: close accepted", e));
         return receipt ? { ok: true, integrated: receipt, note: `Integrated ${receipt.head} into ${receipt.branch} at ${receipt.after}.` } : { ok: true };
@@ -12890,10 +12995,10 @@ export class Board implements vscode.Disposable {
           if (this.completing.has(target!.id) || this.metaLordFinishing.has(target!.id)) {
             return { error: `discard: Finish is already running on ${target!.id}; wait for it to complete.` };
           }
-          this.clearQueuedMetaLordWatch(target!.id);
-          await this.finish(target!, "discard");
-          metalordMod().appendMetaLordLog(this.dir, { at: new Date().toISOString(), cardId: target!.id, cardTitle: target!.title, kind: "action", summary: `Discarded ${target!.id} worktree & branch` });
-          return { ok: true, note: `Discarded ${target!.id}.` };
+          if (!this.uiAction) return { error: "Open the card to confirm discarding its worktree and branch." };
+          const result = await this.uiAction({ type: "discard", id: target!.id, askedBy: { id: by.id, title: by.title } });
+          if ("ok" in result) metalordMod().appendMetaLordLog(this.dir, { at: new Date().toISOString(), cardId: target!.id, cardTitle: target!.title, kind: "action", summary: "Requested confirmation to discard the worktree and branch" });
+          return result;
         }
         // A separate process can write after any cleanliness check; preserve the worktree for the user's review.
         return { error: "Automatic discard is unavailable. Ask the user to review this task and use Discard manually." };
@@ -12920,9 +13025,12 @@ export class Board implements vscode.Disposable {
             if (orchestratorMod().governedRootOf(target, this.tasks) && !cfg.includeGoverned) {
               return { error: `Card ${target.id} belongs to a governed run and Include Governed is off.` };
             }
-            if (req.testsSkipped) this.noteMetaLordDeferredTest(target, req.testsSkipped);
-            this.enqueueMetaLordFinish(target, by.id);
-            return { ok: true, note: `Started full Finish for ${target.id}. Monitoring progress, latency, and errors — you will be notified if it stalls or needs intervention.` };
+            const key = this.metaLordCompletionKey(target);
+            const problem = await this.metaLordCompletionProblem(target, key, req);
+            if (problem) return { error: problem };
+            if (this.completing.has(target.id) || this.lifecycleLocks.has(target.id) || this.metaLordFinishing.has(target.id)) return { error: "Another card operation started while checking completion." };
+            this.enqueueMetaLordFinish(target, req, key);
+            return { ok: true, note: `Queued Finish for ${target.title}. Its turn and permissions are checked again before closing it.` };
           }
           try { return await this.finishLanded(target, req); } catch (e) { return { error: e instanceof Error ? e.message : String(e) }; }
         }
@@ -12940,11 +13048,12 @@ export class Board implements vscode.Disposable {
         return { ok: true, note: "When this turn ends the board commits and merges all settled child cards into your branch, runs any acceptance checks, pushes and cleans up the run." };
       }
       case "read": {
-        const { packet, text } = await this.buildCardReadPacket(target!, req.turns ?? 5);
+        const { packet, text } = await this.buildCardReadPacket(target!, req.turns);
         return { ok: true, packet, text };
       }
       case "elrond": {
         const cfg = this.metaLordConfig();
+        if (cfg.councilEnabled === false) return { error: "Council consultation is off in Meta Lord settings." };
         const members = this.resolveElrondMembers(cfg);
         const { text } = await this.buildCardReadPacket(target!, 6);
         const elrond = await metalordMod().conveneElrond({
@@ -12967,26 +13076,35 @@ export class Board implements vscode.Disposable {
         if (this.completing.has(target!.id) || this.metaLordFinishing.has(target!.id)) {
           return { error: `park: Finish is already running on ${target!.id}; wait for it to complete.` };
         }
+        const note = req.note?.trim();
+        if (!note) return { error: "park needs a note naming the completed work, decision or provider problem." };
+        if (!req.parkReason && this.metaLordClosingQuestion(target!)) return { error: "The worker ended with a question. Answer in-scope work first, or specify the park reason and what requires it." };
+        const reason = req.parkReason ?? (target!.merged || /^verified\s+complete\b/i.test(note) ? "ready" : "needs-human");
+        if (reason === "ready") {
+          const problem = await this.metaLordCompletionProblem(target!, this.metaLordCompletionKey(target!), req);
+          if (problem) return { error: problem };
+        }
+        if (target!.status !== "review" && target!.status !== "needs-input") return { error: "Only a settled card can be parked." };
         if (target!.finishFix?.raised) this.endFinishFix(target!);
         const key = orchestratorMod().settleKey(this.statusOf(target!));
         const prev = target!.metaLordState ?? { rounds: 0 };
-        const wasParked = !!prev.parkedKey;
-        const note = req.note?.trim() || "Verified / parked by Meta Lord";
+        const wasWaiting = !!prev.parkedKey && (!prev.parkReason || prev.parkReason === "needs-human");
         this.clearQueuedMetaLordWatch(target!.id);
-        this.update(target!, { metaLordState: { ...prev, parkedKey: key, lastNote: note, lastAt: new Date().toISOString() } });
+        this.update(target!, { metaLordState: { ...prev, parkedKey: key, parkReason: reason, parkProgress: reason === "provider-blocked" ? this.metaLordRetryKey(target!) : undefined, outcomeEvidence: reason === "ready" ? req.outcomeEvidence : undefined, lastNote: note, lastAt: new Date().toISOString() } });
         if (req.testsSkipped) this.noteMetaLordDeferredTest(target!, req.testsSkipped);
         metalordMod().appendMetaLordLog(this.dir, {
           at: new Date().toISOString(),
           cardId: target!.id,
           cardTitle: target!.title,
           kind: "park",
+          parkReason: reason,
+          detail: req.outcomeEvidence,
           round: prev.rounds,
           summary: req.testsSkipped ? `${note} (tests skipped: ${req.testsSkipped})` : note,
         });
         // the user, 8 December 2026: a parked card waits on him, so say so in a popup with a way to open it.
         // Only toast on the first park transition (not when re-parking during active user chat or already-complete cards).
-        const isCompleteNote = /^verified\s+complete\b/i.test(note) || !!target!.merged;
-        if (!wasParked && !isCompleteNote) {
+        if (!wasWaiting && reason === "needs-human") {
           const parkedId = target!.id;
           void vscode.window.showInformationMessage(`Meta Lord: "${target!.title}" is waiting on you. ${note}`, "Open card")
             .then((pick) => { if (pick) this.cardFocus.fire({ id: parkedId, focus: false }); });
@@ -13201,7 +13319,7 @@ export class Board implements vscode.Disposable {
   }
 
   /** F95 item 5: what the user's own terminal may do, as the card's buttons do it. The signature was checked by handleRequest. */
-  private async handleOperator(raw: Record<string, unknown>): Promise<Record<string, unknown>> {
+  private async handleOperator(raw: Record<string, unknown>, holdAfterStop = true): Promise<Record<string, unknown>> {
     const v = operatorMod().validateOperatorRequest(raw);
     if ("error" in v) return { error: v.error };
     const { op, id, text, to, reason } = v.request;
@@ -13211,6 +13329,8 @@ export class Board implements vscode.Disposable {
     switch (op) {
       case "stop": {
         const result = await this.stop(task, true);
+        if (holdAfterStop) this.update(task, { metaLordUserStopped: true });
+        this.clearQueuedMetaLordWatch(task.id);
         return { ok: true, note: result === "requested" ? `Stop requested for ${id}.` : `Stopped ${id}.` };
       }
       case "resume": {
@@ -13238,6 +13358,8 @@ export class Board implements vscode.Disposable {
         else if (task.provider === "grok" || task.provider === "antigravity") await this.followUpManaged(task, text!);
         else await this.send(task, text!);
         this.recordDeveloperFollowUp(task, text!);
+        if (task.metaLord || ((task.metaLordDelivery || task.metaLordState) && this.metaLordConfig().enabled))
+          this.recordMetaLordUserInstruction(task, text!, "operator-send");
         return { ok: true, note: `Sent to ${id}.` };
       case "transfer": { // validateOperatorRequest reads the old name "handoff" as transfer
         const dest = this.get(to);
@@ -13317,12 +13439,12 @@ export class Board implements vscode.Disposable {
   }
 
   /** Text to an orchestrator or child card: live terminal/panel if open, else automatic headless resume so orchestrators never lose control. */
-  private async deliver(task: Task, text: string, newWork = false): Promise<boolean> {
+  private async deliver(task: Task, text: string, newWork = false, legacyIncluded = false): Promise<boolean> {
     if (!this.canDeliver(task)) return false;
     text = this.codexAttachments(task, text);
     if (task.metaLord && this.taskLimit(task)) this.failoverMetaLordBrain(task);
     if (this.idlePanelSession(task) && this.metaLordDeliverClosed) {
-      if (await this.promptIdlePanel(task, text)) return true;
+      if (await this.promptIdlePanel(task, text, legacyIncluded)) return true;
     }
     if (this.terminal(task) || this.panelControlsCard(task)) {
       await this.send(task, text, newWork);
@@ -13530,8 +13652,14 @@ export class Board implements vscode.Disposable {
   /** Sends a watcher its pending notices in one message, when it is idle and its run is not paused (4.2, 4.7). */
   deliverNotices(watcherId: string) {
     this.loadNotifications();
-    const watcher = this.get(watcherId), box = this.pendingNotices.get(watcherId);
-    if (!watcher || !box?.size) return;
+    const watcher = this.get(watcherId), inbox = this.pendingNotices.get(watcherId);
+    if (!watcher || !inbox?.size) return;
+    const supervision = watcher.metaLord ? this.metaLordConfig() : undefined;
+    // Keep automatic notices parked until monitoring resumes. the user may still speak directly to the supervisor.
+    const box = supervision && (!supervision.enabled || supervision.paused)
+      ? new Map([...inbox].filter(([key]) => key.startsWith("metalord-msg:")))
+      : inbox;
+    if (!box.size || (watcher.metaLord && box.size === 1 && box.has("metalord-policy"))) return;
     if (!watcher.metaLord && this.idlePanelSession(watcher) && !this.delivering.has(watcherId) && this.queuedMetaLordMessages(watcherId).texts.length > 0) {
       if ((this.noticeRetry.get(watcherId)?.at ?? 0) <= Date.now()) {
         this.delivering.set(watcherId, new Map());
@@ -13543,6 +13671,15 @@ export class Board implements vscode.Disposable {
     if (watcher.metaLord) {
       let pruned = false;
       for (const k of [...box.keys()]) {
+        if (k.startsWith("metalord-reopen:")) {
+          const t = this.get(k.slice("metalord-reopen:".length));
+          if (!t?.metaLordReopenedAt || t.status !== "review" || t.cancelled || t.metaLordMuted || t.metaLordUserStopped
+              || (!supervision?.includeGoverned && (orchestratorMod().governedRootOf(t, this.tasks) || orchestratorMod().governedBelow(t, this.tasks)))) {
+            box.delete(k);
+            pruned = true;
+          }
+          continue;
+        }
         if (!k.startsWith("metalord:")) continue;
         const cid = k.slice("metalord:".length);
         const cur = this.get(cid);
@@ -13551,7 +13688,7 @@ export class Board implements vscode.Disposable {
           || (cur.merged && !cur.worktree)
           || this.completing.has(cid) || this.metaLordFinishing.has(cid)
           || this.isAgyActivelyRunning(cur)
-          || cur.metaLordState?.parkedKey === orchestratorMod().settleKey(this.statusOf(cur))) {
+          || this.metaLordWatchOnHold(cur) || this.metaLordParkStillApplies(cur, orchestratorMod().settleKey(this.statusOf(cur)))) {
           box.delete(k);
           pruned = true;
         }
@@ -13576,11 +13713,15 @@ export class Board implements vscode.Disposable {
     const activeRole = watcher.role === "judge" ? watcher.judging : watcher.role === "scribe" ? watcher.scribe?.active : undefined;
     // An earlier host may have started this turn already; recovery must hold it, not resend it.
     if (activeRole?.phase === "dispatching") return;
-    const sent = new Map([...box].sort(([a], [b]) => Number(b.startsWith("message:")) - Number(a.startsWith("message:"))));
+    const { watchPriority } = metalordQuestionMod();
+    const sent = new Map([...box].sort(([a, aText], [b, bText]) => watchPriority(b, bText) - watchPriority(a, aText)));
     // "undelivered:" is a whole notice a gone panel listener never printed (reclaimPanelNotices): sent again as it was, first.
-    const isDirect = (k: string, text: string) => k === "plan" || k === "orchestrator" || k === "budget" || k.startsWith("message:") || k.startsWith("transfer:") || k.startsWith("handoff:") || k.startsWith("terminal-input:") || k.startsWith("undelivered:") || k.startsWith("cannot-start:") || k.startsWith("metalord:") || k.startsWith("metalord-finish:") || k === "metalord-e2e" || text.startsWith("Child needs input:");
-    const direct = [...sent.entries()].filter(([k, text]) => isDirect(k, text)).map(([, text]) => text);
-    const lines = [...sent.entries()].filter(([k, text]) => !isDirect(k, text)).map(([, text]) => text);
+    const isDirect = (k: string, text: string) => k === "plan" || k === "orchestrator" || k === "budget" || k.startsWith("message:") || k.startsWith("transfer:") || k.startsWith("handoff:") || k.startsWith("terminal-input:") || k.startsWith("undelivered:") || k.startsWith("cannot-start:") || k.startsWith("metalord:") || k.startsWith("metalord-finish:") || k === "metalord-e2e" || k === "metalord-policy" || text.startsWith("Child needs input:");
+    const regular = [...sent.entries()].filter(([k]) => !k.startsWith("metalord-msg:"));
+    const direct = regular.filter(([k, text]) => isDirect(k, text)).map(([, text]) => text);
+    const legacy = [...new Set([...sent.entries()].filter(([k]) => k.startsWith("metalord-msg:")).map(([, text]) => text))].join("\n\n");
+    if (legacy) direct.push(watcher.metaLord ? legacy : metaLordWorkerPrompt(legacy));
+    const lines = regular.filter(([k, text]) => !isDirect(k, text)).map(([, text]) => text);
     const text = [...direct, lines.length ? orchestratorMod().noticeText(lines) : undefined].filter(Boolean).join("\n\n");
     this.delivering.set(watcherId, sent);
     const assignment = watcher.role === "judge" ? watcher.judging : watcher.role === "scribe" ? watcher.scribe?.active : undefined;
@@ -13597,7 +13738,7 @@ export class Board implements vscode.Disposable {
       this.save();
     };
     const forget = this.recordBoardPrompt(watcher, text);
-    void this.deliver(watcher, text, [...sent.keys()].some((k) => k.startsWith("message:"))).then((delivered) => {
+    void this.deliver(watcher, text, [...sent.keys()].some((k) => k.startsWith("message:")), !!legacy).then((delivered) => {
       if (delivered) {
         this.noticeRetry.delete(watcherId);
         if (this.owned && !this.disposed && this.isOwner()) this.acknowledgeMessages(watcherId, sent);
@@ -15154,7 +15295,7 @@ Done when: ${t.completion?.doneWhen ?? "the listed acceptance checks pass"}`;
         this.update(t, { waitsForReset: undefined });
         const launch = this.unattended(t) ? () => this.startManaged(t)
           : (t.provider === "grok" || t.provider === "antigravity")
-            ? (this.startsInProviderPanel(t) ? () => this.startInProviderPanel(t) : () => this.startCardTerminal(t, false, t.provider === "grok" && t.launchIn === "terminal" && !t.cardTerminal && !t.workflow))
+            ? (this.startsInProviderPanel(t) ? () => this.startInProviderPanel(t) : () => this.startCardTerminal(t))
             : () => this.start(t);
         void launch().catch((e) => {
           if (this.owned && this.get(t.id) === t && this.isOwner()) {
@@ -15331,15 +15472,14 @@ Done when: ${t.completion?.doneWhen ?? "the listed acceptance checks pass"}`;
     this.dirtyEventIds.clear();
     this.closing.clear();
     this.clearMetaLordTimers();
-    this.metaLordNotified.clear();
   }
 
   // ---- Meta Lord: workspace-wide supervision + invisible Council of Elrond ----
 
   private readonly metaLordTimers = new Map<string, NodeJS.Timeout>();
-  private readonly metaLordNotified = new Map<string, string>();
   private readonly metaLordFinishing = new Set<string>();
   private metaLordFinishChain: Promise<void> = Promise.resolve();
+  private metaLordConfigApply: Promise<void> = Promise.resolve();
 
   private clearMetaLordTimers() {
     for (const t of this.metaLordTimers.values()) clearTimeout(t);
@@ -15354,7 +15494,9 @@ Done when: ${t.completion?.doneWhen ?? "the listed acceptance checks pass"}`;
     if (!ml) return;
     this.loadNotifications();
     const box = this.pendingNotices.get(ml.id);
-    if (!box?.delete(`metalord:${cardId}`)) return;
+    const key = `metalord:${cardId}`;
+    if (!box?.delete(key)) return;
+    this.notified.delete(key); // an undelivered watch may be re-armed by Resume or Unmute
     if (!box.size) this.pendingNotices.delete(ml.id);
     this.saveNotifications();
   }
@@ -15385,20 +15527,62 @@ Done when: ${t.completion?.doneWhen ?? "the listed acceptance checks pass"}`;
   saveMetaLordConfig(patch: Partial<import("./metalord").MetaLordConfig>): import("./metalord").MetaLordConfig {
     this.mustOwn();
     const cur = this.metaLordConfig();
-    const next = metalordMod().writeMetaLordConfig(this.dir, metalordMod().normalizeMetaLordConfig(patch, cur));
-    if (next.paused || !next.enabled) this.clearMetaLordTimers();
+    const normalized = metalordMod().normalizeMetaLordConfig(patch, cur);
+    if (patch.enabled === true || ["provider", "account", "model", "effort"].some((field) => Object.hasOwn(patch, field))) {
+      this.metaLordBrainAccount(normalized);
+    }
+    const next = metalordMod().writeMetaLordConfig(this.dir, normalized);
+    const watchChanged = cur.answerClosingQuestions !== next.answerClosingQuestions || cur.continueUnfinished !== next.continueUnfinished
+      || cur.autoFinish !== next.autoFinish || cur.includeGoverned !== next.includeGoverned || cur.maxRoundsPerCard !== next.maxRoundsPerCard
+      || cur.debounceMs !== next.debounceMs || cur.directives !== next.directives;
     const card = this.metaLordCard();
-    if (card) {
-      const brainChanged = cur.account !== next.account || cur.provider !== next.provider || cur.model !== next.model || cur.effort !== next.effort;
-      this.update(card, { prompt: metalordMod().metaLordBrief(this.boardCli, next, this.repo) });
-      if (brainChanged && next.enabled) {
-        void this.syncMetaLordCardToConfig(card, next)
-          .then(() => (!next.paused ? this.ensureMetaLordSessionRunning(card, "Meta Lord brain configuration updated. Continue monitoring.") : undefined))
-          .catch((e) => console.error("Entomatical: Meta Lord brain sync", e));
+    if (card) this.update(card, { prompt: metalordMod().metaLordBrief(this.boardCli, next, this.repo) });
+    if (watchChanged || next.paused || !next.enabled) {
+      this.clearMetaLordTimers();
+      if (card) {
+        this.loadNotifications();
+        const box = this.pendingNotices.get(card.id);
+        if (box) {
+          let changed = false;
+          for (const key of box.keys()) {
+            if (key.startsWith("metalord:") || key === "metalord-policy") {
+              box.delete(key);
+              this.notified.delete(key);
+              changed = true;
+            }
+          }
+          if (!box.size) this.pendingNotices.delete(card.id);
+          if (changed) this.saveNotifications();
+        }
       }
+      if (watchChanged && next.enabled && !next.paused) this.sweepWaitingCardsForMetaLord();
     }
     this.changed.fire();
     return next;
+  }
+
+  /** Persist a partial UI edit immediately. Serialize model changes so a slower restart cannot win over a newer edit. */
+  async applyMetaLordSettings(patch: Partial<import("./metalord").MetaLordConfig>): Promise<import("./metalord").MetaLordConfig> {
+    const before = this.metaLordConfig();
+    const saved = this.saveMetaLordConfig(patch);
+    if (!saved.enabled || saved.paused) return saved;
+    const brainChanged = before.account !== saved.account || before.provider !== saved.provider || before.model !== saved.model || before.effort !== saved.effort;
+    const apply = this.metaLordConfigApply.then(async () => {
+      const cfg = this.metaLordConfig();
+      const card = this.metaLordCard();
+      if (this.disposed || !this.isOwner() || !card || !cfg.enabled || cfg.paused) return;
+      if (brainChanged) {
+        await this.syncMetaLordCardToConfig(card, cfg);
+        await this.ensureMetaLordSessionRunning(card, "Meta Lord model settings changed. Continue with the current workspace settings.");
+      }
+      const current = this.metaLordConfig();
+      if (!current.enabled || current.paused || this.disposed || !this.isOwner()) return;
+      this.queueNotice(card.id, "metalord-policy", "The workspace settings and standing directives have changed. Apply the following current settings.\n" + this.runContext(card));
+      this.deliverNotices(card.id);
+    });
+    this.metaLordConfigApply = apply.catch(() => {});
+    await apply;
+    return this.metaLordConfig();
   }
 
   metaLordCard(): Task | undefined {
@@ -15413,8 +15597,17 @@ Done when: ${t.completion?.doneWhen ?? "the listed acceptance checks pass"}`;
     return metalordMod().readDeferredTests(this.dir);
   }
 
-  clearMetaLordDeferredTests(): import("./metalord").DeferredTestState {
-    const res = metalordMod().clearDeferredTests(this.dir);
+  clearMetaLordDeferredTests(reviewed?: readonly import("./metalord").DeferredTestEntry[]): import("./metalord").DeferredTestState {
+    const res = metalordMod().clearDeferredTests(this.dir, reviewed);
+    const ml = this.metaLordCard();
+    if (ml && !res.entries.length) {
+      this.loadNotifications();
+      const box = this.pendingNotices.get(ml.id);
+      if (box?.delete("metalord-e2e")) {
+        if (!box.size) this.pendingNotices.delete(ml.id);
+        this.saveNotifications();
+      }
+    }
     this.changed.fire();
     return res;
   }
@@ -15427,22 +15620,20 @@ Done when: ${t.completion?.doneWhen ?? "the listed acceptance checks pass"}`;
       reason: reason.trim(),
     });
     const cfg = this.metaLordConfig();
-    if (state.entries.length >= cfg.deferredTestThreshold && (state.lastPromptedCount ?? 0) < state.entries.length) {
+    if (state.entries.length >= cfg.deferredTestThreshold && !state.notifiedAt) {
       metalordMod().markDeferredTestsNotified(this.dir, state.entries.length);
       const ml = cfg.enabled && !cfg.paused ? this.metaLordCard() : undefined;
       if (ml) {
-        const list = state.entries.slice(-10).map((e) => `- ${e.cardTitle || e.cardId} (${e.cardId}): ${e.reason}`).join("\n");
         metalordMod().appendMetaLordLog(this.dir, {
           at: new Date().toISOString(),
           cardId: target.id,
           cardTitle: target.title,
           kind: "action",
-          summary: `Deferred tests reached ${state.entries.length}/${cfg.deferredTestThreshold} — notified Meta Lord to run verification`,
+          summary: `${state.entries.length} cards have outstanding verification. Batch ready for review.`,
         });
         this.queueNotice(ml.id, "metalord-e2e", [
-          `[Meta Lord Deferred Tests Threshold] ${state.entries.length}/${cfg.deferredTestThreshold} completed cards skipped full tests:`,
-          list,
-          `Decide now (using Elrond if unsure) whether a full verification run is warranted. If so, open a board card with \`node "${this.boardCli}" add --title "Full verification run" --prompt "..." --clear-deferred-tests\` so it survives reloads and resets the counter.`,
+          `[Meta Lord verification gaps] ${state.entries.length} cards have outstanding verification. Review the listed gaps under each card's project rules. Only pursue checks the task authorizes.`,
+          ...state.entries.map((e) => `- ${e.cardTitle} (${e.cardId}): ${e.reason}`),
         ].join("\n"));
         this.deliverNotices(ml.id);
       } else {
@@ -15451,7 +15642,7 @@ Done when: ${t.completion?.doneWhen ?? "the listed acceptance checks pass"}`;
           cardId: target.id,
           cardTitle: target.title,
           kind: "action",
-          summary: `Deferred tests reached ${state.entries.length}/${cfg.deferredTestThreshold} — prompted the user for E2E run`,
+          summary: `${state.entries.length} cards have outstanding verification. Batch ready for review.`,
         });
         this.metaLordEvents.fire({
           kind: "e2eSuggested",
@@ -15492,17 +15683,12 @@ Done when: ${t.completion?.doneWhen ?? "the listed acceptance checks pass"}`;
     const prevAcct = card.account ?? "default";
     try {
       this.switchAccount(card, picked.name);
-    } catch {
-      const isAcp = picked.provider === "grok" || picked.provider === "antigravity";
-      this.update(card, {
-        ...this.sessionResetPatch(),
-        account: picked.name,
-        configDir: picked.configDir ?? "",
-        provider: picked.provider,
-        cardTerminal: isAcp ? undefined : true,
-        headless: isAcp ? true : undefined,
-      });
+    } catch (e) {
+      metalordMod().appendMetaLordLog(this.dir, { at: new Date().toISOString(), cardId: card.id, cardTitle: card.title,
+        kind: "error", summary: `Supervisor account switch failed: ${e instanceof Error ? e.message : String(e)}` });
+      return false;
     }
+    this.update(card, { cardTerminal: true, headless: undefined });
     metalordMod().appendMetaLordLog(this.dir, {
       at: new Date().toISOString(),
       cardId: card.id,
@@ -15513,54 +15699,56 @@ Done when: ${t.completion?.doneWhen ?? "the listed acceptance checks pass"}`;
     return true;
   }
 
+  private metaLordBrainAccount(cfg: import("./metalord").MetaLordConfig): Account | undefined {
+    const acct = this.resolveAccount(cfg.account, cfg.model, cfg.provider);
+    if (!acct && (cfg.account || cfg.provider)) throw new Error("The selected supervisor account is unavailable. Choose a signed-in account in Metalord settings.");
+    if (acct?.provider === "antigravity") {
+      if (!cfg.model) throw new Error("Choose an Antigravity model for the supervisor card terminal.");
+      acpMod().antigravityArgs({ model: cfg.model, effort: cfg.effort, permission: "bypass" });
+    }
+    return acct;
+  }
+
   /** Aligns the Meta Lord card's account/provider/model/effort/brief with saved config; stops any live session when switching or restarting. */
   private async syncMetaLordCardToConfig(card: Task, cfg: import("./metalord").MetaLordConfig, forceRestart = false): Promise<void> {
-    const acct = this.resolveAccount(cfg.account, cfg.model, cfg.provider);
+    const acct = this.metaLordBrainAccount(cfg);
     const providerChanged = !!acct && (acct.provider ?? undefined) !== (card.provider ?? undefined);
     const accountChanged = !!acct && acct.name !== card.account;
     const modelChanged = (cfg.model || undefined) !== (card.model || undefined);
     const effortChanged = (cfg.effort || undefined) !== (card.effort || undefined);
     const brief = metalordMod().metaLordBrief(this.boardCli, cfg, this.repo);
     this.update(card, { prompt: brief });
-    if (forceRestart || providerChanged || accountChanged || modelChanged) {
+    if (forceRestart || providerChanged || accountChanged || modelChanged || effortChanged || card.headless || !card.cardTerminal) {
       if (this.live().includes(card.id) || this.isStarting(card.id)) {
-        try { await this.stop(card, true); } catch { /* already stopped */ }
+        await this.stop(card, true);
+        const terminalClosed = !this._cardTerminals?.has(card.id) || await this._cardTerminals.stopAndWait(card.id);
+        if (!terminalClosed || !await this.ended(card)) throw new Error("The previous supervisor is still closing. Retry its restart after the session ends.");
       }
       if (acct && (providerChanged || accountChanged)) {
-        try {
-          this.switchAccount(card, acct.name);
-        } catch {
-          this.update(card, {
-            ...this.sessionResetPatch(),
-            account: acct.name,
-            configDir: acct.configDir ?? "",
-            provider: acct.provider,
-          });
-        }
+        this.switchAccount(card, acct.name);
       }
-      const isAcp = card.provider === "grok" || card.provider === "antigravity";
       this.update(card, {
+        ...(card.headless && providerTerminalSupervisor(card) ? this.sessionResetPatch() : {}),
         model: cfg.model || undefined,
         effort: cfg.effort || undefined,
-        cardTerminal: isAcp ? undefined : true,
-        headless: isAcp ? true : undefined,
+        cardTerminal: true,
+        headless: undefined,
         launchError: undefined,
         repeatStop: undefined,
         interrupted: undefined,
       });
-    } else if (effortChanged) {
-      this.update(card, { effort: cfg.effort || undefined });
     }
   }
 
   private async ensureMetaLordSessionRunning(card: Task, resumeNote: string): Promise<void> {
+    const cfg = this.metaLordConfig();
+    if (this.disposed || !cfg.enabled || cfg.paused) return;
     const isLive = this.live().includes(card.id) || this.isStarting(card.id);
     if (isLive) return;
     if (card.repeatStop || card.launchError) this.update(card, { repeatStop: undefined, launchError: undefined });
     if (this.taskLimit(card)) this.failoverMetaLordBrain(card);
-    if (card.provider === "grok" || card.provider === "antigravity") {
-      if (card.sessionId) await this.followUpManaged(card, resumeNote, false);
-      else await this.startManaged(card);
+    if (providerTerminalSupervisor(card)) {
+      await this.startCardTerminal(card, !!card.cardTerminalStarted, resumeNote);
     } else if (!card.sessionId) {
       await this.start(card);
     } else {
@@ -15575,11 +15763,9 @@ Done when: ${t.completion?.doneWhen ?? "the listed acceptance checks pass"}`;
     if (!this.metaLordCard()) return 0;
     let count = 0;
     for (const t of this.tasks) {
-      if (t.metaLord || t.metaLordMuted || t.cancelled || t.status === "done") continue;
-      if ((t.merged && !t.worktree) || this.completing.has(t.id) || this.metaLordFinishing.has(t.id) || this.isAgyActivelyRunning(t)) continue;
       if (t.status !== "review" && t.status !== "needs-input") continue;
       this.scheduleMetaLord(t, this.statusOf(t));
-      count++;
+      if (this.metaLordTimers.has(t.id)) count++;
     }
     return count;
   }
@@ -15609,16 +15795,18 @@ Done when: ${t.completion?.doneWhen ?? "the listed acceptance checks pass"}`;
   async bootMetaLordOnStartup(): Promise<void> {
     if (this.disposed || !this.owned || !this.isOwner()) return;
     const cfg = this.metaLordConfig();
-    if (!cfg.enabled) return;
+    if (!cfg.enabled || cfg.paused) return;
     const card = this.metaLordCard();
     if (!card) {
       await this.toggleMetaLord(true);
       return;
     }
     await this.syncMetaLordCardToConfig(card, cfg, false);
+    const latest = this.metaLordConfig();
+    if (!latest.enabled || latest.paused || this.disposed) return;
     const isLive = this.live().includes(card.id) || this.isStarting(card.id);
     if (!isLive) {
-      await this.ensureMetaLordSessionRunning(card, "Window reloaded. Resume supervising waiting cards on this board.");
+      await this.ensureMetaLordSessionRunning(card, "Window reloaded. Read your pending notices and act only on the current turn each one identifies. A reload itself does not mean a worker stopped.");
       metalordMod().appendMetaLordLog(this.dir, {
         at: new Date().toISOString(),
         cardId: card.id,
@@ -15627,7 +15815,10 @@ Done when: ${t.completion?.doneWhen ?? "the listed acceptance checks pass"}`;
         summary: "Auto-resumed Meta Lord after window reload",
       });
     }
-    if (!cfg.paused) this.sweepWaitingCardsForMetaLord();
+    if (!cfg.paused) {
+      this.sweepWaitingCardsForMetaLord();
+      this.deliverNotices(card.id);
+    }
     this.changed.fire();
   }
 
@@ -15641,8 +15832,7 @@ Done when: ${t.completion?.doneWhen ?? "the listed acceptance checks pass"}`;
     let card = this.metaLordCard();
     const brief = metalordMod().metaLordBrief(this.boardCli, next, this.repo);
     if (!card) {
-      const acct = this.resolveAccount(next.account, next.model, next.provider);
-      const isAcp = acct?.provider === "grok" || acct?.provider === "antigravity";
+      const acct = this.metaLordBrainAccount(next);
       card = this.add(
         "Meta Lord",
         brief,
@@ -15653,8 +15843,7 @@ Done when: ${t.completion?.doneWhen ?? "the listed acceptance checks pass"}`;
         undefined,
         {
           metaLord: true,
-          cardTerminal: isAcp ? undefined : true,
-          headless: isAcp ? true : undefined,
+          cardTerminal: true,
           permission: "bypass",
           orchestrator: { caps: { open: 20, total: 600, depth: 4, followUps: 999, pending: 20, watchers: 5, perWatcher: 10 }, opened: 0 },
           approved: { at: new Date().toISOString(), hash: "metalord" },
@@ -15662,6 +15851,7 @@ Done when: ${t.completion?.doneWhen ?? "the listed acceptance checks pass"}`;
       );
     } else {
       await this.syncMetaLordCardToConfig(card, next, false);
+      this.queueNotice(card.id, "metalord-policy", this.runContext(card));
     }
     await this.ensureMetaLordSessionRunning(card, "Meta Lord activated. Review any waiting cards on the board and continue monitoring.");
     this.sweepWaitingCardsForMetaLord();
@@ -15669,32 +15859,57 @@ Done when: ${t.completion?.doneWhen ?? "the listed acceptance checks pass"}`;
     return { config: next, card };
   }
 
-  setMetaLordPaused(paused: boolean): import("./metalord").MetaLordConfig {
-    const next = this.saveMetaLordConfig({ paused });
-    if (!paused && next.enabled) this.sweepWaitingCardsForMetaLord();
-    return next;
+  async setMetaLordPaused(paused: boolean): Promise<import("./metalord").MetaLordConfig> {
+    if (!paused && this.metaLordConfig().enabled) return (await this.toggleMetaLord(true)).config;
+    return this.saveMetaLordConfig({ paused });
   }
 
   setCardMetaLordMuted(task: Task, muted: boolean): void {
     this.mustOwn();
     if (muted) this.clearQueuedMetaLordWatch(task.id);
     this.update(task, { metaLordMuted: muted || undefined });
+    if (!muted) {
+      this.scheduleMetaLord(task, this.statusOf(task));
+    }
   }
 
   resetCardMetaLord(task: Task): void {
     this.mustOwn();
-    this.metaLordNotified.delete(task.id);
-    this.update(task, { metaLordState: undefined });
+    this.clearQueuedMetaLordWatch(task.id);
+    this.loadNotifications();
+    if (this.notified.delete(`metalord:${task.id}`)) this.saveNotifications();
+    const outstanding = pendingMetaLordDelivery(task.metaLordDelivery) ? task.metaLordDelivery : undefined;
+    this.update(task, { metaLordState: undefined, metaLordRetry: undefined, metaLordUserStopped: undefined, metaLordDelivery: outstanding });
+    this.scheduleMetaLord(task, this.statusOf(task));
+    if (task.metaLordReopenedAt && !task.metaLordMuted && !task.cancelled && task.status === "review") {
+      const cfg = this.metaLordConfig(), ml = this.metaLordCard();
+      if (!ml || !cfg.enabled || cfg.paused || (!cfg.includeGoverned && (orchestratorMod().governedRootOf(task, this.tasks) || orchestratorMod().governedBelow(task, this.tasks)))) return;
+      this.queueNotice(ml.id, `metalord-reopen:${task.id}`, `the user requested a read-only review of reopened card ${task.id} ("${task.title}"). Read the card and report what is needed to resume it. Its old turn is already finished. Wait for a fresh instruction before acting.`);
+      this.saveNotifications();
+      this.deliverNotices(ml.id);
+    }
   }
 
-  async sendToMetaLord(text: string): Promise<void> {
+  /** Only UI-authored or signed operator input reaches this audit trail. Worker output and monitor assertions never enter it. */
+  private recordMetaLordUserInstruction(task: Task, text: string, source: "monitor-chat" | "operator-send") {
+    metalordMod().appendMetaLordLog(this.dir, {
+      at: new Date().toISOString(), cardId: task.id, cardTitle: task.title,
+      kind: "action", event: "user-instruction", instructionSource: source,
+      instructionHash: crypto.createHash("sha256").update(text).digest("hex"),
+      summary: source === "monitor-chat" ? "the user wrote in Meta Lord chat" : "Operator sent an instruction to this card",
+      detail: text.length <= 320 ? text : text.slice(0, 320) + "…",
+    });
+  }
+
+  async sendToMetaLord(text: string, typed = false): Promise<void> {
     this.mustOwn();
     const trimmed = text.trim();
     if (!trimmed) throw new Error("Message cannot be empty.");
     const cfg = this.metaLordConfig();
     const card = this.metaLordCard();
     if (!card) throw new Error("Meta Lord is not active yet. Turn Meta Lord on first.");
-    if (cfg.enabled && !this.live().includes(card.id) && !this.isStarting(card.id)) {
+    if (typed) this.recordMetaLordUserInstruction(card, trimmed, "monitor-chat");
+    if (cfg.enabled && !cfg.paused && !this.live().includes(card.id) && !this.isStarting(card.id)) {
       await this.ensureMetaLordSessionRunning(card, trimmed);
       return;
     }
@@ -15754,7 +15969,130 @@ Done when: ${t.completion?.doneWhen ?? "the listed acceptance checks pass"}`;
     return s?.status !== "busy" && s?.status !== "waiting";
   }
 
-  /** Meta Lord messages still in a card's inbox, taken out with `take` once they reach it. */
+  /** Prompt observed in a native provider conversation which does not produce Entomatical hooks. */
+  private metaLordNativePrompt(task: Task, includeGrokIndex = false): string | undefined {
+    if (task.provider === "antigravity") {
+      const ref = this.agyConversationOf(task);
+      return ref && agyStoreMod().agySinceLastPrompt(ref.store, ref.conv, this.agyHome)?.prompt;
+    }
+    const cwd = task.worktree ?? task.ranIn;
+    if (task.provider === "grok" && task.configDir && cwd)
+      return acpSessionsMod().grokLastUserPrompt(task.configDir, cwd, task.providerPanel?.conversation ?? task.sessionId, includeGrokIndex);
+    return undefined;
+  }
+
+  private async queueMetaLordContinuation(task: Task, instruction: string, id: string, sender: string, senderSession: string | null): Promise<Record<string, unknown>> {
+    if (task.status !== "review") return { error: "Send a continuation only after the worker has ended its turn in Review." };
+    const question = this.metaLordClosingQuestion(task);
+    if (!metalordQuestionMod().meaningfulContinuation(instruction, question)) return { error: "Send a meaningful instruction or a choice the worker offered." };
+    const text = this.codexAttachments(task, instruction.trim());
+    const prev = task.metaLordDelivery;
+    const session = task.providerPanel?.conversation ?? task.agyTerminal?.conversation ?? task.sessionId;
+    const turns = this.prompts(task, 0);
+    const priorPrompt = this.metaLordNativePrompt(task);
+    const turn = JSON.stringify([session, turns.length, task.statusAt, orchestratorMod().settleKey(this.statusOf(task))]);
+    if (prev && (prev.id === id || pendingMetaLordDelivery(prev) || prev.turn === turn && prev.text === text)) {
+      metalordMod().appendMetaLordLog(this.dir, { at: new Date().toISOString(), cardId: task.id, cardTitle: task.title,
+        kind: "action", event: "duplicate-suppressed", summary: "Continuation already recorded for this turn", detail: prev.state });
+      return prev.text !== text && pendingMetaLordDelivery(prev)
+        ? { error: `Another continuation is ${prev.state} on ${task.title}. Read its next turn first.` }
+        : { ok: true, queued: prev.state === "queued", state: prev.state, note: `Existing continuation: ${prev.state}. ${prev.reason ?? ""}`.trim() };
+    }
+    const refusal = this.metaLordRetryRefusal(task);
+    if (refusal) return { error: refusal };
+    const obstacle = this.metaLordRetryKey(task);
+    const delivery: MetaLordDelivery = { id, sender, senderSession, turn, text, at: Date.now(), state: "queued", before: turns.length, attempts: 0, obstacle,
+      session, priorPrompt: priorPrompt && councilMod().sha(priorPrompt), question, questionAt: question ? task.statusAt : undefined };
+    this.clearQueuedMetaLordWatch(task.id);
+    this.update(task, { metaLordDelivery: delivery });
+    await this.dispatchMetaLordContinuation(task);
+    const current = task.metaLordDelivery;
+    if (!current || current.id !== id) return { ok: false, note: "The continuation was withdrawn while sending." };
+    return { ok: true, queued: current.state === "queued", state: current.state,
+      note: `Continuation ${current.state} for ${task.title}. ${current.reason ?? ""}`.trim() };
+  }
+
+  private setMetaLordDelivery(task: Task, state: MetaLordDelivery["state"], reason: string, extra: Partial<MetaLordDelivery> = {}) {
+    const prev = task.metaLordDelivery!;
+    const acknowledged = state === "acknowledged";
+    const supervisor = acknowledged ? this.metaLordCard() : undefined;
+    const supervision = task.metaLordState ?? { rounds: 0 };
+    this.runBatchedSaves(() => {
+      this.update(task, { metaLordDelivery: { ...prev, state, reason, ...extra },
+        ...(supervisor && orchestratorMod().isOwn(supervisor, task, this.tasks) ? { followUps: (task.followUps ?? 0) + 1, deliveryReady: undefined, reported: undefined } : {}),
+        ...(acknowledged ? { metaLordState: { ...supervision, rounds: supervision.rounds + 1, parkedKey: undefined, lastNote: prev.text.slice(0, 200), lastAt: new Date().toISOString() } } : {}) });
+      if (acknowledged) this.acknowledgeMetaLordRetry(task, prev.obstacle);
+    });
+    metalordMod().appendMetaLordLog(this.dir, { at: new Date().toISOString(), cardId: task.id, cardTitle: task.title,
+      kind: state === "failed" ? "error" : "nudge", round: task.metaLordState?.rounds ?? 0, question: prev.question, questionAt: prev.questionAt,
+      ...(acknowledged ? { event: "delivery-acknowledged" as const } : {}),
+      summary: `Continuation ${state} · ${reason}`, detail: prev.text.slice(0, 1200) });
+  }
+
+  /** Check persistent evidence before retrying. A recovered "sending" is ambiguous and never automatically replayed. */
+  private reconcileMetaLordDelivery(task: Task): void {
+    const d = task.metaLordDelivery;
+    if (!d || (!pendingMetaLordDelivery(d) && d.state !== "failed")) return;
+    const session = task.providerPanel?.conversation ?? task.agyTerminal?.conversation ?? task.sessionId;
+    if (task.cancelled || task.status === "done" || task.metaLordMuted || task.metaLordUserStopped || (d.session && session && session !== d.session)) {
+      this.setMetaLordDelivery(task, "superseded", "Card, session, or supervision changed.");
+      return;
+    }
+    const observed = this.events(task.id).filter(e => e.t >= d.at && e.agent_id === undefined && (!d.session || !e.session_id || e.session_id === d.session))
+      .map(userSubmission).filter((p): p is string => !!p);
+    if (!observed.length) observed.push(...this.prompts(task, 0).slice(d.before).map(p => p.text));
+    if (!observed.length) {
+      const native = this.metaLordNativePrompt(task);
+      if (native && councilMod().sha(native) !== d.priorPrompt) observed.push(native);
+    }
+    if (observed.length) {
+      const expected = d.labelled ? metaLordWorkerPrompt(d.text) : d.text;
+      const actualHash = d.wireHash && councilMod().sha(observed[0].replace(/\r\n/g, "\n").trim());
+      if (d.attempts && (metaLordPromptMatches(expected, observed[0]) || !!d.wireHash && d.wireHash === actualHash)) this.setMetaLordDelivery(task, "acknowledged", "Worker started the matching turn.");
+      else this.setMetaLordDelivery(task, "superseded", "A different prompt started the next turn.");
+      return;
+    }
+    if (d.state === "failed") return;
+    if (d.state !== "queued") {
+      if (Date.now() >= (d.retryAt ?? d.at + 120_000)) this.setMetaLordDelivery(task, "failed", "No matching worker turn observed. Review again after checking the session.");
+      return;
+    }
+    if (Date.now() >= (d.retryAt ?? 0) && task.status === "review")
+      void this.dispatchMetaLordContinuation(task).catch(e => console.error("Entomatical: continuation dispatch", e));
+  }
+
+  private async dispatchMetaLordContinuation(task: Task) {
+    const d = task.metaLordDelivery;
+    if (!d || d.state !== "queued") return;
+    const cfg = this.metaLordConfig();
+    if (!cfg.enabled || cfg.paused || task.status !== "review") return;
+    const refusal = this.metaLordDispatchRefusal(task, d);
+    if (refusal) { this.setMetaLordDelivery(task, "superseded", refusal); return; }
+    this.update(task, { metaLordDelivery: { ...d, labelled: true, state: "sending", attempts: d.attempts + 1, retryAt: Date.now() + 120_000 } });
+    const workerPrompt = metaLordWorkerPrompt(d.text);
+    const forget = this.recordBoardPrompt(task, workerPrompt);
+    try {
+      const sent = await this.deliverMetaLordMessage(task, workerPrompt, true);
+      if (this.disposed || !this.isOwner() || task.metaLordDelivery?.id !== d.id || task.metaLordDelivery.state !== "sending") return;
+      if (!sent) throw new Error("Worker has no available input route.");
+      this.setMetaLordDelivery(task, "sent", "Waiting for the worker to start this turn.");
+    } catch (error) {
+      if (this.disposed || !this.isOwner() || task.metaLordDelivery?.id !== d.id || task.metaLordDelivery.state !== "sending") return;
+      forget();
+      const reason = error instanceof Error ? error.message : String(error);
+      if (d.attempts >= 2) this.setMetaLordDelivery(task, "failed", reason);
+      else this.setMetaLordDelivery(task, "queued", reason, { retryAt: Date.now() + 30_000 * (d.attempts + 1) });
+    }
+  }
+
+  private metaLordDispatchRefusal(task: Task, d: MetaLordDelivery): string | undefined {
+    if (task.metaLordDelivery?.id !== d.id || this.metaLordCard()?.id !== d.sender || this.completing.has(task.id) || this.metaLordFinishing.has(task.id))
+      return "The supervisor, continuation, or card changed.";
+    return this.refusalOf({ v: 1, op: "send", by: d.sender, session: d.senderSession, id: task.id, nonce: d.id, text: d.text, at: new Date(d.at).toISOString() }, true)
+      ?? this.metaLordRetryRefusal(task);
+  }
+
+  /** Meta Lord messages still in a card's legacy inbox, taken out with `take` once they reach it. */
   private queuedMetaLordMessages(id: string): { texts: string[]; take: () => void } {
     this.loadNotifications();
     const box = this.pendingNotices.get(id);
@@ -15771,38 +16109,59 @@ Done when: ${t.completion?.doneWhen ?? "the listed acceptance checks pass"}`;
   }
 
   /** Reopens an idle panel card with its queued Meta Lord messages (and `text`, if any) as its next prompt. False when it cannot. */
-  private async promptIdlePanel(target: Task, text?: string): Promise<boolean> {
+  private async promptIdlePanel(target: Task, text?: string, legacyIncluded = false): Promise<boolean> {
     if (!this.metaLordDeliverClosed || !this.idlePanelSession(target)) return false;
     const queued = this.queuedMetaLordMessages(target.id);
-    const prompt = [...queued.texts, text].filter((t): t is string => !!t?.trim()).join("\n\n");
+    const prior = legacyIncluded ? "" : [...new Set(queued.texts)].join("\n\n");
+    const prompt = [prior && !target.metaLord ? metaLordWorkerPrompt(prior) : prior, text].filter(Boolean).join("\n\n");
     if (!prompt) return false;
     await this.metaLordDeliverClosed(target, prompt);
-    queued.take();
+    if (!legacyIncluded) queued.take(); // the caller acknowledges exactly the keys it delivered
     return true;
   }
 
   /** True when the text reached the card's session; false when it waits in the card's inbox. */
-  private async deliverMetaLordMessage(target: Task, text: string): Promise<boolean> {
-    const queued = this.queuedMetaLordMessages(target.id);
-    const combinedRaw = [...queued.texts, text].filter((s) => !!s?.trim()).join("\n\n");
-    const combined = this.codexAttachments(target, combinedRaw);
+  private async deliverMetaLordMessage(target: Task, text: string, tracked = false): Promise<boolean> {
+    // New continuations carry one instruction and a matching receipt. Old inbox entries drain through their existing route.
+    const queued = tracked ? { texts: [], take() {} } : this.queuedMetaLordMessages(target.id);
+    const combinedRaw = [...new Set([...queued.texts, text].filter((s) => !!s?.trim()))].join("\n\n");
+    const combined = this.codexAttachments(target, tracked || target.metaLord ? combinedRaw : metaLordWorkerPrompt(combinedRaw));
     const single = this.codexAttachments(target, text);
+    const receipt = tracked ? target.metaLordDelivery : undefined;
+    const stillAuthorized = receipt ? (wirePrompt?: string) => {
+      if (target.metaLordDelivery?.id !== receipt.id || target.metaLordDelivery.state !== "sending") throw new Error("Continuation was withdrawn.");
+      this.reconcileMetaLordDelivery(target);
+      const reason = target.metaLordDelivery?.state !== "sending" ? "Continuation was withdrawn." : this.metaLordDispatchRefusal(target, receipt);
+      if (reason) throw new Error(reason);
+      if (wirePrompt && wirePrompt !== combined) {
+        const wireHash = councilMod().sha(wirePrompt.replace(/\r\n/g, "\n").trim());
+        const generated = target.boardPrompts?.findLast(p => !p.wrapped && p.hash === councilMod().sha(sessionsMod().typedText(combined).trim()));
+        this.update(target, { metaLordDelivery: { ...target.metaLordDelivery!, wireHash },
+          ...(generated ? { boardPrompts: target.boardPrompts!.map(p => p === generated ? { ...p, wrapped: councilMod().sha(sessionsMod().typedText(wirePrompt).trim()) } : p) } : {}) });
+      }
+    } : undefined;
     if (target.providerPanel && !target.cardTerminalStarted) {
       try {
-        await this.sendToProviderPanel(target, combined);
+        await this.sendToProviderPanel(target, combined, stillAuthorized);
         queued.take();
         return true;
-      } catch {
+      } catch (error) {
+        if (tracked) throw error;
+        this.queueNotice(target.id, `metalord-msg:${Date.now()}:${crypto.randomUUID()}`, single);
         return false;
       }
     }
     if (this.idlePanelSession(target)) {
-      try { if (await this.promptIdlePanel(target, single)) return true; } catch { /* queued below */ }
+      try {
+        if (this.metaLordDeliverClosed) { await this.metaLordDeliverClosed(target, combined, stillAuthorized); queued.take(); return true; }
+      } catch (error) { if (tracked) throw error; }
     }
     if (this.cardTerminals.has(target.id) && !this.terminal(target) && this.cardTerminals.takesInput(target.id)) {
       const clean = combined.replace(/\u001b/g, "");
+      stillAuthorized?.();
       this.cardTerminals.write(target.id, clean.includes("\n") ? `\u001b[200~${clean}\u001b[201~` : clean);
       await sleep(200);
+      stillAuthorized?.();
       if (this.cardTerminals.has(target.id) && this.cardTerminals.takesInput(target.id)) {
         this.cardTerminals.write(target.id, "\r");
         this.turnTyped(target);
@@ -15811,67 +16170,74 @@ Done when: ${t.completion?.doneWhen ?? "the listed acceptance checks pass"}`;
       }
     } else if (this.panelControlsCard(target) || this.terminal(target)) {
       try {
-        await this.send(target, combined, true);
+        await this.send(target, combined, true, undefined, stillAuthorized);
         queued.take();
         return true;
-      } catch {
+      } catch (error) {
+        if (tracked) throw error;
         // Terminal busy or waiting on prompt: queue notice so deliverNotices retries as soon as idle.
       }
     } else if ((target.provider === "antigravity" || target.provider === "grok") && target.cardTerminalStarted && !this.live().includes(target.id)) {
       try {
-        await this.startCardTerminal(target, true, undefined, combined);
+        await this.startCardTerminal(target, true, combined, stillAuthorized);
         queued.take();
         return true;
-      } catch {
+      } catch (error) {
+        if (tracked) throw error;
         // Fall through to managed follow-up or durable inbox notice.
       }
     } else if (target.sessionId && (target.headless || target.openedBy || target.watchedBy || target.orchestrator || target.provider === "grok" || target.provider === "antigravity")) {
       try {
-        await this.followUpManaged(target, combined, true);
+        await this.followUpManaged(target, combined, true, stillAuthorized);
         queued.take();
         return true;
-      } catch {
+      } catch (error) {
+        if (tracked) throw error;
         // Fall through to closed-card resume or queued delivery.
       }
     }
     if (!this.live().includes(target.id) && target.sessionId) {
       try {
         if (this.metaLordDeliverClosed) {
-          await this.metaLordDeliverClosed(target, combined);
+          await this.metaLordDeliverClosed(target, combined, stillAuthorized);
           queued.take();
           return true;
         }
         if (!target.providerPanel) {
-          (await this.resume(target, combined))?.show(false);
+          (await this.resume(target, combined, stillAuthorized))?.show(false);
           queued.take();
           return true;
         }
-      } catch {
+      } catch (error) {
+        if (tracked) throw error;
         // Fall through to durable inbox notice if reopening/resuming fails.
       }
     }
     if (target.status === "queued" && !target.sessionId && !target.providerPanel && !target.cardTerminalStarted && !this.live().includes(target.id)) {
+      if (tracked) throw new Error("The worker no longer has a settled turn.");
+      // promptFor includes the durable inbox once at launch. A failed launch leaves the same entry for the next attempt.
+      if (!queued.texts.includes(single)) this.queueNotice(target.id, `metalord-msg:${crypto.randomUUID()}`, single);
+      const startup = this.queuedMetaLordMessages(target.id);
       try {
-        const nextPrompt = target.prompt?.trim() ? `${target.prompt.trim()}\n\n${combined}` : combined;
-        this.update(target, { prompt: nextPrompt });
         if (this.isManaged(target)) await this.startManaged(target);
         else if (target.provider === "grok" || target.provider === "antigravity") await this.startCardTerminal(target, false);
         else await this.start(target);
-        queued.take();
+        startup.take();
         return true;
       } catch {
-        // Fall through to durable inbox notice.
+        return false;
       }
     }
+    if (tracked) return false;
     this.queueNotice(target.id, `metalord-msg:${Date.now()}:${crypto.randomUUID().slice(0, 6)}`, single);
     this.deliverNotices(target.id);
     return false;
   }
 
-  async buildCardReadPacket(target: Task, turns = 5): Promise<{ packet: Record<string, unknown>; text: string }> {
+  async buildCardReadPacket(target: Task, turns?: number): Promise<{ packet: Record<string, unknown>; text: string }> {
     const cfg = this.metaLordConfig();
-    const acceptedDiffs = cfg.autoAcceptDiffs ? await this.acceptPendingDiffs(target) : false;
-    const exchanges = this.prompts(target, 12_000).slice(-Math.max(1, Math.min(20, turns)));
+    const expanded = turns !== undefined;
+    const exchanges = this.prompts(target, 12_000).slice(-Math.max(1, Math.min(20, turns ?? 1)));
     let lastReply = this.finalReply(target);
     let sinceLastPrompt: { prompt?: string; output: string; errors: string[]; waiting?: string; activity?: string } | undefined;
     let agyRunning: boolean | undefined;
@@ -15882,7 +16248,7 @@ Done when: ${t.completion?.doneWhen ?? "the listed acceptance checks pass"}`;
         const agy = agyStoreMod();
         agyRunning = agy.agyConversationRunning(ref.store, ref.conv, this.agyHome);
         sinceLastPrompt = agy.agySinceLastPrompt(ref.store, ref.conv, this.agyHome);
-        agyArtifacts = agy.agyBrainArtifacts(ref.store, ref.conv, this.agyHome);
+        if (expanded) agyArtifacts = agy.agyBrainArtifacts(ref.store, ref.conv, this.agyHome);
         if (!lastReply) lastReply = sinceLastPrompt?.output ?? agy.agyLastAssistantMessage(ref.store, ref.conv, this.agyHome);
       }
     } else if (!lastReply && target.provider === "grok" && target.worktree && target.configDir) {
@@ -15893,21 +16259,26 @@ Done when: ${t.completion?.doneWhen ?? "the listed acceptance checks pass"}`;
       const out = (latestEx?.reply || lastReply || "").trim();
       if (out) sinceLastPrompt = { ...(latestEx?.text ? { prompt: latestEx.text } : {}), output: out, errors: [] };
     }
-    const screen = this.cardTerminals.screen(target.id, 100)?.text;
+    const screen = expanded ? this.cardTerminals.screen(target.id, 100)?.text : undefined;
     let gitStatus = "";
     let diffStat = "";
-    if (target.worktree && fs.existsSync(target.worktree)) {
-      gitStatus = await gitMod().git(target.worktree, ["status", "--short"]).catch(() => "");
-      diffStat = await gitMod().git(target.worktree, ["diff", "--stat"]).catch(() => "");
+    if (expanded && target.worktree && fs.existsSync(target.worktree)) {
+      gitStatus = await gitMod().git(target.worktree, ["status", "--short"]).catch(() => "(git status unavailable)");
+      diffStat = await gitMod().git(target.worktree, ["diff", "--stat"]).catch(() => "(git diff unavailable)");
     }
     const dt = this.metaLordDeferredTests();
     const isLive = this.live().includes(target.id) || agyRunning === true;
+    const lastActivityAt = target.status === "running" ? this.lastActivityAt(target) : undefined;
+    const quietMinutes = lastActivityAt ? Math.max(0, Math.floor((Date.now() - lastActivityAt) / 60_000)) : undefined;
+    const closingOffer = this.metaLordClosingQuestion(target);
+    const latestPrompt = sinceLastPrompt?.prompt || exchanges.at(-1)?.text;
     const finishing = this.completing.has(target.id) || this.metaLordFinishing.has(target.id);
     const packet = {
       id: target.id,
       title: target.title,
       status: target.cancelled ? "cancelled" : target.status,
       live: isLive,
+      ...(lastActivityAt ? { lastActivityAt, quietMinutes } : {}),
       finishing,
       merged: !!target.merged,
       agyRunning: agyRunning ?? null,
@@ -15916,12 +16287,16 @@ Done when: ${t.completion?.doneWhen ?? "the listed acceptance checks pass"}`;
       account: target.account ?? null,
       model: target.sentModel ?? target.model ?? null,
       asks: !!target.asks,
+      closingQuestion: closingOffer ?? null,
+      userStopped: !!target.metaLordUserStopped,
+      reopenedAt: target.metaLordReopenedAt ?? null,
+      delivery: target.metaLordDelivery ? { state: target.metaLordDelivery.state, reason: target.metaLordDelivery.reason, text: target.metaLordDelivery.text } : null,
       interrupted: !!target.interrupted,
       launchError: target.launchError ?? null,
-      acceptedDiffs,
+      acceptedDiffs: false,
       checks: target.checks ? { status: target.checks.status, error: target.checks.error ?? null, commands: target.completion?.commands ?? [] } : null,
       metaLordState: target.metaLordState ?? { rounds: 0 },
-      deferredTests: { count: dt.entries.length, threshold: cfg.deferredTestThreshold, entries: dt.entries },
+      deferredTests: { count: dt.entries.length, threshold: cfg.deferredTestThreshold, ...(expanded ? { entries: dt.entries } : {}) },
       prompt: target.prompt,
       turns: exchanges,
       sinceLastPrompt: sinceLastPrompt ?? null,
@@ -15939,35 +16314,145 @@ Done when: ${t.completion?.doneWhen ?? "the listed acceptance checks pass"}`;
     ].filter(Boolean).join(", ");
     const parts = [
       `Card ${target.id} "${target.title}" (${stateFlags}; ${packet.provider}${packet.model ? ` · ${packet.model}` : ""}${packet.account ? ` · ${packet.account}` : ""})`,
-      `Meta Lord rounds: ${target.metaLordState?.rounds ?? 0}${target.metaLordState?.lastNote ? ` | Last note: ${target.metaLordState.lastNote}` : ""} | Deferred tests: ${dt.entries.length}/${cfg.deferredTestThreshold}${acceptedDiffs ? " | Auto-accepted Antigravity diffs" : ""}`,
-      `Original prompt:\n${target.prompt}`,
-      sinceLastPrompt
-        ? `Output since last prompt:\n${sinceLastPrompt.output.slice(0, 12_000)}${sinceLastPrompt.activity && !sinceLastPrompt.output.includes(sinceLastPrompt.activity) ? `\nActivity: ${sinceLastPrompt.activity}` : ""}${sinceLastPrompt.waiting ? `\nWaiting on user/approval: ${sinceLastPrompt.waiting}` : ""}${sinceLastPrompt.errors.length ? `\nErrors:\n${sinceLastPrompt.errors.join("\n")}` : ""}`
+      closingOffer ? `Closing question from the settled worker turn:\n${closingOffer}` : "",
+      packet.userStopped ? "the user stopped this card." : "",
+      target.status === "running" ? (quietMinutes === undefined ? "Running. Activity time is unavailable."
+        : `Running. Last observed activity ${quietMinutes} min ago. Inspect the live session for progress before intervening.`) : "",
+      packet.delivery ? `Continuation ${packet.delivery.state}: ${packet.delivery.text}${packet.delivery.reason ? ` (${packet.delivery.reason})` : ""}` : "",
+      packet.launchError ? `Launch error: ${packet.launchError}` : "",
+      packet.interrupted ? "Interrupted" : "",
+      sinceLastPrompt?.waiting ? `Provider waiting: ${sinceLastPrompt.waiting}` : "",
+      sinceLastPrompt?.errors.length ? `Provider errors: ${sinceLastPrompt.errors.join("\n")}` : "",
+      `Original goal:\n${metalordMod().readExcerpt(target.prompt, expanded ? 12000 : 1200)}`,
+      latestPrompt && latestPrompt !== target.prompt
+        ? `Latest prompt:\n${metalordMod().readExcerpt(latestPrompt, expanded ? 4000 : 1000)}` : "",
+      `Latest reply:\n${metalordMod().readExcerpt(lastReply || sinceLastPrompt?.output || "(no recorded reply)", expanded ? 6000 : 1800)}`,
+      target.metaLordState?.lastNote ? `Last supervision note: ${target.metaLordState.lastNote}` : "",
+      expanded && sinceLastPrompt?.output && sinceLastPrompt.output !== lastReply
+        ? `Output since last prompt:\n${metalordMod().readExcerpt(sinceLastPrompt.output, 12000)}` : "",
+      expanded && exchanges.length > 1
+        ? `Earlier turns:\n${exchanges.slice(0, -1).map(x => `Prompt: ${metalordMod().readExcerpt(x.text, 1200)}\nReply: ${metalordMod().readExcerpt(x.reply ?? "(no recorded reply)", 2400)}`).join("\n\n")}`
         : "",
-      exchanges.length
-        ? `Recent turns (${exchanges.length}):\n${exchanges.map((x, i) => `--- Turn ${i + 1} ---\nPrompt: ${x.text.slice(0, 1200)}\nReply: ${(x.reply ?? "(no recorded reply)").slice(0, 2400)}`).join("\n")}`
-        : "",
-      lastReply && lastReply !== sinceLastPrompt?.output ? `Full last reply:\n${lastReply.slice(0, 6000)}` : "",
       agyArtifacts.length ? `Antigravity brain files:\n${agyArtifacts.join("\n")}` : "",
       screen ? `Terminal screen tail:\n${screen}` : "",
       packet.checks ? `Checks (${packet.checks.commands.join(", ") || "none"}): ${packet.checks.status}${packet.checks.error ? ` — ${packet.checks.error}` : ""}` : "",
+      expanded && dt.entries.length ? `Deferred verification:\n${dt.entries.map(entry => `- ${entry.cardTitle}: ${entry.reason}`).join("\n")}` : "",
       gitStatus ? `Git status:\n${gitStatus}` : "",
       diffStat ? `Git diff --stat:\n${diffStat}` : "",
     ].filter(Boolean);
     return { packet, text: parts.join("\n\n") };
   }
 
-  /** Serializes Meta Lord Finish runs on this repository so concurrent finishes never collide on git locks. */
-  private enqueueMetaLordFinish(target: Task, metaLordId: string): void {
-    this.metaLordFinishing.add(target.id);
-    this.clearQueuedMetaLordWatch(target.id);
-    this.metaLordFinishChain = this.metaLordFinishChain
-      .then(() => this.runMetaLordFinish(target, metaLordId))
-      .catch((e) => console.error("Entomatical: Meta Lord finish queue", e))
-      .finally(() => { this.metaLordFinishing.delete(target.id); });
+  /** Pin the turn, the assignment and the evidence used to decide to close it. Finish progress may update updatedAt. */
+  private metaLordCompletionKey(t: Task): string {
+    const lastTurn = this.cardSummary(t).tailMainEvents.findLast(e => e.hook_event_name === "Stop" || e.hook_event_name === "UserPromptSubmit");
+    const followUps = this.reviewFollowUps(t, 0);
+    return JSON.stringify([t.sessionId, t.statusAt, t.prompt, lastTurn?.t, t.branch, t.worktree, t.openedBy, t.governedBy,
+      t.account, t.provider, t.reviewScope, followUps.length, followUps.at(-1), t.checks, t.completion, t.doneEvidence,
+      t.doneReview?.at, t.metaLordDelivery?.id, t.metaLordDelivery?.state, t.metaLordState?.parkedKey, t.metaLordState?.parkReason,
+      t.metaLordState?.lastNote, t.metaLordState?.outcomeEvidence]);
   }
 
-  private async runMetaLordFinish(target: Task, metaLordId: string): Promise<void> {
+  private metaLordOutcomeReceipt(target: Task, req: Request): string {
+    if (target.merged && target.cleanup) return `Cleaning up ${target.cleanup.sha} delivered to ${target.cleanup.into}.`;
+    if (req.outcomeEvidence) return req.outcomeEvidence;
+    if (target.metaLordState?.parkedKey && target.metaLordState.parkReason === "ready" && target.metaLordState.outcomeEvidence) return target.metaLordState.outcomeEvidence;
+    return target.doneReview?.verdict === "done" && !target.doneReview.workedAfter ? target.doneReview.explanation || target.doneReview.file : (target.completion?.doneWhen || "All recorded Done when conditions verified.");
+  }
+
+  private async metaLordCompletionProblem(target: Task, key: string, req: Request): Promise<string | undefined> {
+    const current = () => {
+      this.mustOwnActive();
+      if (target.metaLordReopenedAt) return "the user reopened this card. Wait for a fresh worker turn before finishing.";
+      if (this.get(target.id) !== target || this.metaLordCompletionKey(target) !== key) return "The card or its latest turn changed. Read it again.";
+      return this.refusalOf(req, true);
+    };
+    const stale = current();
+    if (stale) return stale;
+    const park = target.metaLordState;
+    const parked = !!park?.parkedKey && this.metaLordParkStillApplies(target, orchestratorMod().settleKey(this.statusOf(target)));
+    if (parked && park?.parkReason !== "ready")
+      return `The card is still parked: ${park?.lastNote || "the previous inspection recorded a blocker"}. Resolve the blocker before declaring it ready.`;
+    if (target.status !== "review" || target.cancelled || target.discarded) return "The card has no settled turn ready for completion.";
+    if (target.takeoverAsk || (target.plan?.preview && !target.approved)) return "Resolve the pending approval before closing the card.";
+    if (req.op !== "park" && this.metaLordClosingQuestion(target) &&
+        !(target.metaLordState?.parkReason === "ready" && target.metaLordState.parkedKey === orchestratorMod().settleKey(this.statusOf(target))))
+      return "Handle the worker's closing question first. If it only offers extra work, park as ready and name the completed deliverable.";
+    if (target.interrupted || target.launchError) return target.launchError || "The last turn was interrupted.";
+    const delivery = target.metaLordDelivery;
+    if (pendingMetaLordDelivery(delivery) || (delivery?.state === "failed" && delivery.obstacle === this.metaLordRetryKey(target))) return "The worker has not acknowledged its latest continuation.";
+    const busy = this.busyWith(target);
+    if (busy.length || this.isAgyActivelyRunning(target)) return `The card still has active work: ${busy.join(", ") || "provider turn running"}.`;
+    if (target.stepHold) return target.stepHold;
+    // A merged cleanup retry has no candidate left to validate. All scope and active-work checks still apply.
+    if (target.merged && target.cleanup) return current();
+    if (target.checks?.status === "error" || (target.completion?.commands.length && target.checks?.status !== "complete"))
+      return "The card's acceptance checks have not passed.";
+    if (target.completion?.commands.length && (target.checks?.clean === false || !await this.matchesCheckedRevision(target)))
+      return "The acceptance checks do not cover the current clean revision.";
+    const objective = this.checks.deliveryProblem(target) || await this.evidenceProblem(target);
+    if (objective) return objective;
+    if (target.orchestrator && !target.deliveryReady) return "The coordinator has not declared its result ready.";
+    if (target.planStep && (target.workflow?.outcome !== "accepted" || !target.integrated)) return "The step has not been accepted and integrated.";
+    const review = target.doneReview;
+    if (review && !review.workedAfter && review.verdict !== "done") return "The card's latest Done review has unresolved findings.";
+    const { packet } = await this.buildCardReadPacket(target);
+    const output = packet.sinceLastPrompt as { output?: string; waiting?: string; errors?: string[] } | null;
+    const exchange = (packet.turns as Exchange[] | undefined)?.at(-1);
+    if (exchange?.replyStatus === "partial") return "The worker's latest result is partial. Wait for a completed turn.";
+    if (output?.waiting) return "The provider is waiting for an answer.";
+    if (output?.errors?.length) return `The worker reported an unresolved error: ${output.errors[0]}`;
+    const reported = output?.output || String(packet.lastReply ?? "");
+    if (reported && target.prompt) {
+      const goals = [target.reviewPromptText ?? target.prompt, ...(target.reviewScope?.additions ?? []), ...this.reviewFollowUps(target, 0),
+        ...(target.reviewScope?.waivers ?? []).map(w => "Waive " + w.condition)];
+      const shortfall = metalordTargetMod().numericalOutcomeProblem(goals, reported);
+      if (shortfall) return shortfall;
+    }
+    if (!output?.output?.trim() && !packet.lastReply && !target.merged && !target.deliveryReady && target.checks?.status !== "complete" && !(review?.verdict === "done" && !review.workedAfter))
+      return "There is no worker result or current completion evidence. Check the provider before closing the card.";
+    const excerpt = req.outcomeEvidence || (parked && park?.parkReason === "ready" ? park.outcomeEvidence : undefined);
+    if (excerpt) {
+      const normalize = (value: string) => value.trim().replace(/\s+/g, " ");
+      if (!normalize(output?.output || String(packet.lastReply ?? "")).includes(normalize(excerpt)))
+        return "The cited outcome is absent from the latest worker turn. Read the latest result before closing.";
+    } else if (!(review?.verdict === "done" && !review.workedAfter)) {
+      const conditions = target.completion ? checksMod().conditionEvidence(target, await this.workNow(target)) : [];
+      if (!conditions.length || conditions.some(c => !["pass", "confirmed", "met"].includes(c.state) || c.unclean))
+        return "Cite the outcome meeting the original goal and latest instruction with --evidence \"exact excerpt from the latest worker result\". If the result is incomplete, continue the work.";
+    }
+    if (req.op === "done" && target.worktree && target.branch && !target.merged) {
+      const destination = this.destinationOf(target)?.branch || target.baseBranch || "HEAD";
+      const work = await this.workNow(target);
+      if (!work.clean || !work.head || !await finishMod().isAncestor(this.repo, work.head, destination))
+        return "The card still has undelivered changes. Finish its delivery before marking it Done.";
+    }
+    return current();
+  }
+
+  /** Serializes Meta Lord Finish runs on this repository so concurrent finishes never collide on git locks. */
+  private enqueueMetaLordFinish(target: Task, req: Request, key: string): void {
+    this.metaLordFinishing.add(target.id);
+    this.clearQueuedMetaLordWatch(target.id);
+    this.metaLordFinishChain = this.metaLordFinishChain.then(async () => {
+      let revisit: true | void = undefined;
+      try { revisit = await this.runMetaLordFinish(target, req, key); }
+      finally {
+        this.metaLordFinishing.delete(target.id);
+        const current = revisit === true && this.get(target.id);
+        if (current && !this.disposed) this.scheduleMetaLord(current, this.statusOf(current));
+      }
+    }).catch((e) => console.error("Entomatical: Meta Lord finish queue", e));
+  }
+
+  private async runMetaLordFinish(target: Task, req: Request, key: string): Promise<true | void> {
+    const metaLordId = req.by;
+    const problem = await this.metaLordCompletionProblem(target, key, req);
+    if (problem) {
+      metalordMod().appendMetaLordLog(this.dir, { at: new Date().toISOString(), cardId: target.id, cardTitle: target.title, kind: "action", summary: `Finish deferred: ${problem}` });
+      return true;
+    }
+    const receipt = this.metaLordOutcomeReceipt(target, req);
     const cfg = this.metaLordConfig();
     if (cfg.autoAcceptDiffs) {
       const accepted = await this.acceptPendingDiffs(target);
@@ -15983,8 +16468,14 @@ Done when: ${t.completion?.doneWhen ?? "the listed acceptance checks pass"}`;
     }
     let stage = "Starting Finish";
     const startedAt = Date.now();
-    let lastWarnedAt = 0;
-    const onProgress = (s: string) => { stage = s; };
+    let stageStartedAt = startedAt;
+    let warned = false;
+    const onProgress = (next: string) => {
+      if (next === stage) return;
+      stage = next;
+      stageStartedAt = Date.now();
+      warned = false;
+    };
     const notifyMl = (msg: string) => {
       const ml = this.get(metaLordId) ?? this.metaLordCard();
       if (!ml) return;
@@ -15993,30 +16484,31 @@ Done when: ${t.completion?.doneWhen ?? "the listed acceptance checks pass"}`;
     };
     const latencyIntervalMs = Math.min(60_000, cfg.finishLatencyWarnMs);
     const latencyTimer = setInterval(() => {
-      if (this.disposed) return;
-      const elapsedMs = Date.now() - startedAt;
+      if (this.disposed || warned) return;
+      const elapsedMs = Date.now() - stageStartedAt;
       if (elapsedMs < cfg.finishLatencyWarnMs) return;
-      if (!lastWarnedAt || elapsedMs - lastWarnedAt >= 60_000) {
-        lastWarnedAt = elapsedMs;
-        const secs = Math.round(elapsedMs / 1000);
-        metalordMod().appendMetaLordLog(this.dir, {
-          at: new Date().toISOString(),
-          cardId: target.id,
-          cardTitle: target.title,
-          kind: "error",
-          summary: `Finish slow (${secs}s elapsed at "${stage}")`,
-        });
-        this.metaLordEvents.fire({ kind: "finishLatency", taskId: target.id, title: target.title, stage, elapsedMs });
-        notifyMl(`[Meta Lord Finish Monitor] Card ${target.id} ("${target.title}") Finish has been at "${stage}" for ${secs}s. Check if the session or git process needs intervention.`);
-      }
+      warned = true;
+      const secs = Math.round(elapsedMs / 1000);
+      metalordMod().appendMetaLordLog(this.dir, {
+        at: new Date().toISOString(),
+        cardId: target.id,
+        cardTitle: target.title,
+        kind: "action",
+        summary: `Finish is still at "${stage}" after ${secs}s`,
+      });
+      this.metaLordEvents.fire({ kind: "finishLatency", taskId: target.id, title: target.title, stage, elapsedMs });
+      notifyMl(`[Meta Lord Finish Monitor] Finish is active on "${target.title}" at "${stage}" (${secs}s in this stage). Inspect its last activity if recovery is needed.`);
     }, Math.max(5_000, Math.min(30_000, latencyIntervalMs)));
     latencyTimer.unref?.();
 
+    let changed: string | undefined;
+    const confirm = async () => !(changed = await this.metaLordCompletionProblem(target, key, req));
     const runOnce = async () => {
-      const latest = this.get(target.id) ?? target;
+      if (!(await confirm())) throw new Error(changed);
+      const latest = target;
       const notes = this.metaLordFinishRunner
-        ? await this.metaLordFinishRunner(latest, onProgress)
-        : await this.complete(latest, async () => true, onProgress);
+        ? await this.metaLordFinishRunner(latest, onProgress, confirm)
+        : await this.complete(latest, confirm, onProgress, undefined, undefined, { stopsWork: false });
       if (notes === false) throw new Error("Finish was cancelled.");
       return notes;
     };
@@ -16041,16 +16533,23 @@ Done when: ${t.completion?.doneWhen ?? "the listed acceptance checks pass"}`;
       this.clearQueuedMetaLordWatch(target.id);
       const secs = Math.round((Date.now() - startedAt) / 1000);
       const extra = Array.isArray(notes) && notes.length ? ` (${notes.join(" ")})` : "";
+      if (req.testsSkipped) this.noteMetaLordDeferredTest(target, req.testsSkipped);
       metalordMod().appendMetaLordLog(this.dir, {
         at: new Date().toISOString(),
         cardId: target.id,
         cardTitle: target.title,
         kind: "action",
         summary: `Finished card in ${secs}s${extra}`,
+        detail: receipt,
+        event: "finish-completed",
       });
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       const latest = this.get(target.id);
+      if (changed) {
+        metalordMod().appendMetaLordLog(this.dir, { at: new Date().toISOString(), cardId: target.id, cardTitle: target.title, kind: "action", summary: `Finish deferred: ${changed}` });
+        return true;
+      }
       if (latest?.merged) {
         metalordMod().appendMetaLordLog(this.dir, {
           at: new Date().toISOString(),
@@ -16119,9 +16618,150 @@ Done when: ${t.completion?.doneWhen ?? "the listed acceptance checks pass"}`;
     }
   }
 
+  /** Candidate closing prose only. Dialogs and interrupted or still-active turns have no such request. */
+  metaLordClosingQuestion(task: Task): string | undefined {
+    if (task.status !== "review" || task.metaLordReopenedAt || task.interrupted || task.launchError || task.waitsForReset || task.cancelled
+      || task.takeoverAsk || (task.plan?.preview && !task.approved)) return undefined;
+    const { closingQuestion } = metalordQuestionMod();
+    const summary = this.cardSummary(task);
+    const end = summary.tailMainEvents.findLast(e => eventStatus(e) !== undefined);
+    if (end && ["StopFailure", "Interrupt"].includes(end.hook_event_name ?? "")) return undefined;
+    if (task.provider === "codex") {
+      const file = this.transcriptOf(task);
+      const rollout = file ? codexMod().readRollout(file) : undefined;
+      if (rollout?.turn) return rollout.done ? rollout.closingQuestion : undefined;
+    }
+    if (task.provider === "antigravity") {
+      const ref = this.agyConversationOf(task);
+      if (ref) {
+        const store = agyStoreMod();
+        if (store.agyConversationRunning(ref.store, ref.conv, this.agyHome)) return undefined;
+        const turn = store.agySinceLastPrompt(ref.store, ref.conv, this.agyHome);
+        if (turn) return !turn.waiting && !turn.errors.length ? turn.closingQuestion : undefined;
+      }
+    }
+    if (!task.provider && this.outsidePrompts(task, summary.promptsBare).lastIsOutside) {
+      const file = this.transcriptOf(task);
+      return file ? sessionsMod().lastAssistantText(file, "closing") : undefined;
+    }
+    if (end?.hook_event_name === "Stop" && typeof end.last_assistant_message === "string") return closingQuestion(end.last_assistant_message);
+    if (end && eventStatus(end) !== "review") return undefined;
+    if (task.provider === "grok" && task.worktree && task.configDir) {
+      const acp = acpSessionsMod();
+      const state = acp.grokTerminalStatus(task.configDir, task.worktree);
+      if (state && (state.status !== "review" || state.interrupted)) return undefined;
+      return closingQuestion(acp.grokLastAssistantMessage(task.configDir, task.worktree, process.platform, true) ?? "");
+    }
+    if (!task.provider) {
+      const file = this.transcriptOf(task);
+      return file ? sessionsMod().lastAssistantText(file, "closing") : undefined;
+    }
+    return undefined;
+  }
+
+  /** Project evidence that can actually change the worker's options. A new Stop or a reworded reply alone is not progress. */
+  private metaLordRetryKey(task: Task): string {
+    let revision: string | undefined;
+    if (task.worktree && fs.existsSync(path.join(task.worktree, ".git"))) {
+      try { revision = this.fastGitHead(task.worktree); } catch { /* Other evidence still applies when Git is unavailable. */ }
+    }
+    const dependencies = (task.dependsOn ?? []).map(id => {
+      const dependency = this.get(id);
+      return [id, dependency?.status, dependency?.cancelled, dependency?.discarded, dependency?.launchError];
+    });
+    const followUps = this.reviewFollowUps(task, 0);
+    const question = this.metaLordClosingQuestion(task)?.toLowerCase().replace(/\s+/g, " ").trim();
+    const work = this.summarize(task, "metaLordProgress", events => {
+      const edit = events.findLast(e => e.hook_event_name === "PostToolUse" && /^(?:Write|Edit|MultiEdit|apply_patch)$/i.test(String(e.tool_name)));
+      const todos = events.findLast(e => Array.isArray(e.todos))?.todos;
+      return [edit?.hash, Array.isArray(todos) ? todos.filter(item => item?.status === "completed").map(item => item.content) : undefined];
+    });
+    return councilMod().sha(JSON.stringify([task.sessionId, task.account, task.provider, task.model, task.prompt, task.reviewScope,
+      followUps.length, followUps.at(-1), question, revision, work, task.doneEvidence, task.checks?.status, task.checks?.revision,
+      task.checks?.failure?.command, task.checks?.failure?.exitCode, task.launchError, task.waitsForReset, task.stepHold, dependencies]));
+  }
+
+  private acknowledgeMetaLordRetry(task: Task, key: string): void {
+    const current = this.get(task.id);
+    if (!current) return;
+    const previous = current.metaLordRetry;
+    this.update(current, { metaLordRetry: { key, attempts: previous?.key === key ? previous.attempts + 1 : 1 } });
+  }
+
+  /** Also used at dispatch: direct CLI sends obey the same acknowledged-attempt limit as scheduled decisions. */
+  private metaLordRetryRefusal(task: Task, max = this.metaLordConfig().maxRoundsPerCard): string | undefined {
+    if (task.metaLordReopenedAt) return "the user reopened this card. Resume it with his next instruction.";
+    if (task.metaLordUserStopped) return "This card was stopped. Wait for Resume or Review again.";
+    if (task.repeatStop) return "The board paused this card after repeated identical tool calls. Resume the card to continue.";
+    if (task.waitsForReset && Date.now() < task.waitsForReset.at) return "The provider is waiting for its usage reset.";
+    for (const id of task.dependsOn ?? []) {
+      const dependency = this.get(id);
+      if (!dependency || dependency.status !== "done" || dependency.cancelled || dependency.discarded)
+        return `Waiting for dependency ${dependency?.title ?? id}. Review it before sending the worker a continuation.`;
+    }
+    const retry = task.metaLordRetry;
+    if (!retry) return undefined;
+    const same = this.metaLordRetryKey(task) === retry.key;
+    if (!same || !max || retry.attempts < max) {
+      if (retry.exhausted || !same) this.update(task, { metaLordRetry: same ? { ...retry, exhausted: undefined } : undefined });
+      return undefined;
+    }
+    const reason = `Retry limit reached after ${retry.attempts} acknowledged attempts on the same obstacle. Review again resets this card.`;
+    if (!retry.exhausted) {
+      this.update(task, { metaLordRetry: { ...retry, exhausted: true } });
+      metalordMod().appendMetaLordLog(this.dir, { at: new Date().toISOString(), cardId: task.id, cardTitle: task.title, kind: "action", summary: reason });
+    }
+    return reason;
+  }
+
+  /** Only worker input written after Reopen releases the original completion barrier. */
+  private freshInputAfterReopen(task: Task, at: number): boolean {
+    if (this.summarize(task, "lastUserSubmission", events => events.findLast(e => !e.agent_id && userSubmission(e))?.t ?? 0) > at) return true;
+    if (task.provider === "antigravity") {
+      const ref = this.agyConversationOf(task);
+      return !!ref && (agyStoreMod().agySinceLastPrompt(ref.store, ref.conv, this.agyHome)?.promptAt ?? 0) > at;
+    }
+    if (task.provider === "codex") {
+      const file = this.transcriptOf(task);
+      return !!file && (codexMod().readRollout(file)?.lastUserPromptAt ?? 0) > at;
+    }
+    if (task.provider === "grok") {
+      const text = this.metaLordNativePrompt(task, true);
+      return !!task.metaLordReopenedGrokPrompt && !!text && councilMod().sha(text) !== task.metaLordReopenedGrokPrompt;
+    }
+    return this.outsidePrompts(task, this.cardSummary(task).promptsBare).outside.some(prompt => prompt.at > at);
+  }
+
+  private metaLordWatchOnHold(task: Task): boolean {
+    return !!task.metaLordReopenedAt || !!task.metaLordUserStopped || !!task.repeatStop || pendingMetaLordDelivery(task.metaLordDelivery)
+      || (task.metaLordDelivery?.state === "failed" && task.metaLordDelivery.obstacle === this.metaLordRetryKey(task));
+  }
+
+  private metaLordParkStillApplies(task: Task, settle: string): boolean {
+    const state = task.metaLordState;
+    if (!state?.parkedKey || state.parkedKey !== settle) return false;
+    return state.parkReason !== "provider-blocked" || !state.parkProgress || state.parkProgress === this.metaLordRetryKey(task);
+  }
+
+  /** One durable watch receipt per worker. Changes that genuinely reopen a decision produce a new receipt. */
+  private metaLordWatchTurn(task: Task, settle: string, cfg: import("./metalord").MetaLordConfig): string {
+    const end = this.summarize(task, "metaLordTurnEnd", events => events.findLast(e =>
+      !e.agent_id && (e.hook_event_name === "UserPromptSubmit" || e.hook_event_name === "Stop"
+        || e.hook_event_name === "Interrupt" || e.hook_event_name === "StopFailure" || eventStatus(e) === "needs-input"))?.t);
+    const dependencies = task.dependsOn?.map(id => {
+      const dep = this.get(id);
+      return [id, dep?.status, dep?.cancelled, dep?.discarded, dep?.launchError];
+    });
+    return councilMod().sha(JSON.stringify([task.sessionId, task.providerPanel?.conversation, task.agyTerminal?.conversation,
+      task.statusAt, end, settle, task.launchError, task.waitsForReset, task.account, dependencies, task.reviewScope,
+      cfg.answerClosingQuestions, cfg.continueUnfinished, cfg.autoFinish, cfg.maxRoundsPerCard, cfg.directives]));
+  }
+
   private scheduleMetaLord(t: Task, r: StatusRecord) {
     if (!this.isOwner() || t.metaLord || t.metaLordMuted || t.cancelled || t.status === "done") return;
-    if (r.status !== "review" && r.status !== "needs-input") {
+    if (t.metaLordReopenedAt && this.freshInputAfterReopen(t, t.metaLordReopenedAt))
+      this.update(t, { metaLordReopenedAt: undefined, metaLordReopenedGrokPrompt: undefined });
+    if ((r.status !== "review" && r.status !== "needs-input") || this.metaLordWatchOnHold(t)) {
       this.clearQueuedMetaLordWatch(t.id);
       return;
     }
@@ -16135,9 +16775,10 @@ Done when: ${t.completion?.doneWhen ?? "the listed acceptance checks pass"}`;
     if (!ml || ml.id === t.id) return;
     if (!cfg.includeGoverned && (orchestratorMod().governedRootOf(t, this.tasks) || orchestratorMod().governedBelow(t, this.tasks))) return;
     const key = orchestratorMod().settleKey(r);
-    if (t.metaLordState?.parkedKey === key) return;
-    if (cfg.maxRoundsPerCard > 0 && (t.metaLordState?.rounds ?? 0) >= cfg.maxRoundsPerCard) return;
-    if (this.metaLordNotified.get(t.id) === key) return;
+    if (this.metaLordParkStillApplies(t, key)) return;
+    this.loadNotifications();
+    const guard = `metalord:${t.id}`;
+    if (this.notified.get(guard) === this.metaLordWatchTurn(t, key, cfg)) return;
 
     const existing = this.metaLordTimers.get(t.id);
     if (existing) clearTimeout(existing);
@@ -16147,7 +16788,7 @@ Done when: ${t.completion?.doneWhen ?? "the listed acceptance checks pass"}`;
         if (this.disposed || !this.owned || !this.isOwner()) return;
         const firstCur = this.get(t.id);
         const firstCfg = this.metaLordConfig();
-        if (!firstCur || !firstCfg.enabled || firstCfg.paused || firstCur.metaLordMuted || firstCur.cancelled || firstCur.status === "done") return;
+        if (!firstCur || !firstCfg.enabled || firstCfg.paused || firstCur.metaLordMuted || firstCur.cancelled || firstCur.status === "done" || this.metaLordWatchOnHold(firstCur)) return;
         if ((firstCur.merged && !firstCur.worktree) || this.completing.has(firstCur.id) || this.metaLordFinishing.has(firstCur.id) || this.isAgyActivelyRunning(firstCur)) return;
         let accepted = false;
         if (firstCfg.autoAcceptDiffs && firstCur.provider === "antigravity" && firstCur.providerPanel) {
@@ -16167,17 +16808,22 @@ Done when: ${t.completion?.doneWhen ?? "the listed acceptance checks pass"}`;
           const cur = this.get(t.id);
           const curMl = this.metaLordCard();
           const curCfg = this.metaLordConfig();
-          if (!cur || !curMl || !curCfg.enabled || curCfg.paused || cur.metaLordMuted || cur.cancelled || cur.status === "done") return;
+          if (!cur || !curMl || !curCfg.enabled || curCfg.paused || cur.metaLordMuted || cur.cancelled || cur.status === "done" || this.metaLordWatchOnHold(cur)) return;
+          if (!curCfg.includeGoverned && (orchestratorMod().governedRootOf(cur, this.tasks) || orchestratorMod().governedBelow(cur, this.tasks))) return;
           if (cur.status !== "review" && cur.status !== "needs-input") return;
           if ((cur.merged && !cur.worktree) || this.completing.has(cur.id) || this.metaLordFinishing.has(cur.id) || this.isAgyActivelyRunning(cur)) return;
           const latestRec = this.statusOf(cur);
           const latestKey = orchestratorMod().settleKey(latestRec);
-          if (cur.metaLordState?.parkedKey === latestKey) return;
-          if (curCfg.maxRoundsPerCard > 0 && (cur.metaLordState?.rounds ?? 0) >= curCfg.maxRoundsPerCard) return;
-          if (this.metaLordNotified.get(cur.id) === latestKey) return;
-          this.metaLordNotified.set(cur.id, latestKey);
+          if (this.metaLordParkStillApplies(cur, latestKey)) return;
+          const turn = this.metaLordWatchTurn(cur, latestKey, curCfg);
+          if (this.notified.get(guard) === turn) return;
+          // Even the final permitted attempt can finish the work. Inspect the result, then enforce the cap on the next send.
+          this.metaLordRetryRefusal(cur, curCfg.maxRoundsPerCard);
 
+          const question = this.metaLordClosingQuestion(cur);
+          const priority = !!question && curCfg.answerClosingQuestions;
           const rounds = cur.metaLordState?.rounds ?? 0;
+          const attempts = cur.metaLordRetry?.attempts ?? 0;
           let last = (this.finalReply(cur) ?? latestRec.last ?? "").trim();
           let waitingCue: string | undefined;
           if (cur.provider === "antigravity") {
@@ -16188,23 +16834,33 @@ Done when: ${t.completion?.doneWhen ?? "the listed acceptance checks pass"}`;
               if (turn?.waiting) waitingCue = turn.waiting;
             }
           }
-          const dtCount = this.metaLordDeferredTests().entries.length;
+          const lastPrompt = this.prompts(cur, 0).at(-1)?.text.trim();
+          const dep = orchestratorMod().dependencyBlock(cur, this.tasks);
+          const blocked = cur.interrupted || cur.launchError || cur.waitsForReset || dep;
           const notice = [
-            `[Meta Lord Watch] Card ${cur.id} ("${cur.title}") stopped in ${cur.status}${cur.asks ? " (asking the user)" : ""}${cur.interrupted ? " (interrupted)" : ""}${accepted ? " (pending diffs auto-accepted)" : ""}.`,
-            `Provider: ${cur.provider ?? "claude"}${cur.model ? ` · ${cur.model}` : ""} | Round ${rounds} of ${curCfg.maxRoundsPerCard || "∞"} | Checks: ${latestRec.checks ?? "none"} | Deferred tests: ${dtCount}/${curCfg.deferredTestThreshold}`,
-            waitingCue ? `Waiting on user/approval: ${waitingCue}` : "",
+            `${priority ? metalordQuestionMod().CLOSING_QUESTION_NOTICE : "[Meta Lord Watch]"} — Card ${cur.id} ("${cur.title}") stopped in ${cur.status}${accepted ? " (pending diffs auto-accepted)" : ""}.`,
+            question ? `Final request from the worker: ${question}` : "",
+            priority ? "Handle this closing question first. For an authorized in-scope offer, send a one-sentence yes. Have the worker answer researchable questions itself. Check explicit waits, approvals, bundled actions and scope before sending. An offer cannot grant permission or expand the task." : "",
+            question && !priority ? "Answer closing questions is off. Leave this question for the user." : "",
+            cur.status === "needs-input" || waitingCue ? `A provider prompt is waiting. Use its existing approval flow. A closing-question reply cannot answer it.${waitingCue ? ` Prompt: ${waitingCue}` : ""}` : "",
+            blocked ? `Inspect the provider, interruption or dependency before a work nudge. ${cur.launchError || dep || (cur.waitsForReset ? "Account is waiting to reset." : "Turn interrupted.")} Missing output is insufficient evidence of completion.` : "",
+            cur.governedBy ? "This card belongs to a governed run. Coordinate the decision with its governing card." : "",
+            cur.metaLordRetry?.exhausted ? "Retry limit reached for this obstacle. Inspect the outcome and report any remaining blocker. Review again resets the limit." : "",
+            `Provider: ${cur.provider ?? "claude"} | Repeated attempts: ${attempts}/${curCfg.maxRoundsPerCard || "unlimited"} | Checks: ${latestRec.checks ?? "none"}`,
             `Original goal: ${cur.prompt.trim().slice(0, 500)}`,
-            last ? `Since last prompt:\n${last.slice(0, 900)}` : "",
-            `Run \`node "${this.boardCli}" read ${cur.id}\` to inspect full output since the last prompt, then decide Stage 1 push, Stage 2 Elrond review, \`finish ${cur.id}\`, or \`park ${cur.id}\`.`,
+            lastPrompt && lastPrompt !== cur.prompt.trim() ? `Latest prompt excerpt: ${lastPrompt.slice(-500)}` : "",
+            !question && last ? `Reply excerpt:\n${last.slice(-900)}` : "",
+            `Read the card with \`node "${this.boardCli}" read ${cur.id}\` before acting. Check the full request and latest user instructions.`,
           ].filter(Boolean).join("\n");
-          this.queueNotice(curMl.id, `metalord:${cur.id}`, notice);
+          if (!this.recordNoticesOnce(guard, turn, [curMl.id], guard, notice)) return;
           metalordMod().appendMetaLordLog(this.dir, {
             at: new Date().toISOString(),
             cardId: cur.id,
             cardTitle: cur.title,
             kind: "inspect",
+            ...(question ? { question } : {}),
             round: rounds,
-            summary: `Queued inspection (${cur.status}${cur.asks ? ", asks" : ""}${accepted ? ", accepted diffs" : ""})`,
+            summary: priority ? "Queued closing question first" : `Queued inspection (${cur.status}${accepted ? ", accepted diffs" : ""})`,
           });
           this.deliverNotices(curMl.id);
         });
@@ -16215,8 +16871,10 @@ Done when: ${t.completion?.doneWhen ?? "the listed acceptance checks pass"}`;
   }
 }
 
+const providerTerminalSupervisor = (task: Task) => !!task.metaLord && (task.provider === "grok" || task.provider === "antigravity");
+const grokInTerminalPanel = (task: Task) => task.provider === "grok" && !task.cardTerminal && !task.headless && !task.orchestrator && !task.openedBy && !task.workflow;
+const agyInVsCodeTerminal = (task: Task) => task.provider === "antigravity" && !task.cardTerminal && !task.metaLord;
 /** A card's terminal tab: "En <id>" (Entomatical) since 17 November 2026; "AB <id>" before the rename. */
-const agyInVsCodeTerminal = (task: Task) => task.provider === "antigravity" && !task.cardTerminal;
 export const terminalName = (task: Pick<Task, "id">) => `En ${task.id}`;
 /** True for the card's terminal by its current name or the name it had before the rename, so a card still running is found. */
 export const isCardTerminal = (name: string, task: Pick<Task, "id">) => name === terminalName(task) || name === `AB ${task.id}`;

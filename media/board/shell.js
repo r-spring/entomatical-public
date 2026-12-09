@@ -298,7 +298,7 @@ let renderGlobalSummarySig = "", renderGlobalCardSig = "", renderArchivedSig = "
 function prepareRenderSigs() {
   renderGlobalSummarySig = stateHash([
     !!state.asana, !!state.obsidian, !!state.github?.available, state.contextSource || "", state.orchestratorEnabled !== false,
-    !!state.metaLord?.config?.enabled, state.metaLord?.config?.maxRoundsPerCard || 0,
+    !!state.metaLord?.config?.enabled, !!state.metaLord?.config?.paused, state.metaLord?.config?.maxRoundsPerCard || 0,
     state.providerPanels || null, state.nativePanels || null, state.actionPicks || null,
     state.hostTimezone || "", state.hostTimeOffsets || null,
     typeof activeLimitsKey === "function" ? activeLimitsKey() : "",
@@ -315,6 +315,7 @@ function prepareRenderSigs() {
 function summarySig(t, { kid = false, narrow = false } = {}) {
   const id = t.id;
   let sig = `${taskSig(t)}|${boardUi.sel === id ? 1 : 0}${kid ? 1 : 0}${narrow ? 1 : 0}${isPinned(id) ? 1 : 0}${isStaleCard(t) ? 1 : 0}${renderLiveSet.has(id) ? 1 : 0}${renderOwnSet.has(id) ? 1 : 0}${renderFirstTurnSet.has(id) ? 1 : 0}${renderPanelFirstTurnSet.has(id) ? 1 : 0}|${waitingOn.get(id) || 0}|${startIn.get(id) || ""}|${resumeIn.get(id) || ""}|${renderGlobalSummarySig}`;
+  sig += `|${state.metaLord?.cardCoverage?.[id] || ""}`;
   if (t.status === "running") {
     const qm = quietMinutes(t);
     if (qm >= QUIET_FROM) sig += `|q${qm}`;

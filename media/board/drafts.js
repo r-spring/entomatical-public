@@ -37,7 +37,7 @@ function draftSnapshot() {
     accountsOpen: accountsChoice,
     autoTitle: autoTitle.box.checked,
     planFirst: selectedPlan ? selectedPlan.planFirst : planFirst.box.checked,
-    cardTerminal: selectedPlan ? selectedPlan.cardTerminal : cardTerminal.box.disabled ? cardTerminal.box.dataset.was === "true" : cardTerminal.box.checked,
+    cardTerminal: selectedPlan ? selectedPlan.cardTerminal : cardTerminal.box.checked,
     latestCreate: pendingCreates.size ? latestCreate : undefined,
   };
 }

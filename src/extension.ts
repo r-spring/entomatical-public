@@ -699,8 +699,8 @@ export async function activate(context: vscode.ExtensionContext) {
     }
     // F95 item 5: the per-machine operator token the user's terminal signs with (~/.entomatical/operator-token, mode 600).
     try { operatorMod().ensureOperatorToken(board.operatorTokenFile); } catch (e) { console.error("Entomatical: operator token", e); }
-    board.metaLordDeliverClosed = async (task, prompt) => { await askCard(board, task, prompt); };
-    board.metaLordFinishRunner = async (task, onProgress) => {
+    board.metaLordDeliverClosed = (task, prompt, beforeSend) => askCard(board, task, prompt, beforeSend);
+    board.metaLordFinishRunner = async (task, onProgress, confirm) => {
       const branch = task.branch, reply = board.finalReply(task);
       const reportStep = (text: string) => {
         onProgress(text);
@@ -710,11 +710,11 @@ export async function activate(context: vscode.ExtensionContext) {
       try {
         const notes = await board.complete(
           task,
-          async () => true,
+          confirm,
           reportStep,
           async (t) => { await closeClaudeTab(board, t); },
           undefined,
-          { pick: currentActionPicks().finish },
+          { pick: currentActionPicks().finish, stopsWork: false },
         );
         if (notes === false) throw new Error("Finish was cancelled.");
         const latest = board.get(task.id) ?? task;
@@ -729,14 +729,14 @@ export async function activate(context: vscode.ExtensionContext) {
     if (board.metaLordEvents?.event) context.subscriptions.push(board.metaLordEvents.event(async (ev) => {
       try {
         if (ev.kind === "e2eSuggested") {
-          const pick = await vscode.window.showWarningMessage(
-            `Entomatical Meta Lord: ${ev.count} completed cards noted skipped tests (limit ${ev.threshold}). Time for a full end-to-end test?`,
-            "Start E2E test card",
-            "Reset counter",
+          const pick = await vscode.window.showInformationMessage(
+            `Entomatical Meta Lord: ${ev.count} cards have outstanding verification. The batch is ready for review.`,
+            "Review verification gaps",
+            "Clear verification gaps",
             "Dismiss",
           );
-          if (pick === "Start E2E test card") await startMetaLordE2eCard(board, ev.entries);
-          else if (pick === "Reset counter") board.clearMetaLordDeferredTests();
+          if (pick === "Review verification gaps") await startMetaLordE2eCard(board, ev.entries);
+          else if (pick === "Clear verification gaps") board.clearMetaLordDeferredTests(ev.entries);
         } else if (ev.kind === "finishFailedNeedsHuman") {
           const pick = await vscode.window.showErrorMessage(
             `Entomatical Meta Lord: Finish of "${ev.title}" needs you — ${ev.error}`,
@@ -886,6 +886,7 @@ export async function activate(context: vscode.ExtensionContext) {
     }),
     vscode.window.registerWebviewPanelSerializer(BoardView.tabType, boardView),
     vscode.commands.registerCommand("entomatical.openBoardTab", () => boardView.openTab()),
+    vscode.commands.registerCommand("entomatical.metaLordSettings", () => boardView.boardAction("metaLordSettings")),
     vscode.commands.registerCommand("entomatical.chooseTheme", () => report(chooseTheme(context.extension?.id ?? "r-spring.entomatical"))),
     vscode.commands.registerCommand("entomatical.newTask", () => boardView.boardAction("newTask")),
     vscode.commands.registerCommand("entomatical.searchCards", () => boardView.boardAction("search")),
@@ -1345,6 +1346,8 @@ class BoardView implements vscode.WebviewViewProvider, vscode.WebviewPanelSerial
   private boards = 0; // numbers each board webview, so the sidebar's and the tab's new-task boxes get separate refine tabs
   private view?: vscode.WebviewView;
   private panel?: vscode.WebviewPanel;
+  private readonly readyWebviews = new WeakSet<vscode.Webview>();
+  private pendingSettings?: vscode.Webview | "sidebar";
   private posts = new Set<WebviewClient>();
   private disposed = false;
   private readonly changeSub?: vscode.Disposable;
@@ -1378,12 +1381,20 @@ class BoardView implements vscode.WebviewViewProvider, vscode.WebviewPanelSerial
     const tab = !this.view?.visible ? this.panel : undefined;
     if (tab) tab.reveal(); else if (this.view) this.view.show?.(false); else void vscode.commands.executeCommand("entomatical.board.focus");
   }
-  boardAction(type: "newTask" | "search", inTab = false) {
+  boardAction(type: "newTask" | "search" | "metaLordSettings", inTab = false) {
     const tab = inTab || !this.view?.visible ? this.panel : undefined;
     const target = tab ?? this.view;
-    if (!target) { void vscode.commands.executeCommand("entomatical.board.focus"); return; } // the board was never opened in this window: show it
+    if (!target) {
+      if (type === "metaLordSettings") this.pendingSettings = "sidebar";
+      void vscode.commands.executeCommand("entomatical.board.focus");
+      return;
+    }
     if (type === "search" && this.search?.webview === target.webview) { this.search.box.hide(); return; } // a second press ends the search
     if (tab) tab.reveal(); else this.view?.show?.(false);
+    if (type === "metaLordSettings" && !this.readyWebviews.has(target.webview)) {
+      this.pendingSettings = target.webview;
+      return;
+    }
     void target.webview.postMessage({ boardAction: type });
   }
 
@@ -2045,7 +2056,57 @@ class BoardView implements vscode.WebviewViewProvider, vscode.WebviewPanelSerial
               const cfg = board.metaLordConfig();
               const card = board.metaLordCard();
               const liveIds = new Set(board.live());
-              const watchedCount = board.tasks.filter((t) => !t.metaLord && !t.metaLordMuted && !t.cancelled && t.status !== "done").length;
+              const cardCoverage: Record<string, string> = {};
+              const runParents = new Set(board.tasks.map((t) => t.openedBy).filter(Boolean));
+              const log = board.metaLordLog(30);
+              const account = board.resolveAccount?.(cfg.account, cfg.model, cfg.provider);
+              const nextSupervisor = {
+                provider: account ? account.provider ?? "claude" : cfg.provider,
+                account: account?.name ?? cfg.account,
+                model: cfg.model,
+                effort: cfg.effort,
+                accountAvailable: !!account,
+              };
+              const sessionEvents = card?.sessionId ? board.events?.(card.id) ?? [] : [];
+              const reportedModel = sessionEvents.findLast((ev) => ev.session_id === card?.sessionId && !ev.agent_id
+                && typeof ev.model === "string")?.model;
+              const effortEvent = sessionEvents.findLast((ev) => ev.session_id === card?.sessionId && !ev.agent_id
+                && (typeof ev.effort === "string" || typeof ev.effort_level === "string"));
+              const model = card?.acpOptions?.find((option) => option.category === "model")?.currentValue
+                || (typeof reportedModel === "string" ? reportedModel : undefined) || card?.sentModel;
+              const effort = card?.acpOptions?.find((option) => option.category === "thought_level")?.currentValue
+                || effortEvent?.effort || effortEvent?.effort_level;
+              const supervisor = card && {
+                provider: card.provider ?? "claude", account: card.account, model, effort: typeof effort === "string" ? effort : undefined,
+                cardModel: board.modelOf?.(card) ?? card.model, cardEffort: card.effort, hasSession: !!card.sessionId,
+                fallback: log.find((e) => e.cardId === card.id && e.summary.startsWith("Switched Meta Lord brain from ")
+                  && card.account && e.summary.endsWith(` to ${card.account} (usage limit)`))?.summary,
+              };
+              let watchedCount = 0;
+              for (const t of board.tasks) {
+                if (t.metaLord || t.cancelled || t.status === "done") continue;
+                let reason: string | undefined;
+                if (t.metaLordMuted) reason = "muted";
+                else if (t.metaLordUserStopped || t.repeatStop) reason = "stopped";
+                else if (!cfg.includeGoverned && (orchestratorMod().governedRootOf(t, board.tasks)
+                  || (runParents.has(t.id) && orchestratorMod().governedBelow(t, board.tasks)))) reason = "governed";
+                else if (board.completing.has(t.id)) reason = "completing";
+                else if (t.metaLordReopenedAt && t.status === "review") reason = "reopened";
+                else if (t.merged && !t.worktree) reason = "landed";
+                else if (t.metaLordState?.parkedKey) reason = t.metaLordState.parkReason ?? "parked";
+                else if (t.metaLordDelivery?.state === "failed") reason = "delivery-failed";
+                else if (t.metaLordRetry?.exhausted && cfg.maxRoundsPerCard > 0) reason = "retry-limit";
+                else if (t.metaLordDelivery && ["queued", "sending", "sent"].includes(t.metaLordDelivery.state)) reason = "awaiting-delivery";
+                else if (t.waitsForReset && t.waitsForReset.at > Date.now()) reason = "usage-reset";
+                else if (t.dependsOn?.some((id) => {
+                  const dependency = board.get(id);
+                  return !dependency || dependency.status !== "done" || dependency.cancelled || dependency.discarded;
+                })) reason = "dependency";
+                else if (t.status === "needs-input") reason = "provider-prompt";
+                else if (t.status === "queued") reason = "unstarted";
+                if (reason) cardCoverage[t.id] = reason;
+                else if (cfg.enabled && !cfg.paused) watchedCount++;
+              }
               const dt = board.metaLordDeferredTests();
               return {
                 config: cfg,
@@ -2054,9 +2115,15 @@ class BoardView implements vscode.WebviewViewProvider, vscode.WebviewPanelSerial
                 live: !!(card && liveIds.has(card.id)),
                 online: !!(card && !card.launchError && !card.cancelled && (liveIds.has(card.id) || ((card.status === "review" || card.status === "queued") && !card.repeatStop))),
                 starting: !!(card && board.isStarting(card.id)),
+                supervisor,
+                nextSupervisor,
+                councilRouteUnavailable: (require("./metalord") as typeof import("./metalord")).councilRouteUnavailable,
+                workspaceName: board.repo ? path.basename(board.repo) : undefined,
                 brainLimit: !!(card && board.taskLimit?.(card)),
                 watchedCount,
-                log: board.metaLordLog(30),
+                cardCoverage,
+                log,
+                metrics: (require("./metalord-metrics") as typeof import("./metalord-metrics")).summarizeMetaLordLog(log, board.tasks),
                 deferredTests: { count: dt.entries.length, threshold: cfg.deferredTestThreshold, entries: dt.entries },
                 activeFinishes: [...board.completing.entries()].map(([id, verb]) => ({ id, title: board.get(id)?.title ?? id, verb })),
               };
@@ -2302,6 +2369,11 @@ ${own.styles.map((f) => `<link rel="stylesheet" href="${uri(f)}">`).join("")}<li
       // Add task took the box while this board's Mic ran: that dictation ends with no more text (media/board.js submitTask).
       if (m.type === "dictateCancel") { if (dictation?.owner === webview) void endDictation(); return; }
       if (m.type === "ready") {
+        this.readyWebviews.add(webview);
+        if (this.pendingSettings === webview || (this.pendingSettings === "sidebar" && this.view?.webview === webview)) {
+          this.pendingSettings = undefined;
+          void webview.postMessage({ boardAction: "metaLordSettings" });
+        }
         // A reloaded webview has marked its running helpers interrupted, so their calls are stopped too (F19-3 in session 3482f4's review).
         for (const controller of helpers.values()) { controller.abort(); allHelpers.delete(controller); }
         helpers.clear();
@@ -2556,6 +2628,10 @@ ${own.styles.map((f) => `<link rel="stylesheet" href="${uri(f)}">`).join("")}<li
           } finally { startingPlan = false; void webview.postMessage({ planReady: true }); }
         } else {
           const outcome = await handle(board, m, board ? (id) => recordProvenance(board, m, id, receipts) : undefined, false, boardKey);
+          if (m.type === "metaLordConfig") {
+            if (!board) throw new Error("The board is unavailable.");
+            void webview.postMessage({ type: "metaLordConfigSaved", requestId: m.requestId, config: board.metaLordConfig() });
+          }
           if (m.type === "create" && m.createId) {
             if (!outcome) throw new Error("The board is unavailable.");
             void webview.postMessage({ created: m.createId, task: outcome });
@@ -2563,6 +2639,9 @@ ${own.styles.map((f) => `<link rel="stylesheet" href="${uri(f)}">`).join("")}<li
         }
         if (m.type === "accountUse") void webview.postMessage({ accountActionComplete: true });
       } catch (e) {
+        if (m.type === "metaLordConfig") {
+          void webview.postMessage({ type: "metaLordConfigSaved", requestId: m.requestId, config: board?.metaLordConfig(), error: e instanceof Error ? e.message : String(e) });
+        }
         void webview.postMessage({ failed: m, ...(e instanceof CreateContextError ? { createContextIssue: e.field } : {}) });
         vscode.window.showErrorMessage(`Entomatical: ${e instanceof Error ? e.message : String(e)}`);
       }
@@ -3146,15 +3225,15 @@ async function handleMessage(board: Board | undefined, m: Record<string, unknown
     return;
   }
   if (m.type === "metaLordPause") {
-    board.setMetaLordPaused(!!m.paused);
+    await board.setMetaLordPaused(!!m.paused);
     return;
   }
   if (m.type === "metaLordConfig") {
-    board.saveMetaLordConfig((m.patch && typeof m.patch === "object" ? m.patch : {}) as Partial<import("./metalord").MetaLordConfig>);
+    await board.applyMetaLordSettings((m.patch && typeof m.patch === "object" ? m.patch : {}) as Partial<import("./metalord").MetaLordConfig>);
     return;
   }
   if (m.type === "metaLordSend") {
-    await board.sendToMetaLord(text(m.text));
+    await board.sendToMetaLord(text(m.text), m.typed === true);
     return;
   }
   if (m.type === "metaLordFocus") {
@@ -3386,6 +3465,14 @@ async function handleMessage(board: Board | undefined, m: Record<string, unknown
     case "start":
       if (task.status === "done") throw new Error("This task has already finished.");
       board.mustOwn(); // first: in another window Use panel would set this profile's claudeProcessWrapper, then Start would refuse
+      // Old cards and already-rendered Start buttons can still request a launch after Reopen.
+      // Use the saved conversation's normal Resume path, including its provider and account checks.
+      if (!queuedStart && task.status === "review" && !task.cancelled
+          && (task.cardTerminalStarted || task.providerPanel || (task.sessionId && !["grok", "antigravity"].includes(String(task.provider))))
+          && (task.metaLordReopenedAt || (task.merged && !task.worktree))) {
+        await handle(board, { type: "resume", id: task.id, openIn: m.launchIn }, recordPrompt);
+        break;
+      }
       if (!queuedStart) {
         const limit = board.taskLimit?.(task);
         if (limit) {
@@ -3420,9 +3507,7 @@ async function handleMessage(board: Board | undefined, m: Record<string, unknown
         // ?.: the stand-in boards of older handler tests lack it; Board always has it.
         if (board.startsInProviderPanel?.(task)) { await board.startInProviderPanel(task); break; }
         if (task.launchIn === "panel") throw new Error("The provider's panel is unavailable in this window. Select Terminal beside Start.");
-        const editorTab = task.provider === "grok" && task.launchIn === "terminal" && !task.cardTerminal &&
-          !task.headless && !task.orchestrator && !task.openedBy && !task.workflow;
-        await board.startCardTerminal(task, false, editorTab);
+        await board.startCardTerminal(task);
         break;
       }
       // An orchestrator with a card terminal (Claude or Codex, 18 November 2026) starts in it below. A card the board runs by itself (a
@@ -4843,12 +4928,12 @@ async function turnOnGrokRelay() {
     const now = vscode.workspace.getConfiguration("grok"), seen = now.inspect<string>("cliPath");
     const from = seen?.workspaceFolderValue !== undefined ? "a folder setting (.vscode/settings.json of this window's folder)"
       : seen?.workspaceValue !== undefined ? "a workspace setting (this window's workspace or .vscode/settings.json)" : "a setting Entomatical cannot see";
-    void vscode.window.showWarningMessage(`Entomatical: grok.cliPath was set to the Grok relay (${providerPanelMod().GROK_RELAY}), but this window still reads it as ${JSON.stringify(now.get<string>("cliPath") ?? "")}, so Grok cards keep their card terminal. That value probably comes from ${from}.`);
+    void vscode.window.showWarningMessage(`Entomatical: grok.cliPath was set to the Grok relay (${providerPanelMod().GROK_RELAY}), but this window still reads it as ${JSON.stringify(now.get<string>("cliPath") ?? "")}, so the Grok panel is unavailable here. That value probably comes from ${from}.`);
     return;
   }
   let inner: string | undefined;
   try { inner = fs.readFileSync(providerPanelMod().GROK_INNER, "utf8").split(/\r?\n/)[0].trim() || undefined; } catch { inner = undefined; }
-  const pick = await vscode.window.showInformationMessage(`Entomatical: grok.cliPath now names the Grok relay (${providerPanelMod().GROK_RELAY}), so Grok cards open in the Grok panel. It runs ${inner ?? "the grok on PATH"}. Reload the window for the Grok extension to start it.`, "Reload Window");
+  const pick = await vscode.window.showInformationMessage(`Entomatical: grok.cliPath now names the Grok relay (${providerPanelMod().GROK_RELAY}). Reload the window to enable the Panel choice for Grok tasks. It runs ${inner ?? "the grok on PATH"}.`, "Reload Window");
   if (pick) await vscode.commands.executeCommand("workbench.action.reloadWindow");
 }
 const isDevWrapper = (w: string | undefined) => !!w && !!devWrapper && sameFile(w, devWrapper);
@@ -5224,31 +5309,30 @@ async function sendOrPaste(board: Board, task: Task, prompt: string, what = "the
 
 async function startMetaLordE2eCard(board: Board, entries: import("./metalord").DeferredTestEntry[], recordPrompt?: (id: string) => void): Promise<void> {
   board.mustOwn();
+  const current = new Map(board.metaLordDeferredTests().entries.map((e) => [e.cardId, e]));
+  const gaps = entries.filter((e) => current.get(e.cardId)?.at === e.at && current.get(e.cardId)?.reason === e.reason);
+  if (!gaps.length) return;
   const cfg = board.metaLordConfig();
   const acct = board.resolveAccount(cfg.account, cfg.model, cfg.provider);
-  const list = entries.length
-    ? entries.map((e) => `- Card ${e.cardId} ("${e.cardTitle}"): ${e.reason}`).join("\n")
-    : "- Completed cards since the last E2E run skipped full test suites.";
   const prompt = [
-    "Run a full end-to-end verification pass covering the recent cards that completed with skipped full tests:",
+    "Review the following outstanding verification requests against each card's task, existing evidence and project rules.",
+    ...gaps.map((e) => `- Card ${e.cardId} ("${e.cardTitle}"): ${e.reason}`),
     "",
-    list,
-    "",
-    "Run the full relevant test / build / end-to-end checks for this repository, fix or clearly report any regressions, and leave a concise verification summary.",
+    "Run only the smallest authorized check needed for each remaining gap. Report what was resolved and what still needs attention.",
   ].join("\n");
   const added = board.add(
-    "Full end-to-end test run",
+    "Review verification gaps",
     prompt,
     acct?.name,
     undefined,
     cfg.model,
     cfg.effort,
     undefined,
-    { permission: "bypass" },
   );
+  // The durable card now owns this snapshot, even if starting its session must be retried.
+  board.clearMetaLordDeferredTests(gaps);
   recordPrompt?.(added.id);
   await handle(board, { type: "start", id: added.id });
-  board.clearMetaLordDeferredTests();
 }
 
 const SHOW_OUTPUT = "Show Output", TRY_FIXING = "Try fixing it";
@@ -5297,27 +5381,30 @@ async function finishFailed(board: Board, id: string, error: unknown, how: "butt
  * sending the prompt; every other card (Claude or Codex terminal, card terminal, Codex's editor) is resumed with it. Throws when
  * it cannot be sent.
  */
-async function askCard(board: Board, task: Task, prompt: string): Promise<void> {
+async function askCard(board: Board, task: Task, prompt: string, beforeSend?: () => void): Promise<void> {
   board.mustOwn();
-  if (task.providerPanel && !task.cardTerminalStarted) { await board.sendToProviderPanel(task, prompt); return; } // F131: throws for a panel the board cannot type into
+  beforeSend?.();
+  if (task.providerPanel && !task.cardTerminalStarted) { await board.sendToProviderPanel(task, prompt, beforeSend); return; } // F131: throws for a panel the board cannot type into
   if (!task.sessionId) throw new Error("it has no session");
   // A card the board runs (the user, 8 December 2026: in its card terminal, typed there or resumed there) takes it as the board's own follow-up.
-  if (task.provider === "grok" || task.provider === "antigravity" || ((task.headless || task.openedBy || task.planRun?.review === "model") && !task.takenOver)) { await board.followUpManaged(task, prompt); return; }
-  if (board.terminal(task)) { await board.send(task, prompt); return; }
+  if (task.provider === "grok" || task.provider === "antigravity" || ((task.headless || task.openedBy || task.planRun?.review === "model") && !task.takenOver)) { await board.followUpManaged(task, prompt, true, beforeSend); return; }
+  if (board.terminal(task)) { await board.send(task, prompt, true, undefined, beforeSend); return; }
   if (task.panel && !task.cardTerminal && wrapperIsOn() && board.canResumeInPanel(task)) {
     // An idle session still open in its tab ignores a new initialPrompt, and one conversation must not run twice: end it first, as Resume does.
     const found = board.external.get(task.sessionId);
     if (found) {
       if (found.status === "busy" || found.status === "waiting") throw new Error("its session is busy in its Claude tab");
       if (!(await ancestors(found)).includes(process.pid)) throw new Error("its session is open in another window");
+      beforeSend?.();
       board.killSession(task);
       if (!await board.ended(task)) throw new Error("its idle session did not close");
     }
+    beforeSend?.();
     if (await closeClaudeTab(board, task) > 1) throw new Error("more than one Claude tab matches this card");
-    await board.openInPanel(task, panelHistoryDir(), prompt);
+    await board.openInPanel(task, panelHistoryDir(), prompt, beforeSend);
     return;
   }
-  (await board.resume(task, prompt))?.show(false);
+  (await board.resume(task, prompt, beforeSend))?.show(false);
 }
 
 /** True when a wrapper path is Entomatical's own (which, started through itself, would loop forever). */

@@ -9,7 +9,7 @@ function currentMetaLordLook() {
 
 function mlData() {
   return state.metaLord || {
-    config: { enabled: false, paused: false, maxRoundsPerCard: 5, debounceMs: 4000, autoAcceptDiffs: true, autoFinish: true, deferredTestThreshold: 5, finishLatencyWarnMs: 120000, allowDiscard: false, includeGoverned: false, council: [], directives: "" },
+    config: { enabled: false, paused: false, answerClosingQuestions: true, continueUnfinished: true, maxRoundsPerCard: 5, debounceMs: 4000, autoAcceptDiffs: true, autoFinish: true, deferredTestThreshold: 5, finishLatencyWarnMs: 120000, allowDiscard: false, includeGoverned: false, councilEnabled: true, council: [], directives: "" },
     cardId: null, cardStatus: null, live: false, online: false, starting: false, brainLimit: false, watchedCount: 0, log: [], deferredTests: { count: 0, threshold: 5, entries: [] }, activeFinishes: [],
   };
 }
@@ -57,6 +57,8 @@ const mlRestartBtn = dress(button("Restart brain", () => send("metaLordRestart")
 const mlPopBtn = dress(button("Pop out terminal", () => send("metaLordFocus")), "b-sec");
 const mlTermHost = el("div", { className: "ml-term-host", hidden: true });
 const mlChatEmpty = el("div", { className: "ml-empty-chat" });
+const mlChatSupervisor = el("div", { className: "ml-report-detail", hidden: true });
+const mlSettingsSupervisor = el("div", { className: "ml-report-detail", hidden: true });
 const mlChatInput = el("input", { type: "text", placeholder: "Question Meta Lord or give an order…", ariaLabel: "Message Meta Lord" });
 const mlChatForm = el("form", {
   className: "ml-chat-form",
@@ -64,7 +66,7 @@ const mlChatForm = el("form", {
     e.preventDefault();
     const text = mlChatInput.value.trim();
     if (!text) return;
-    send("metaLordSend", { text });
+    send("metaLordSend", { text, typed: true });
     mlChatInput.value = "";
   },
 }, mlChatInput, dress(el("button", { type: "submit", textContent: "Send" }), "b-pri"));
@@ -75,21 +77,27 @@ const mlChatPane = el("div", { className: "ml-pane" },
       dress(button("Report status", () => send("metaLordSend", { text: "Give me a concise status report of what you have observed and done across the board." })), "b-ghost"),
       dress(button("Explain last push", () => send("metaLordSend", { text: "Explain why you pushed or parked the most recent card and any Council of Elrond reasoning." })), "b-ghost")),
     el("div", { className: "ml-chips" }, mlRestartBtn, mlPauseBtn, mlPopBtn)),
-  mlTermHost,
+  mlChatSupervisor, mlTermHost,
   mlChatEmpty,
   mlChatForm);
 
 const mlE2eTitle = el("strong");
 const mlE2eList = el("div", { className: "ml-e2e-list" });
-const mlE2eStartBtn = dress(button("Start E2E test", () => send("metaLordStartE2e"), "Start a full end-to-end verification card for these completed cards"), "b-pri");
-const mlE2eResetBtn = dress(button("Reset test count", () => send("metaLordClearDeferredTests"), "Clear the deferred test counter"), "b-ghost");
+const mlE2eStartBtn = dress(button("Review verification gaps", () => send("metaLordStartE2e"), "Open a card to review the unresolved checks"), "b-pri");
+const mlE2eResetBtn = dress(button("Clear verification gaps", () => send("metaLordClearDeferredTests"), "Clear the recorded verification gaps"), "b-ghost");
 const mlE2eBanner = el("div", { className: "ml-e2e-banner", hidden: true },
   el("div", { className: "ml-row" }, mlE2eTitle, el("div", { className: "ml-chips" }, mlE2eStartBtn, mlE2eResetBtn)),
   mlE2eList);
 
 const mlReportList = el("div", { className: "ml-report-list" });
 const mlReportEmpty = el("div", { className: "ml-empty-chat", textContent: "No Meta Lord actions recorded yet." });
-const mlReportPane = el("div", { className: "ml-pane" }, mlE2eBanner, mlReportList, mlReportEmpty);
+const mlMetricTitle = el("summary");
+const mlMetricText = el("div", { className: "ml-report-detail" });
+const mlMetricsPanel = el("details", { hidden: true }, mlMetricTitle, mlMetricText);
+const mlAttentionTitle = el("summary");
+const mlAttentionList = el("div", { className: "ml-report-list" });
+const mlAttentionPanel = el("details", { hidden: true }, mlAttentionTitle, mlAttentionList);
+const mlReportPane = el("div", { className: "ml-pane" }, mlAttentionPanel, mlE2eBanner, mlMetricsPanel, mlReportList, mlReportEmpty);
 
 // Parameters pane (the user, 8 December 2026): the brain and each Council member pick a provider/model in one menu (every signed-in
 // account's models, grouped by account) and an effort in the next; the switches replace the old checkboxes; the Council seats members
@@ -159,28 +167,60 @@ function mlFillEffortSelect(sel, account, model, current, withDefault) {
 // Brain
 const mlBrainModelSel = el("select", { ariaLabel: "Brain provider and model" });
 const mlBrainEffortSel = el("select", { ariaLabel: "Brain effort" });
-mlBrainModelSel.onchange = () => { const p = mlPickParse(mlBrainModelSel.value); mlFillEffortSelect(mlBrainEffortSel, p.account, p.model, mlBrainEffortSel.value, true); };
+mlBrainModelSel.onchange = () => {
+  const p = mlPickParse(mlBrainModelSel.value);
+  mlFillEffortSelect(mlBrainEffortSel, p.account, p.model, mlBrainEffortSel.value, true);
+  mlSaveParams({ account: p.account || null, model: p.model || null, provider: p.account ? mlProviderOf(p.account) : null });
+};
+mlBrainEffortSel.onchange = () => mlSaveParams({ effort: mlBrainEffortSel.value || null });
 
-const mlMaxRoundsInput = el("input", { type: "number", min: "0", max: "50", ariaLabel: "Max rounds per card" });
-const mlDebounceInput = el("input", { type: "number", min: "1", max: "60", ariaLabel: "Settle debounce seconds" });
-const mlDeferredThresholdInput = el("input", { type: "number", min: "1", max: "50", ariaLabel: "Deferred test alert limit" });
-const mlLatencyWarnInput = el("input", { type: "number", min: "15", max: "600", ariaLabel: "Finish latency warn (s)" });
+function mlNumberField(key, title, hint, min, max, scale = 1) {
+  const input = el("input", { type: "number", required: true, min: String(min), max: String(max), step: String(1 / scale), ariaLabel: title });
+  const error = el("span", { id: "ml-error-" + key, role: "alert", className: "ml-validation" });
+  const description = el("small", { id: "ml-hint-" + key, textContent: hint });
+  input.setAttribute("aria-describedby", description.id + " " + error.id);
+  input.oninput = () => { input.dataset.editing = "true"; };
+  input.onchange = () => {
+    const value = input.valueAsNumber;
+    const valid = Number.isFinite(value) && input.validity.valid;
+    input.setAttribute("aria-invalid", String(!valid));
+    error.textContent = valid ? "" : `Enter a value from ${min} to ${max}.`;
+    if (valid) {
+      delete input.dataset.editing;
+      mlSaveParams({ [key]: Math.round(value * scale) });
+    }
+  };
+  return { node: el("label", { className: "ml-field" }, el("span", { textContent: title }), input, description, error), input };
+}
+const mlRoundsField = mlNumberField("maxRoundsPerCard", "Retries on the same obstacle", "Default 5. Set 0 for unlimited retries.", 0, 50);
+const mlDelayField = mlNumberField("debounceMs", "Wait after a turn (seconds)", "Default 4 seconds. Gives the final reply time to arrive.", 0.5, 60, 1000);
+const mlTestsField = mlNumberField("deferredTestThreshold", "Verification gaps before reminder", "Default 5 cards. One reminder per batch of outstanding checks.", 1, 50);
+const mlFinishField = mlNumberField("finishLatencyWarnMs", "Warn after no Finish progress (seconds)", "Default 120 seconds per stage.", 15, 600, 1000);
 
 /** An on/off switch tile in place of a checkbox. */
-function mlSwitch(title, hint) {
+function mlSwitch(key, title, hint) {
   const knob = el("span", { className: "ml-sw-track" }, el("span", { className: "ml-sw-knob" }));
   const btn = el("button", { type: "button", className: "ml-switch", role: "switch", title: hint },
     knob, el("span", { className: "ml-sw-text" }, el("strong", { textContent: title }), el("span", { textContent: hint })));
   const set = (on) => { btn.setAttribute("aria-checked", on ? "true" : "false"); btn.classList.toggle("on", !!on); };
-  btn.onclick = () => { set(btn.getAttribute("aria-checked") !== "true"); mlSaveParams(); };
+  btn.onclick = () => {
+    const on = btn.getAttribute("aria-checked") !== "true";
+    set(on);
+    mlSaveParams({ [key]: on });
+  };
   set(false);
   return { node: btn, set, get: () => btn.getAttribute("aria-checked") === "true" };
 }
-const mlAutoAcceptSw = mlSwitch("Auto-accept diffs", "In the Antigravity panel");
-const mlAutoFinishSw = mlSwitch("Auto-finish", "Commit, merge and push when verified");
-const mlAllowDiscardSw = mlSwitch("Allow discard", "May delete a card and its worktree");
-const mlIncludeGovernedSw = mlSwitch("Include Governed runs", "Watch governed cards too");
-const mlDirectivesBox = el("textarea", { rows: 3, placeholder: "Standing instructions for Meta Lord…", ariaLabel: "Standing directives" });
+const mlQuestionsSw = mlSwitch("answerClosingQuestions", "Answer routine closing questions", "Answer yes when the agent offers to do work already requested. Explicit approvals stay with you.");
+const mlContinueSw = mlSwitch("continueUnfinished", "Continue unfinished cards", "Prompt an agent to resolve its own blocker and finish the requested work.");
+const mlAutoFinishSw = mlSwitch("autoFinish", "Auto-finish verified cards", "Run Finish after checking delivery. Finish can commit, merge, push and remove the worktree.");
+const mlAutoAcceptSw = mlSwitch("autoAcceptDiffs", "Accept pending Antigravity edits", "Apply a worker’s pending changes in the Antigravity panel.");
+const mlAllowDiscardSw = mlSwitch("allowDiscard", "Allow discard", "Let Meta Lord request your confirmation to discard a card’s worktree and branch.");
+const mlIncludeGovernedSw = mlSwitch("includeGoverned", "Include governed runs", "Include cards managed by an approved plan.");
+const mlCouncilSw = mlSwitch("councilEnabled", "Allow Council consultations", "Turn off to block Council calls and keep your selected seats.");
+const mlDirectivesBox = el("textarea", { rows: 3, maxLength: 8000, placeholder: "Standing instructions for Meta Lord…", ariaLabel: "Standing directives" });
+mlDirectivesBox.oninput = () => { mlDirectivesBox.dataset.editing = "true"; };
+mlDirectivesBox.onchange = () => { delete mlDirectivesBox.dataset.editing; mlSaveParams({ directives: mlDirectivesBox.value }); };
 
 // Council
 let mlCouncilDraft = [];
@@ -191,7 +231,10 @@ const mlCouncilRows = el("div", { className: "ml-seats" });
 
 function mlRenderCouncilTable() {
   const n = mlCouncilDraft.length;
-  mlCouncilCount.textContent = `${n} of ${ML_MAX_SEATS} seats`;
+  const unavailable = state.metaLord?.councilRouteUnavailable || {};
+  const supported = mlCouncilDraft.filter(m => !unavailable[m.provider || mlProviderOf(m.account)]).length;
+  mlCouncilCount.textContent = supported === n ? `${n} of ${ML_MAX_SEATS} seats` :
+    `${supported} of ${n} seats have tool-free access${supported <= n / 2 ? " · majority unavailable" : ""}`;
   mlCouncilTable.setAttribute("aria-label", `Council of ${n}: ${mlCouncilDraft.map((m) => mlChar(m.character)?.[1] || "Unnamed").join(", ")}`);
   const seats = mlCouncilDraft.map((m, i) => {
     const c = mlChar(m.character) || [m.character || "", "Unnamed", m.role || "judge", "#888"];
@@ -217,11 +260,18 @@ function mlRenderCouncilDraft() {
     const charSel = el("select", { ariaLabel: `Seat ${idx + 1} character` },
       ...ML_CHARACTERS.map(([k, name]) => el("option", { value: k, textContent: name, disabled: taken.has(k) })));
     charSel.value = m.character || "";
-    charSel.onchange = () => { m.character = charSel.value; m.role = mlChar(m.character)?.[2] || m.role; mlRenderCouncilDraft(); };
+    charSel.onchange = () => { m.character = charSel.value; m.role = mlChar(m.character)?.[2] || m.role; mlRenderCouncilDraft(); mlSaveCouncil(); };
     const roleSel = el("select", { ariaLabel: `Seat ${idx + 1} charge` }, ...ML_ROLES.map(([k, l]) => el("option", { value: k, textContent: l })));
     roleSel.value = m.role || mlChar(m.character)?.[2] || "judge";
-    roleSel.onchange = () => { m.role = roleSel.value; mlRenderCouncilTable(); };
+    roleSel.onchange = () => { m.role = roleSel.value; mlRenderCouncilTable(); mlSaveCouncil(); };
     const modelSel = el("select", { ariaLabel: `Seat ${idx + 1} provider and model` });
+    const availability = el("span", { className: "ml-report-meta" });
+    const showAvailability = () => {
+      const reason = state.metaLord?.councilRouteUnavailable?.[m.provider || mlProviderOf(m.account)];
+      availability.textContent = reason ? `Unavailable · ${reason}` : "";
+      availability.hidden = !reason;
+    };
+    showAvailability();
     const effortSel = el("select", { ariaLabel: `Seat ${idx + 1} effort` });
     mlFillModelSelect(modelSel, m, "", true);
     mlFillEffortSelect(effortSel, m.account, m.model, m.effort, false);
@@ -233,15 +283,17 @@ function mlRenderCouncilDraft() {
       if (!m.provider) delete m.provider;
       mlFillEffortSelect(effortSel, m.account, m.model, m.effort, false);
       m.effort = effortSel.value;
+      showAvailability();
       mlRenderCouncilTable();
+      mlSaveCouncil();
     };
-    effortSel.onchange = () => { m.effort = effortSel.value; mlRenderCouncilTable(); };
+    effortSel.onchange = () => { m.effort = effortSel.value; mlRenderCouncilTable(); mlSaveCouncil(); };
     const c = mlChar(m.character);
     const disc = el("span", { className: "ml-seat-disc", textContent: mlInitials(c?.[1] || "?") });
     disc.style.setProperty("--seat", c?.[3] || "#888");
-    const removeBtn = dress(button("Remove", () => { if (mlCouncilDraft.length <= 1) return; mlCouncilDraft.splice(idx, 1); mlRenderCouncilDraft(); mlSaveParams(); }, `Remove ${c?.[1] || "this member"} from the council`), "b-ghost", "x");
+    const removeBtn = dress(button("Remove", () => { if (mlCouncilDraft.length <= 1) return; mlCouncilDraft.splice(idx, 1); mlRenderCouncilDraft(); mlSaveCouncil(); }, `Remove ${c?.[1] || "this member"} from the council`), "b-ghost", "x");
     removeBtn.disabled = mlCouncilDraft.length <= 1;
-    return el("div", { className: "ml-seat-row" }, disc, charSel, roleSel, modelSel, effortSel, removeBtn);
+    return el("div", { className: "ml-seat-row" }, disc, charSel, roleSel, modelSel, effortSel, removeBtn, availability);
   }));
   mlAddCouncilBtn.disabled = mlCouncilDraft.length >= ML_MAX_SEATS;
 }
@@ -252,12 +304,12 @@ const mlAddCouncilBtn = dress(button("Add a seat", () => {
   const next = ML_CHARACTERS.find(([k]) => !taken.has(k)) || ML_CHARACTERS[0];
   mlCouncilDraft.push({ model: "opus", effort: "high", character: next[0], role: next[2] });
   mlRenderCouncilDraft();
-  mlSaveParams();
+  mlSaveCouncil();
 }), "b-sec");
 const mlResetCouncilBtn = dress(button("Default council", () => {
   mlCouncilDraft = ML_DEFAULT_COUNCIL.map((m) => ({ ...m }));
   mlRenderCouncilDraft();
-  mlSaveParams();
+  mlSaveCouncil();
 }, "Gandalf the Wise, Elrond, Aragorn and Boromir"), "b-ghost");
 
 // Presets (the user, 8 December 2026): one click fills the council and saves. Fast: the four default seats on Opus at low effort (never
@@ -288,57 +340,84 @@ function mlApplyPreset(kind) {
     role: mlChar(character)?.[2] || "judge",
   }));
   mlRenderCouncilDraft();
-  mlSaveParams();
+  mlSaveCouncil();
+  if (kind !== "fast") {
+    const intended = ["Fable", "Astra", "Neon", "Sol", "Carbon"];
+    const fallbacks = mlCouncilDraft.flatMap((m, i) => m.model === "fable" && i > 0 ? [intended[i]] : []);
+    if (fallbacks.length) mlPresetNotice.textContent = `Using Fable for unavailable models: ${fallbacks.join(", ")}.`;
+  }
 }
 const mlFastPresetBtn = dress(button("Fast", () => mlApplyPreset("fast"), "Four seats on Opus at low effort"), "b-ghost");
 const mlDeepPresetBtn = dress(button("Deep", () => mlApplyPreset("deep"), "Fable, Astra, Neon and Sol at high effort"), "b-ghost");
 const mlDeepEntPresetBtn = dress(button("Deep + Ent", () => mlApplyPreset("ent"), "Deep, plus Treebeard the Ent on Carbon"), "b-ghost");
 
-// Every change saves at once (the user, 8 December 2026): menus and switches on change, numbers and directives when they are left.
-function mlSaveParams() {
-  const brain = mlPickParse(mlBrainModelSel.value);
-  send("metaLordConfig", {
-    patch: {
-      account: brain.account || null,
-      provider: brain.account ? mlProviderOf(brain.account) : null,
-      model: brain.model || null,
-      effort: mlBrainEffortSel.value || null,
-      maxRoundsPerCard: Math.max(0, Math.min(50, Number(mlMaxRoundsInput.value) || 0)),
-      debounceMs: Math.max(500, Math.min(60_000, (Number(mlDebounceInput.value) || 4) * 1000)),
-      deferredTestThreshold: Math.max(1, Math.min(50, Number(mlDeferredThresholdInput.value) || 5)),
-      finishLatencyWarnMs: Math.max(15_000, Math.min(600_000, (Number(mlLatencyWarnInput.value) || 120) * 1000)),
-      autoAcceptDiffs: mlAutoAcceptSw.get(),
-      autoFinish: mlAutoFinishSw.get(),
-      allowDiscard: mlAllowDiscardSw.get(),
-      includeGoverned: mlIncludeGovernedSw.get(),
-      council: mlCouncilDraft,
-      directives: mlDirectivesBox.value,
-    },
-  });
+const mlSaveNotice = el("span", { role: "status", className: "ml-report-meta", textContent: "Changes save to this workspace." });
+const mlPresetNotice = el("span", { role: "status", className: "ml-report-meta" });
+const mlPendingSaves = new Map();
+const mlLatestSaveForKey = new Map();
+const mlSaveErrors = new Map();
+
+function mlSaveParams(patch) {
+  const requestId = crypto.randomUUID();
+  mlPendingSaves.set(requestId, patch);
+  for (const key of Object.keys(patch)) {
+    mlLatestSaveForKey.set(key, requestId);
+    mlSaveErrors.delete(key);
+  }
+  mlSaveNotice.textContent = "Saving…";
+  send("metaLordConfig", { requestId, patch });
+}
+
+function mlSaveCouncil() {
+  mlPresetNotice.textContent = "";
+  mlSaveParams({ council: mlCouncilDraft.map((m) => ({ ...m })) });
+}
+
+function mlConfigSaved(result) {
+  const patch = mlPendingSaves.get(result.requestId);
+  if (!patch) return;
+  mlPendingSaves.delete(result.requestId);
+  const cfg = { ...mlData().config };
+  const keys = Object.keys(patch).filter((k) => mlLatestSaveForKey.get(k) === result.requestId);
+  for (const key of keys) {
+    mlLatestSaveForKey.delete(key);
+    if (result.error) mlSaveErrors.set(key, result.error);
+    if (result.config) cfg[key] = result.config[key];
+  }
+  if (state.metaLord) state.metaLord.config = cfg;
+  mlSyncParamsPane(cfg, keys);
+  const errors = [...new Set(mlSaveErrors.values())];
+  mlSaveNotice.textContent = errors.length ? `Could not save settings. ${errors.join(" ")}`
+    : mlPendingSaves.size ? "Saving…" : "Saved to this workspace.";
 }
 
 const mlLookSettingsBtn = dress(button("UI look in Settings", () => send("openSettings", { topic: "metaLord" })), "b-ghost");
 
 const mlParamsPane = el("div", { className: "ml-pane ml-params" },
   el("div", { className: "ml-section" },
-    el("strong", { textContent: "Brain" }),
+    el("strong", { textContent: "Workspace behavior" }),
+    mlQuestionsSw.node, mlContinueSw.node, mlAutoFinishSw.node),
+  el("div", { className: "ml-section" },
+    el("strong", { textContent: "Permissions" }),
+    el("div", { className: "ml-switches" }, mlAutoAcceptSw.node, mlAllowDiscardSw.node, mlIncludeGovernedSw.node)),
+  el("label", { className: "ml-field" }, el("span", { textContent: "Standing directives" }), mlDirectivesBox),
+  el("details", { className: "ml-advanced" },
+    el("summary", { textContent: "Advanced settings" }),
+    el("div", { className: "ml-section" }, el("strong", { textContent: "Supervisor model" }), mlSettingsSupervisor,
+    el("span", { className: "ml-report-meta", textContent: "Changing the active supervisor’s account, model or effort restarts its session." }),
     el("div", { className: "ml-brain" },
       el("label", { className: "ml-field" }, el("span", { textContent: "Provider / model" }), mlBrainModelSel),
       el("label", { className: "ml-field" }, el("span", { textContent: "Effort" }), mlBrainEffortSel))),
   el("div", { className: "ml-section" },
     el("div", { className: "ml-row" }, el("strong", { textContent: "Council of Elrond (hidden from workers)" }), mlCouncilCount),
+    mlCouncilSw.node,
+    el("span", { className: "ml-report-meta", textContent: "Boards without saved seats use Gandalf, Elrond, Aragorn and Boromir." }),
     mlCouncilTable,
     mlCouncilRows,
-    el("div", { className: "ml-chips" }, mlAddCouncilBtn, mlResetCouncilBtn, el("span", { className: "ml-report-meta", textContent: "Presets:" }), mlFastPresetBtn, mlDeepPresetBtn, mlDeepEntPresetBtn)),
-  el("div", { className: "ml-switches" }, mlAutoAcceptSw.node, mlAutoFinishSw.node, mlAllowDiscardSw.node, mlIncludeGovernedSw.node),
+    el("div", { className: "ml-chips" }, mlAddCouncilBtn, mlResetCouncilBtn, el("span", { className: "ml-report-meta", textContent: "Presets:" }), mlFastPresetBtn, mlDeepPresetBtn, mlDeepEntPresetBtn), mlPresetNotice),
   el("div", { className: "ml-params-grid" },
-    el("label", { className: "ml-field" }, el("span", { textContent: "Max rounds per card" }), mlMaxRoundsInput),
-    el("label", { className: "ml-field" }, el("span", { textContent: "Settle debounce (s)" }), mlDebounceInput),
-    el("label", { className: "ml-field" }, el("span", { textContent: "Deferred test alert limit" }), mlDeferredThresholdInput),
-    el("label", { className: "ml-field" }, el("span", { textContent: "Finish latency warn (s)" }), mlLatencyWarnInput)),
-  el("label", { className: "ml-field" }, el("span", { textContent: "Standing directives" }), mlDirectivesBox),
-  el("div", { className: "ml-row" }, el("span", { className: "ml-report-meta", textContent: "Changes save as you make them." }), mlLookSettingsBtn));
-mlParamsPane.addEventListener("change", () => mlSaveParams());
+    mlRoundsField.node, mlDelayField.node, mlTestsField.node, mlFinishField.node)),
+  el("div", { className: "ml-row" }, mlSaveNotice, mlLookSettingsBtn));
 
 // ---- Look 3 (default): Watchtower Crown Bar + Bring Forward Modal ----
 const mlCrownToggle = el("button", { type: "button", className: "ml-toggle", onclick: mlToggleEnabled },
@@ -355,7 +434,7 @@ const mlCrownBar = el("section", { className: "ml-crown", ariaLabel: "Meta Lord 
   el("div", { className: "ml-crown-acts" },
     mlCrownRestartBtn,
     dress(button("Report", () => mlOpenPanel("report")), "b-sec"),
-    dress(button("Parameters", () => mlOpenPanel("params")), "b-sec"),
+    dress(button("Meta Lord settings", () => mlOpenPanel("params")), "b-sec"),
     dress(button("Bring forward", () => mlOpenPanel("chat")), "b-pri")));
 
 const mlShade = el("div", { className: "ml-shade", hidden: true, onclick: mlClosePanel });
@@ -378,7 +457,8 @@ const mlPillCount = el("span", { className: "ml-pill-n" });
 const mlTopPill = el("div", { className: "ml-pill", hidden: true },
   el("button", { type: "button", className: "ml-pill-sw", title: "Toggle Meta Lord On/Off", onclick: mlToggleEnabled }, mlPillDot, mlPillSwText),
   el("button", { type: "button", className: "ml-pill-open", onclick: () => setUi({ metaLordOpen: !boardUi.metaLordOpen }) },
-    el("span", { textContent: "Meta Lord" }), mlPillCount));
+    el("span", { textContent: "Meta Lord" }), mlPillCount),
+  el("button", { type: "button", className: "ml-pill-open", ariaLabel: "Meta Lord settings", title: "Meta Lord settings", onclick: () => mlOpenPanel("params") }, icon("gear")));
 
 const mlDrawerBody = attrs(el("div", { className: "ml-body" }), { "data-scroll": "ml-drawer" });
 const mlDrawerBadge = el("span", { className: "ml-badge" });
@@ -407,11 +487,11 @@ const mlDock = el("section", { className: "ml-dock", ariaLabel: "Meta Lord Comma
   el("div", { className: "ml-dock-bar" },
     el("div", { className: "ml-dock-left" }, mlDockToggle, el("strong", { textContent: "Meta Lord" }), mlDockBadge, mlDockLatest),
     el("div", { className: "ml-dock-acts" },
-      dress(button("Parameters", () => setUi({ metaLordDockOpen: true, metaLordTab: "params" })), "b-ghost"),
+      dress(button("Meta Lord settings", () => mlOpenPanel("params")), "b-ghost"),
       mlDockExpandBtn)),
   mlDockBody);
 
-const ML_TAB_DEFS = [["chat", "Chat"], ["report", "Report & Elrond"], ["params", "Parameters"]];
+const ML_TAB_DEFS = [["chat", "Chat"], ["report", "Report & Elrond"], ["params", "Settings"]];
 function mlSyncTabs(container, activeTab, defs = ML_TAB_DEFS) {
   const key = defs.map(([id, label]) => `${id}\0${label}`).join("\n");
   if (container._tabKey !== key) {
@@ -445,36 +525,44 @@ function mlPaintBadge(node, meta) {
 }
 
 let mlModelsSig = "";
-function mlSyncParamsPane(cfg) {
-  const modelsSig = JSON.stringify([state.accounts, state.claudeModels, state.codex?.models?.length, state.grokModels, state.antigravityModels]);
+function mlSyncParamsPane(saved, reset = []) {
+  const cfg = { ...saved };
+  for (const [key, requestId] of mlLatestSaveForKey) cfg[key] = mlPendingSaves.get(requestId)[key];
+  const modelsSig = JSON.stringify([state.accounts, state.claudeModels, state.codex?.models, state.grokModels, state.antigravityModels]);
   const sig = JSON.stringify(cfg || {});
-  if (sig === mlParamsHydratedSig && modelsSig === mlModelsSig) return;
-  if (mlParamsPane.contains(document.activeElement)) return;
-  if (sig === mlParamsHydratedSig) {
-    // Only the model lists changed: refill the menus and keep what is picked.
-    mlModelsSig = modelsSig;
-    const brain = mlPickParse(mlBrainModelSel.value);
-    mlFillModelSelect(mlBrainModelSel, brain, "Account default model");
-    mlFillEffortSelect(mlBrainEffortSel, brain.account, brain.model, mlBrainEffortSel.value, true);
-    mlRenderCouncilDraft();
-    return;
-  }
+  if (!reset.length && sig === mlParamsHydratedSig && modelsSig === mlModelsSig) return;
+  const previous = mlParamsHydratedSig && JSON.parse(mlParamsHydratedSig);
+  const modelsChanged = modelsSig !== mlModelsSig || !previous;
   mlParamsHydratedSig = sig;
   mlModelsSig = modelsSig;
-  const brain = { account: cfg.account || undefined, model: cfg.model || undefined };
-  mlFillModelSelect(mlBrainModelSel, brain, "Account default model");
-  mlFillEffortSelect(mlBrainEffortSel, brain.account, brain.model, cfg.effort || "", true);
-  mlMaxRoundsInput.value = String(cfg.maxRoundsPerCard ?? 5);
-  mlDebounceInput.value = String(Math.round((cfg.debounceMs ?? 4000) / 1000));
-  mlDeferredThresholdInput.value = String(cfg.deferredTestThreshold ?? 5);
-  mlLatencyWarnInput.value = String(Math.round((cfg.finishLatencyWarnMs ?? 120000) / 1000));
+  if (modelsChanged || ["account", "model", "effort"].some((key) => reset.includes(key) || previous[key] !== cfg[key])) {
+    const brain = { account: cfg.account || undefined, model: cfg.model || undefined };
+    mlFillModelSelect(mlBrainModelSel, brain, "Account default model");
+    mlFillEffortSelect(mlBrainEffortSel, brain.account, brain.model, cfg.effort || "", true);
+  }
+  for (const [field, key, fallback, scale] of [
+    [mlRoundsField, "maxRoundsPerCard", 5, 1], [mlDelayField, "debounceMs", 4000, 1000],
+    [mlTestsField, "deferredTestThreshold", 5, 1], [mlFinishField, "finishLatencyWarnMs", 120000, 1000],
+  ]) {
+    if (!field.input.dataset.editing && (reset.includes(key) || !previous || cfg[key] !== previous[key])) {
+      field.input.value = String((cfg[key] ?? fallback) / scale);
+      field.input.removeAttribute("aria-invalid");
+      field.node.querySelector(".ml-validation").textContent = "";
+    }
+  }
+  mlQuestionsSw.set(cfg.answerClosingQuestions !== false);
+  mlContinueSw.set(cfg.continueUnfinished !== false);
   mlAutoAcceptSw.set(cfg.autoAcceptDiffs !== false);
   mlAutoFinishSw.set(cfg.autoFinish !== false);
   mlAllowDiscardSw.set(!!cfg.allowDiscard);
   mlIncludeGovernedSw.set(!!cfg.includeGoverned);
-  mlDirectivesBox.value = cfg.directives || "";
-  mlCouncilDraft = (Array.isArray(cfg.council) && cfg.council.length ? cfg.council : ML_DEFAULT_COUNCIL).map((m) => ({ ...m }));
-  mlRenderCouncilDraft();
+  mlCouncilSw.set(cfg.councilEnabled !== false);
+  if (!mlDirectivesBox.dataset.editing && (reset.includes("directives") || !previous || cfg.directives !== previous.directives)) mlDirectivesBox.value = cfg.directives || "";
+  const council = Array.isArray(cfg.council) && cfg.council.length ? cfg.council : ML_DEFAULT_COUNCIL;
+  if (modelsChanged || JSON.stringify(council) !== JSON.stringify(mlCouncilDraft)) {
+    mlCouncilDraft = council.map((m) => ({ ...m }));
+    mlRenderCouncilDraft();
+  }
 }
 
 let mlLastE2eSig = "";
@@ -489,28 +577,26 @@ function mlSyncE2eBanner(dt) {
   if (!count) return;
   const due = count >= threshold;
   mlE2eBanner.classList.toggle("ml-e2e-due", due);
-  mlE2eTitle.textContent = due
-    ? `End-to-end test recommended (${count}/${threshold} cards skipped tests)`
-    : `Deferred tests: ${count}/${threshold} before full E2E reminder`;
-  mlE2eStartBtn.hidden = !due;
-  mlE2eList.replaceChildren(...entries.slice(-5).reverse().map((e) =>
-    el("div", { className: "ml-e2e-item", textContent: `• ${e.cardTitle || e.cardId} (${e.cardId}): ${e.reason}` }),
+  mlE2eTitle.textContent = `Verification gaps · ${count} (reminder at ${threshold})`;
+  mlE2eStartBtn.hidden = false;
+  mlE2eList.replaceChildren(...entries.slice().reverse().map((e) =>
+    el("div", { className: "ml-e2e-item", textContent: `${e.cardTitle || e.cardId} · ${e.reason}` }),
   ));
 }
 
-// the user, 8 December 2026: each report entry says in one line why Meta Lord acted: the council's decision and its first reason when it
-// voted, else the first sentence of the entry's detail.
+function mlReportKind(entry) {
+  // Older logs counted a timer warning as an error even when Finish subsequently succeeded.
+  return entry.kind === "error" && /^Finish slow \(/.test(entry.summary) ? "progress" : entry.kind;
+}
 function mlWhy(entry) {
   const e = entry.elrond;
   if (e?.decision) {
-    const reason = (e.votes || []).find((v) => v.verdict === e.decision)?.reasoning || e.summary || "";
-    return `council voted ${e.decision}${reason ? ` — ${reason}` : ""}`.slice(0, 240);
+    return e.summary || `Council voted ${e.decision}`;
   }
-  const first = String(entry.detail || "").split(/(?<=[.!?])\s|\n/)[0].trim();
-  return first && first !== entry.summary ? first.slice(0, 240) : "";
+  return entry.reason || "";
 }
 // the user, 8 December 2026: filter chips over the report (All, Nudges, Parked, Council, Errors); a click on an entry's title opens its card.
-const ML_REPORT_FILTERS = [["", "All"], ["nudge", "Nudges"], ["park", "Parked"], ["elrond", "Council"], ["error", "Errors"]];
+const ML_REPORT_FILTERS = [["", "All"], ["question", "Closing questions"], ["nudge", "Nudges"], ["park", "Parked"], ["elrond", "Council"], ["error", "Errors"]];
 let mlReportFilter = "";
 let mlLastReportLog = [];
 const mlReportFilterRow = el("div", { className: "ml-report-filters" });
@@ -529,23 +615,88 @@ function mlSyncReportPane(log) {
   mlLastReportSig = sig;
   mlLastReportLog = log || [];
   mlDrawReportFilters();
-  const shown = mlLastReportLog.filter((e) => !mlReportFilter || e.kind === mlReportFilter || (mlReportFilter === "elrond" && e.elrond));
+  const shown = mlLastReportLog.filter((e) => !mlReportFilter || mlReportKind(e) === mlReportFilter
+    || (mlReportFilter === "elrond" && e.elrond) || (mlReportFilter === "question" && e.question));
   mlReportEmpty.hidden = !!shown.length;
+  mlReportEmpty.textContent = mlReportFilter ? "No matching actions in the recent report." : "No Meta Lord actions recorded yet.";
+  const expanded = new Set([...mlReportList.querySelectorAll("details[open]")].map((row) => row.dataset.entry));
   mlReportList.replaceChildren(...shown.map((entry) => {
-    const votes = entry.elrond?.votes || [];
+    const council = entry.elrond;
+    const votes = council?.votes || [];
     const when = entry.at ? stamp(entry.at) : "";
+    const why = mlWhy(entry);
+    const evidence = [];
+    if (entry.detail) evidence.push(el("div", { className: "ml-report-detail", textContent: entry.detail }));
+    if (council) {
+      evidence.push(el("div", { textContent: council.summary }));
+      if (council.draft) evidence.push(el("div", { className: "ml-report-detail", textContent: `Proposed follow-up · ${council.draft}` }));
+      if (council.refinedPrompt && council.refinedPrompt !== council.draft) evidence.push(el("div", { className: "ml-report-detail", textContent: `Council follow-up · ${council.refinedPrompt}` }));
+      for (const vote of votes) evidence.push(el("div", { className: "ml-vote", textContent: [
+        vote.member, vote.actualModel, vote.fallbackNote, vote.verdict, vote.reasoning,
+        vote.refinedPrompt ? `Seat suggestion · ${vote.refinedPrompt}` : "",
+      ].filter(Boolean).join(" · ") }));
+      if (council.failedSeats?.length) evidence.push(el("div", { textContent: `Failed seats · ${council.failedSeats.join(", ")}` }));
+      if (Number.isFinite(council.costUsd)) evidence.push(el("div", { textContent: `Council cost · US$${council.costUsd.toFixed(4)}` }));
+    }
+    const key = [entry.cardId, entry.at, entry.summary].join("|");
+    const more = evidence.length ? el("details", { open: expanded.has(key) }, el("summary", { textContent: "Decision details" }), ...evidence) : null;
+    if (more) more.dataset.entry = key;
     return el("div", { className: "ml-report-item" },
       el("div", { className: "ml-report-head" },
         el("button", { type: "button", className: "ml-report-open", title: "Open this card", onclick: () => { mlClosePanel(); openCard(entry.cardId, { focus: true }); } },
-          el("strong", { textContent: `${entry.cardTitle || entry.cardId} (${entry.cardId})` })),
-        el("span", { className: "ml-report-meta", textContent: `${when}${entry.round != null ? ` · R${entry.round}` : ""} · ${entry.kind}` })),
-      el("div", { textContent: entry.summary }),
-      mlWhy(entry) ? el("div", { className: "ml-report-why", textContent: `Why: ${mlWhy(entry)}` }) : null,
-      entry.detail ? el("div", { className: "ml-report-detail", textContent: entry.detail }) : null,
-      votes.length ? el("div", { className: "ml-elrond" },
-        el("span", { className: "ml-report-meta", textContent: "Council of Elrond (hidden from worker)" }),
-        ...votes.map((v) => el("div", { className: "ml-vote", textContent: `${v.member}: ${v.verdict} — ${v.reasoning}` }))) : null);
+          el("strong", { textContent: entry.cardTitle || entry.cardId })),
+        el("span", { className: "ml-report-meta", textContent: `${when}${entry.round != null ? ` · R${entry.round}` : ""} · ${mlReportKind(entry)}` })),
+      entry.question || council?.question ? el("div", { className: "ml-report-why", textContent: entry.question || council.question }) : null,
+      el("div", { textContent: [ML_COVERAGE_LABEL[entry.parkReason], entry.summary].filter(Boolean).join(" · ") }),
+      why ? el("div", { className: "ml-report-why", textContent: why }) : null, more);
   }));
+}
+
+function mlSyncReportMetrics(m) {
+  mlMetricsPanel.hidden = !m?.entries;
+  if (!m?.entries) return;
+  mlMetricTitle.textContent = `Recorded outcomes · last ${m.entries} log entries`;
+  mlMetricText.textContent = [
+    `${m.closingQuestionsAnswered} closing questions answered`, `${m.acknowledged} worker acknowledgements`,
+    `${m.duplicatesSuppressed} duplicates suppressed`, `${m.ready} ready for review`,
+    `${m.needsHuman} need your decision`, `${m.providerBlocked} provider blocked`,
+    `${m.councils} councils${m.councilSeatsRequested != null ? ` (${m.councilSeatsRequested} seats requested)` : ""}`,
+    m.finishedCards ? `${m.finishedCards} cards finished in this window · ${m.finishedCardsOpenNow} currently open` : "",
+    m.finishedCards && m.councilSeatsForFinishedCards != null ? `${m.councilSeatsForFinishedCards} council seats requested for those finished cards` : "",
+    m.medianQuestionToResumeMs != null ? `${Math.round(m.medianQuestionToResumeMs / 1000)}s median from question to resumed work` : "",
+    "Older entries may lack delivery and decision details.",
+  ].filter(Boolean).join(" · ");
+}
+
+let mlAttentionSig = "";
+function mlSyncAttention(d) {
+  const coverage = d.cardCoverage || {};
+  const rows = Object.entries(coverage).filter(([, mode]) =>
+    ["needs-human", "provider-blocked", "retry-limit", "delivery-failed", "provider-prompt", "reopened"].includes(mode))
+    .map(([id, mode]) => {
+      const task = renderTasksById.get(id);
+      const canResume = mode === "reopened" && task && !task.resuming
+        && (task.providerPanel || task.cardTerminalStarted || (task.sessionId && !isAcpTask(task)));
+      return { id, mode, title: task?.title || id, canResume: !!canResume };
+    });
+  if (d.config?.enabled && !d.config.paused) {
+    for (const t of state.tasks || []) {
+      if (t.metaLord || t.metaLordMuted || t.cancelled || coverage[t.id] || quietMinutes(t) < QUIET_LATE) continue;
+      rows.push({ id: t.id, mode: "stale-running", title: t.title, lastActivity: t.lastEventAt });
+    }
+  }
+  const sig = JSON.stringify(rows);
+  if (sig !== mlAttentionSig) {
+    mlAttentionSig = sig;
+    mlAttentionPanel.hidden = !rows.length;
+    mlAttentionTitle.textContent = `Cards needing attention (${rows.length})`;
+    mlAttentionList.replaceChildren(...rows.map(({ id, mode, title, lastActivity, canResume }) =>
+      el("div", { className: "ml-row" },
+        button([title, ML_COVERAGE_LABEL[mode], lastActivity ? stamp(lastActivity) : ""].filter(Boolean).join(" · "),
+          () => { mlClosePanel(); openCard(id, { focus: true }); }, "Open this card"),
+        canResume ? button("Resume", () => { mlClosePanel(); openCard(id); send("resume", { id }); }, "Resume this reopened card") : null)));
+  }
+  return rows.length;
 }
 
 function mlSyncChatPane(d, chatVisible, visibleCards) {
@@ -568,7 +719,36 @@ function mlSyncChatPane(d, chatVisible, visibleCards) {
       ? "Turn Meta Lord On to start monitoring cards and chat with its session."
       : mlCard?.reply
         ? `Latest reply: ${mlCard.reply}`
-        : `Meta Lord card ${d.cardId || ""} (${d.cardStatus || "starting"}) is running. Send a message below or click Pop out terminal.`;
+        : d.starting ? "Meta Lord is starting."
+          : (d.online ?? d.live) ? "Meta Lord is available. Send a message or open its terminal."
+            : "Meta Lord is offline. Restart it to continue monitoring.";
+  }
+}
+
+function mlSyncSupervisor(d) {
+  const current = d.supervisor;
+  const next = d.nextSupervisor;
+  const cfg = d.config || {};
+  const lines = [];
+  if (current?.hasSession) {
+    const label = d.live ? "Active supervisor" : "Last supervisor session";
+    lines.push([label, d.workspaceName, current.provider, current.account || "Account unreported",
+      current.model || (current.cardModel ? `Launch model ${current.cardModel}` : "Model unreported"),
+      current.effort ? `Effort ${current.effort}` : current.cardEffort ? `Configured effort ${current.cardEffort}` : "Effort unreported",
+    ].filter(Boolean).join(" · "));
+    if (current.fallback) lines.push(current.fallback);
+  }
+  if (next) {
+    const model = next.model || state.defaultModels?.[next.account];
+    lines.push([next.accountAvailable ? "Next start" : "Next start awaits an available account", next.provider || "Default provider", next.account || "Default account",
+      model || "Account default model", next.effort ? `Effort ${next.effort}` : "Provider default effort"].join(" · "));
+    if ((cfg.account && cfg.account !== next.account) || (cfg.provider && cfg.provider !== next.provider)) {
+      lines.push(["Saved selection", cfg.provider, cfg.account, cfg.model, cfg.effort].filter(Boolean).join(" · "));
+    }
+  }
+  for (const element of [mlChatSupervisor, mlSettingsSupervisor]) {
+    element.hidden = lines.length === 0;
+    element.textContent = lines.join("\n");
   }
 }
 
@@ -598,12 +778,12 @@ function syncMetaLord(visibleCards) {
   const offlineBrain = !!(cfg.enabled && !online && !d.starting);
   mlRestartBtn.hidden = !offlineBrain;
   mlCrownRestartBtn.hidden = !offlineBrain;
-  const baseLine = latest ? `${latest.cardTitle || latest.cardId}: ${latest.summary}` : (cfg.enabled ? "Monitoring workspace cards silently." : "Off — click On to start supervising cards.");
+  const baseLine = latest ? `${latest.cardTitle || latest.cardId} · ${latest.summary}` : (cfg.enabled ? meta.text : "Off");
   const summaryLine = dt.count >= dt.threshold
-    ? `E2E test recommended (${dt.count}/${dt.threshold}) · ${baseLine}`
+    ? `${dt.count} verification gaps · ${baseLine}`
     : baseLine;
   const latestLine = finCount > 0
-    ? `Finishing ${finCount} card(s) · ${summaryLine}`
+    ? `${d.activeFinishes.map((f) => f.verb).filter((v, i, a) => a.indexOf(v) === i).join(" / ") || "Finish"} in progress (${finCount}) · ${summaryLine}`
     : summaryLine;
   const activeTab = ["chat", "report", "params"].includes(boardUi.metaLordTab) ? boardUi.metaLordTab : "chat";
 
@@ -626,24 +806,29 @@ function syncMetaLord(visibleCards) {
   mlPillDot.className = `ml-dot${meta.cls ? " " + meta.cls : ""}`;
   mlPillSwText.textContent = cfg.enabled ? "On" : "Off";
   // the user, 8 December 2026: the pill and crown turn red while Meta Lord's latest action is an error.
-  const mlErr = !!(cfg.enabled && latest?.kind === "error");
+  const mlErr = !!(cfg.enabled && latest && mlReportKind(latest) === "error");
   mlTopPill.classList.toggle("ml-err", mlErr);
   mlCrownBar.classList.toggle("ml-err", mlErr);
   mlTopPill.title = mlErr ? `Meta Lord's last action failed: ${latest.summary}` : "";
-  // the user, 8 December 2026: the pill says what Meta Lord is doing without opening it: watching, parked (verified waiting on him), muted.
-  const mlTasks = Array.isArray(state.tasks) ? state.tasks : [];
-  const parked = mlTasks.filter((t) => t.status !== "done" && t.metaLordState?.parkedKey).length;
-  const muted = mlTasks.filter((t) => t.status !== "done" && t.metaLordMuted).length;
-  mlPillCount.textContent = cfg.enabled
-    ? (cfg.paused ? "Paused" : [`watching ${d.watchedCount ?? 0}`, parked ? `parked ${parked}` : "", muted ? `muted ${muted}` : ""].filter(Boolean).join(" · "))
-    : "Off";
-  mlCrownSub.textContent = cfg.enabled && (parked || muted)
-    ? `${[parked ? `${parked} parked` : "", muted ? `${muted} muted` : ""].filter(Boolean).join(", ")} · ${latestLine}`
-    : latestLine;
+  const coverage = Object.values(d.cardCoverage || {});
+  const reasonCounts = new Map();
+  for (const reason of coverage) reasonCounts.set(reason, (reasonCounts.get(reason) || 0) + 1);
+  const reasonText = [...reasonCounts].map(([reason, n]) => `${n} ${(ML_COVERAGE_LABEL[reason] || reason).toLowerCase()}`).join(" · ");
+  const actionable = mlSyncAttention(d);
+  mlPillCount.textContent = [meta.text, cfg.enabled && actionable ? `${actionable} need attention` : ""].filter(Boolean).join(" · ");
+  if (cfg.enabled && reasonText) {
+    mlPillCount.title = reasonText;
+    mlCrownBadge.title = reasonText;
+    mlDockBadge.title = reasonText;
+  } else {
+    mlPillCount.title = mlCrownBadge.title = mlDockBadge.title = "";
+  }
+  const coverageLine = cfg.enabled && actionable ? `${actionable} need attention · ${latestLine}` : latestLine;
+  mlCrownSub.textContent = coverageLine;
 
   mlPaintToggleBtn(mlDockToggle, !!cfg.enabled, !!cfg.paused);
   mlPaintBadge(mlDockBadge, meta);
-  mlDockLatest.textContent = latestLine;
+  mlDockLatest.textContent = coverageLine;
   mlDockExpandBtn.textContent = boardUi.metaLordDockOpen ? "Collapse" : "Bring forward";
   mlDock.classList.toggle("expanded", !!boardUi.metaLordDockOpen);
   mlDockBody.hidden = !boardUi.metaLordDockOpen;
@@ -671,14 +856,16 @@ function syncMetaLord(visibleCards) {
     syncChildren(mlDrawerBody, [paneFor(activeTab)]);
   } else if (dockExpanded) {
     const rightTab = activeTab === "params" ? "params" : "report";
-    mlSyncTabs(mlDockRightTabs, rightTab, [["report", "Report & Elrond"], ["params", "Parameters"]]);
+    mlSyncTabs(mlDockRightTabs, rightTab, ML_TAB_DEFS.slice(1));
     syncChildren(mlDockLeftCol, [mlChatPane]);
     syncChildren(mlDockRightHost, [rightTab === "params" ? mlParamsPane : mlReportPane]);
   }
 
   const chatVisible = (modalOpen && activeTab === "chat") || (drawerOpen && activeTab === "chat") || dockExpanded;
   mlSyncChatPane(d, chatVisible, visibleCards);
+  mlSyncSupervisor(d);
   mlSyncE2eBanner(dt);
+  mlSyncReportMetrics(d.metrics);
   mlSyncReportPane(d.log);
   mlSyncParamsPane(cfg);
 }

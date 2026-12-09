@@ -3,7 +3,7 @@
   "displayName": "Entomatical",
   "description": "Manage Claude Code, Codex, Grok and Antigravity tasks in Git worktrees, with checks, orchestration and optional dictation.",
   "publisher": "r-spring",
-  "version": "0.11.2",
+  "version": "0.11.3",
   "license": "GPL-3.0-only",
   "repository": {
     "type": "git",
@@ -275,6 +275,11 @@
         "icon": "$(link-external)"
       },
       {
+        "command": "entomatical.metaLordSettings",
+        "category": "Entomatical",
+        "title": "Meta Lord settings"
+      },
+      {
         "command": "entomatical.chooseTheme",
         "category": "Entomatical",
         "title": "Choose Theme",
@@ -522,12 +527,12 @@
               "dock"
             ],
             "enumDescriptions": [
-              "Watchtower Crown Card: dedicated Meta Lord bar above the lanes with a Bring Forward modal for chat, reports and parameters.",
+              "Watchtower Crown Card: dedicated Meta Lord bar above the lanes with chat, reports and settings.",
               "Top-Bar Pill + Right Drawer: compact On/Off pill in the top bar that slides open a right-hand drawer.",
               "Persistent Bottom Command Dock: collapsible bottom telemetry bar that expands into a split chat and report console."
             ],
             "default": "crown",
-            "description": "How Meta Lord appears on the board."
+            "markdownDescription": "Choose the board layout for Meta Lord. [Open Meta Lord settings](command:entomatical.metaLordSettings) to change how it supervises cards in this workspace."
           }
         }
       },

@@ -116,6 +116,11 @@
 .vs .ml-vote { font-size: 11px; color: var(--muted); }
 
 .vs .ml-params { display: flex; flex-direction: column; gap: 10px; font-size: 12px; }
+.vs .ml-advanced > summary { cursor: pointer; padding: 6px 0; font-weight: 600; color: var(--strong); }
+.vs .ml-advanced[open] > :not(summary) { margin-top: 8px; }
+.vs .ml-params small { color: var(--muted); }
+.vs .ml-params .ml-validation { color: var(--vscode-errorForeground); }
+.vs .ml-validation:empty, .vs .ml-params [role="status"]:empty { display: none; }
 .vs .ml-params-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px; }
 .vs .ml-field { display: flex; flex-direction: column; gap: 3px; }
 .vs .ml-field > span { font-size: 11px; color: var(--muted); }
@@ -155,6 +160,7 @@
 .vs .ml-seat-row { display: grid; grid-template-columns: 26px minmax(0, 1.1fr) minmax(0, 1.3fr) minmax(0, 1.4fr) minmax(0, .8fr) auto;
   align-items: center; gap: 6px; padding: 4px 6px; border-radius: 4px; background: var(--sec); }
 .vs[data-mode="narrow"] .ml-seat-row { grid-template-columns: 26px 1fr 1fr; }
+.vs .ml-seat-row > .ml-report-meta { grid-column: 1 / -1; }
 
 body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .ml-crown,
 body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .ml-modal,
