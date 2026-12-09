@@ -57,8 +57,21 @@ function killGitChild(child: ChildProcess, detachedPosix: boolean) {
   escalate.unref?.();
 }
 
+const GIT_OVERRIDE_ENV = ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES"] as const;
+
+export function sanitizedGitEnv(env?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const base: NodeJS.ProcessEnv = { ...process.env };
+  for (const key of GIT_OVERRIDE_ENV) delete base[key];
+  return { ...base, ...env, GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0" };
+}
+
 function gitEnv(env?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  return { ...process.env, ...env, GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0" };
+  return sanitizedGitEnv(env);
+}
+
+export async function hasBranch(repo: string, branch: string): Promise<boolean> {
+  if (!branch || branch.startsWith("-")) return false;
+  return git(repo, ["show-ref", "--verify", "--quiet", "--", `refs/heads/${branch}`]).then(() => true, () => false);
 }
 
 function runGit(cwd: string, args: string[], trim: boolean, env?: NodeJS.ProcessEnv, options?: GitOptions): Promise<string> {
@@ -67,11 +80,14 @@ function runGit(cwd: string, args: string[], trim: boolean, env?: NodeJS.Process
   const timeoutMs = options?.timeoutMs ?? defaultTimeout(args);
   return new Promise<string>((resolve, reject) => {
     let settled = false;
+    let abortMsg: string | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let closeWait: ReturnType<typeof setTimeout> | undefined;
     const settle = (err?: Error, out?: string) => {
       if (settled) return;
       settled = true;
       if (timer) { clearTimeout(timer); timer = undefined; }
+      if (closeWait) { clearTimeout(closeWait); closeWait = undefined; }
       signal?.removeEventListener("abort", onAbort);
       if (err) reject(err);
       else resolve(out!);
@@ -85,6 +101,7 @@ function runGit(cwd: string, args: string[], trim: boolean, env?: NodeJS.Process
     const child = execFile(programPath("git", childEnv), args, { cwd, windowsHide: true, maxBuffer: 1 << 26, env: childEnv }, (err, stdout, stderr) => {
       if (changesWorktrees) invalidateWorktrees(cwd);
       if (settled) return;
+      if (abortMsg) { settle(new Error(abortMsg)); return; }
       if (err) {
         const said = `${stdout ?? ""}\n${stderr ?? ""}`.trim();
         settle(new Error(said || err.message));
@@ -93,11 +110,16 @@ function runGit(cwd: string, args: string[], trim: boolean, env?: NodeJS.Process
       }
     });
     const abortWith = (message: string) => {
-      if (settled) return;
+      if (settled || abortMsg) return;
+      abortMsg = message;
+      const done = () => settle(new Error(message));
+      closeWait = setTimeout(done, 2000);
+      closeWait.unref?.();
+      child.once("close", done);
       killGitChild(child, false);
       child.stdout?.destroy();
       child.stderr?.destroy();
-      settle(new Error(message));
+      if (child.exitCode !== null || child.signalCode !== null) done();
     };
     const onAbort = () => abortWith("git command aborted");
     signal?.addEventListener("abort", onAbort, { once: true });
@@ -308,9 +330,10 @@ export async function mergeTask(repo: string, branch: string, beforeMerge?: () =
     throw new Error("A merge is already in progress in the main checkout. Finish or abort it, then merge.");
   }
   const branchTip = await git(repo, ["rev-parse", "--verify", `${branch}^{commit}`]);
+  if (branch.startsWith("-")) throw new Error(`Invalid merge target ${JSON.stringify(branch)}.`);
   beforeMerge?.();
   try {
-    await git(repo, ["merge", "--no-overwrite-ignore", "--no-ff", "--no-edit", branch]);
+    await git(repo, ["merge", "--no-overwrite-ignore", "--no-ff", "--no-edit", "--", branch]);
   } catch (e) {
     const said = (e as Error).message.split("\n").slice(0, 6).join("\n");
     let abortErr: string | undefined;
@@ -354,8 +377,9 @@ export async function addWorktree(repo: string, worktree: string, branch: string
   if (fs.existsSync(worktree) && (unfinished || fs.readdirSync(worktree).length)) {
     throw new Error(`${worktree} is left over from a start that failed partway and is not a git worktree. Check it holds nothing you need, delete it, and Start again.`);
   }
-  if (unfinished) await git(repo, ["worktree", "remove", "-f", "-f", worktree]); // its folder is gone; git drops a locked entry only when told twice
-  const made = !(await git(repo, ["branch", "--list", branch]));
+  if (unfinished) await git(repo, ["worktree", "remove", "-f", "-f", "--", worktree]); // its folder is gone; git drops a locked entry only when told twice
+  if (branch.startsWith("-")) throw new Error(`Invalid branch name ${JSON.stringify(branch)}.`);
+  const made = !(await hasBranch(repo, branch));
   try {
     await git(repo, made ? ["worktree", "add", "-b", branch, worktree, base] : ["worktree", "add", worktree, branch]);
   } catch (e) {
@@ -373,11 +397,11 @@ export async function addWorktree(repo: string, worktree: string, branch: string
       // The hook's own reason is git's last output; its first lines are the checkout's progress.
       return `The task's worktree was made, but git reported an error after checking it out (a hook, perhaps):\n\n${said.split("\n").filter((l) => l.trim()).slice(-3).join("\n")}`;
     }
-    await git(repo, ["worktree", "remove", "-f", "-f", worktree]).catch(() => undefined); // registered or not, depending on where git stopped
+    await git(repo, ["worktree", "remove", "-f", "-f", "--", worktree]).catch(() => undefined); // registered or not, depending on where git stopped
     // Retried as in discardWorktree: on Windows a virus scanner or the indexer can hold a file just written for a moment.
     const left = await fs.promises.rm(worktree, { recursive: true, force: true, maxRetries: 6, retryDelay: 200 })
       .then(() => "", () => `\n\nEntomatical could not delete ${worktree}; delete it before the next Start.`);
-    if (made) await git(repo, ["branch", "-D", branch]).catch(() => undefined);
+    if (made) await git(repo, ["branch", "-D", "--", branch]).catch(() => undefined);
     if (!/file ?name too long/i.test(said)) throw new Error(said + left);
     const longPathsOff = process.platform === "win32" && (await git(repo, ["config", "--type=bool", "--get", "core.longpaths"]).catch(() => "")) !== "true"; // unset: git exits 1
     throw new Error((longPathsOff
@@ -398,12 +422,19 @@ export function linkModules(repo: string, worktree: string): boolean {
   const target = path.join(path.resolve(repo), "node_modules"), link = path.join(worktree, "node_modules");
   try {
     // An empty node_modules (npm never ran there) is no use to link; npm writes .package-lock.json when it installs.
-    if (!fs.existsSync(path.join(worktree, "package.json")) || !fs.existsSync(path.join(target, ".package-lock.json")) || fs.existsSync(link)) return false;
+    if (!fs.existsSync(path.join(worktree, "package.json")) || !fs.existsSync(path.join(target, ".package-lock.json"))) return false;
+    if (fs.existsSync(link)) return false;
+    try {
+      if (fs.lstatSync(link)) {
+        try { fs.unlinkSync(link); } catch { fs.rmdirSync(link); }
+      }
+    } catch { /* link does not exist */ }
+    const childEnv = gitEnv();
     // A repo's "node_modules/" ignores a folder, not a link to one: without this, status and Finish's add -A see the link (Linux, 6 Nov 2026).
     const exclude = excludeFile(worktree)
-      ?? path.resolve(worktree, execFileSync(programPath("git"), ["rev-parse", "--git-path", "info/exclude"], { cwd: worktree, windowsHide: true, encoding: "utf8" }).trim());
+      ?? path.resolve(worktree, execFileSync(programPath("git", childEnv), ["rev-parse", "--git-path", "info/exclude"], { cwd: worktree, windowsHide: true, encoding: "utf8", env: childEnv, timeout: LOCAL_TIMEOUT_MS }).trim());
     const listed = fs.existsSync(exclude) ? fs.readFileSync(exclude, "utf8") : "";
-    if (!/^\/?node_modules$/m.test(listed)) {
+    if (!/^\/?node_modules\r?$/m.test(listed)) {
       fs.mkdirSync(path.dirname(exclude), { recursive: true });
       fs.appendFileSync(exclude, `${listed && !listed.endsWith("\n") ? "\n" : ""}/node_modules\n`);
     }
@@ -420,7 +451,6 @@ export function linkModules(repo: string, worktree: string): boolean {
  * (GIT_DIR or GIT_COMMON_DIR set, a .git file without gitdir:), so the caller asks git.
  */
 function excludeFile(worktree: string): string | undefined {
-  if (process.env.GIT_DIR || process.env.GIT_COMMON_DIR) return undefined;
   try {
     const dotGit = path.join(worktree, ".git");
     if (fs.statSync(dotGit).isDirectory()) return path.join(dotGit, "info", "exclude");
@@ -486,7 +516,7 @@ export const locked = (lines: string[]) => lines.some((l) => l === "locked" || l
 export function inWorktreeRoot(repo: string, folder: string, dirs = [".entomatical", ".entomatical-speech"]): boolean {
   return dirs.some((d) => {
     const relative = path.relative(path.join(path.resolve(repo), d, "wt"), path.resolve(folder));
-    return !!relative && !relative.startsWith("..") && !path.isAbsolute(relative);
+    return !!relative && relative !== ".." && !relative.startsWith(".." + path.sep) && !path.isAbsolute(relative);
   });
 }
 
@@ -526,9 +556,9 @@ export async function discardWorktree(repo: string, worktree: string, branch: st
   // own worktrees on a drive that is not mounted; remove --force already clears this folder's entry when the folder is missing.
   // The shared node_modules link goes first, so no delete below can reach through it into the main checkout's packages.
   unlinkModules(path.resolve(worktree));
-  await git(repo, ["worktree", "remove", "--force", worktree]).catch(() => undefined);
-  if (await git(repo, ["branch", "--list", branch])) await git(repo, ["branch", "-D", branch]); // already deleted is fine; a branch git will not delete (locked worktree) throws
+  await git(repo, ["worktree", "remove", "--force", "--", worktree]).catch(() => undefined);
+  if (await hasBranch(repo, branch)) await git(repo, ["branch", "-D", "--", branch]); // already deleted is fine; a branch git will not delete (locked worktree) throws
   // What git left behind; a folder still in use throws. On Windows a session just stopped can hold its working folder for a moment
   // (31 Oct 2026: Stop, then "Delete card and worktree", failed with EPERM), so a busy folder is retried for about 4 s, without blocking.
-  await fs.promises.rm(path.resolve(worktree), { recursive: true, force: true, maxRetries: 6, retryDelay: 200 });
+  await fs.promises.rm(path.resolve(worktree), { recursive: true, force: true, maxRetries: 10, retryDelay: 400 });
 }

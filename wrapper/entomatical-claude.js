@@ -31,7 +31,7 @@ const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const { spawn } = require("child_process");
-let _crypto, _StringDecoder, _waitBuf;
+let _crypto, _StringDecoder, _waitBuf, _tmpSeq = 0;
 const getCrypto = () => (_crypto ??= require("crypto"));
 const waitMs = (ms) => Atomics.wait((_waitBuf ??= new Int32Array(new SharedArrayBuffer(4))), 0, 0, ms);
 
@@ -130,7 +130,7 @@ function retry(fn) {
     try {
       return fn();
     } catch (e) {
-      if (attempt >= 10 || (e.code !== "EPERM" && e.code !== "EBUSY")) throw e;
+      if (attempt >= 10 || (e.code !== "EPERM" && e.code !== "EBUSY" && e.code !== "EACCES")) throw e;
       waitMs(50);
     }
   }
@@ -212,7 +212,7 @@ function apply(args, run) {
     // A new chat or test run started inside a task worktree (<repo>/.entomatical/wt/<id>) walks up to the main repo's launch
     // folder; that pending.txt is another card's start (reproduced 4 November 2026: it took that card's prompt and name).
     const inside = path.relative(path.dirname(dir), path.resolve(run.cwd));
-    if (!inside.startsWith("..") && !path.isAbsolute(inside)) return void log(`cwd ${run.cwd} is inside ${path.dirname(dir)}: no launch file for a new session`);
+    if (inside !== ".." && !inside.startsWith(".." + path.sep) && !inside.startsWith("../") && !path.isAbsolute(inside)) return void log(`cwd ${run.cwd} is inside ${path.dirname(dir)}: no launch file for a new session`);
     const pending = path.join(dir, "pending.txt");
     let fresh = false;
     try {
@@ -250,20 +250,22 @@ function apply(args, run) {
 
   // Lines: worktree, account config folder, hooks settings file, optional prompt file, session name and Linux memory limit.
   // Both files are read before anything changes, so a failed read leaves the session as the panel started it, not half set up.
-  const launchText = retry(() => fs.readFileSync(launch, "utf8"));
-  const lines = launchText.split(NL_RE);
-  const promptFile = safePromptFile(dir, lines[3]);
-  if (lines[3] && !promptFile && (isSymlink(lines[3]) || fs.existsSync(lines[3]))) {
-    log("prompt file outside launch folder or symlink: ignored");
-  }
-  let prompt;
+  let launchText, lines, promptFile, prompt;
   try {
+    launchText = retry(() => fs.readFileSync(launch, "utf8"));
+    lines = launchText.split(NL_RE);
+    promptFile = safePromptFile(dir, lines[3]);
+    if (lines[3] && !promptFile && (isSymlink(lines[3]) || fs.existsSync(lines[3]))) {
+      log("prompt file outside launch folder or symlink: ignored");
+    }
     // A resume's launch file names a prompt file only when the board resumed it with a message (Resume); used up below, so a later
     // resume of the same session from the panel's history sends nothing.
     prompt = promptFile ? retry(() => fs.readFileSync(promptFile, "utf8")) : undefined;
   } catch (e) {
-    if (!claimed) log(`resume prompt not read: ${e.code ?? e.message}`); // the resume still runs in its worktree and account
-    else {
+    if (!claimed) {
+      log(`resume launch/prompt not read: ${e.code ?? e.message}`); // the resume still runs in its worktree and account
+      if (!launchText) return undefined;
+    } else {
       try { fs.renameSync(launch, path.join(path.dirname(launch), "pending.txt")); } catch { /* gone: the board's wait reports it */ }
       throw e; // given back, so the next start can take it
     }
@@ -494,13 +496,14 @@ function recordAllowedRateLimit(dir, key, info, now, configDir) {
     store.refusals = store.refusals.filter((r) => typeof r.until === "number" && r.until > now);
     store.successes = store.successes.filter((s) => sKey(s) !== target && now - s.at < 8 * 86_400_000);
     store.successes.push(entry);
-    const tmp = `${limitsPath}.${process.pid}.tmp`;
+    const tmp = `${limitsPath}.${process.pid}.${++_tmpSeq}.tmp`;
+    let renamed = false;
     try {
       fs.writeFileSync(tmp, JSON.stringify(store, null, 2));
       retry(() => fs.renameSync(tmp, limitsPath));
-    } catch {
-      try { fs.rmSync(tmp, { force: true }); } catch { /* gone */ }
-    }
+      renamed = true;
+    } catch { /* ignore */ }
+    finally { if (!renamed) try { fs.rmSync(tmp, { force: true }); } catch { /* gone */ } }
   } catch { /* best effort */ }
 }
 
@@ -554,7 +557,8 @@ function noteRateLimit(line, key, m, configDir) {
       fs.mkdirSync(dir, { recursive: true });
       fs.appendFileSync(readingsFile, readingLine);
     }
-    const tmp = `${file}.${process.pid}.tmp`;
+    const tmp = `${file}.${process.pid}.${++_tmpSeq}.tmp`;
+    let renamed = false;
     try {
       // Per-model limits (Fable, Opus, Sonnet): preserve earlier scoped rows and include any newly rejected model bucket.
       const payload = JSON.stringify({ ...next, ...(scoped && scoped.length ? { scoped } : {}) });
@@ -566,9 +570,9 @@ function noteRateLimit(line, key, m, configDir) {
         fs.writeFileSync(tmp, payload);
       }
       retry(() => fs.renameSync(tmp, file));
-    } catch (e) {
-      try { fs.rmSync(tmp, { force: true }); } catch { /* gone */ }
-      throw e;
+      renamed = true;
+    } finally {
+      if (!renamed) try { fs.rmSync(tmp, { force: true }); } catch { /* gone */ }
     }
   } catch (e) {
     log(`usage not written: ${e.message}`);
@@ -794,6 +798,8 @@ function main() {
       });
     }
   };
+  _StringDecoder ??= require("string_decoder").StringDecoder;
+  const inDecoder = new _StringDecoder("utf8");
   let inPending = "", inSkipping = false;
   process.stdin.on("data", (b) => {
     const nl = inject ? b.indexOf(10) : -1;
@@ -805,7 +811,7 @@ function main() {
     }
     writeChild(b);
     if (run.eventsFile && pendingControls.size) {
-      inPending += b.toString("utf8");
+      inPending += inDecoder.write(b);
       let from = 0;
       for (let idx; (idx = inPending.indexOf("\n", from)) >= 0; from = idx + 1) {
         if (!inSkipping && idx - from <= LINE_CAP) {
@@ -821,9 +827,12 @@ function main() {
     } else if (inPending || inSkipping) {
       inPending = "";
       inSkipping = false;
+      inDecoder.end();
+    } else {
+      inDecoder.end();
     }
   });
-  process.stdin.on("end", () => child.stdin.end());
+  process.stdin.on("end", () => { inDecoder.end(); child.stdin.end(); });
 
   // Bytes pass through untouched, at the pace VSCodium reads them (claude's stdout pauses while ours is full). Each
   // complete line is also checked for a usage reading and its session; those lines are small, so a longer one is skipped.

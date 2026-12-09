@@ -3,7 +3,7 @@
   "displayName": "Entomatical",
   "description": "Manage Claude Code, Codex, Grok and Antigravity tasks in Git worktrees, with checks, orchestration and optional dictation.",
   "publisher": "r-spring",
-  "version": "0.11.1",
+  "version": "0.11.2",
   "license": "GPL-3.0-only",
   "repository": {
     "type": "git",

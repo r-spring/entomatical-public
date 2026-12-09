@@ -44,9 +44,9 @@ const meta = (t, byId = renderTasksById) => {
 // against it, because a summary row draws no chips and a card can be off screen, so the page itself cannot say what was shown.
 const quietShown = new Map();
 // An idle board posts nothing, so update the card ages each minute.
-setInterval(() => {
-  if (copyOnSelect?.holding()) { redrawHeld = true; return; }
-  const byId = new Map(state.tasks.map((t) => [t.id, t]));
+function tickCardAges() {
+  if (document.hidden || copyOnSelect?.holding()) { if (!document.hidden && copyOnSelect?.holding()) redrawHeld = true; return; }
+  const byId = new Map((state.tasks || []).map((t) => [t.id, t]));
   paintAges(boardRoot);
   for (const cardEl of boardRoot.querySelectorAll(".card[data-task]")) {
     const t = byId.get(cardEl.dataset.task), m = t && cardEl.querySelector(".meta");
@@ -68,17 +68,19 @@ setInterval(() => {
     }
   }
   if (redraw) render();
-}, 60_000);
+}
+setInterval(tickCardAges, 60_000);
 // UI-067: smooth 1-second updates for live-line elapsed seconds without rebuilding the DOM.
 function paintLiveSeconds(root) {
-  if (!root || copyOnSelect?.holding()) return;
+  if (!root || document.hidden || copyOnSelect?.holding()) return;
   for (const span of root.querySelectorAll("[data-doing-at]")) {
     const at = Number(span.dataset.doingAt);
     if (!Number.isFinite(at)) continue;
     span.textContent = `doing: ${span.dataset.doingText || ""} · ${secondsAgo(at)}`;
   }
 }
-setInterval(() => { if (typeof boardRoot !== "undefined") paintLiveSeconds(boardRoot); }, 1000);
+setInterval(() => { if (!document.hidden && typeof boardRoot !== "undefined") paintLiveSeconds(boardRoot); }, 1000);
+document.addEventListener("visibilitychange", () => { if (!document.hidden && typeof boardRoot !== "undefined") { tickCardAges(); paintLiveSeconds(boardRoot); } });
 
 const RUN_PLAN_NOW_TIP = "Run the plan this card wrote. It shows the steps first; nothing starts until you press Run.";
 // Plan first (F78; redesigned 8 December 2026): the planner's run on a card that was added and not started (planningOf, card-parts.js).
@@ -170,7 +172,8 @@ function cardActions(t, full) {
   const firstTurn = renderFirstTurnSet.has(t.id);
   const panelFirstTurn = renderPanelFirstTurnSet.has(t.id);
   const review = turnEnded(t);
-  const reviewEditor = review && t.codexEditor && t.sessionId && t.worktree && !t.headless && !t.cardTerminal && !firstTurn;
+  const canRestoreWorktree = !!t.worktree || (t.status !== "done" && !t.adopted);
+  const reviewEditor = review && t.codexEditor && t.sessionId && canRestoreWorktree && !t.headless && !t.cardTerminal && !firstTurn;
   // Buttons by weight: primary is the one thing to do next, danger ends something, the rest are secondary (board.css).
   // sentAt: the extension logs how long a Focus click waited before it was taken (3 December 2026).
   const act = (label, type, weight = "secondary") => { const b = button(label, () => send(type, type === "open" ? { id: t.id, sentAt: Date.now() } : { id: t.id })); b.classList.add(weight); return b; };
@@ -181,7 +184,7 @@ function cardActions(t, full) {
     if (t.cliEditorTab || t.vscodeTerminal) add("focus", act(terminalLabel, "open", "primary"));
     // Only the open card keeps its terminal (card-terminal.js prune), so a summary opens its card first and focuses the terminal
     // in the next frame, once it has opened (as board.js does for the host's terminalFocus).
-    else if ((isAcpTask(t) && t.cardTerminalStarted) || t.cardTerminal) add("focus", Object.assign(button(terminalLabel, () => {
+    else if (((isAcpTask(t) && t.cardTerminalStarted) || t.cardTerminal) && cardShowsTerminal(t)) add("focus", Object.assign(button(terminalLabel, () => {
       if (full || boardUi.sel === t.id) cardTerminals?.focus(t.id);
       else if (openCard(t.id)) requestAnimationFrame(() => cardTerminals?.focus(t.id));
     }), { className: "primary" }));
@@ -191,12 +194,12 @@ function cardActions(t, full) {
   if (t.profile?.mode === "strict" && t.profileBlocked && !live && t.status !== "done") add("profileDefaults", button("Run with Provider defaults instead", () => send("profileDefaults", { id: t.id }), "Drop this card's strict capability profile and inherit the account's own MCP servers, skills and plugins. You see the list first; the choice is recorded on the card."));
   // A card's terminal that ended (Stop, exit, window reload): Resume continues the card in a new terminal, which for Antigravity opens
   // the same conversation again (t.agyTerminal names it once the board has read it).
-  const terminalResume = isAcpTask(t) && !!t.cardTerminalStarted && !!t.worktree && !live && !t.cancelled;
+  const terminalResume = isAcpTask(t) && !!t.cardTerminalStarted && canRestoreWorktree && !live && !t.cancelled;
   const inPanel = inProviderPanel(t);
   // Plan first (F78): "" unless the card was added with Plan first and has not started; then its planner's state.
   const planning = planningOf(t);
   // A checks-only plan card runs no session (F72): the board runs its steps and merges them into it; Finish is its one action.
-  if (t.status !== "done" && !t.sessionId && !live && t.planRun?.review !== "checks" && !terminalResume && !inPanel) {
+  if (t.status !== "done" && !t.sessionId && !t.cardTerminalStarted && !live && t.planRun?.review !== "checks" && !terminalResume && !inPanel) {
     const choice = !t.headless && !t.orchestrator && !t.openedBy && !t.workflow && !t.cardTerminal && (t.launchIn || hasProviderPanel(t.provider)) ? launchChoice() : null;
     // On a planning card Start is a lesser action ("startTask" is never the main one): the planner's own actions come first.
     const startKey = planning ? "startTask" : "start", startTip = planning ? START_UNPLANNED_TIP : "";
@@ -224,9 +227,9 @@ function cardActions(t, full) {
   if (inPanel) {
     // F131: Focus opens the conversation in its panel.
     if (!live && !review) add("focus", act("Focus", "open"));
-  } else if (t.sessionId && t.worktree && isAcpTask(t)) {
+  } else if (t.sessionId && canRestoreWorktree && isAcpTask(t)) {
     // Keep this branch so legacy ACP sessionId cards do not fall through to Claude/Codex Resume.
-  } else if (t.sessionId && t.worktree && (!live || reviewEditor || t.idleBackground || t.interrupted && t.status === "review" || t.resuming)) {
+  } else if (t.sessionId && canRestoreWorktree && (!live || reviewEditor || t.idleBackground || t.interrupted && t.status === "review" || t.resuming)) {
     // F132: an orchestrator the user added on a Claude account resumes in a terminal or in the Claude Code panel. The choice beside
     // Resume starts on Panel (the user, 3 December 2026) and Resume always sends it (the host: resumeTask).
     const where = panelChoice(t) ? openInChoice("Where the card resumes") : null;

@@ -191,9 +191,27 @@ export interface AgyTurnOutput {
   output: string;
   errors: string[];
   waiting?: string;
+  activity?: string;
 }
 
 const TRANSCRIPT_TAIL_BYTES = 512 * 1024;
+
+function extractToolNames(toolCalls: unknown, seen: Set<string>, out: string[]): void {
+  const list = Array.isArray(toolCalls) ? toolCalls : (toolCalls && typeof toolCalls === "object" ? [toolCalls] : []);
+  for (const raw of list) {
+    if (!raw || typeof raw !== "object") continue;
+    const tc = raw as Record<string, unknown>;
+    const fn = tc.function && typeof tc.function === "object" ? (tc.function as Record<string, unknown>) : undefined;
+    const name = typeof tc.name === "string" ? tc.name
+      : typeof tc.tool_name === "string" ? tc.tool_name
+      : typeof fn?.name === "string" ? fn.name
+      : undefined;
+    if (name && name.trim() && !seen.has(name.trim())) {
+      seen.add(name.trim());
+      if (out.length < 8) out.push(name.trim());
+    }
+  }
+}
 
 /** Reads everything emitted by the model in `transcript.jsonl` since the last `USER_INPUT` prompt. Never throws. */
 export function agySinceLastPrompt(store: string, id: string, home?: string): AgyTurnOutput | undefined {
@@ -236,7 +254,12 @@ export function agySinceLastPrompt(store: string, id: string, home?: string): Ag
     const texts: string[] = [];
     const errors: string[] = [];
     const waitingNotes: string[] = [];
+    const toolNames: string[] = [];
+    const seenTools = new Set<string>();
+    let lastStepAt: string | undefined;
     for (const e of after) {
+      if (typeof e.created_at === "string" && e.created_at.trim()) lastStepAt = e.created_at.trim();
+      if (e.tool_calls !== undefined) extractToolNames(e.tool_calls, seenTools, toolNames);
       if (e.type === "PLANNER_RESPONSE" && typeof e.content === "string" && e.content.trim()) {
         texts.push(e.content.trim());
       } else if (e.type === "ERROR_MESSAGE" && e.error !== undefined && e.error !== null) {
@@ -253,7 +276,8 @@ export function agySinceLastPrompt(store: string, id: string, home?: string): Ag
         if (body) waitingNotes.push(body.slice(0, 800));
       }
     }
-    if (!texts.length) {
+    // Only scan older entries when USER_INPUT scrolled past the tail window; never echo a pre-prompt response as the new turn's reply.
+    if (!texts.length && lastUser < 0) {
       for (let i = entries.length - 1; i >= 0; i--) {
         const e = entries[i];
         if (e.type === "PLANNER_RESPONSE" && typeof e.content === "string" && e.content.trim()) {
@@ -262,12 +286,42 @@ export function agySinceLastPrompt(store: string, id: string, home?: string): Ag
         }
       }
     }
-    const output = texts.join("\n\n").slice(-12_000);
+    const activity = after.length > 0
+      ? `${after.length} step${after.length === 1 ? "" : "s"} since prompt${lastStepAt ? ` (last at ${lastStepAt})` : ""}${toolNames.length ? `; tools: ${toolNames.join(", ")}` : ""}`
+      : undefined;
+    let output = texts.join("\n\n").slice(-12_000);
+    if (!output && activity) output = `[Turn active or interrupted before final reply: ${activity}]`;
     const waiting = waitingNotes.length ? waitingNotes.join("; ").slice(0, 800) : undefined;
-    if (!output && !errors.length && !waiting) return undefined;
-    return { ...(prompt ? { prompt } : {}), output, errors, ...(waiting ? { waiting } : {}) };
+    if (!output && !errors.length && !waiting && !activity) return undefined;
+    return { ...(prompt ? { prompt } : {}), output, errors, ...(waiting ? { waiting } : {}), ...(activity ? { activity } : {}) };
   } catch { return undefined; }
   finally { if (fd !== undefined) fs.closeSync(fd); }
+}
+
+/** Lists non-system artifact files created under an Antigravity conversation's `brain/<id>/` folder. Never throws. */
+export function agyBrainArtifacts(store: string, id: string, home?: string, cap = 20): string[] {
+  if (!ID.test(id)) return [];
+  const alt = store === AGY_HUB_STORE ? AGY_CLI_STORE : AGY_HUB_STORE;
+  const bases = [path.join(agyStoreDir(store, home), "brain", id), path.join(agyStoreDir(alt, home), "brain", id)];
+  const root = bases.find((dir) => {
+    try { return fs.statSync(dir).isDirectory(); } catch { return false; }
+  });
+  if (!root) return [];
+  const out: string[] = [];
+  const walk = (dir: string, depth: number) => {
+    if (out.length >= cap || depth > 4) return;
+    let entries: fs.Dirent[];
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const ent of entries) {
+      if (out.length >= cap) break;
+      if (ent.name === ".system_generated" || ent.name === "scratch" || ent.name.startsWith(".")) continue;
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) walk(full, depth + 1);
+      else if (ent.isFile()) out.push(full);
+    }
+  };
+  walk(root, 0);
+  return out;
 }
 
 /** Best-effort read of the latest readable assistant/step text from an Antigravity transcript or `conversations/<id>.db`. Never throws. */

@@ -286,7 +286,19 @@ function resolveId(arg, env) {
   return id;
 }
 const flag = (argv, name) => argv.includes(name);
-const opt = (argv, name) => { const i = argv.indexOf(name); return i >= 0 ? argv[i + 1] : undefined; };
+const opt = (argv, name) => {
+  const prefix = `${name}=`;
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === "--") break;
+    if (arg.startsWith(prefix)) return arg.slice(prefix.length);
+    if (arg === name) {
+      if (i + 1 >= argv.length || argv[i + 1].startsWith("--")) throw new Error(`${name} requires a value.`);
+      return argv[i + 1];
+    }
+  }
+  return undefined;
+};
 
 /** Which cards a list, wait or watch covers: --mine (opened by this task), --ids a,b, or every card but this one (--all includes it). */
 function filterFor(argv, env, tasks = []) {
@@ -588,17 +600,19 @@ async function listen(repo, env, write, sleep, stop = () => false) {
   let lastBeat = 0;
   // Written aside and renamed in, as saveObserved does: the board reading it halfway took it for no listener and took a notice back.
   const beat = async () => {
-    const tmp = `${mark}.${process.pid}.tmp`;
+    const tmp = `${mark}.${process.pid}.${getCrypto().randomBytes(4).toString("hex")}.tmp`;
     const at = Date.now();
+    let renamed = false;
     try {
       fs.writeFileSync(tmp, JSON.stringify({ session: sessionOf(env) || null, pid: process.pid, started, at }));
       for (let attempt = 1; ; attempt++) { // as writeFileAtomic (src/sessions.ts): Windows refuses the rename while the board has the file open
-        try { fs.renameSync(tmp, mark); lastBeat = at; return; } catch (e) {
-          if (attempt >= 3 || (e.code !== "EPERM" && e.code !== "EBUSY")) throw e;
+        try { fs.renameSync(tmp, mark); renamed = true; lastBeat = at; return; } catch (e) {
+          if (attempt >= 3 || (e.code !== "EPERM" && e.code !== "EBUSY" && e.code !== "EACCES")) throw e;
           await delay(50 * attempt);
         }
       }
-    } catch { try { fs.rmSync(tmp, { force: true }); } catch { /* the next beat overwrites it */ } } // the board is reading it: the next poll writes it
+    } catch { /* the board is reading it: the next poll writes it */ }
+    finally { if (!renamed) try { fs.rmSync(tmp, { force: true }); } catch { /* the next beat overwrites it */ } }
   };
   const names = () => { try { return fs.readdirSync(dir); } catch { return []; } };
   const before = marked();
@@ -836,7 +850,8 @@ async function writeVerb(argv, repo, env, timeoutMs, home) {
         ...(opt(argv, "--runtime") ? { runtime: opt(argv, "--runtime") } : {}), ...(opt(argv, "--permission") ? { permission: opt(argv, "--permission") } : {}),
         ...(opt(argv, "--profile") ? { profile: opt(argv, "--profile") } : {}),
         ...(opt(argv, "--assignment-file") ? { assignment: JSON.parse(fs.readFileSync(opt(argv, "--assignment-file"), "utf8")) } : {}),
-        ...(opt(argv, "--delegate-file") ? { delegate: JSON.parse(fs.readFileSync(opt(argv, "--delegate-file"), "utf8")) } : {}) };
+        ...(opt(argv, "--delegate-file") ? { delegate: JSON.parse(fs.readFileSync(opt(argv, "--delegate-file"), "utf8")) } : {}),
+        ...(flag(argv, "--clear-deferred-tests") ? { clearDeferredTests: true } : {}) };
       break;
     }
     case "submit": {
@@ -853,7 +868,12 @@ async function writeVerb(argv, repo, env, timeoutMs, home) {
     case "start": body = { op: "resume", id }; break; // F153: start is resume's other name
     case "cancel-card": body = { op: "cancel", id }; break; // F187: the name the card's menu would give cancel
     case "stop": case "resume": case "done": case "cancel": case "adopt": case "discard": case "integrate": case "readiness": body = { op: verb, id }; break;
-    case "screen": { const lines = opt(argv, "--lines"); body = { op: "screen", id: resolveId(argv[1], env), ...(lines ? { lines: Number(lines) } : {}) }; break; }
+    case "screen": {
+      const raw = opt(argv, "--lines"), lines = raw !== undefined ? Number(raw) : undefined;
+      if (lines !== undefined && (!Number.isInteger(lines) || lines < 1)) throw new Error("--lines must be a positive integer");
+      body = { op: "screen", id: resolveId(argv[1], env), ...(lines !== undefined ? { lines } : {}) };
+      break;
+    }
     case "type": {
       const text = readArgText(argv.slice(2), "--text-file", "--text");
       const keys = argv.flatMap((a, i) => a === "--key" && argv[i + 1] ? [argv[i + 1]] : []);
@@ -883,8 +903,9 @@ async function writeVerb(argv, repo, env, timeoutMs, home) {
     case "note": { const text = argv.slice(1).filter((a) => !a.startsWith("--")).join(" ").trim(); if (!text) throw new Error("note needs a text."); body = { op: "note", text }; break; }
     case "plan": body = { op: "plan", ...(opt(argv, "--caps-file") ? { caps: JSON.parse(fs.readFileSync(opt(argv, "--caps-file"), "utf8")) } : {}), ...(opt(argv, "--policy-file") ? { policy: JSON.parse(fs.readFileSync(opt(argv, "--policy-file"), "utf8")) } : {}) }; break;
     case "read": {
-      const turns = opt(argv, "--turns");
-      body = { op: "read", id, ...(turns ? { turns: Number(turns) } : {}) };
+      const raw = opt(argv, "--turns"), turns = raw !== undefined ? Number(raw) : undefined;
+      if (turns !== undefined && (!Number.isInteger(turns) || turns < 1)) throw new Error("--turns must be a positive integer");
+      body = { op: "read", id, ...(turns !== undefined ? { turns } : {}) };
       break;
     }
     case "elrond": {
@@ -1312,14 +1333,16 @@ async function rebuildIndex(repo, dir, opts = {}) {
   const { execFile } = require("child_process");
   const git = (args) => new Promise((resolve) => execFile("git", ["-C", repo, ...args], { maxBuffer: 64 * 1024 * 1024, windowsHide: true }, (e, out) => resolve(e ? "" : String(out))));
   const done = (opts.tasks || readTasks(repo)).filter((t) => t && typeof t.id === "string" && t.status === "done" && !(t.adopted && t.ended));
+  const counts = { cards: 0, fromEvents: 0, fromGit: 0, noFiles: 0, kept: 0 };
+  const rows = new Map();
+  for (const r of readIndex(dir)) if (r.src !== "backfill") { rows.set(r.id, r); counts.kept++; }
+  const needScan = done.filter((t) => !rows.has(t.id));
   const merges = new Map();
-  if (done.length) for (const line of (await git(["log", "--merges", "--format=%H%x09%s", "HEAD"])).split("\n")) {
+  if (needScan.length) for (const line of (await git(["log", "--merges", "--format=%H%x09%s", "HEAD"])).split("\n")) {
     const m = /^([0-9a-f]{40})\t.*\binto task\/([A-Za-z0-9_-]+)\s*$/.exec(line.trim());
     if (m && !merges.has(m[2])) merges.set(m[2], m[1]);
   }
-  const counts = { cards: 0, fromEvents: 0, fromGit: 0, noFiles: 0, kept: 0 };
-  const rows = new Map();
-  for (const task of done) {
+  for (const task of needScan) {
     const facts = eventFacts(path.join(dir, "events", `${task.id}.jsonl`)), commit = merges.get(task.id);
     let files = facts.files || [];
     if (files.length) counts.fromEvents++;
@@ -1331,13 +1354,22 @@ async function rebuildIndex(repo, dir, opts = {}) {
     rows.set(task.id, cardRow(task, { commit, files, last: facts.last, doneAt: task.statusAt || task.updatedAt, src: "backfill" }));
     if (opts.pause) await opts.pause();
   }
-  for (const r of readIndex(dir)) if (r.src !== "backfill") { rows.set(r.id, r); counts.kept++; }
   const out = [...rows.values()].sort((a, b) => String(a.doneAt).localeCompare(String(b.doneAt)));
   counts.cards = out.length;
   fs.mkdirSync(path.dirname(indexFile(dir)), { recursive: true });
-  const tmp = `${indexFile(dir)}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, out.map((r) => `${JSON.stringify(r)}\n`).join(""));
-  fs.renameSync(tmp, indexFile(dir));
+  const tmp = `${indexFile(dir)}.${process.pid}.${getCrypto().randomBytes(4).toString("hex")}.tmp`;
+  let renamed = false;
+  try {
+    fs.writeFileSync(tmp, out.map((r) => `${JSON.stringify(r)}\n`).join(""));
+    for (let attempt = 1; ; attempt++) {
+      try { fs.renameSync(tmp, indexFile(dir)); renamed = true; break; } catch (e) {
+        if (attempt >= 5 || (e.code !== "EPERM" && e.code !== "EBUSY" && e.code !== "EACCES")) throw e;
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25 * attempt);
+      }
+    }
+  } finally {
+    if (!renamed) try { fs.rmSync(tmp, { force: true }); } catch { /* ignore */ }
+  }
   return counts;
 }
 const rebuiltText = (c) => `Indexed ${c.cards} Done cards: ${c.fromEvents} with files from their events, ${c.fromGit} with files from git, ${c.noFiles} with no files found${c.kept ? `, ${c.kept} lines written at Done kept as they were` : ""}.`;
@@ -1387,7 +1419,9 @@ async function main(argv, io = { cwd: process.cwd(), env: process.env, write: (s
       io.write(showText(repo, resolveId(argv[1], io.env), now, n) + "\n"); return 0;
     }
     case "events": {
-      const id = resolveId(argv[1], io.env), from = Number(opt(argv, "--from") ?? 0) || 0;
+      const id = resolveId(argv[1], io.env), rawFrom = opt(argv, "--from");
+      const from = rawFrom !== undefined ? Number(rawFrom) : 0;
+      if (!Number.isInteger(from) || from < 0) throw new Error("--from must be a non-negative integer");
       let text = ""; try { text = fs.readFileSync(eventsFile(repo, id), "utf8"); } catch { /* none */ }
       // F95: the card's transfer records follow its hook events (their own file; status.jsonl is rewritten by a new owner window).
       let moves = ""; try { moves = fs.readFileSync(path.join(repo, ".entomatical", "transfers.jsonl"), "utf8"); } catch { /* none */ }
@@ -1398,7 +1432,10 @@ async function main(argv, io = { cwd: process.cwd(), env: process.env, write: (s
     case "wait": {
       const me = io.env.ENTOMATICAL_TASK;
       const tasks = flag(argv, "--mine") ? readTasks(repo) : [];
-      return waitFor(repo, filterFor(argv, io.env, tasks), (Number(opt(argv, "--timeout") ?? 600) || 600) * 1000, true, io.write, undefined,
+      const rawTimeout = opt(argv, "--timeout");
+      const sec = rawTimeout !== undefined ? Number(rawTimeout) : 600;
+      if (!Number.isFinite(sec) || sec < 0) throw new Error("--timeout must be a non-negative number");
+      return waitFor(repo, filterFor(argv, io.env, tasks), sec * 1000, true, io.write, undefined,
         ID.test(me || "") ? path.join(repo, ".entomatical", "wait", `${me}.json`) : undefined,
         ID.test(me || "") ? () => priorityMail(path.join(repo, ".entomatical", "notices", me), sessionOf(io.env)) : undefined);
     }

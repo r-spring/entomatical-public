@@ -11,7 +11,7 @@ import { isDeepStrictEqual, promisify } from "node:util";
 import { createInterface } from "node:readline";
 import { execFile, spawn } from "child_process";
 import { redact } from "./error-log";
-import { git, gitHead, gitRaw, gitWorktreeState, porcelainZ } from "./git";
+import { git, gitHead, gitRaw, gitWorktreeState, hasBranch, porcelainZ, sanitizedGitEnv } from "./git";
 import { retryMatchingUntracked } from "./finish-untracked";
 import { alive } from "./sessions";
 import { claudeModelId, exactModel } from "./models";
@@ -197,16 +197,16 @@ export async function planFinish(repo: string, worktree: string, branch: string,
   }
   // the user, 3 December 2026: the Finish dialog took seconds to come up. These reads run at once (one after another they took about
   // 1 s on Windows); their failures are then taken in the order they ran in before, so Finish stops with the same message.
-  const [remote, merge, listed, status, log, overlap] = await Promise.allSettled([
+  const [remote, merge, branchExists, status, log, overlap] = await Promise.allSettled([
     vault ? "" : git(repo, ["config", "--get", `branch.${target}.remote`]).catch(() => ""),
     vault ? "" : git(repo, ["config", "--get", `branch.${target}.merge`]).catch(() => ""),
-    git(repo, ["branch", "--list", branch]),
+    hasBranch(repo, branch),
     // A deleted folder holds no uncommitted work, and git cannot run in it.
     checkedOut(worktree) ? assertTaskCheckout(worktree, branch).then(() => gitRaw(worktree, ["-c", "core.quotePath=false", "status", "--porcelain", "--untracked-files=all"])) : "",
     git(repo, ["log", "--oneline", `${target}..${branch}`]),
     overlapWith(repo, worktree, branch, target),
   ]);
-  if (!value(listed)) throw new Error(`The task branch ${branch} no longer exists.`);
+  if (!value(branchExists)) throw new Error(`The task branch ${branch} no longer exists.`);
   const dirty = rawLines(value(status)), commits = lines(value(log)), { mainDirty, overlap: both } = value(overlap);
   const [r, m] = [value(remote), value(merge)];
   // Dec 3 L2: branch.<target>.remote = "." tracks another local branch, not a remote server.
@@ -253,13 +253,13 @@ export async function unstagePaths(worktree: string, paths: string[]): Promise<v
 }
 
 /** Everything uncommitted in the worktree, ready to commit: the file list and the staged diff (capped) for the message writer. */
-export async function stageAll(worktree: string): Promise<{ files: string[]; diff: string }> {
+export async function stageAll(worktree: string, allowResolvedMerge = false): Promise<{ files: string[]; diff: string }> {
   // git add -A would mark conflict markers resolved, and Finish would commit and push them.
   const unmerged = nulList(await gitRaw(worktree, ["diff", "--no-ext-diff", "--no-textconv", "--name-only", "--diff-filter=U", "-z"]));
   if (unmerged.length) throw new Error(`The worktree has unresolved merge conflicts in ${unmerged.join(", ")}. Resolve them (or abort the merge), then press Finish again.`);
-  // Dec 3 F7: refuse cleanly when a merge/rebase/cherry-pick/revert is already in progress (e.g. resolved MERGE_HEAD),
-  // so a subsequent secret refusal can never run `git reset -q` and destroy merge ancestry.
-  if (await gitOperationUnderWay(worktree, true)) {
+  // Dec 3 F7: refuse cleanly when a rebase/cherry-pick/revert (or, unless Finish is committing a resolved merge, MERGE_HEAD) is in progress.
+  // Secret refusal below still unstages only newly staged paths, so MERGE_HEAD and pre-staged entries survive when allowResolvedMerge is true.
+  if (await gitOperationUnderWay(worktree, !allowResolvedMerge)) {
     throw new Error("A Git operation (merge, rebase, cherry-pick or revert) is in progress in the worktree. Finish or abort it before trying again.");
   }
   // Snapshot pre-staged paths before `git add -A` so a secret refusal unstages only newly staged entries and never wipes MERGE_HEAD.
@@ -438,21 +438,32 @@ export async function integrate(worktree: string, branch: string, plan: FinishPl
  */
 export async function unpushedSubmodules(worktree: string, repo?: string): Promise<string[]> {
   if (!worktree || !checkedOut(worktree) || !fs.existsSync(path.join(worktree, ".gitmodules"))) return [];
-  const raw = await gitRaw(worktree, ["submodule", "status", "--recursive"]).catch(() => "");
+  const raw = await gitRaw(worktree, ["-c", "core.quotePath=false", "submodule", "status", "--recursive"]);
   const affected: string[] = [];
   for (const line of rawLines(raw)) {
+    if (line.startsWith("-")) continue; // '-' means uninitialized (no local checkout/commits in this worktree)
     const m = /^([ +U])([0-9a-f]{40,64}) (.+)$/.exec(line);
-    if (!m) continue; // '-' means uninitialized (no local checkout/commits in this worktree)
+    if (!m) {
+      affected.push(line.trim() || "(unreadable submodule)");
+      continue;
+    }
     const rest = m[3];
     // git appends " (<describe>)" after the path when describable; resolve the path robustly even if it contains spaces or parentheses.
     let subPath = rest;
-    if (!fs.existsSync(path.join(worktree, subPath, ".git"))) {
-      const stripped = rest.replace(/ \([^()]+\)$/, "");
-      if (stripped !== rest && fs.existsSync(path.join(worktree, stripped, ".git"))) subPath = stripped;
-      else continue;
+    const stripped = rest.replace(/ \([^()]+\)$/, "");
+    if (stripped !== rest && fs.existsSync(path.join(worktree, stripped, ".git"))) subPath = stripped;
+    else if (!fs.existsSync(path.join(worktree, subPath, ".git"))) {
+      affected.push(stripped !== rest ? stripped : rest);
+      continue;
     }
     const subDir = path.join(worktree, subPath);
-    const unpushed = await git(subDir, ["rev-list", "--branches", "HEAD", "--not", "--remotes"]).catch(() => "");
+    let unpushed: string;
+    try {
+      unpushed = await git(subDir, ["rev-list", "--branches", "HEAD", "--not", "--remotes"]);
+    } catch {
+      affected.push(subPath);
+      continue;
+    }
     const commits = lines(unpushed).filter(Boolean);
     if (!commits.length) continue;
     if (repo) {
@@ -705,9 +716,16 @@ export function headlessClaude(worktree: string, configDir: string, sessionId: s
         killTimer = setTimeout(() => {
           killTimer = undefined;
           killTree(true);
-          child.stdout?.destroy();
-          child.stderr?.destroy();
-          settle(undefined, null);
+          const doneWait = setTimeout(() => {
+            child.stdout?.destroy();
+            child.stderr?.destroy();
+            settle(undefined, null);
+          }, 1000);
+          doneWait.unref?.();
+          child.once("close", (code) => {
+            clearTimeout(doneWait);
+            settle(undefined, code);
+          });
         }, 2000);
         killTimer.unref?.();
       }
@@ -850,7 +868,8 @@ export class CheckoutRecoveryRequired extends Error {}
 
 /** Git keeps the verified ref locked from prepare until commit, abort or EOF (including host termination). */
 async function withPreparedRef(cwd: string, command: string, apply: () => Promise<void>, gitDir?: string) {
-  const child = spawn(programPath("git"), [...(gitDir ? [`--git-dir=${gitDir}`] : []), "update-ref", "--no-deref", "--stdin"], { cwd, windowsHide: true });
+  const env = sanitizedGitEnv();
+  const child = spawn(programPath("git", env), [...(gitDir ? [`--git-dir=${gitDir}`] : []), "update-ref", "--no-deref", "--stdin"], { cwd, windowsHide: true, env });
   let error = "", prepared = false, committed = false;
   const replies = createInterface({ input: child.stdout });
   const closed = new Promise<number | null>(resolve => {
@@ -888,8 +907,9 @@ async function withPreparedRef(cwd: string, command: string, apply: () => Promis
 /** Compute the merge from immutable commits. Conflict names are NUL-delimited; the live checkout is never put into conflict. */
 async function integrationTree(worktree: string, head: string, sha: string): Promise<{ tree: string } | { conflict: string[] }> {
   try {
-    const { stdout } = await promisify(execFile)(programPath("git"), ["merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", head, sha],
-      { cwd: worktree, windowsHide: true, maxBuffer: 1 << 26 });
+    const env = sanitizedGitEnv();
+    const { stdout } = await promisify(execFile)(programPath("git", env), ["merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", head, sha],
+      { cwd: worktree, windowsHide: true, maxBuffer: 1 << 26, timeout: 600_000, env });
     return { tree: stdout.split("\0")[0] };
   } catch (e) {
     const { code, stdout } = e as { code?: number; stdout?: string };
@@ -953,7 +973,16 @@ export async function updateConfirmedCheckout(worktree: string, refWorktree: str
         checkoutStarted = true;
         await git(worktree, ["read-tree", ...checkout], env);
       }, peer);
-      await fs.promises.rename(lock, index);
+      for (let i = 0; ; i++) {
+        try {
+          await fs.promises.rename(lock, index);
+          break;
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException)?.code;
+          if ((code !== "EPERM" && code !== "EBUSY" && code !== "EACCES") || i >= 5) throw err;
+          await new Promise((r) => setTimeout(r, 50 * (i + 1)));
+        }
+      }
       ownsLock = false;
     });
   } catch (e) {

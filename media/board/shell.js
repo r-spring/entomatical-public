@@ -298,6 +298,7 @@ let renderGlobalSummarySig = "", renderGlobalCardSig = "", renderArchivedSig = "
 function prepareRenderSigs() {
   renderGlobalSummarySig = stateHash([
     !!state.asana, !!state.obsidian, !!state.github?.available, state.contextSource || "", state.orchestratorEnabled !== false,
+    !!state.metaLord?.config?.enabled, state.metaLord?.config?.maxRoundsPerCard || 0,
     state.providerPanels || null, state.nativePanels || null, state.actionPicks || null,
     state.hostTimezone || "", state.hostTimeOffsets || null,
     typeof activeLimitsKey === "function" ? activeLimitsKey() : "",

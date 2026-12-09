@@ -91,7 +91,9 @@ export function findProgram(name: string, env: Env = process.env, platform: Node
   if (known !== undefined) return known;
   const join = platform === "win32" ? path.win32.join : path.posix.join;
   // As Node does: a name with an extension is tried as it stands first, then with each extension added.
-  const names = platform === "win32" ? [...(path.win32.extname(name) ? [name] : []), ...(shims ? SHIMS : DIRECT).map((ext) => name + ext)] : [name];
+  const names = platform === "win32"
+    ? [...(path.win32.extname(name) ? (shims || !BAT_CMD_EXT.test(name) ? [name] : []) : []), ...(shims ? SHIMS : DIRECT).map((ext) => name + ext)]
+    : [name];
   for (const dir of entry.dirs) {
     for (const candidate of names) {
       const file = join(dir, candidate);
@@ -135,6 +137,7 @@ export function programCommand(name: string, args: string[], env: Env = process.
   if (platform !== "win32") return { file: name, args };
   const file = findProgram(name, env, platform, true);
   if (!file || !BAT_CMD_EXT.test(file)) return { file: file ?? notOnPath(name, env), args };
+  if (CMD_BAD_CHAR.test(file)) throw new Error(`This program path cannot be passed to a .cmd program: ${file}`);
   return { file: programPath("cmd.exe", env, platform), args: ["/d", "/s", "/c", `"${[`"${file}"`, ...args.map(cmdWord)].join(" ")}"`], verbatim: true };
 }
 

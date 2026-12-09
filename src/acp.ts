@@ -245,15 +245,25 @@ export function antigravityVariantLabel(baseModel: string, effort: string): stri
   const effLabel = EFFORT_DISPLAY_LABELS[eff];
   return baseLabel && effLabel ? `${baseLabel} (${effLabel})` : undefined;
 }
-/** Validates and translates Orchestrator Planner/Executor selections into agy's --settings.orchestrator payload. */
-export function antigravityOrchestratorSettings(model: string | undefined, cfg: AgyOrchestratorConfig | undefined): { orchestrator: { planner?: string; executor?: string } } | undefined {
+/**
+ * Validates Orchestrator Planner/Executor selections and returns resolved variant IDs and display labels.
+ * With `fillDefaults` true (Antigravity panel), unspecified Executor falls back to the default Executor at default effort,
+ * and unspecified Planner uses the Orchestrator model's default Planner when listed.
+ */
+export function antigravityOrchestratorVariants(
+  model: string | undefined,
+  cfg: AgyOrchestratorConfig | undefined,
+  fillDefaults = false,
+): { plannerId?: string; plannerLabel?: string; executorId?: string; executorLabel?: string } | undefined {
   const norm = normalizeAgyOrchestrator(cfg);
   if (!norm) return undefined;
   if (!isAntigravityOrchestrator(model)) throw new Error("Orchestrator planner/executor settings apply only to Antigravity Orchestrator models.");
   const opts = antigravityOrchestratorOptions();
+  let plannerId: string | undefined;
   let plannerLabel: string | undefined;
-  if (norm.planner || norm.plannerEffort) {
-    const plannerBase = norm.planner || antigravityOrchestratorDefaultPlanner(model);
+  const defaultPlanner = antigravityOrchestratorDefaultPlanner(model);
+  if (norm.planner || norm.plannerEffort || (fillDefaults && defaultPlanner && opts.planners.some((p) => p.id === defaultPlanner))) {
+    const plannerBase = norm.planner || defaultPlanner;
     if (!plannerBase) throw new Error(`Choose a Planner model for ${model} before setting Planner effort.`);
     const plannerEntry = opts.planners.find((p) => p.id === plannerBase);
     if (!plannerEntry) throw new Error(`Unknown Orchestrator planner ${plannerBase}. Valid planners: ${opts.planners.map((p) => p.id).join(", ") || "none"}.`);
@@ -262,9 +272,11 @@ export function antigravityOrchestratorSettings(model: string | undefined, cfg: 
     if (!pEffort || !allowed.includes(pEffort)) throw new Error(`Unknown planner effort ${norm.plannerEffort} for ${plannerBase}. Valid levels: ${allowed.join(", ")}.`);
     plannerLabel = antigravityVariantLabel(plannerBase, pEffort);
     if (!plannerLabel) throw new Error(`Antigravity does not list ${plannerBase} at ${pEffort} effort.`);
+    plannerId = `${plannerBase}-${pEffort}`;
   }
+  let executorId: string | undefined;
   let executorLabel: string | undefined;
-  if (norm.executor || norm.executorEffort) {
+  if (norm.executor || norm.executorEffort || fillDefaults) {
     const executorBase = norm.executor || opts.defaultExecutor;
     const executorEntry = opts.executors.find((e) => e.id === executorBase);
     if (!executorEntry) throw new Error(`Unknown Orchestrator executor ${executorBase}. Valid executors: ${opts.executors.map((e) => e.id).join(", ") || "none"}.`);
@@ -273,9 +285,19 @@ export function antigravityOrchestratorSettings(model: string | undefined, cfg: 
     if (!eEffort || !allowed.includes(eEffort)) throw new Error(`Unknown executor effort ${norm.executorEffort} for ${executorBase}. Valid levels: ${allowed.join(", ")}.`);
     executorLabel = antigravityVariantLabel(executorBase, eEffort);
     if (!executorLabel) throw new Error(`Antigravity does not list ${executorBase} at ${eEffort} effort.`);
+    executorId = `${executorBase}-${eEffort}`;
   }
   if (!plannerLabel && !executorLabel) return undefined;
-  return { orchestrator: { ...(plannerLabel ? { planner: plannerLabel } : {}), ...(executorLabel ? { executor: executorLabel } : {}) } };
+  return {
+    ...(plannerId ? { plannerId, plannerLabel } : {}),
+    ...(executorId ? { executorId, executorLabel } : {}),
+  };
+}
+/** Validates and translates Orchestrator Planner/Executor selections into agy's --settings.orchestrator payload. */
+export function antigravityOrchestratorSettings(model: string | undefined, cfg: AgyOrchestratorConfig | undefined): { orchestrator: { planner?: string; executor?: string } } | undefined {
+  const v = antigravityOrchestratorVariants(model, cfg, false);
+  if (!v) return undefined;
+  return { orchestrator: { ...(v.plannerLabel ? { planner: v.plannerLabel } : {}), ...(v.executorLabel ? { executor: v.executorLabel } : {}) } };
 }
 /** agy's flags for a task's model, effort and permission; throws on a value the board does not offer. The terminal passes the resolved id. */
 export function antigravityArgs(o: { model?: string; effort?: string; permission?: string; agyOrchestrator?: AgyOrchestratorConfig }): string[] {

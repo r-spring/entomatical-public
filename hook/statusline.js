@@ -3,7 +3,7 @@
 // printed for the terminal. Usage data comes from nowhere else. Panel sessions never run this;
 // the wrapper reads the stream's rate_limit_event instead.
 const fs = require("fs");
-let _waitBuf;
+let _waitBuf, _tmpSeq = 0;
 const waitMs = (ms) => Atomics.wait((_waitBuf ??= new Int32Array(new SharedArrayBuffer(4))), 0, 0, ms);
 const REFRESH_MS = 60_000;
 const appendWithDir = (file, text, dir) => {
@@ -16,7 +16,8 @@ const appendWithDir = (file, text, dir) => {
   }
 };
 const writeAtomic = (file, text, dir) => {
-  const tmp = `${file}.${process.pid}.tmp`;
+  const tmp = `${file}.${process.pid}.${++_tmpSeq}.tmp`;
+  let renamed = false;
   try {
     try {
       fs.writeFileSync(tmp, text);
@@ -26,14 +27,13 @@ const writeAtomic = (file, text, dir) => {
       fs.writeFileSync(tmp, text);
     }
     for (let attempt = 1; ; attempt++) {
-      try { fs.renameSync(tmp, file); return; } catch (e) {
-        if (attempt >= 5 || (e.code !== "EPERM" && e.code !== "EBUSY")) throw e;
-        waitMs(25);
+      try { fs.renameSync(tmp, file); renamed = true; return; } catch (e) {
+        if (attempt >= 5 || (e.code !== "EPERM" && e.code !== "EBUSY" && e.code !== "EACCES")) throw e;
+        waitMs(25 * attempt);
       }
     }
-  } catch (e) {
-    try { fs.rmSync(tmp, { force: true }); } catch { /* gone */ }
-    throw e;
+  } finally {
+    if (!renamed) try { fs.rmSync(tmp, { force: true }); } catch { /* gone */ }
   }
 };
 function readStdin(cb) {
@@ -85,12 +85,15 @@ readStdin((data) => {
         if (parsed && typeof parsed === "object") last = parsed;
       } catch { /* no earlier reading */ }
       const scoped = Array.isArray(last.scoped) ? last.scoped : undefined; // per-model limits (Fable) come only from the board's usage query
-      const changed = last.fiveHour !== five || last.week !== week || last.fiveHourResets !== fiveHourResets || last.weekResets !== weekResets;
-      if (changed) {
-        appendWithDir(path.join(dir, `${key}.readings.jsonl`), JSON.stringify({ ...next, sessionId: status.session_id }) + "\n", dir);
-      }
+      const changed = (last.fiveHour ?? undefined) !== (five ?? undefined)
+        || (last.week ?? undefined) !== (week ?? undefined)
+        || (last.fiveHourResets ?? undefined) !== (fiveHourResets ?? undefined)
+        || (last.weekResets ?? undefined) !== (weekResets ?? undefined);
       const stale = typeof last.at !== "number" || now - last.at >= REFRESH_MS;
       const newer = typeof last.at === "number" && last.at > now;
+      if (!newer && changed) {
+        appendWithDir(path.join(dir, `${key}.readings.jsonl`), JSON.stringify({ ...next, sessionId: status.session_id }) + "\n", dir);
+      }
       if (!newer && (changed || stale)) {
         writeAtomic(file, JSON.stringify({ ...next, scoped }), dir);
       }

@@ -132,7 +132,11 @@ export async function dispatchHeld(board: Board, task: Task, launch: () => Promi
     }
   } catch (e) {
     if (e instanceof PanelUpdateError) return { state: "result-error", error: e.message };
-    if (!current() || !task.held || task.status !== "queued" || task.sessionId || board.startWait(task)) return { state: "waiting" };
+    if (!current() || !task.held || task.status !== "queued" || task.sessionId) return { state: "waiting" };
+    if (board.startWait(task)) {
+      if (retry) board.update(task, { startRetryAt: undefined });
+      return { state: "waiting" };
+    }
     const error = e instanceof Error ? e.message : String(e);
     const unconfirmed = task.panelPending || task.terminalLaunch !== terminalLaunch || dispatched !== board.dispatchTime(task) ||
       (task.workflow?.scope && task.workflow.attempt);

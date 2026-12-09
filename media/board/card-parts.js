@@ -19,7 +19,7 @@ const openWhy = new Set(); // "<card id> <profile ref>" of the blocked-profile r
 const hiddenInRun = (c, m) => c.status !== "needs-input" && !c.interrupted && !c.held && !c.asked && (m?.status !== "done" || c.status === "done");
 function hiddenChildren() {
   const ids = new Set();
-  for (const m of state.tasks) if (m.run) for (const c of m.run.children) if (hiddenInRun(c, m)) ids.add(c.id);
+  for (const m of state.tasks || []) if (m.run) for (const c of m.run.children) if (hiddenInRun(c, m)) ids.add(c.id);
   return ids;
 }
 // A master's folded run children, newest first: the rows of its full card's run section and the list on its summary.

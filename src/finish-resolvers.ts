@@ -47,6 +47,25 @@ export interface CodexResolverOptions {
  * Codex over the app-server: starts a new thread in the worktree, starts one turn with CODEX_BYPASS, and resolves at turn/completed with
  * its last agent message (code 0 when completed, 1 otherwise). The signal ends it with an error. The process is killed on every way out.
  */
+function waitChildClosed(child: ChildProcess | undefined, ms = 2000): Promise<void> {
+  if (!child || child.exitCode !== null || child.signalCode !== null || typeof child.once !== "function") return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      child.off("exit", finish);
+      child.off("close", finish);
+      resolve();
+    };
+    const timer = setTimeout(finish, ms);
+    timer.unref?.();
+    child.once("exit", finish);
+    child.once("close", finish);
+  });
+}
+
 export async function codexResolver(o: CodexResolverOptions): Promise<ResolverResult> {
   const toPath = o.toPath ?? toCodexPath, policy = CODEX_BYPASS;
   if (o.signal.aborted) throw new Error("The Codex resolver was cancelled or timed out before it started.");
@@ -71,7 +90,9 @@ export async function codexResolver(o: CodexResolverOptions): Promise<ResolverRe
       o.signal.removeEventListener("abort", cancel);
       rpc.close(error ?? new Error("Codex closed."));
       try { (o.kill ?? ((c: ChildProcess) => c.kill()))(child); } catch { /* already gone */ }
-      if (error) reject(error); else resolve(value!);
+      void waitChildClosed(child).then(() => {
+        if (error) reject(error); else resolve(value!);
+      });
     };
     const cancel = () => finish(new Error("The Codex resolver was cancelled or ran past its time limit, so it was stopped."));
     o.signal.addEventListener("abort", cancel, { once: true });
@@ -152,7 +173,10 @@ export async function acpResolver(o: AcpResolverOptions): Promise<ResolverResult
       afterTool = false;
     } else if (u?.sessionUpdate === "tool_call") afterTool = true;
   };
-  const kill = (s: AcpSession) => { try { s.close(false); } finally { try { (o.kill ?? ((c: ChildProcess) => c.kill()))(s.child); } catch { /* gone */ } } };
+  const kill = async (s: AcpSession) => {
+    try { s.close(false); } finally { try { (o.kill ?? ((c: ChildProcess) => c.kill()))(s.child); } catch { /* gone */ } }
+    await waitChildClosed(s.child);
+  };
   const session = start(o.provider, o.worktree, o.configDir || undefined, onUpdate, approve, helperEnv(o.env));
   let onAbort = () => {};
   try {
@@ -184,7 +208,7 @@ export async function acpResolver(o: AcpResolverOptions): Promise<ResolverResult
     return await Promise.race([turn(), cancelled]);
   } finally {
     o.signal.removeEventListener("abort", onAbort);
-    kill(session);
+    await kill(session);
   }
 }
 

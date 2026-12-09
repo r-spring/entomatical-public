@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import type { Readable } from "node:stream";
 import * as path from "node:path";
 import { spawn, type ChildProcess } from "node:child_process";
-import { git, gitRaw } from "./git";
+import { git, gitRaw, sanitizedGitEnv } from "./git";
 import { programPath } from "./program";
 
 const exitCode = (child: ChildProcess) => new Promise<number | null>((resolve, reject) => {
@@ -37,9 +37,10 @@ async function textDigest(stream: Readable, isAborted?: () => boolean): Promise<
 async function matchesBlob(repo: string, file: string, oid: string): Promise<boolean> {
   if (!(await fs.lstat(file)).isFile()) return false;
   if (await git(repo, ["hash-object", "--no-filters", "--", file]) === oid) return true;
-  const blob = spawn(programPath("git"), ["cat-file", "blob", oid], {
+  const childEnv = sanitizedGitEnv();
+  const blob = spawn(programPath("git", childEnv), ["cat-file", "blob", oid], {
     cwd: repo, windowsHide: true, stdio: ["ignore", "pipe", "ignore"],
-    env: { ...process.env, GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0" },
+    env: childEnv,
   });
   const localStream = createReadStream(file);
   let stopped = false, aborted = false;
@@ -56,6 +57,8 @@ async function matchesBlob(repo: string, file: string, oid: string): Promise<boo
     stopBlob();
     localStream.destroy();
   };
+  const abortTimer = setTimeout(abortBoth, 30_000);
+  abortTimer.unref?.();
   try {
     const blobExit = exitCode(blob);
     const incomingP = textDigest(blob.stdout, () => aborted).then((d) => {
@@ -71,6 +74,7 @@ async function matchesBlob(repo: string, file: string, oid: string): Promise<boo
     const [code, incoming, local] = await Promise.all([blobExit, incomingP, localP]);
     return code === 0 && incoming !== undefined && incoming === local;
   } finally {
+    clearTimeout(abortTimer);
     abortBoth();
   }
 }

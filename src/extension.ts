@@ -168,15 +168,34 @@ const panelHost: PanelHost = {
   },
   boardSidebarVisible: () => activeBoardView?.sidebarVisible() ?? false,
   post: (url, headers, body) => new Promise((resolve, reject) => {
+    const MAX_PANEL_BYTES = 16 << 20;
+    let settled = false;
+    const finish = (err?: Error, res?: { status: number; text: string }) => {
+      if (settled) return;
+      settled = true;
+      if (err) reject(err);
+      else resolve(res!);
+    };
     const request = httpMod().request(url, { method: "POST", agent: false, timeout: 5000, headers: { ...headers, "Content-Length": Buffer.byteLength(body) } }, (res) => {
-      let text = "";
-      res.setEncoding("utf8");
-      res.on("data", (chunk: string) => { text += chunk; });
-      res.on("end", () => resolve({ status: res.statusCode ?? 0, text }));
-      res.on("error", reject);
+      const chunks: Buffer[] = [];
+      let bytes = 0;
+      res.on("data", (chunk: Buffer | string) => {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, "utf8");
+        bytes += buf.length;
+        if (bytes > MAX_PANEL_BYTES) {
+          res.destroy();
+          request.destroy();
+          finish(new Error("Antigravity's server response exceeded 16 MiB."));
+          return;
+        }
+        chunks.push(buf);
+      });
+      res.on("end", () => finish(undefined, { status: res.statusCode ?? 0, text: Buffer.concat(chunks).toString("utf8") }));
+      res.on("aborted", () => finish(new Error("Antigravity's server closed the response stream.")));
+      res.on("error", (err) => finish(err instanceof Error ? err : new Error(String(err))));
     });
     request.on("timeout", () => request.destroy(new Error("Antigravity's server did not answer in 5 s.")));
-    request.on("error", reject);
+    request.on("error", (err) => finish(err instanceof Error ? err : new Error(String(err))));
     request.end(body);
   }),
 };
@@ -186,7 +205,7 @@ let panels: Panels | undefined;
 let panelsDirty = true;
 function invalidateProviderPanels() { panelsDirty = true; }
 /** The installed Grok extension's id as VS Code spells it, when it is installed here. */
-const installedGrok = () => vscode.extensions.all.find((e) => e.id.toLowerCase() === providerPanelMod().GROK_EXTENSION)?.id;
+const installedGrok = () => vscode.extensions.all?.find((e) => e.id.toLowerCase() === providerPanelMod().GROK_EXTENSION)?.id;
 /**
  * The panels this window has: Antigravity's when its extension is installed; Grok's when the Grok extension is installed, not on
  * Windows, and grok.cliPath names the Grok relay (turnOnGrokRelay). Cached until config or installed extensions change.
@@ -196,7 +215,7 @@ function providerPanels(): Panels {
   try {
     const antigravity = !!vscode.extensions.getExtension(providerPanelMod().ANTIGRAVITY_EXTENSION);
     const grok = !WIN && grokRelayIsOn() ? installedGrok() : undefined;
-    const key = `${grok ?? ""}|${antigravity}|${vscode.extensions.all.length}`;
+    const key = `${grok ?? ""}|${antigravity}|${vscode.extensions.all?.length ?? 0}`;
     panelsDirty = false;
     if (panels?.key === key) return panels;
     return panels = { key, antigravity: antigravity ? providerPanelMod().antigravityPanel(panelHost) : undefined, grok: grok ? providerPanelMod().grokPanel(panelHost, grok) : undefined };
@@ -308,13 +327,13 @@ function registerGithub(context: vscode.ExtensionContext, board: Board | undefin
   }
   context.subscriptions.push(
     { dispose: () => { if (timer !== undefined) clearInterval(timer); githubBoard?.reset(); githubBoard = undefined; githubRefreshAt = 0; } },
-    vscode.workspace.onDidChangeConfiguration((e) => {
+    ...(vscode.workspace.onDidChangeConfiguration ? [vscode.workspace.onDidChangeConfiguration((e) => {
       if (!board) return;
       if (e.affectsConfiguration("entomatical.contextSource")) {
         if (githubContextActive()) void refreshGithub(board.repo);
         else onChange();
       }
-    }),
+    })] : []),
     vscode.commands.registerCommand("entomatical.githubRefresh", () =>
       board ? report(refreshGithub(board.repo)) : void vscode.window.showWarningMessage("Entomatical: open a folder with a git repository first.")),
     vscode.commands.registerCommand("entomatical.githubCreatePr", (data?: { taskId?: string }) =>
@@ -412,7 +431,7 @@ function registerLazyContextStores(context: vscode.ExtensionContext, board: Boar
       await obsidianHook?.(task);
     };
   }
-  if (board && (!asanaRegistered || !obsidianRegistered)) {
+  if (board && (!asanaRegistered || !obsidianRegistered) && vscode.workspace.onDidChangeConfiguration) {
     context.subscriptions.push(vscode.workspace.onDidChangeConfiguration((e) => {
       if (!asanaRegistered && (e.affectsConfiguration("entomatical.asana") || e.affectsConfiguration("entomatical.contextSource"))) {
         const s = vscode.workspace.getConfiguration("entomatical", vscode.workspace.workspaceFolders?.[0]?.uri);
@@ -502,11 +521,11 @@ export async function activate(context: vscode.ExtensionContext) {
   } else if (codex.file) codexMod().setCodexBinary(codex.file);
   // An unset or missing cliExecutable: the Codex extension runs its own copy (entomatical.codexPath does not change what it runs). The relay runs ours.
   if (codex.via !== "wsl" || codexMod().codexWsl()) void noteCodexVersion(codex.via, !isRelay(cliExecutable) && !(configured && fs.existsSync(configured))).catch((e) => console.error("Entomatical: Codex version", e instanceof Error ? e.message : e));
-  context.subscriptions.push(vscode.workspace.onDidChangeConfiguration((e) => {
+  if (vscode.workspace.onDidChangeConfiguration) context.subscriptions.push(vscode.workspace.onDidChangeConfiguration((e) => {
     if (!["entomatical.codexPath", "chatgpt.cliExecutable", "chatgpt.runCodexInWindowsSubsystemForLinux"].some((k) => e.affectsConfiguration(k))) return;
     if (settingRelay && relayIsOn()) { clearSettingRelay(); return; } // turnOnRelay has its own message
     // The Codex binary is chosen once, above.
-    void vscode.window.showInformationMessage("Entomatical: the Codex setting changes which Codex runs once the window reloads.", "Reload Window")
+    void Promise.resolve(vscode.window.showInformationMessage("Entomatical: the Codex setting changes which Codex runs once the window reloads.", "Reload Window"))
       .then((pick) => { if (pick) void vscode.commands.executeCommand("workbench.action.reloadWindow"); });
   }));
   // F84: `board.js reload-windows` reloads every installed window; dev hosts (no placeFiles) ignore it, so a check is not cut off.
@@ -574,7 +593,7 @@ export async function activate(context: vscode.ExtensionContext) {
       const wrapper = vscode.workspace.getConfiguration("claudeCode").get<string>("claudeProcessWrapper")?.trim();
       if (wrapper && isRetiredWrapper(wrapper) && nodeOnPath()) await setPanel();
     })().catch((e) => console.error("Entomatical: file placement", e instanceof Error ? e.message : e));
-    if (LINUX) {
+    if (LINUX && vscode.workspace.onDidChangeConfiguration) {
       context.subscriptions.push(vscode.workspace.onDidChangeConfiguration((e) => {
         if (e.affectsConfiguration("entomatical.memory")) report(refreshRelayMemory());
       }));
@@ -609,7 +628,7 @@ export async function activate(context: vscode.ExtensionContext) {
     board.providerPanel = (provider) => providerPanels()[provider];
     board.providerPanelStart = providerPanelStarts;
     context.subscriptions.push(
-      vscode.workspace.onDidChangeConfiguration((e) => { if (e.affectsConfiguration("grok.cliPath")) { invalidateProviderPanels(); board.refresh(); } }),
+      ...(vscode.workspace.onDidChangeConfiguration ? [vscode.workspace.onDidChangeConfiguration((e) => { if (e.affectsConfiguration("grok.cliPath")) { invalidateProviderPanels(); board.refresh(); } })] : []),
       // ?.: a test's stand-in for vscode.extensions has getExtension only.
       vscode.extensions.onDidChange?.(() => { invalidateProviderPanels(); board.refresh(); }) ?? { dispose() { /* nothing to listen to */ } });
     board.panelHook = placeFiles ? codexMod().CODEX_HOOK : board.hookScript;
@@ -670,12 +689,14 @@ export async function activate(context: vscode.ExtensionContext) {
       board.claimGraceMs = Number.isFinite(graceMs) && graceMs >= 0 ? graceMs : 30 * 60_000;
     };
     applyLimits();
-    context.subscriptions.push(vscode.workspace.onDidChangeConfiguration((e) => {
-      if (e.affectsConfiguration("entomatical.workflow.localBudget") || e.affectsConfiguration("entomatical.orchestrator.claimAfterMinutes") || e.affectsConfiguration("entomatical.maxRunning")) {
-        applyLimits();
-        board.refresh();
-      }
-    }));
+    if (vscode.workspace.onDidChangeConfiguration) {
+      context.subscriptions.push(vscode.workspace.onDidChangeConfiguration((e) => {
+        if (e.affectsConfiguration("entomatical.workflow.localBudget") || e.affectsConfiguration("entomatical.orchestrator.claimAfterMinutes") || e.affectsConfiguration("entomatical.maxRunning")) {
+          applyLimits();
+          board.refresh();
+        }
+      }));
+    }
     // F95 item 5: the per-machine operator token the user's terminal signs with (~/.entomatical/operator-token, mode 600).
     try { operatorMod().ensureOperatorToken(board.operatorTokenFile); } catch (e) { console.error("Entomatical: operator token", e); }
     board.metaLordDeliverClosed = async (task, prompt) => { await askCard(board, task, prompt); };
@@ -705,7 +726,7 @@ export async function activate(context: vscode.ExtensionContext) {
         if (still?.selfFinish) board.update(still, { selfFinish: undefined });
       }
     };
-    context.subscriptions.push(board.metaLordEvents.event(async (ev) => {
+    if (board.metaLordEvents?.event) context.subscriptions.push(board.metaLordEvents.event(async (ev) => {
       try {
         if (ev.kind === "e2eSuggested") {
           const pick = await vscode.window.showWarningMessage(
@@ -756,19 +777,19 @@ export async function activate(context: vscode.ExtensionContext) {
         : kind === "finished" ? `Run "${master.title}" finished${text ? ` · ${text}` : ""}` : kind === "budget" ? `Run "${master.title}" paused: budget reached (${text ?? ""})`
         : `Run "${task?.title ?? master.title}": ${text ?? ""}`;
       const show = kind === "needsYou" || kind === "note" || kind === "budget" ? vscode.window.showWarningMessage : vscode.window.showInformationMessage;
-      const pick = await show(`Entomatical: ${message}`, kind === "finished" ? "Open report" : "Open");
+      const pick = await Promise.resolve(show(`Entomatical: ${message}`, kind === "finished" ? "Open report" : "Open")).catch(() => undefined);
       if (pick === "Open report") await report(handle(board, { type: "report", id: master.id }));
       else if (pick === "Open") await report(handle(board, { type: "open", id: (task ?? master).id }));
     }));
     // F95: a takeover request still waiting from before this window opened gets its Approve and Deny again (the old notification is gone).
     try { board.announceTakeoverAsks(); } catch (e) { console.error("Entomatical: takeover requests", e instanceof Error ? e.message : e); }
     scheduleBoardTimer(board, () => {
-      if (!disposedBoards.has(board)) void board.bootMetaLordOnStartup().catch((e) => console.error("Entomatical: Meta Lord startup", e));
+      if (!disposedBoards.has(board)) void board.bootMetaLordOnStartup?.().catch((e) => console.error("Entomatical: Meta Lord startup", e));
     }, 2500);
     board.checks.onResult = (task, passed, error) => {
       if (passed) return void vscode.window.showInformationMessage(`Entomatical: "${task.title}" passed its acceptance checks.`);
       const fix = task.checks?.failure ? ["Fix it"] : [];
-      void vscode.window.showWarningMessage(`Entomatical: "${task.title}": ${error}`, ...fix, "Retry checks").then(async (choice) => {
+      void Promise.resolve(vscode.window.showWarningMessage(`Entomatical: "${task.title}": ${error}`, ...fix, "Retry checks")).then(async (choice) => {
         // The card as it is now: the toast can outlive a Finish, Merge, Discard or Delete, and the task object it was given.
         const now = board.get(task.id);
         try {
@@ -872,7 +893,8 @@ export async function activate(context: vscode.ExtensionContext) {
     vscode.commands.registerCommand("entomatical.searchCardsInTab", () => boardView.boardAction("search", true)),
   );
 
-  context.subscriptions.push(accountsMod().onAccountsChanged(() => { boardView.bumpCatalog(); board?.refresh(); }));
+  const accountsSub = accountsMod().onAccountsChanged?.(() => { boardView.bumpCatalog(); board?.refresh(); });
+  if (accountsSub) context.subscriptions.push(accountsSub);
   const accountStatus = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 20);
   accountStatus.command = "entomatical.switchAccount";
   const showAccount = () => {
@@ -881,10 +903,14 @@ export async function activate(context: vscode.ExtensionContext) {
     accountStatus.tooltip = "Claude IDE default for new chats. Click to choose the account; existing sessions keep theirs.";
     accountStatus.show();
   };
-  context.subscriptions.push(accountStatus, accountsMod().onAccountsChanged(showAccount),
-    vscode.workspace.onDidChangeConfiguration((e) => {
+  context.subscriptions.push(...[
+    accountStatus,
+    accountsMod().onAccountsChanged?.(showAccount),
+    vscode.workspace.onDidChangeConfiguration?.((e) => {
       if (e.affectsConfiguration("claudeCode.environmentVariables")) { showAccount(); board?.refresh(); }
-    }), vscode.commands.registerCommand("entomatical.switchAccount", () => report(accountsMod().pickAccount())));
+    }),
+    vscode.commands.registerCommand("entomatical.switchAccount", () => report(accountsMod().pickAccount())),
+  ].filter(Boolean) as vscode.Disposable[]);
   showAccount();
 
   if (board) {
@@ -896,8 +922,8 @@ export async function activate(context: vscode.ExtensionContext) {
       // after a reload; an upload the old window was running reads "not known" by now, from the board's first tick).
       try {
         const waiting = board.isOwner() ? board.vaultWaiting() : [];
-        if (waiting.length) void vscode.window.showWarningMessage(waiting.length === 1 ? `Entomatical: "${waiting[0].title}": ${finishMod().vaultStatus(waiting[0].vault!)}`
-          : `Entomatical: ${waiting.length} cards are merged here and not uploaded to the vault yet.`, UPLOAD_TO_VAULT).then((pick) => (pick ? report(uploadToVault(board)) : undefined));
+        if (waiting.length) void Promise.resolve(vscode.window.showWarningMessage(waiting.length === 1 ? `Entomatical: "${waiting[0].title}": ${finishMod().vaultStatus(waiting[0].vault!)}`
+          : `Entomatical: ${waiting.length} cards are merged here and not uploaded to the vault yet.`, UPLOAD_TO_VAULT)).then((pick) => (pick ? report(uploadToVault(board)) : undefined));
       } catch (e) { console.error("Entomatical: vault uploads", e instanceof Error ? e.message : e); }
       // M-02: work that landed while its worktree was kept (something was still writing there) is said again too: the message from
       // its Finish is gone after a reload, and Finish on the card is what retries the cleanup.
@@ -1746,7 +1772,8 @@ class BoardView implements vscode.WebviewViewProvider, vscode.WebviewPanelSerial
     if (this.cachedInstructionWarnings && this.cachedInstructionWarnings.repo === board.repo && now - this.cachedInstructionWarnings.at < 2_000) {
       return this.cachedInstructionWarnings.value;
     }
-    const value = mcpHealthMod().checkInstructionFileSizes(board.repo);
+    const fn = mcpHealthMod()?.checkInstructionFileSizes;
+    const value = typeof fn === "function" ? fn(board.repo) : [];
     this.cachedInstructionWarnings = { repo: board.repo, at: now, value };
     return value;
   }
@@ -1774,7 +1801,7 @@ class BoardView implements vscode.WebviewViewProvider, vscode.WebviewPanelSerial
     }
     const sig = parts.join("\n");
     if (this.cachedDailyUsage && this.cachedDailyUsage.sig === sig) return this.cachedDailyUsage.value;
-    const value = usageHistoryMod().dailyUsageRollup(tasks as Task[]);
+    const value = usageHistoryMod().dailyUsageRollup?.(tasks as Task[]);
     this.cachedDailyUsage = { sig, value };
     return value;
   }
@@ -1824,16 +1851,16 @@ class BoardView implements vscode.WebviewViewProvider, vscode.WebviewPanelSerial
       const checkReceipt = t.checks?.run ? checksMod().summarizeCheckRun(t) : undefined;
 
       const slimPlan = t.plan && !t.approved ? t.plan : undefined;
-      const doing = board.doingOf(t);
+      const doing = board.doingOf?.(t);
       const activity = board.activitySummaryOf?.(t);
-      const lastEventAt = board.lastEventAt(t);
+      const lastEventAt = board.lastEventAt?.(t);
       const isResuming = resuming.has(t.id);
       const planReady = this.planReadyFor(board, t);
-      const codexPanelControls = board.panelControlsCard?.(t) && (owner ??= board.isOwner()) || undefined;
-      const codexEditorTurn = board.editorTurnOnly?.(t) && (owner ??= board.isOwner()) || undefined;
-      const reply = board.lastReply(t);
-      const cost = t.usageRuns?.length ? usageHistoryMod().taskCost(t.usageRuns) : undefined;
-      const vaultStatus = t.vault ? finishMod().vaultStatus(t.vault) : undefined;
+      const codexPanelControls = board.panelControlsCard?.(t) && (owner ??= board.isOwner?.() ?? false) || undefined;
+      const codexEditorTurn = board.editorTurnOnly?.(t) && (owner ??= board.isOwner?.() ?? false) || undefined;
+      const reply = board.lastReply?.(t);
+      const cost = t.usageRuns?.length ? usageHistoryMod().taskCost?.(t.usageRuns) : undefined;
+      const vaultStatus = t.vault ? finishMod().vaultStatus?.(t.vault) : undefined;
 
       const dto: Record<string, unknown> = {
         ...t,
@@ -1853,25 +1880,25 @@ class BoardView implements vscode.WebviewViewProvider, vscode.WebviewPanelSerial
         governedView: board.governedViewOf?.(t),
         ...(showPrompts ? { prompts } : {}),
         ...(partialReply !== undefined ? { partialReply, replyStatus } : {}),
-        ...(showSubagents ? { subagents: board.subagentsOf(t) } : {}),
+        ...(showSubagents && board.subagentsOf ? { subagents: board.subagentsOf(t) } : {}),
         reply,
         cost,
-        waiting: board.waitingToStart(t) || undefined,
-        readiness: board.readinessOf(t),
+        waiting: board.waitingToStart?.(t) || undefined,
+        readiness: board.readinessOf?.(t),
         queueWait: queueWait(board, t),
         doing,
-        ...(showTimeline ? { timeline: board.timelineOf(t) } : {}),
+        ...(showTimeline && board.timelineOf ? { timeline: board.timelineOf(t) } : {}),
         activity,
-        run: board.runSummaryOf(t),
-        controllerTitle: (t.watchedBy || t.openedBy) ? board.get((t.watchedBy || t.openedBy)!)?.title : undefined,
-        repeating: board.repeatingOf(t),
+        run: board.runSummaryOf?.(t),
+        controllerTitle: (t.watchedBy || t.openedBy) ? board.get?.((t.watchedBy || t.openedBy)!)?.title : undefined,
+        repeating: board.repeatingOf?.(t),
         lastEventAt,
         resuming: isResuming,
         runModel,
         sessionModelLabel: sessionModel ? modelsMod().modelLabel(t.provider ?? "claude", sessionModel) : undefined,
         reviewable: false,
-        ...(showRunReport && t.orchestrator ? { finalReply: board.finalReply(t) } : {}),
-        notInMain: board.notInMainOf(t),
+        ...(showRunReport && t.orchestrator && board.finalReply ? { finalReply: board.finalReply(t) } : {}),
+        notInMain: board.notInMainOf?.(t),
         countsWork: board.countsWork?.(t) || undefined,
         delivers: board.deliverable?.(t) || undefined,
         idleBackground: board.idleBackground?.(t) || undefined,
@@ -1903,14 +1930,14 @@ class BoardView implements vscode.WebviewViewProvider, vscode.WebviewPanelSerial
     const asana = asanaRegistered ? asanaBoardMod().asanaSnapshot() : undefined;
     const obsidian = obsidianRegistered ? obsidianBoardMod().obsidianSnapshot() : undefined;
     const githubRaw = githubBoard?.viewState?.();
-    const boardAccounts = board ? board.accountList() : [];
-    const accountsKey = board ? boardAccounts.map((a) => `${a.name}\0${a.provider ?? ""}\0${a.configDir ?? ""}`).join("\n") : "";
+    const boardAccounts = board?.accountList ? board.accountList() : [];
+    const accountsKey = boardAccounts.map((a) => `${a.name}\0${a.provider ?? ""}\0${a.configDir ?? ""}`).join("\n");
     const pPanels = board ? providerPanels() : undefined;
-    const cModels = board ? codexMod().codexModels() : [];
-    const cChoices = board ? modelsMod().claudeChoices() : [];
+    const cModels = board ? (codexMod().codexModels?.() ?? []) : [];
+    const cChoices = board ? (modelsMod().claudeChoices?.() ?? []) : [];
     const profiles = board ? this.profilesFor(board, accountsKey) : undefined;
     const councils = board ? this.councilsFor(board) : undefined;
-    const archived = board ? board.archivedRuns() : undefined;
+    const archived = board?.archivedRuns?.();
     const grokModels = board ? (board.grokModelIds?.() ?? {}) : undefined;
     const grokEfforts = board ? (board.grokEfforts?.() ?? {}) : undefined;
     const agyModels = board && typeof acpMod().antigravityChoices === "function" ? acpMod().antigravityChoices() : undefined;
@@ -1954,8 +1981,8 @@ class BoardView implements vscode.WebviewViewProvider, vscode.WebviewPanelSerial
     return {
       type: "state",
       catalogRev: this.catalogRev,
-      accountRows: accountsMod().accountRows(),
-      ...localTimeMod().hostClock(),
+      accountRows: accountsMod().accountRows?.() ?? [],
+      ...localTimeMod().hostClock?.(),
       autoStart: vscode.workspace.getConfiguration("entomatical").get<boolean>("autoStart", true), // off: the Haiku title tickbox has nothing to do
       cards: parts, // F130: which optional parts each card draws
       look: boardLook(), // entomatical.theme: how the board lays out its cards
@@ -2025,6 +2052,7 @@ class BoardView implements vscode.WebviewViewProvider, vscode.WebviewPanelSerial
                 cardId: card?.id ?? null,
                 cardStatus: card?.status ?? null,
                 live: !!(card && liveIds.has(card.id)),
+                online: !!(card && !card.launchError && !card.cancelled && (liveIds.has(card.id) || ((card.status === "review" || card.status === "queued") && !card.repeatStop))),
                 starting: !!(card && board.isStarting(card.id)),
                 brainLimit: !!(card && board.taskLimit?.(card)),
                 watchedCount,
@@ -3049,7 +3077,7 @@ async function handleMessage(board: Board | undefined, m: Record<string, unknown
     // board's notices (Board.startInPanel).
     const inPanel = orchestrator && m.openIn === "panel";
     const launchIn = !orchestrator && m.cardTerminal !== true && (m.launchIn === "panel" || m.launchIn === "terminal") ? m.launchIn : undefined;
-    const agyOrchestrator = acpMod().normalizeAgyOrchestrator(m.agyOrchestrator);
+    const agyOrchestrator = acpMod().normalizeAgyOrchestrator?.(m.agyOrchestrator);
     // Plan first (F78): the card is added and not started; a planner helper writes a plan file for it (prepareAddedCard). Any
     // provider; add() drops it for an orchestrator or a card a run opened.
     const step = { ...(orchestrator ? { reviewPromptText: text(m.prompt) } : {}), ...(profile ? { profile } : {}), ...(text(m.permission) ? { permission: text(m.permission) } : orchestrator ? { permission: "bypass" } : {}), ...(orchestrator ? { orchestrator: { caps: board.capsOf(), opened: 0, ...(inPanel ? { panel: true as const } : {}) } } : {}),
@@ -3084,7 +3112,7 @@ async function handleMessage(board: Board | undefined, m: Record<string, unknown
     // F140: kept even with the setting off, so switching it on starts on the last Add task. The form sends its picks, not what a
     // fixed menu showed (Plan first on Codex), so the next form starts as this one was set.
     const used = (m.lastUsed ?? {}) as Record<string, unknown>;
-    const usedAgyOrch = acpMod().normalizeAgyOrchestrator(used.agyOrchestrator);
+    const usedAgyOrch = acpMod().normalizeAgyOrchestrator?.(used.agyOrchestrator);
     await workspaceMemo?.update(LAST_USED_KEY, { account, model: text(used.model), effort: text(used.effort), permission: text(used.permission), ...(usedAgyOrch ? { agyOrchestrator: usedAgyOrch } : {}) });
     return added;
   }
@@ -3417,6 +3445,7 @@ async function handleMessage(board: Board | undefined, m: Record<string, unknown
     case "open": {
       const quiet = m.quiet === true;
       const timer = clickTimer("Focus", task, m.sentAt);
+      if (quiet && !task.worktree && !task.adopted) { timer.done(); break; }
       const term = (task.cliEditorTab && board.cliTabs.get(task.id)) || board.terminal(task);
       const found = task.sessionId ? board.external.get(task.sessionId) : undefined;
       try {
@@ -3750,7 +3779,7 @@ async function handleMessage(board: Board | undefined, m: Record<string, unknown
         }
         // FR2: a vault repo's Finish says where the work is: uploaded, or merged here with the upload pending (its note), which Upload to Vault tries again.
         const vault = notes ? latest.vault : undefined;
-        if (notes && vault && vault.state !== "uploaded") void vscode.window.showWarningMessage(`Entomatical: "${latest.title}" is finished. ${notes.join(" ")}`, UPLOAD_TO_VAULT)
+        if (notes && vault && vault.state !== "uploaded") void Promise.resolve(vscode.window.showWarningMessage(`Entomatical: "${latest.title}" is finished. ${notes.join(" ")}`, UPLOAD_TO_VAULT))
           .then((pick) => (pick ? uploadToVault(board, board.get(task.id) ?? latest) : undefined)).then(undefined, (e) => vscode.window.showErrorMessage(`Entomatical: ${e instanceof Error ? e.message : String(e)}`));
         else if (notes && notes.length) void vscode.window.showWarningMessage(`Entomatical: "${latest.title}" is finished. ${notes.join(" ")}`);
         if (notes && vault?.state === "uploaded") void vscode.window.showInformationMessage(`Entomatical: "${latest.title}" is finished. ${fin.vaultStatus(vault)}`);
@@ -3847,7 +3876,8 @@ async function handleMessage(board: Board | undefined, m: Record<string, unknown
       break;
     }
     case "reopen":
-      board.update(task, { status: "review" });
+      if (board.reopenTask) board.reopenTask(task);
+      else board.update(task, { status: "review", discarded: undefined });
       break;
     case "metaLordMuteCard":
       board.setCardMetaLordMuted(task, !!m.muted);
@@ -4193,7 +4223,7 @@ const acpHelperAccounts = (board: Board | undefined) =>
 
 /** The Claude IDE default account's name: the board's default for new Claude chats. */
 function claudeDefaultName(): string | undefined {
-  return boardMod().accounts().find((a) => !a.provider && sessionsMod().sameFolder(a.configDir ?? "", accountsMod().activeConfigDir()))?.name;
+  return boardMod().accounts?.()?.find((a) => !a.provider && (sessionsMod().sameFolder?.(a.configDir ?? "", accountsMod().activeConfigDir?.() ?? "") ?? false))?.name;
 }
 
 /** Each Grok or Antigravity account's last advertised model and effort choices, as [id, label] pairs, for the new-task form's menus. */
@@ -4906,7 +4936,7 @@ function placeWrapper(extensionPath: string): boolean {
         swapWrapper(bundled, target, path.join(dir, `${path.basename(target, ext)}.old-${Date.now()}-${process.pid}-${cryptoMod().randomBytes(4).toString("hex")}${ext}`));
       } else if (same) fs.chmodSync(target, 0o755); // a copy that lost its execute bit
       else {
-        const tmp = `${target}.${process.pid}.tmp`;
+        const tmp = `${target}.${process.pid}.${cryptoMod().randomBytes(4).toString("hex")}.tmp`;
         try {
           fs.copyFileSync(bundled, tmp);
           fs.chmodSync(tmp, 0o755); // the .vsix does not keep the execute bit
@@ -4931,7 +4961,7 @@ function waitForCodexWsl(context: vscode.ExtensionContext) {
   codexMod().awaitCodexWsl();
   let stopped = false, wake = () => {};
   context.subscriptions.push({ dispose: () => { stopped = true; wake(); } });
-  void vscode.window.showErrorMessage(`Entomatical: ${codexMod().WSL_NOT_ANSWERING}`, "Check Now").then((pick) => { if (pick) wake(); });
+  void Promise.resolve(vscode.window.showErrorMessage(`Entomatical: ${codexMod().WSL_NOT_ANSWERING}`, "Check Now")).then((pick) => { if (pick) wake(); });
   void (async () => {
     try {
       while (!stopped) {
@@ -4941,7 +4971,7 @@ function waitForCodexWsl(context: vscode.ExtensionContext) {
         try { found = await codexMod().findCodexWslLater(); }
         catch (e) { console.error("Entomatical: WSL check", e instanceof Error ? e.message : e); continue; }
         if (!found || stopped) continue;
-        const pick = await vscode.window.showInformationMessage(`Entomatical: WSL (${found.distro}) answers again. Reload the window to run Codex tasks there.`, "Reload Window");
+        const pick = await Promise.resolve(vscode.window.showInformationMessage(`Entomatical: WSL (${found.distro}) answers again. Reload the window to run Codex tasks there.`, "Reload Window")).catch(() => undefined);
         if (pick) void vscode.commands.executeCommand("workbench.action.reloadWindow");
         return;
       }
@@ -5516,10 +5546,10 @@ async function restorePanelSettings() {
  */
 async function closeClaudeTab(board: Board, task: Task): Promise<number> {
   const fits = (label: string, title: string) => label === title || (label.endsWith("…") && label.length > 1 && title.startsWith(label.slice(0, -1)));
-  const tabs = vscode.window.tabGroups.all.flatMap((g) => g.tabs).filter((t) => t.input instanceof vscode.TabInputWebview && t.input.viewType.includes("claudeVSCodePanel")
+  const tabs = (vscode.window.tabGroups?.all ?? []).flatMap((g) => g.tabs).filter((t) => t.input instanceof vscode.TabInputWebview && t.input.viewType.includes("claudeVSCodePanel")
     // Only another card with a live session can own that tab: closing one whose session is gone ends nothing (titles often share 24 characters).
     && fits(t.label, task.title) && !board.tasks.some((o) => o.id !== task.id && !!o.sessionId && board.external.has(o.sessionId) && fits(t.label, o.title)));
-  if (tabs.length === 1) await vscode.window.tabGroups.close(tabs[0]);
+  if (tabs.length === 1) await vscode.window.tabGroups?.close(tabs[0]);
   return tabs.length;
 }
 
@@ -6006,7 +6036,7 @@ export function resolveReviewDocumentPath(boardDir: string | undefined, file: st
   const rootReal = resolveRealPath(boardDir);
   const targetReal = resolveRealPath(path.resolve(boardDir, file));
   const rel = path.relative(WIN ? rootReal.toLowerCase() : rootReal, WIN ? targetReal.toLowerCase() : targetReal);
-  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) {
+  if (!rel || rel === ".." || rel.startsWith(".." + path.sep) || path.isAbsolute(rel)) {
     throw new Error("Refused to open a review document outside the board directory.");
   }
   return targetReal;

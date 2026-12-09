@@ -10,7 +10,7 @@ function currentMetaLordLook() {
 function mlData() {
   return state.metaLord || {
     config: { enabled: false, paused: false, maxRoundsPerCard: 5, debounceMs: 4000, autoAcceptDiffs: true, autoFinish: true, deferredTestThreshold: 5, finishLatencyWarnMs: 120000, allowDiscard: false, includeGoverned: false, council: [], directives: "" },
-    cardId: null, cardStatus: null, live: false, starting: false, brainLimit: false, watchedCount: 0, log: [], deferredTests: { count: 0, threshold: 5, entries: [] }, activeFinishes: [],
+    cardId: null, cardStatus: null, live: false, online: false, starting: false, brainLimit: false, watchedCount: 0, log: [], deferredTests: { count: 0, threshold: 5, entries: [] }, activeFinishes: [],
   };
 }
 
@@ -21,7 +21,8 @@ function mlStatusMeta() {
   if (cfg.paused) return { cls: "paused", text: "Paused" };
   if (d.brainLimit) return { cls: "err", text: "Brain at limit" };
   if (d.starting) return { cls: "paused", text: "Starting…" };
-  if (!d.live) return { cls: "err", text: "Brain offline" };
+  const online = d.online ?? d.live;
+  if (!online) return { cls: "err", text: "Brain offline" };
   const n = Number(d.watchedCount) || 0;
   return { cls: "on", text: `Watching ${n}` };
 }
@@ -120,23 +121,28 @@ const mlPickValue = (account, model) => `${account || ""}\n${model || ""}`;
 const mlPickParse = (v) => { const [account, model] = String(v || "\n").split("\n"); return { account: account || undefined, model: model || undefined }; };
 
 /** Fills a provider/model select: one group per signed-in account, each listing that provider's models. */
-function mlFillModelSelect(sel, current, defaultLabel) {
+function mlFillModelSelect(sel, current, defaultLabel, excludeOrchestrator = false) {
   const accounts = state.accounts || [];
   const models = (account) => {
     const p = mlProviderOf(account);
-    try { return typeof pickModels === "function" ? pickModels(p, account) : []; } catch { return []; }
+    try {
+      const list = typeof pickModels === "function" ? pickModels(p, account) : [];
+      return excludeOrchestrator ? list.filter(([v]) => !/^gemini-pro-orchestrator/i.test(v)) : list;
+    } catch { return []; }
   };
   const groups = [];
   if (defaultLabel) groups.push(el("option", { value: mlPickValue("", ""), textContent: defaultLabel }));
   groups.push(el("optgroup", { label: "Default account · claude" }, ...models(undefined).map(([v, l]) => el("option", { value: mlPickValue("", v), textContent: l }))));
   for (const a of accounts) {
     const list = models(a);
-    if (list.length) groups.push(el("optgroup", { label: `${a} · ${mlProviderOf(a)}` }, ...list.map(([v, l]) => el("option", { value: mlPickValue(a, v), textContent: `${l}` }))));
+    const items = defaultLabel ? [["", "Account default model"], ...list] : list;
+    if (items.length) groups.push(el("optgroup", { label: `${a} · ${mlProviderOf(a)}` }, ...items.map(([v, l]) => el("option", { value: mlPickValue(a, v), textContent: `${l}` }))));
   }
   sel.replaceChildren(...groups);
   const want = mlPickValue(current.account, current.model);
-  if (current.model && ![...sel.options].some((o) => o.value === want)) {
-    sel.prepend(el("option", { value: want, textContent: `${current.account ? current.account + " · " : ""}${current.model}` }));
+  if ((current.account || current.model) && ![...sel.options].some((o) => o.value === want)) {
+    const label = current.model ? `${current.account ? current.account + " · " : ""}${current.model}` : `${current.account} · Account default model`;
+    sel.prepend(el("option", { value: want, textContent: label }));
   }
   sel.value = want;
 }
@@ -217,7 +223,7 @@ function mlRenderCouncilDraft() {
     roleSel.onchange = () => { m.role = roleSel.value; mlRenderCouncilTable(); };
     const modelSel = el("select", { ariaLabel: `Seat ${idx + 1} provider and model` });
     const effortSel = el("select", { ariaLabel: `Seat ${idx + 1} effort` });
-    mlFillModelSelect(modelSel, m, "");
+    mlFillModelSelect(modelSel, m, "", true);
     mlFillEffortSelect(effortSel, m.account, m.model, m.effort, false);
     modelSel.onchange = () => {
       const p = mlPickParse(modelSel.value);
@@ -233,8 +239,9 @@ function mlRenderCouncilDraft() {
     const c = mlChar(m.character);
     const disc = el("span", { className: "ml-seat-disc", textContent: mlInitials(c?.[1] || "?") });
     disc.style.setProperty("--seat", c?.[3] || "#888");
-    return el("div", { className: "ml-seat-row" }, disc, charSel, roleSel, modelSel, effortSel,
-      dress(button("Remove", () => { mlCouncilDraft.splice(idx, 1); mlRenderCouncilDraft(); mlSaveParams(); }, `Remove ${c?.[1] || "this member"} from the council`), "b-ghost", "x"));
+    const removeBtn = dress(button("Remove", () => { if (mlCouncilDraft.length <= 1) return; mlCouncilDraft.splice(idx, 1); mlRenderCouncilDraft(); mlSaveParams(); }, `Remove ${c?.[1] || "this member"} from the council`), "b-ghost", "x");
+    removeBtn.disabled = mlCouncilDraft.length <= 1;
+    return el("div", { className: "ml-seat-row" }, disc, charSel, roleSel, modelSel, effortSel, removeBtn);
   }));
   mlAddCouncilBtn.disabled = mlCouncilDraft.length >= ML_MAX_SEATS;
 }
@@ -261,7 +268,7 @@ function mlPresetMember(provider, pattern) {
   if (provider !== "claude" && !account) return { model: "fable" };
   let list = [];
   try { list = pickModels(provider, account) || []; } catch { list = []; }
-  const model = list.map(([v]) => v).find((id) => pattern.test(id));
+  const model = list.map(([v]) => v).filter((id) => !/^gemini-pro-orchestrator/i.test(id)).find((id) => pattern.test(id));
   if (!model) return { model: "fable" };
   return { ...(account ? { account, provider } : {}), model };
 }
@@ -406,12 +413,22 @@ const mlDock = el("section", { className: "ml-dock", ariaLabel: "Meta Lord Comma
 
 const ML_TAB_DEFS = [["chat", "Chat"], ["report", "Report & Elrond"], ["params", "Parameters"]];
 function mlSyncTabs(container, activeTab, defs = ML_TAB_DEFS) {
-  container.replaceChildren(...defs.map(([id, label]) => el("button", {
-    type: "button",
-    className: `ml-tab${activeTab === id ? " on" : ""}`,
-    textContent: label,
-    onclick: () => setUi({ metaLordTab: id }),
-  })));
+  const key = defs.map(([id, label]) => `${id}\0${label}`).join("\n");
+  if (container._tabKey !== key) {
+    container._tabKey = key;
+    container.replaceChildren(...defs.map(([id, label]) => el("button", {
+      type: "button",
+      className: `ml-tab${activeTab === id ? " on" : ""}`,
+      textContent: label,
+      onclick: () => setUi({ metaLordTab: id }),
+    })));
+    return;
+  }
+  const kids = container.children;
+  for (let i = 0; i < defs.length; i++) {
+    const btn = kids[i];
+    if (btn) btn.className = `ml-tab${activeTab === defs[i][0] ? " on" : ""}`;
+  }
 }
 
 function mlPaintToggleBtn(btn, enabled, paused) {
@@ -456,7 +473,7 @@ function mlSyncParamsPane(cfg) {
   mlAllowDiscardSw.set(!!cfg.allowDiscard);
   mlIncludeGovernedSw.set(!!cfg.includeGoverned);
   mlDirectivesBox.value = cfg.directives || "";
-  mlCouncilDraft = (Array.isArray(cfg.council) ? cfg.council : ML_DEFAULT_COUNCIL).map((m) => ({ ...m }));
+  mlCouncilDraft = (Array.isArray(cfg.council) && cfg.council.length ? cfg.council : ML_DEFAULT_COUNCIL).map((m) => ({ ...m }));
   mlRenderCouncilDraft();
 }
 
@@ -577,7 +594,8 @@ function syncMetaLord(visibleCards) {
   const latest = d.log?.[0];
   const dt = d.deferredTests || { count: 0, threshold: cfg.deferredTestThreshold || 5, entries: [] };
   const finCount = Array.isArray(d.activeFinishes) ? d.activeFinishes.length : 0;
-  const offlineBrain = !!(cfg.enabled && !d.live && !d.starting);
+  const online = d.online ?? d.live;
+  const offlineBrain = !!(cfg.enabled && !online && !d.starting);
   mlRestartBtn.hidden = !offlineBrain;
   mlCrownRestartBtn.hidden = !offlineBrain;
   const baseLine = latest ? `${latest.cardTitle || latest.cardId}: ${latest.summary}` : (cfg.enabled ? "Monitoring workspace cards silently." : "Off — click On to start supervising cards.");

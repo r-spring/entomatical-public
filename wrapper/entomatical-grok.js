@@ -15,7 +15,7 @@ const MEM_LIMIT_RE = /^mem=([1-9][0-9]*[MG])$/;
 const SAFE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
 const RESERVED_PREFIX_RE = /^(taken|failed)-/;
 const PENDING_ID_RE = /^[A-Za-z0-9-]{1,64}$/;
-let _waitBuf;
+let _waitBuf, _tmpSeq = 0;
 const waitMs = (ms) => Atomics.wait((_waitBuf ??= new Int32Array(new SharedArrayBuffer(4))), 0, 0, ms);
 
 const self = fs.realpathSync(__filename);
@@ -120,28 +120,28 @@ const limit = process.platform === "linux" ? MEM_LIMIT_RE.exec(memory)?.[1] : un
 const env = limit ? { ...process.env, CLAUDE_SCOPE_MEM_MAX: limit } : undefined;
 
 if (!(args[0] === "agent" && args.includes("stdio"))) { // --version, login and the like: straight through
-  const child = spawn(grok, args, { env, stdio: "inherit" });
+  const child = spawn(grok, args, { env, stdio: "inherit", windowsHide: true });
   child.on("error", (e) => { process.stderr.write(`entomatical-grok: ${e.message}\n`); process.exit(127); });
   child.on("exit", (code, signal) => process.exit(exitCode(code, signal)));
-  for (const s of win ? ["SIGTERM", "SIGINT"] : ["SIGTERM", "SIGINT", "SIGHUP"]) process.on(s, () => child.kill(s));
+  for (const s of win ? ["SIGTERM", "SIGINT"] : ["SIGTERM", "SIGINT", "SIGHUP"]) process.on(s, () => { try { child.kill(s); } catch { /* gone */ } });
 } else {
   const net = require("net");
   const dir = path.join(os.homedir(), ".entomatical", "grok-relay");
   const quietMs = Number(process.env.ENTOMATICAL_GROK_QUIET_MS) || 2500; // the extension's own setup requests come first; tests shorten it
   const warn = (what, e) => process.stderr.write(`entomatical-grok: ${what}: ${e instanceof Error ? e.message : e}\n`);
   const writeAtomic = (file, text) => {
-    const tmp = `${file}.${process.pid}.tmp`;
+    const tmp = `${file}.${process.pid}.${++_tmpSeq}.tmp`;
+    let renamed = false;
     try {
       fs.writeFileSync(tmp, text, { mode: 0o600 });
       for (let attempt = 1; ; attempt++) {
-        try { fs.renameSync(tmp, file); return; } catch (e) {
-          if (attempt >= 5 || (e.code !== "EPERM" && e.code !== "EBUSY")) throw e;
-          waitMs(25);
+        try { fs.renameSync(tmp, file); renamed = true; return; } catch (e) {
+          if (attempt >= 5 || (e.code !== "EPERM" && e.code !== "EBUSY" && e.code !== "EACCES")) throw e;
+          waitMs(25 * attempt);
         }
       }
-    } catch (e) {
-      try { fs.rmSync(tmp, { force: true }); } catch { /* gone */ }
-      throw e;
+    } finally {
+      if (!renamed) try { fs.rmSync(tmp, { force: true }); } catch { /* gone */ }
     }
   };
   // Session ids become file names here.
@@ -186,7 +186,7 @@ if (!(args[0] === "agent" && args.includes("stdio"))) { // --version, login and 
   let pending = take();
   const cwd = pending ? pending.cwd : process.cwd();
 
-  const child = spawn(grok, args, { env, cwd, stdio: ["pipe", "pipe", "inherit"], detached: !win });
+  const child = spawn(grok, args, { env, cwd, stdio: ["pipe", "pipe", "inherit"], detached: !win, windowsHide: true });
   child.on("error", (e) => { process.stderr.write(`entomatical-grok: ${e.message}\n`); process.exit(127); });
   child.stdin.on("error", () => { /* grok ended; its exit ends us */ });
   process.stdin.on("error", () => { /* extension closed stdin */ });

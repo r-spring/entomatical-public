@@ -24,6 +24,14 @@ const fs = require("fs");
 let _path, _spawnSync, _waitBuf;
 const getPath = () => (_path ??= require("path"));
 const waitMs = (ms) => Atomics.wait((_waitBuf ??= new Int32Array(new SharedArrayBuffer(4))), 0, 0, ms);
+const retryFile = (fn) => {
+  for (let attempt = 1; ; attempt++) {
+    try { return fn(); } catch (e) {
+      if (attempt >= 5 || (e.code !== "EPERM" && e.code !== "EBUSY" && e.code !== "EACCES")) throw e;
+      waitMs(25 * attempt);
+    }
+  }
+};
 
 const WIN = process.platform === "win32";
 const same = (a, b) => (WIN ? a.toLowerCase() === b.toLowerCase() : a === b);
@@ -165,7 +173,7 @@ function settle(event, env = process.env, commit = commitPlan, pending = undefin
   if (typeof content !== "string") { try { content = fs.readFileSync(file, "utf8"); } catch { return undefined; } }
   if (!isPlan(file, content)) return undefined;
   if (pending) {
-    fs.appendFileSync(pending, `${file}\n`); // appends, so parallel tool calls lose no entry
+    retryFile(() => fs.appendFileSync(pending, `${file}\n`)); // appends, so parallel tool calls lose no entry
     const text = `[plan folder] plan file saved to ${file}; it is committed on ${BRANCH} when this turn ends (not pushed)`;
     return { systemMessage: text, hookSpecificOutput: { hookEventName: "PostToolUse", additionalContext: `${text}. Say this in your last reply.` } };
   }
@@ -186,7 +194,7 @@ function finish(event, env = process.env, pending, commit = commitPlan) {
   if (!repo) return undefined;
   // Atomically claim the pending list so concurrent PostToolUse appends create a fresh list instead of being lost.
   const claiming = `${pending}.${process.pid}.claiming`;
-  try { fs.renameSync(pending, claiming); } catch { return undefined; }
+  try { retryFile(() => fs.renameSync(pending, claiming)); } catch { return undefined; }
   let list;
   try { list = fs.readFileSync(claiming, "utf8"); }
   catch { try { fs.rmSync(claiming, { force: true }); } catch { /* gone */ } return undefined; }
@@ -204,7 +212,7 @@ function finish(event, env = process.env, pending, commit = commitPlan) {
     }
   } finally {
     if (retryLater.length) {
-      try { fs.appendFileSync(pending, retryLater.map((f) => `${f}\n`).join("")); } catch { /* best effort */ }
+      try { retryFile(() => fs.appendFileSync(pending, retryLater.map((f) => `${f}\n`).join(""))); } catch { /* best effort */ }
     }
     try { fs.rmSync(claiming, { force: true }); } catch { /* gone */ }
   }

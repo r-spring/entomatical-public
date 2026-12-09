@@ -48,7 +48,7 @@ export interface Evidence { kind: EvidenceKind; card?: string; path: string; sha
 /** Copied into the archive: board-owned and small. Transcripts and check folders stay where they are and are referenced (size, or a gap). */
 const COPIED: EvidenceKind[] = ["events", "council-package", "operation", "helper-receipt"];
 const sha256 = (b: Buffer | string) => crypto.createHash("sha256").update(b).digest("hex");
-export const within = (dir: string, p: string) => { const r = path.relative(dir, p); return !!r && !r.startsWith("..") && !path.isAbsolute(r); };
+export const within = (dir: string, p: string) => { const r = path.relative(dir, p); return !!r && r !== ".." && !r.startsWith(".." + path.sep) && !path.isAbsolute(r); };
 /** Launch files (.entomatical/launch/*) can hold copied MCP server definitions/tokens and are never included in evidence, archives or exports. */
 export const isLaunchPath = (dir: string, p: string) => {
   const launchDir = path.join(path.resolve(dir), "launch");
@@ -104,9 +104,12 @@ function hashFile(p: string): string {
 function hashOf(p: string): string {
   if (!fs.statSync(p).isDirectory()) return hashFile(p);
   const h = crypto.createHash("sha256");
-  for (const f of (fs.readdirSync(p, { recursive: true }) as string[]).sort()) {
+  const entries = (fs.readdirSync(p, { recursive: true }) as string[])
+    .map((f) => [f, f.split(path.sep).join("/")] as const)
+    .sort((a, b) => (a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0));
+  for (const [f, norm] of entries) {
     const full = path.join(p, f);
-    if (fs.statSync(full).isFile()) h.update(`${f.split(path.sep).join("/")}\0${hashFile(full)}\0`);
+    if (fs.statSync(full).isFile()) h.update(`${norm}\0${hashFile(full)}\0`);
   }
   return h.digest("hex");
 }

@@ -95,6 +95,65 @@ export function seen(file: string): ObservedCapabilities {
     declare(server, isInitial);
   };
 
+  const recordHeadlessCapabilities = (o: Record<string, unknown>, isInitial: boolean) => {
+    if ("tools" in o) {
+      if (!Array.isArray(o.tools)) throw new Error("invalid headless.tools");
+      for (const t of o.tools) {
+        if (!named(t)) throw new Error("invalid entry in system/init.tools");
+        recordMcpTool(t, isInitial);
+      }
+    }
+    if ("mcp_servers" in o) {
+      if (!Array.isArray(o.mcp_servers)) throw new Error("invalid headless.mcp_servers");
+      for (const entry of o.mcp_servers) {
+        if (typeof entry === "string") {
+          if (!named(entry)) throw new Error("invalid entry in system/init.mcp_servers");
+          declare(entry, isInitial);
+          continue;
+        }
+        if (!entry || typeof entry !== "object" || Array.isArray(entry)) throw new Error("invalid entry in system/init.mcp_servers");
+        const srv = entry as Record<string, unknown>;
+        if (!named(srv.name)) throw new Error("invalid entry in system/init.mcp_servers");
+        const status = typeof srv.status === "string" ? srv.status : "connected";
+        if (status === "connected") declare(srv.name, isInitial);
+        else if (status === "pending") out.pendingMcp.add(srv.name);
+        else if (status === "needs-auth" || status === "needs_auth") out.needsAuthMcp.add(srv.name);
+        else out.failedMcp.add(srv.name);
+      }
+    }
+    if ("skills" in o) {
+      if (!Array.isArray(o.skills)) throw new Error("invalid system/init.skills");
+      for (const s of o.skills) {
+        const name = s && typeof s === "object" ? (s as Record<string, unknown>).name : s;
+        if (!named(name)) throw new Error("invalid entry in system/init.skills");
+        out.skills.add(name);
+      }
+    }
+    if ("agents" in o) {
+      if (!Array.isArray(o.agents)) throw new Error("invalid system/init.agents");
+      for (const a of o.agents) {
+        const name = a && typeof a === "object" ? (a as Record<string, unknown>).name : a;
+        if (!named(name)) throw new Error("invalid entry in system/init.agents");
+        out.agents.add(name);
+      }
+    }
+    if ("hooks" in o) {
+      if (!Array.isArray(o.hooks)) throw new Error("invalid system/init.hooks");
+      for (const h of o.hooks) {
+        if (typeof h === "string" && named(h)) out.hooks.add(h);
+        else if (h && typeof h === "object" && named((h as Record<string, unknown>).command)) {
+          const ho = h as Record<string, unknown>;
+          out.hooks.add(`${named(ho.hookEvent) ? ho.hookEvent : named(ho.hookName) ? ho.hookName : "hook"}: ${ho.command}`);
+        } else throw new Error("invalid entry in system/init.hooks");
+      }
+    }
+    if (o.type === "system" && (o.subtype === "hook_started" || o.subtype === "hook_response")) {
+      const cmd = named(o.command) ? o.command : named(o.hook_name) ? o.hook_name : "";
+      const ev = named(o.hook_event) ? o.hook_event : named(o.hook_name) ? o.hook_name : "hook";
+      if (cmd) out.hooks.add(`${ev}: ${cmd}`);
+    }
+  };
+
   let lineNumber = 0;
   try {
     for (const line of lines) {
@@ -112,51 +171,7 @@ export function seen(file: string): ObservedCapabilities {
         if (out.sessionId && out.sessionId !== o.session_id) throw new Error("invalid or mixed session IDs");
         out.sessionId = o.session_id;
         if (!Array.isArray(o.tools) || !Array.isArray(o.mcp_servers)) throw new Error("system/init missing tools or mcp_servers listing");
-        for (const t of o.tools) {
-          if (!named(t)) throw new Error("invalid entry in system/init.tools");
-          recordMcpTool(t, true);
-        }
-        for (const entry of o.mcp_servers) {
-          if (typeof entry === "string") {
-            if (!named(entry)) throw new Error("invalid entry in system/init.mcp_servers");
-            declare(entry, true);
-            continue;
-          }
-          if (!entry || typeof entry !== "object" || Array.isArray(entry)) throw new Error("invalid entry in system/init.mcp_servers");
-          const srv = entry as Record<string, unknown>;
-          if (!named(srv.name)) throw new Error("invalid entry in system/init.mcp_servers");
-          const status = typeof srv.status === "string" ? srv.status : "connected";
-          if (status === "connected") declare(srv.name, true);
-          else if (status === "pending") out.pendingMcp.add(srv.name);
-          else if (status === "needs-auth" || status === "needs_auth") out.needsAuthMcp.add(srv.name);
-          else out.failedMcp.add(srv.name);
-        }
-        if ("skills" in o) {
-          if (!Array.isArray(o.skills)) throw new Error("invalid system/init.skills");
-          for (const s of o.skills) {
-            const name = s && typeof s === "object" ? (s as Record<string, unknown>).name : s;
-            if (!named(name)) throw new Error("invalid entry in system/init.skills");
-            out.skills.add(name);
-          }
-        }
-        if ("agents" in o) {
-          if (!Array.isArray(o.agents)) throw new Error("invalid system/init.agents");
-          for (const a of o.agents) {
-            const name = a && typeof a === "object" ? (a as Record<string, unknown>).name : a;
-            if (!named(name)) throw new Error("invalid entry in system/init.agents");
-            out.agents.add(name);
-          }
-        }
-        if ("hooks" in o) {
-          if (!Array.isArray(o.hooks)) throw new Error("invalid system/init.hooks");
-          for (const h of o.hooks) {
-            if (typeof h === "string" && named(h)) out.hooks.add(h);
-            else if (h && typeof h === "object" && named((h as Record<string, unknown>).command)) {
-              const ho = h as Record<string, unknown>;
-              out.hooks.add(`${named(ho.hookEvent) ? ho.hookEvent : named(ho.hookName) ? ho.hookName : "hook"}: ${ho.command}`);
-            } else throw new Error("invalid entry in system/init.hooks");
-          }
-        }
+        recordHeadlessCapabilities(o, true);
         headlessInit = true;
         out.source = "headless-init";
         continue;
@@ -167,6 +182,7 @@ export function seen(file: string): ObservedCapabilities {
         if ("session_id" in o && o.session_id !== undefined) {
           if (!validId(o.session_id) || (out.sessionId && o.session_id !== out.sessionId)) throw new Error("invalid or mixed session IDs");
         }
+        recordHeadlessCapabilities(o, false);
         continue;
       }
 

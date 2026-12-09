@@ -372,7 +372,7 @@ namespace Entomatical {
           if (!open.TryGetValue(h.Pid, out process)) continue;
           if (WaitForSingleObject(process, 0) == 0) continue; // it ended while the others were read
           string image = ImageOf(process), command = CommandOf(process), parentImage = "";
-          if (command.Length > 600) command = command.Substring(0, 600);
+          if (command.Length > 4096) command = command.Substring(0, 4096);
           int parent = ParentOf(process);
           long created = Created(process);
           // The parent's program, when the parent is still the process that started this one (its id may be another's by now).

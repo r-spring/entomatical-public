@@ -84,12 +84,13 @@ export async function linuxCwdHolders(folder: string): Promise<LinuxHolder[]> {
 /** Node has no pidfd signalling API. The helper verifies ownership again after opening each kernel handle. */
 export async function endLinuxHelpers(repo: string, folder: string, task: string, thread: string | undefined,
   holders: LinuxHolder[], children?: ReadonlyMap<number, string>): Promise<LinuxHolder[]> {
+  if (!holders.length) return [];
   const args = holders.map(h => `${h.pid}:${h.started}:${children?.get(h.pid) === h.started ? 1 : 0}`);
   const script = path.join(__dirname, "..", "tools", "finish-linux-helpers.py");
   const { stdout } = await promisify(execFile)("/usr/bin/python3", ["-I", "-S", script, repo, folder, task, thread ?? "", ...args],
     { cwd: "/", timeout: 8000 }).catch(e => {
       const why = e.stderr?.trim().split("\n").pop() || (e.killed ? "the helper check timed out" : e.code);
-      throw new Error(`Could not verify Linux helper cleanup for process ${holders[0].pid}: ${why}.`);
+      throw new Error(`Could not verify Linux helper cleanup for process ${holders[0]?.pid ?? "(none)"}: ${why}.`);
     });
   const ended = new Set<number>(JSON.parse(stdout));
   return holders.filter(h => ended.has(h.pid));

@@ -70,7 +70,7 @@ function commonWhisperFolder(executable: string, model: string): string {
   let folder = path.dirname(executable);
   while (folder !== path.dirname(folder)) {
     const relative = path.relative(folder, model);
-    if (!relative.startsWith("..") && !path.isAbsolute(relative)) return folder;
+    if (relative !== ".." && !relative.startsWith(".." + path.sep) && !path.isAbsolute(relative)) return folder;
     folder = path.dirname(folder);
   }
   return "";
@@ -132,6 +132,7 @@ export function speechSnapshot() {
   return { provider, providers: SPEECH_PROVIDERS, ...local, ready: !!local.executable && local.models.length > 0 };
 }
 
+
 const CLOUD_MODEL_PATTERNS: Record<keyof typeof PROVIDERS, RegExp> = {
   openai: /^(?:gpt-(?:[0-9a-z.-]+-)?transcribe|whisper-1)$/i,
   groq: /^(?:whisper-large-v3(?:-turbo)?|distil-whisper-large-v3-en)$/i,
@@ -159,7 +160,7 @@ async function buildSpeechOptions(config: vscode.WorkspaceConfiguration, secrets
   const local = isLocal ? (prefound ?? localSelection(config, provider)) : { executable: "", folder: "", modelPath: "", models: [] };
   if (isLocal && local.folder && !local.models.some(m => m.path === local.modelPath)) throw new Error(`Choose a ${provider === "parakeet" ? "Parakeet" : "Whisper"} model in Speech settings.`);
   return { provider, executable: local.executable, modelPath: local.modelPath,
-    language: config.get<string>("language", "en"), model: isLocal ? "" : cloudSpeechModel(provider, config.get<string>("model", "")),
+    language: config.get<string>("language", "en"), model: isLocal ? "" : cloudModelFor(provider, config.get<string>("model", "")),
     silenceSeconds: config.get<number>("silenceSeconds", 4),
     parakeet: provider === "parakeet" ? {
       threads: config.get<number>("parakeetThreads", 4), useGpu: config.get<boolean>("parakeetUseGpu", true),

@@ -547,12 +547,23 @@ export function codexThreadPermissions(task: { permission?: string; role?: strin
   return { approvalPolicy: "never", sandbox: "workspace-write", ...codexPermissionOverrides(task) };
 }
 
+function tomlInlineValue(v: unknown): string {
+  if (typeof v === "string" || typeof v === "number" || typeof v === "boolean") return JSON.stringify(v);
+  if (Array.isArray(v)) return `[${v.map(tomlInlineValue).join(",")}]`;
+  if (v && typeof v === "object") {
+    const entries = Object.entries(v as Record<string, unknown>).filter(([, val]) => val !== undefined);
+    return `{${entries.map(([k, val]) => `${/^[A-Za-z0-9_-]+$/.test(k) ? k : JSON.stringify(k)}=${tomlInlineValue(val)}`).join(",")}}`;
+  }
+  return '""';
+}
+
 /** Arguments for an interactive Codex session in a terminal. Its environment must carry ENTOMATICAL_EVENTS (the task's events file). */
-export function codexArgs(o: { model?: string; effort?: string; permission?: string; role?: string; editorDefaults?: boolean; hook?: string; prompt?: string; resume?: string; platform?: NodeJS.Platform }): string[] {
+export function codexArgs(o: { model?: string; effort?: string; permission?: string; role?: string; editorDefaults?: boolean; hook?: string; prompt?: string; resume?: string; platform?: NodeJS.Platform; messaging?: Record<string, unknown> }): string[] {
   const { approvalPolicy, sandbox } = o.editorDefaults ? codexThreadPermissions(o) : codexPermissionOverrides(o);
   const permission = [...(approvalPolicy ? ["-c", `approval_policy="${approvalPolicy}"`] : []), ...(sandbox ? ["-c", `sandbox_mode="${sandbox}"`] : [])];
+  const mcp = Object.entries(o.messaging ?? {}).flatMap(([k, v]) => v === undefined ? [] : ["-c", `${k}=${tomlInlineValue(v)}`]);
   // Only an exact id goes to Codex (the user, 17 November 2026); the board resolves short names and the default first (codexLaunchModel).
-  const options = [...(o.model ? ["-m", exactModel("codex", o.model)] : []), ...(o.effort ? ["-c", `model_reasoning_effort=${JSON.stringify(o.effort)}`] : []), ...permission, ...hookArgs(o.hook)];
+  const options = [...(o.model ? ["-m", exactModel("codex", o.model)] : []), ...(o.effort ? ["-c", `model_reasoning_effort=${JSON.stringify(o.effort)}`] : []), ...permission, ...mcp, ...hookArgs(o.hook)];
   // A resume runs where it is started (the task's worktree), not in the folder Codex's thread store remembers. In WSL that store
   // lower-cases /mnt paths, and Codex, which compares trust keys exactly on Linux, then stopped on its "Trust this folder?" screen
   // for the lower-case copy (codex-cli 0.166.0, 2 November 2026). tui.resume_cwd also skips Codex's "which folder?" prompt.

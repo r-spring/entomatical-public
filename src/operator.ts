@@ -11,6 +11,9 @@ import * as path from "path";
 import { withLock } from "./jobs";
 import { programPath } from "./program";
 
+const WAIT_BUF = new Int32Array(new SharedArrayBuffer(4));
+let tokenTmpSeq = 0;
+
 export const OPERATOR_TOKEN_FILE = () => path.join(os.homedir(), ".entomatical", "operator-token");
 /** What the operator may do from a terminal: what the card's own buttons do, plus answering a takeover request. Never Discard or Finish. */
 const OPERATOR_OPS = ["stop", "resume", "done", "cancel", "send", "transfer", "approve", "deny"] as const;
@@ -76,14 +79,20 @@ export function ensureOperatorToken(file = OPERATOR_TOKEN_FILE()): void {
       return;
     }
     // Confirmed readable and malformed: replace atomically while holding the lock.
-    const tmp = `${file}.${process.pid}.tmp`;
+    const tmp = `${file}.${process.pid}.${++tokenTmpSeq}.tmp`;
+    let renamed = false;
     try {
       fs.writeFileSync(tmp, token, { mode: 0o600 });
-      fs.renameSync(tmp, file);
+      for (let attempt = 1; ; attempt++) {
+        try { fs.renameSync(tmp, file); renamed = true; break; } catch (re) {
+          const code = (re as NodeJS.ErrnoException).code;
+          if (attempt >= 4 || (code !== "EPERM" && code !== "EBUSY" && code !== "EACCES")) throw re;
+          Atomics.wait(WAIT_BUF, 0, 0, 50 * attempt);
+        }
+      }
       hardenTokenPermissions(file, true);
-    } catch (e) {
-      try { fs.rmSync(tmp, { force: true }); } catch { /* best effort */ }
-      throw e;
+    } finally {
+      if (!renamed) try { fs.rmSync(tmp, { force: true }); } catch { /* best effort */ }
     }
   });
 }

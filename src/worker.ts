@@ -4,7 +4,7 @@ import * as path from "path";
 import * as os from "os";
 import * as crypto from "crypto";
 import { isDeepStrictEqual } from "util";
-import { execFile, spawn } from "child_process";
+import { execFile, spawn, type ChildProcessWithoutNullStreams } from "child_process";
 import { readJson, saveJson, type Receipt } from "./jobs";
 import { codexHomeIn, toWsl, wslCommand, WSL_PREFIX } from "./wsl";
 import { acpModelChoice, startAcp, type AcpProvider } from "./acp";
@@ -479,32 +479,38 @@ async function call(job: Job, dir: string, model: string, prompt: string, schema
     if (agents) job.onOutput?.(agents);
     if (read) job.onOutput?.(claude ? `It may read files in ${read} with Read, Grep and Glob. It has no tool that writes or runs a command.`
       : `It may run commands in ${read} in Codex's read-only sandbox. It cannot write there.`);
-    const exec = neutralExecutionDir();
+    const exec = read ? undefined : neutralExecutionDir();
     // Read mode runs in the folder it reads. `cwd` is only ever a working folder: removeExec below deletes exec.dir and nothing else.
-    const cwd = read ?? exec.dir;
+    const cwd = read ?? exec!.dir;
     const spawnEnv = wslDistro ? { ...environment(configDir), WSL_UTF8: "1" } : environment(configDir);
-    const run: { file: string; args: string[]; verbatim?: true } = wslDistro
-      ? wslCommand({ distro: wslDistro }, args, cwd)
-      : claude
-        ? claudeCommand(binary, args, spawnEnv)
-        : { file: binary, args };
-    // The inline schema is long and already saved beside the receipt; the recorded argv names that file instead.
-    const loggedArgs = args.map((a, i) => (args[i - 1] === "--json-schema" ? `<${path.basename(schemaFile)}>` : a));
-    const shownArgs = run.verbatim && claude ? claudeCommand(binary, loggedArgs, spawnEnv).args : run.args.map((a, i) => (run.args[i - 1] === "--json-schema" ? `<${path.basename(schemaFile)}>` : a));
-    const record: HelperAttempt = { n: attempts.length + 1, provider: claude ? "claude" : "codex", account: claude ? accountLabel(configDir) : "the Codex account",
-      model, effort: effort, stream, executable: run.file, argv: shownArgs, cwd, wslCd: wslDistro ? cwd : null,
-      cwdOutsideRepository: read ? !insideRepository(read) : exec.outsideRepository, startedAt: new Date(started).toISOString(), endedAt: null, elapsedMs: null, outcome: "running",
-      exitCode: null, error: null, reported: { model: null, cwd: null, version: null }, usage: null, costUsd: null, providerOutput: null };
-    attempts.push(record);
+    const removeExec = () => { if (!exec) return; try { fs.rmSync(exec.dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch { /* left for the OS to clean */ } };
+    let run: { file: string; args: string[]; verbatim?: true }, shownArgs: string[], record: HelperAttempt, child: ChildProcessWithoutNullStreams;
+    try {
+      run = wslDistro
+        ? wslCommand({ distro: wslDistro }, args, cwd)
+        : claude
+          ? claudeCommand(binary, args, spawnEnv)
+          : { file: binary, args };
+      // The inline schema is long and already saved beside the receipt; the recorded argv names that file instead.
+      const loggedArgs = args.map((a, i) => (args[i - 1] === "--json-schema" ? `<${path.basename(schemaFile)}>` : a));
+      shownArgs = run.verbatim && claude ? claudeCommand(binary, loggedArgs, spawnEnv).args : run.args.map((a, i) => (run.args[i - 1] === "--json-schema" ? `<${path.basename(schemaFile)}>` : a));
+      record = { n: attempts.length + 1, provider: claude ? "claude" : "codex", account: claude ? accountLabel(configDir) : "the Codex account",
+        model, effort: effort, stream, executable: run.file, argv: shownArgs, cwd, wslCd: wslDistro ? cwd : null,
+        cwdOutsideRepository: read ? !insideRepository(read) : exec!.outsideRepository, startedAt: new Date(started).toISOString(), endedAt: null, elapsedMs: null, outcome: "running",
+        exitCode: null, error: null, reported: { model: null, cwd: null, version: null }, usage: null, costUsd: null, providerOutput: null };
+      attempts.push(record);
+      // WSL_UTF8: wsl.exe's own messages come as UTF-16 otherwise (F20-4, 3482f4's review).
+      // On POSIX, spawn detached into its own process group so cancel/timeout kills helper subprocesses too.
+      child = spawn(run.file, run.args, { cwd, env: spawnEnv, windowsHide: true, detached: process.platform !== "win32", ...(run.verbatim ? { windowsVerbatimArguments: true } : {}) });
+    } catch (e) {
+      removeExec();
+      throw e;
+    }
     const end = (outcome: HelperAttempt["outcome"], error?: unknown) => {
       if (record.outcome !== "running") return; // one terminal state: a late close cannot turn a cancel into success
       record.outcome = outcome; record.endedAt = new Date().toISOString(); record.elapsedMs = Date.now() - started;
       if (error !== undefined) record.error = error instanceof Error ? error.message : String(error);
     };
-    const removeExec = () => { try { fs.rmSync(exec.dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); } catch { /* left for the OS to clean */ } };
-    // WSL_UTF8: wsl.exe's own messages come as UTF-16 otherwise (F20-4, 3482f4's review).
-    // On POSIX, spawn detached into its own process group so cancel/timeout kills helper subprocesses too.
-    const child = spawn(run.file, run.args, { cwd, env: spawnEnv, windowsHide: true, detached: process.platform !== "win32", ...(run.verbatim ? { windowsVerbatimArguments: true } : {}) });
     // Decode as streams: a multi-byte character split across two chunks used to become U+FFFD and could be applied into a draft (F19-1).
     child.stdout.setEncoding("utf8"); child.stderr.setEncoding("utf8");
     let killTimer: NodeJS.Timeout | undefined;
@@ -590,7 +596,7 @@ async function call(job: Job, dir: string, model: string, prompt: string, schema
       if (e?.type === "item.completed" && e.item?.type === "reasoning" && typeof e.item.text === "string") out(`${e.item.text.trim()}\n\n`, "thinking");
       else { const shown = codexEventLine(e); if (shown) out(shown); }
     };
-    child.stdout.on("data", data => {
+    child.stdout.on("data", (data: Buffer | string) => {
       if (outputOverflow) return;
       const text = data.toString();
       // Streamed Claude receipts are built from the parsed events on close. Raw deltas only feed the live tab.
@@ -611,19 +617,19 @@ async function call(job: Job, dir: string, model: string, prompt: string, schema
         take(l);
       }
     });
-    child.stderr.on("data", data => {
+    child.stderr.on("data", (data: Buffer | string) => {
       const text = String(data).replace(/\0/g, "");
       stderr = (stderr + text).slice(-4000);
       for (const l of text.split("\n")) if (l.trim()) job.onOutput?.(`stderr: ${l.trim().slice(0, 400)}`);
     });
-    child.on("error", (e) => { signal.removeEventListener("abort", cancel); clearKillTimer(); end("failed", e); removeExec(); reject(e); });
+    child.on("error", (e: Error) => { signal.removeEventListener("abort", cancel); clearKillTimer(); end("failed", e); removeExec(); reject(e); });
     // Ignore EPIPE/ERR_STREAM_DESTROYED when a CLI exits early (e.g., rate limit or unknown flag) before reading a large stdin prompt;
     // child "close" will report the actual provider failure so account fallback and no-stream retry still run.
     child.stdin.on("error", (e: NodeJS.ErrnoException) => {
       if (e.code === "EPIPE" || e.code === "ERR_STREAM_DESTROYED" || e.code === "EOF") return;
       signal.removeEventListener("abort", cancel); clearKillTimer(); end("failed", e); kill(); removeExec(); reject(e);
     });
-    child.on("close", async code => {
+    child.on("close", async (code: number | null) => {
       signal.removeEventListener("abort", cancel);
       clearKillTimer();
       removeExec();
@@ -740,13 +746,18 @@ async function call(job: Job, dir: string, model: string, prompt: string, schema
     // A helper folder in the workspace's .entomatical/tmp: git must not climb from there into the repository (workspace.ts).
     const repo = workspaceRepo();
     if (repo) env.GIT_CEILING_DIRECTORIES = tempRoot(repo);
-    let answer = "", stopReason: string | undefined;
+    const MAX_ACP_OUTPUT = 16 << 20;
+    let answer = "", stopReason: string | undefined, overflowed = false;
     const sent = `Reply with only one JSON object, and no other text, that matches this JSON Schema:\n${JSON.stringify(schema)}\n\n${prompt}`;
     let session: ReturnType<typeof startAcp> | undefined, onAbort = () => {};
     // A helper uses no tools. Refusing permission requests is not enough: an agent may run a tool its own settings preapprove, so any
     // reported tool call ends the turn and fails the helper.
     let toolUsed: (title: string) => void = () => {};
-    const usedTool = new Promise<never>((_, reject) => { toolUsed = (title) => reject(new Error(`${name} on ${account} ran a tool (${title}); helpers use no tools, so the answer was discarded. Turn off the agent's preapproved tools or use another account.`)); });
+    let failOutput: (err: Error) => void = () => {};
+    const usedTool = new Promise<never>((_, reject) => {
+      toolUsed = (title) => reject(new Error(`${name} on ${account} ran a tool (${title}); helpers use no tools, so the answer was discarded. Turn off the agent's preapproved tools or use another account.`));
+      failOutput = (err) => reject(err);
+    });
     usedTool.catch(() => {});
     try {
       session = acpHelper.start(provider, exec.dir, job.configDir || undefined, (u) => {
@@ -756,9 +767,16 @@ async function call(job: Job, dir: string, model: string, prompt: string, schema
           out?.(`${name} ran a tool (${title}); helpers use no tools, so the turn is cancelled.`);
           try { session?.cancel(); } catch { /* closed */ }
           toolUsed(title);
-        }
-        else if (u?.sessionUpdate === "agent_message_chunk" && text !== undefined) { answer += text; out?.(text, "answer"); }
-        else if (u?.sessionUpdate === "agent_thought_chunk" && text !== undefined) out?.(text, "thinking");
+        } else if (u?.sessionUpdate === "agent_message_chunk" && text !== undefined) {
+          if (overflowed) return;
+          if (answer.length + text.length > MAX_ACP_OUTPUT) {
+            overflowed = true;
+            try { session?.cancel(); } catch { /* closed */ }
+            failOutput(new Error("Helper response exceeded 16 MiB output cap and was stopped."));
+            return;
+          }
+          answer += text; out?.(text, "answer");
+        } else if (u?.sessionUpdate === "agent_thought_chunk" && text !== undefined) out?.(text, "thinking");
       }, async () => { out?.(`${name} asked to use a tool; refused, as helpers use no tools.`); return undefined; }, env);
       const s = session;
       const cancelled = new Promise<never>((_, reject) => {
@@ -796,7 +814,7 @@ async function call(job: Job, dir: string, model: string, prompt: string, schema
     } finally {
       signal.removeEventListener("abort", onAbort);
       try { session?.close(); } catch { /* already closed */ }
-      void fs.promises.rm(exec.dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }).catch(() => { /* left for the OS to clean */ });
+      await fs.promises.rm(exec.dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }).catch(() => { /* left for the OS to clean */ });
       // The agent's public answer text and turn outcome are the evidence; thoughts and tool input are not kept.
       try { await fs.promises.writeFile(providerOutput, JSON.stringify({ provider, stopReason: stopReason ?? null, answer }) + "\n"); record.providerOutput = path.basename(providerOutput); } catch { /* evidence only */ }
     }

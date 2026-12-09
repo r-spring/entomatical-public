@@ -347,7 +347,8 @@ function forgetDeleted() {
   const hasCardState = agentToggle.size || startIn.size || resumeIn.size || approvalDrafts.size
     || openPrompts.size || showAll.size || detailOpen.size || runOpen.size || profileOpen.size || briefOpen.size || openWhy.size;
   const kept = (hasCardState || boardUi.pinned.length) ? new Set() : null;
-  if (kept) for (let i = 0; i < state.tasks.length; i++) kept.add(state.tasks[i].id);
+  const tasks = state.tasks || [];
+  if (kept) for (let i = 0; i < tasks.length; i++) kept.add(tasks[i].id);
   if (hasCardState) {
     for (const map of [agentToggle, startIn, resumeIn, approvalDrafts]) {
       if (!map.size) continue;

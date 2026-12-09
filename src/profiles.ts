@@ -228,6 +228,40 @@ const hasEnvOrHeaders = (def: unknown): boolean => {
   return nonEmpty(o.env) || nonEmpty(o.headers);
 };
 
+export interface ClaudeMcpPolicy {
+  disabledLocal: Set<string>;
+  disabledProject: Set<string>;
+  enabledProject: Set<string>;
+  enableAllProject?: boolean;
+}
+
+/** Reads local/project MCP approval and disable lists from Claude settings and .claude.json project entries. */
+export function claudeMcpPolicy(dir: string, cwd: string, state: Record<string, unknown>, platform: string = process.platform, unknown?: string[]): ClaudeMcpPolicy {
+  const disabledLocal = new Set<string>();
+  const disabledProject = new Set<string>();
+  const enabledProject = new Set<string>();
+  let enableAllProject: boolean | undefined;
+  const pushStr = (arr: unknown, target: Set<string>) => {
+    if (!Array.isArray(arr)) return;
+    for (const v of arr) if (typeof v === "string" && v) target.add(v);
+  };
+  const applySettings = (obj: Record<string, unknown> | undefined) => {
+    if (!obj || typeof obj !== "object") return;
+    pushStr(obj.disabledMcpjsonServers, disabledProject);
+    pushStr(obj.enabledMcpjsonServers, enabledProject);
+    if (typeof obj.enableAllProjectMcpServers === "boolean") enableAllProject = obj.enableAllProjectMcpServers;
+  };
+  for (const f of [path.join(dir, "settings.json"), path.join(cwd, ".claude", "settings.json"), path.join(cwd, ".claude", "settings.local.json")]) {
+    applySettings(unknown ? load(f, json, unknown) : readJson(f));
+  }
+  for (const [, proj] of Object.entries((state.projects as Record<string, Record<string, unknown> | undefined> | undefined) ?? {}).filter(([k]) => samePath(k, cwd, platform))) {
+    if (!proj || typeof proj !== "object") continue;
+    pushStr(proj.disabledMcpServers, disabledLocal);
+    applySettings(proj);
+  }
+  return { disabledLocal, disabledProject, enabledProject, enableAllProject };
+}
+
 /**
  * What a Claude session in this account folder and worktree would discover without a profile, read from the files Claude reads; nothing
  * is written. Plugins expand to the skills and MCP servers they contribute. Sources this cannot see are listed as unknown, not as empty.
@@ -236,6 +270,7 @@ export function claudeInventory(configDir: string, cwd: string, platform: string
   const dir = configDir || path.join(os.homedir(), ".claude");
   const unknown = ["Claude's built-in tools", "managed (enterprise) settings", "plugin commands, agents and hooks", "claude.ai connectors", "skills bundled with the CLI"];
   const state = load(configDir ? path.join(dir, ".claude.json") : path.join(os.homedir(), ".claude.json"), json, unknown) ?? {};
+  const policy = claudeMcpPolicy(dir, cwd, state, platform, unknown);
   const items: Found[] = [];
   const add = (f: Found) => { if (!items.some((x) => x.kind === f.kind && x.id === f.id && x.source === f.source)) items.push(f); };
   // enabledPlugins: user settings, then the project's shared and local settings override them.
@@ -276,8 +311,11 @@ export function claudeInventory(configDir: string, cwd: string, platform: string
   for (const [s, def] of entriesOf(state.mcpServers)) add({ kind: "mcp", id: s, source: "user", enabled: true, ...(hasEnvOrHeaders(def) ? { copiesDefinition: true } : {}) });
   // Every key naming this folder, in either Windows form, counts: listing a server too many blocks, one too few would leak.
   for (const [, project] of Object.entries((state.projects as Record<string, { mcpServers?: unknown }> | undefined) ?? {}).filter(([k]) => samePath(k, cwd, platform)))
-    for (const [s, def] of entriesOf(project?.mcpServers)) add({ kind: "mcp", id: s, source: "local", enabled: true, ...(hasEnvOrHeaders(def) ? { copiesDefinition: true } : {}) });
-  for (const [s, def] of entriesOf(load(path.join(cwd, ".mcp.json"), json, unknown)?.mcpServers)) add({ kind: "mcp", id: s, source: "project", enabled: true, ...(hasEnvOrHeaders(def) ? { copiesDefinition: true } : {}) });
+    for (const [s, def] of entriesOf(project?.mcpServers)) add({ kind: "mcp", id: s, source: "local", enabled: !policy.disabledLocal.has(s), ...(hasEnvOrHeaders(def) ? { copiesDefinition: true } : {}) });
+  for (const [s, def] of entriesOf(load(path.join(cwd, ".mcp.json"), json, unknown)?.mcpServers)) {
+    const projectEnabled = !policy.disabledProject.has(s) && (policy.enableAllProject !== false || policy.enabledProject.has(s));
+    add({ kind: "mcp", id: s, source: "project", enabled: projectEnabled, ...(hasEnvOrHeaders(def) ? { copiesDefinition: true } : {}) });
+  }
   return { items, unknown };
 }
 
@@ -330,14 +368,23 @@ export function parseToml(text: string): Toml {
     const line = stripComment(raw.trim());
     if (pending) { if (line) pending.text += " " + line; if (line && hasCloseBracket(line)) { cur[pending.key] = scalar(pending.text); pending = undefined; } continue; }
     if (!line) continue;
-    const h = /^\[\[?(.+?)\]\]?$/.exec(line);
-    if (h) { const k = segs(h[1]).join(SEP); if (!tables.has(k)) tables.set(k, {}); cur = tables.get(k)!; continue; }
+    if (line.startsWith("[")) {
+      const h = /^(\[\[?)([^[\]]+)(\]\]?)$/.exec(line);
+      if (!h || h[1].length !== h[3].length) throw new Error("malformed TOML table header");
+      const parts = segs(h[2]);
+      if (!parts.length) throw new Error("empty TOML table header");
+      const k = parts.join(SEP);
+      if (!tables.has(k)) tables.set(k, {});
+      cur = tables.get(k)!;
+      continue;
+    }
     const kv = /^("(?:[^"\\]|\\.)*"|'[^']*'|[\w-]+)\s*=\s*(.+)$/.exec(line);
     if (!kv) continue;
     const key = segs(kv[1])[0];
     if (kv[2].startsWith("[") && !hasCloseBracket(kv[2])) pending = { key, text: kv[2] };
     else cur[key] = scalar(kv[2]);
   }
+  if (pending) throw new Error(`unterminated TOML array for ${pending.key}`);
   return tables;
 }
 /** The direct sub-tables of `prefix` ([mcp_servers.x] under "mcp_servers"), by name. */

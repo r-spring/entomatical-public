@@ -2,6 +2,7 @@
 // the Inbox rail's usage block, redrawn each minute. Loaded after form.js.
 const accountList = el("div");
 let dailyUsageWrap, dailyUsageBody;
+const openDailyTasks = new Set();
 // The help line that stood beside the old Refresh button is now this button's tooltip.
 const refreshAccounts = iconButton("Refresh usage", "refresh", () => send("accountRefresh"));
 refreshAccounts.title = "Refresh sign-ins and usage. Usage also updates after sign-in.";
@@ -523,8 +524,10 @@ function renderDailyUsage() {
       if (a.concurrent) tags.push(el("span", { className: "chip warn", textContent: "concurrent" }));
       if (a.crossedMidnight) tags.push(el("span", { className: "chip", textContent: "crossed midnight" }));
       if (a.unknownRuns > 0) tags.push(el("span", { className: "chip", textContent: `${a.unknownRuns} unknown` }));
+      const dailyKey = `${d.day}\0${a.account}`;
       const taskItems = a.tasks.map((t) => {
         const openBtn = el("button", { type: "button", className: "lnk daily-task-link", textContent: t.title, onclick: () => openCard(t.id) });
+        openBtn.dataset.focusKey = `daily-task:${dailyKey}:${t.id}`;
         const metaParts = [formatDailyWindows(t.windows)];
         if (t.concurrent) metaParts.push("concurrent");
         if (t.crossedMidnight) metaParts.push("crossed midnight");
@@ -532,10 +535,15 @@ function renderDailyUsage() {
         return el("li", { className: "daily-task" }, openBtn, el("span", { className: "ac-x", textContent: metaParts.join(" · ") }));
       });
       const taskCount = a.tasks.length === 1 ? "1 task" : `${a.tasks.length} tasks`;
+      const summary = el("summary", { textContent: taskCount });
+      summary.dataset.focusKey = `daily-tasks:${dailyKey}`;
+      const details = el("details", { className: "daily-tasks" }, summary, el("ul", {}, ...taskItems));
+      if (openDailyTasks.has(dailyKey)) details.open = true;
+      details.ontoggle = () => { if (details.open) openDailyTasks.add(dailyKey); else openDailyTasks.delete(dailyKey); };
       return el("div", { className: "daily-acc" },
         el("div", { className: "daily-acc-h" }, el("strong", { textContent: a.account }), ...tags),
         el("div", { className: "ac-x", textContent: formatDailyWindows(a.windows) }),
-        el("details", { className: "daily-tasks" }, el("summary", { textContent: taskCount }), el("ul", {}, ...taskItems)));
+        details);
     });
     nodes.push(el("div", { className: "daily-day" }, el("div", { className: "daily-day-h", textContent: d.day }), ...accNodes));
   }
@@ -584,16 +592,14 @@ function renderAccounts(fromTimer = false) {
     : "";
   // While the popover is shut its rows wait; they are rebuilt when it opens if anything, or the minute, changed meanwhile.
   if (!boardUi.accounts) {
-    if (fromTimer || (listKey && listKey === lastAccountListKey)) {
-      if (minute !== lastAccountListMin) accountListDirty = true;
-      else lastAcctFastRefs = fastRefs;
-      return;
-    }
+    if (fromTimer || minute !== lastAccountListMin || !listKey || listKey !== lastAccountListKey) accountListDirty = true;
+    lastAcctFastRefs = fastRefs;
+    return;
   } else if (!fromTimer && listKey && listKey === lastAccountListKey && minute === lastAccountListMin && !accountListDirty) {
     lastAcctFastRefs = fastRefs;
     return;
   }
-  const focused = accountList.contains(document.activeElement) ? document.activeElement : accountsTabs.contains(document.activeElement) ? document.activeElement : undefined;
+  const focused = accountsBox.contains(document.activeElement) ? document.activeElement : undefined;
   const focusKey = focused?.dataset.focusKey;
   lastAccountListKey = listKey;
   lastAccountListMin = minute;
@@ -618,11 +624,14 @@ function renderAccounts(fromTimer = false) {
 // The board posts only when a task or session changes, so an idle board would show "just now" forever. Redraw each minute,
 // and re-enable expired usage limits automatically with no host message.
 let lastTickLimitsSig = "";
-setInterval(() => {
+const tickAccountsIdle = () => {
+  if (document.hidden) return;
   const sig = typeof activeLimitsKey === "function" ? activeLimitsKey() : "";
   if (sig !== lastTickLimitsSig) {
     lastTickLimitsSig = sig;
     if (typeof render === "function") { render(); return; }
   }
   renderAccounts(true); paintUsage(); syncChoices();
-}, 60_000);
+};
+setInterval(tickAccountsIdle, 60_000);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) tickAccountsIdle(); });

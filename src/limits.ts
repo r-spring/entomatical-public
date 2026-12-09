@@ -687,13 +687,25 @@ function collectReadings(provider: LimitProvider, login: string, account: LimitA
   if (provider === "grok") {
     for (const peer of peers) {
       const q = peer.weeklyQuota;
-      if (!q || typeof q.percentUsed !== "number" || !Number.isFinite(q.percentUsed)) continue;
-      const at = Date.parse(q.readAt);
-      const safeAt = Number.isFinite(at) ? at : 0;
-      const resetsMs = q.resetsAt ? Date.parse(q.resetsAt) : NaN;
-      if (!out.grokQuota || safeAt > out.grokQuota.at) {
-        out.grokQuota = { pct: q.percentUsed, resetsMs: Number.isFinite(resetsMs) ? resetsMs : undefined, at: safeAt };
-        if (safeAt > out.latestAt) out.latestAt = safeAt;
+      if (q && typeof q.percentUsed === "number" && Number.isFinite(q.percentUsed)) {
+        const at = Date.parse(q.readAt);
+        const safeAt = Number.isFinite(at) ? at : 0;
+        const resetsMs = q.resetsAt ? Date.parse(q.resetsAt) : NaN;
+        if (!out.grokQuota || safeAt > out.grokQuota.at) {
+          out.grokQuota = { pct: q.percentUsed, resetsMs: Number.isFinite(resetsMs) ? resetsMs : undefined, at: safeAt };
+          if (safeAt > out.latestAt) out.latestAt = safeAt;
+        }
+        continue;
+      }
+      const configDir = peer.configDir ?? "";
+      if (!configDir) continue;
+      const disk = readUsage(configDir, dir, usageKey(configDir, "grok"));
+      if (disk && typeof disk.week === "number" && Number.isFinite(disk.week)) {
+        const resetsMs = typeof disk.weekResets === "number" && disk.weekResets > 0 ? disk.weekResets * 1000 : undefined;
+        if (!out.grokQuota || disk.at > out.grokQuota.at) {
+          out.grokQuota = { pct: disk.week, resetsMs, at: disk.at };
+          if (disk.at > out.latestAt) out.latestAt = disk.at;
+        }
       }
     }
     return out;

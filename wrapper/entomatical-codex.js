@@ -8,7 +8,7 @@
 const fs = require("fs"), os = require("os"), path = require("path"), { spawn } = require("child_process");
 const NL_RE = /\r?\n/;
 const MEM_LIMIT_RE = /^mem=([1-9][0-9]*[MG])$/;
-let _waitBuf;
+let _waitBuf, _tmpSeq = 0;
 const waitMs = (ms) => Atomics.wait((_waitBuf ??= new Int32Array(new SharedArrayBuffer(4))), 0, 0, ms);
 const win = process.platform === "win32";
 const hostPid = win ? Number(process.env.ENTOMATICAL_CODEX_HOST_PID) : process.ppid;
@@ -93,18 +93,25 @@ function lines(stream, on, { maxLen = Infinity, authenticating, onOverflow } = {
   });
 }
 const makeWriter = (src, dst) => {
-  let paused = false;
-  return (data) => {
-    if (dst.destroyed || dst.writableEnded) return;
+  let paused = false, disposed = false;
+  const onDrain = () => {
+    paused = false;
+    if (!disposed && !src.destroyed) src.resume();
+  };
+  const write = (data) => {
+    if (disposed || dst.destroyed || dst.writableEnded) return;
     if (!dst.write(data) && !paused) {
       paused = true;
       src.pause();
-      dst.once("drain", () => {
-        paused = false;
-        if (!src.destroyed) src.resume();
-      });
+      dst.once("drain", onDrain);
     }
   };
+  write.dispose = () => {
+    disposed = true;
+    paused = false;
+    dst.removeListener("drain", onDrain);
+  };
+  return write;
 };
 const parse = (line) => { try { const m = JSON.parse(line); return m && typeof m === "object" ? m : {}; } catch { return {}; } };
 
@@ -119,13 +126,13 @@ const limit = process.platform === "linux" ? MEM_LIMIT_RE.exec(memory)?.[1] : un
 const env = limit ? { ...process.env, CLAUDE_SCOPE_MEM_MAX: limit } : undefined;
 
 if (!args.includes("app-server")) { // --version, login and the like: straight through
-  const child = spawn(codex, args, { env, stdio: "inherit" });
+  const child = spawn(codex, args, { env, stdio: "inherit", windowsHide: true });
   child.on("error", (e) => { process.stderr.write(`entomatical-codex: ${e.message}\n`); process.exit(127); });
   child.on("exit", (code, signal) => process.exit(code ?? (signal ? 128 + (os.constants.signals[signal] ?? 0) : 1)));
-  for (const s of win ? ["SIGTERM", "SIGINT"] : ["SIGTERM", "SIGINT", "SIGHUP"]) process.on(s, () => child.kill(s));
+  for (const s of win ? ["SIGTERM", "SIGINT"] : ["SIGTERM", "SIGINT", "SIGHUP"]) process.on(s, () => { try { child.kill(s); } catch { /* gone */ } });
 } else {
   const net = require("net");
-  const child = spawn(codex, args, { env, stdio: ["pipe", "pipe", "inherit"], detached: !win });
+  const child = spawn(codex, args, { env, stdio: ["pipe", "pipe", "inherit"], detached: !win, windowsHide: true });
   child.on("error", (e) => { process.stderr.write(`entomatical-codex: ${e.message}\n`); process.exit(127); });
   child.stdin.on("error", () => { /* the server ended; its exit ends us */ });
   process.stdin.on("error", () => { /* extension closed stdin */ });
@@ -209,13 +216,13 @@ if (!args.includes("app-server")) { // --version, login and the like: straight t
       fs.rmSync(sock, { force: true }); // stale, from a server this window ran before
     }
     server = net.createServer((c) => {
-      const drop = () => clients.delete(c);
+      const fromClient = makeWriter(c, child.stdin);
+      const drop = () => { clients.delete(c); fromClient.dispose(); };
       c.on("close", drop);
       c.on("error", drop);
       const admit = () => { c.setTimeout(0); clients.add(c); send(c, { dir: "relay", ready }); };
       if (proof) c.setTimeout(1000, () => c.destroy());
       else admit();
-      const fromClient = makeWriter(c, child.stdin);
       lines(c, (line) => {
         if (clients.has(c)) fromClient(line + "\n");
         else if (line === proof) admit();
@@ -226,18 +233,18 @@ if (!args.includes("app-server")) { // --version, login and the like: straight t
     server.listen(sock, () => {
       try {
         if (proof) {
-          const tmp = `${endpoint}.${process.pid}.tmp`;
+          const tmp = `${endpoint}.${process.pid}.${++_tmpSeq}.tmp`;
+          let renamed = false;
           try {
             fs.writeFileSync(tmp, proof, { mode: 0o600 });
             for (let attempt = 1; ; attempt++) {
-              try { fs.renameSync(tmp, endpoint); break; } catch (e) {
-                if (attempt >= 5 || (e.code !== "EPERM" && e.code !== "EBUSY")) throw e;
-                waitMs(20);
+              try { fs.renameSync(tmp, endpoint); renamed = true; break; } catch (e) {
+                if (attempt >= 5 || (e.code !== "EPERM" && e.code !== "EBUSY" && e.code !== "EACCES")) throw e;
+                waitMs(20 * attempt);
               }
             }
-          } catch (e) {
-            try { fs.rmSync(tmp, { force: true }); } catch { /* gone */ }
-            throw e;
+          } finally {
+            if (!renamed) try { fs.rmSync(tmp, { force: true }); } catch { /* gone */ }
           }
         } else ino = fs.statSync(sock).ino;
       } catch (e) { process.stderr.write(`entomatical-codex: could not announce the panel relay: ${e.message}\n`); }

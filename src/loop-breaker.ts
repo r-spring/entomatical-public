@@ -2,7 +2,7 @@ import type { HookEvent } from "./board";
 
 /**
  * Opt-in loop circuit breaker (F185): returns a hit when `threshold >= 2` and the trailing run of identical
- * main-session `PostToolUse` calls (by `e.hash`, since the latest `UserPromptSubmit`, `agent_id === undefined`)
+ * main-session `PostToolUse` / `PostToolUseFailure` calls (by `e.hash`, since the latest `UserPromptSubmit`, `agent_id === undefined`)
  * reaches `n >= threshold`. Returns `undefined` when `threshold <= 0` (or `< 2`).
  */
 export function repeatStopCheck(events: readonly HookEvent[], threshold: number): { tool: string; n: number; desc?: string } | undefined {
@@ -20,7 +20,7 @@ export function repeatStopCheck(events: readonly HookEvent[], threshold: number)
       n = 0;
       continue;
     }
-    if (e.hook_event_name !== "PostToolUse" || typeof e.hash !== "string" || !e.hash) continue;
+    if ((e.hook_event_name !== "PostToolUse" && e.hook_event_name !== "PostToolUseFailure") || typeof e.hash !== "string" || !e.hash) continue;
     if (e.hash === hash) {
       n++;
       if (typeof e.desc === "string" && e.desc) desc = e.desc;

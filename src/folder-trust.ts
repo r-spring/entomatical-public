@@ -171,7 +171,8 @@ export function trustGrokFolder(cwd: string, configDir = "", opts?: { home?: str
     const trimmed = lines[i].trim();
     if (!trimmed.startsWith("[")) continue;
     if (sectionStart >= 0) { sectionEnd = i; break; }
-    if (parseGrokFolderHeader(lines[i]) === target) sectionStart = i;
+    const header = parseGrokFolderHeader(lines[i]);
+    if (header !== undefined && sameDir(header, target)) sectionStart = i;
   }
 
   let updated: string;

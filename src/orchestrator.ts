@@ -84,14 +84,14 @@ export interface Request {
   head?: string; base?: string; summary?: string; files?: string[]; claimedChecks?: string[]; limitations?: string; decisions?: string[]; covers?: string[];
   /** Phase 5 council (the root only): convene a checkpoint, reconcile its findings, retry a member, or show the record. */
   action?: "convene" | "reconcile" | "retry" | "show" | UiAction; checkpoint?: string; member?: string; dispositions?: unknown[];
-  /** Meta Lord: read packet turns, Council of Elrond question/draft, park note, and skipped test reason. */
-  turns?: number; question?: string; draft?: string; note?: string; testsSkipped?: string;
+  /** Meta Lord: read packet turns, Council of Elrond question/draft, park note, skipped test reason, and deferred-test reset on add. */
+  turns?: number; question?: string; draft?: string; note?: string; testsSkipped?: string; clearDeferredTests?: boolean;
 }
 const ID = /^[0-9a-f]{6}$/;
 /** The key names board.js type accepts (TERMINAL_KEYS in cardTerminal.ts holds their bytes). */
 export const TYPE_KEYS = ["enter", "escape", "tab", "shift-tab", "backspace", "up", "down", "right", "left", "ctrl-c", "ctrl-d", "ctrl-l", "ctrl-u", "ctrl-o", "ctrl-r", "ctrl-t"];
 const FIELDS: Record<Op, string[]> = {
-  add: ["title", "prompt", "parent", "account", "model", "effort", "permission", "planner", "plannerEffort", "executor", "executorEffort", "completion", "autoRule", "after", "start", "mayOpen", "runtime", "role", "judge", "watch", "profile", "assignment", "delegate"],
+  add: ["title", "prompt", "parent", "account", "model", "effort", "permission", "planner", "plannerEffort", "executor", "executorEffort", "completion", "autoRule", "after", "start", "mayOpen", "runtime", "role", "judge", "watch", "profile", "assignment", "delegate", "clearDeferredTests"],
   send: ["id", "text", "inferredEditor"], receive: ["inferredEditor"], stop: ["id"], resume: ["id"], done: ["id"], cancel: ["id"], adopt: ["id"], rebind: [], ready: [], note: ["text"], plan: ["caps", "policy"],
   discard: ["id"], switch: ["id", "account"], finish: ["self", "id", "testsSkipped"], screen: ["id", "lines"], type: ["id", "text", "keys", "enter", "override"],
   claim: ["id", "reason"], "claim-tree": ["id", "reason"], "request-takeover": ["id", "reason"], transfer: ["id", "self", "to", "reason"], handoff: ["id", "self", "to", "reason"], "turn-done": [],
@@ -184,6 +184,8 @@ export function validateRequest(raw: unknown, nonce: string): { request: Request
       if (r.role) request.role = r.role as Request["role"];
       if (r.judge !== undefined && typeof r.judge !== "boolean") return e("judge must be true or false");
       if (r.judge !== undefined) request.judge = r.judge === true;
+      if (r.clearDeferredTests !== undefined && typeof r.clearDeferredTests !== "boolean") return e("clearDeferredTests must be true or false");
+      if (r.clearDeferredTests === true) request.clearDeferredTests = true;
       if (r.watch !== undefined && (!Array.isArray(r.watch) || !r.watch.length || r.watch.length > 20 || !r.watch.every((id) => typeof id === "string" && ID.test(id)) || new Set(r.watch).size !== r.watch.length)) return e("watch must be a nonempty list of distinct card ids");
       if (r.watch) request.watch = r.watch as string[];
       if (request.watch && (!request.mayOpen || request.role)) return e("watch needs --may-open and cannot be a fixed role");
@@ -795,7 +797,8 @@ export function refusal(req: Request, tasks: Task[], ctx: RightsContext): string
   if (req.op === "ui") return uiRefusal(req, by, target, g, tasks, ctx);
   if (by.metaLord) {
     if (req.id && !target) return `No card ${req.id}`;
-    if (!target && req.op !== "add" && req.op !== "receive" && req.op !== "rebind" && req.op !== "ready" && req.op !== "note" && req.op !== "plan" && req.op !== "council" && req.op !== "submit" && req.op !== "turn-done" && !(req.op === "finish" && req.self)) {
+    if (req.op === "finish" && req.self && (!req.id || target?.id === by.id)) return "Meta Lord cannot target itself with finish";
+    if (!target && req.op !== "add" && req.op !== "receive" && req.op !== "rebind" && req.op !== "ready" && req.op !== "note" && req.op !== "plan" && req.op !== "council" && req.op !== "submit" && req.op !== "turn-done") {
       return `${req.op}: missing card id`;
     }
     if (target?.id === by.id && ["stop", "cancel", "discard", "park", "done", "finish"].includes(req.op)) return `Meta Lord cannot target itself with ${req.op}`;
@@ -804,6 +807,13 @@ export function refusal(req: Request, tasks: Task[], ctx: RightsContext): string
     if (target && !ctx.metaLord?.includeGoverned && (governedRootIn(g, tasks, target) || governedBelow(target, tasks)))
       return `${req.op}: card ${target.id} belongs to a governed run, and Include Governed is off in Meta Lord parameters`;
     if (req.op === "add") {
+      if (req.parent) {
+        const parentCard = g.byId.get(req.parent);
+        if (!parentCard) return `No card ${req.parent}`;
+        if (!ctx.metaLord?.includeGoverned && governedRootIn(g, tasks, parentCard)) {
+          return `add: parent card ${req.parent} belongs to a governed run, and Include Governed is off in Meta Lord parameters`;
+        }
+      }
       if (req.account && !ctx.accountSignedIn(req.account)) return `Account not signed in: ${req.account}`;
       if (req.account) { const limited = ctx.accountLimitRefusal?.(req.account, req.model ?? undefined); if (limited) return limited; }
       if (req.model && !ctx.models.includes(normalizeModel(req.model))) return `Unknown model ${req.model}. Valid models: ${ctx.models.join(", ")}`;
@@ -812,6 +822,13 @@ export function refusal(req: Request, tasks: Task[], ctx: RightsContext): string
       for (const id of req.after ?? []) if (!g.byId.has(id)) return `after: no card ${id}`;
       if (req.completion) for (const c of req.completion.commands) if (!ctx.catalogue || !inCatalogue(c, ctx.catalogue)) return `Check not in workflows/checks.json: ${c}`;
     }
+    if (req.op === "approve" || req.op === "deny") {
+      const plan = req.op === "approve" && !!target!.plan && !target!.approved && !!target!.plan.preview;
+      if (!plan && !target!.takeoverAsk) return `${req.op}: nothing waits for an answer on card ${target!.id}`;
+    }
+    if (req.op === "done" && (target!.status === "done" || target!.cancelled)) return "done";
+    if (req.op === "finish" && target!.status === "done") return "done";
+    if (req.op === "discard" && !target!.worktree && !target!.branch) return `discard: card ${target!.id} has no worktree or branch`;
     if (req.op === "cancel" && (ctx.live?.(target!) || target!.status === "running" || target!.status === "needs-input")) return "Stop the card before cancelling it";
     if (req.op === "stop" && target!.status !== "running" && target!.status !== "needs-input" && !ctx.live?.(target!)) return "not running";
     if (req.op === "resume" && (target!.status === "running" || ctx.live?.(target!) || ctx.starting?.(target!.id))) return "busy";

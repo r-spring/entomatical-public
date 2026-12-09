@@ -36,7 +36,7 @@
  * and reads the state file and socket the relay keeps for each session it carries. It replaced the clipboard hand-over the user rejected
  * the same day.
  */
-import { ANTIGRAVITY_FAMILIES, antigravityChoices, antigravityTakesEffort } from "./acp";
+import { ANTIGRAVITY_FAMILIES, antigravityChoices, antigravityOrchestratorVariants, antigravityTakesEffort, isAntigravityOrchestrator, normalizeAgyOrchestrator, type AgyOrchestratorConfig } from "./acp";
 import { newestOf } from "./models";
 import { alive as pidAlive, sleep as pause } from "./sessions";
 import { createHash, randomUUID } from "crypto";
@@ -97,10 +97,10 @@ export interface ProviderPanel {
   /** False: the board only opens the extension and hands the prompt over; it cannot type there, stop a turn or see one end. */
   readonly drives: boolean;
   /** Starts a new conversation for the card in `cwd` with `prompt`. Resolves to the conversation's id when the extension has one. */
-  start(cwd: string, prompt: string, title: string, repo: string, model?: string, effort?: string): Promise<string | undefined>;
+  start(cwd: string, prompt: string, title: string, repo: string, model?: string, effort?: string, agyOrchestrator?: AgyOrchestratorConfig): Promise<string | undefined>;
   /** Shows the conversation, or the extension's view when there is none to name. `cwd`: the card's worktree, where the conversation runs. */
   open(conversation?: string, cwd?: string): Promise<void>;
-  send?(conversation: string, text: string, cwd?: string, model?: string, effort?: string): Promise<void>;
+  send?(conversation: string, text: string, cwd?: string, model?: string, effort?: string, agyOrchestrator?: AgyOrchestratorConfig): Promise<void>;
   stop?(conversation: string): Promise<void>;
   /** Release the process holding this card's worktree after Finish is confirmed. */
   close?(conversation: string, cwd: string, timeoutMs: number): Promise<void>;
@@ -231,18 +231,42 @@ export function antigravityPanel(host: PanelHost): ProviderPanel {
     for (let i = 0; patient && !named(api) && i < 20; i++) { await sleep(500); api = await readApi(); }
     if (!named(api))
       throw new Error("The Antigravity extension named no local server to ask (it may still be starting).");
-    const r = await host.post(`http://127.0.0.1:${api.port}/${HUB_SERVICE}/${method}`,
-      { "Content-Type": "application/json", "Connect-Protocol-Version": "1", "x-codeium-csrf-token": api.csrfToken }, JSON.stringify(body));
-    if (r.status !== 200) throw Object.assign(new Error(`Antigravity's server answered ${r.status} to ${method}.`), { status: r.status });
-    try { return JSON.parse(r.text || "{}"); } catch { throw new Error(`Antigravity's server answered ${method} with text that is not JSON.`); }
+    let target: { port: number; csrfToken: string } = api;
+    const transient = (e: unknown) => {
+      const msg = e instanceof Error ? e.message : String(e);
+      const code = (e as { code?: unknown } | undefined)?.code;
+      const status = (e as { status?: unknown } | undefined)?.status;
+      return code === "ECONNREFUSED" || code === "ECONNRESET" || /did not answer/i.test(msg) || (typeof status === "number" && status >= 502 && status <= 504);
+    };
+    const maxAttempts = patient ? 3 : 2;
+    let r: { status: number; text: string } | undefined;
+    for (let attempt = 1; ; attempt++) {
+      try {
+        r = await host.post(`http://127.0.0.1:${target.port}/${HUB_SERVICE}/${method}`,
+          { "Content-Type": "application/json", "Connect-Protocol-Version": "1", "x-codeium-csrf-token": target.csrfToken }, JSON.stringify(body));
+        if (r.status === 200 || attempt >= (patient ? maxAttempts : 1) || r.status < 502 || r.status > 504) break;
+      } catch (e) {
+        const isRefused = (e as { code?: unknown } | undefined)?.code === "ECONNREFUSED";
+        if (attempt >= maxAttempts || (!isRefused && (!patient || !transient(e)))) throw e;
+      }
+      await sleep(500 * attempt);
+      const nextApi = await readApi();
+      if (named(nextApi)) target = nextApi;
+    }
+    if (r!.status !== 200) throw Object.assign(new Error(`Antigravity's server answered ${r!.status} to ${method}.`), { status: r!.status });
+    try { return JSON.parse(r!.text || "{}"); } catch { throw new Error(`Antigravity's server answered ${method} with text that is not JSON.`); }
   };
   const conversations = async (passive = false) => antigravityConversations(await hub("GetAllCascadeTrajectories", {}, false, passive), platform);
-  const panelModel = async (model: string, effort?: string) => {
-    type Configs = { clientModelConfigs?: { modelId: string; modelOrAlias?: { model?: string } }[] };
+  type ModelConfig = { modelId: string; modelOrAlias?: { model?: string } };
+  const readModelConfigs = async (): Promise<ModelConfig[]> => {
+    type Configs = { clientModelConfigs?: ModelConfig[] };
     let { clientModelConfigs = [] } = await hub("GetCascadeModelConfigData", {}, true) as Configs;
     // A server that has just started answers with no models until it has read the sign-in (seen 5 December 2026: none at once,
     // twenty 1 s later). An empty list is "not yet", so it is asked again for 10 s before a model is called not offered.
     for (let i = 0; !clientModelConfigs.length && i < 20; i++) { await sleep(500); ({ clientModelConfigs = [] } = await hub("GetCascadeModelConfigData", {}) as Configs); }
+    return clientModelConfigs;
+  };
+  const resolveFromConfigs = (clientModelConfigs: ModelConfig[], model: string, effort?: string): string => {
     const ids = clientModelConfigs.map(c => c.modelId).filter(Boolean);
     // Older cards store a family and a separate effort; current cards store a base id + effort or an exact picker ID.
     let id = model;
@@ -265,6 +289,18 @@ export function antigravityPanel(host: PanelHost): ProviderPanel {
     const selected = clientModelConfigs.find(c => c.modelId === id)?.modelOrAlias?.model;
     if (!selected) throw new Error(`The Antigravity panel does not offer ${model}${effort ? ` at ${effort} effort` : ""}.`);
     return selected;
+  };
+  const panelSelection = async (model: string, effort?: string, agyOrchestrator?: AgyOrchestratorConfig): Promise<{ requestedModel: string; planModel: string; executionModel?: string }> => {
+    const variants = isAntigravityOrchestrator(model) ? antigravityOrchestratorVariants(model, agyOrchestrator, true) : undefined;
+    const configs = await readModelConfigs();
+    if (!variants) {
+      const m = resolveFromConfigs(configs, model, effort);
+      return { requestedModel: m, planModel: m };
+    }
+    const planModel = variants.plannerId ? resolveFromConfigs(configs, variants.plannerId) : resolveFromConfigs(configs, model);
+    const executionModel = variants.executorId ? resolveFromConfigs(configs, variants.executorId) : undefined;
+    const requestedModel = configs.some(c => c.modelId === model && c.modelOrAlias?.model) ? resolveFromConfigs(configs, model) : planModel;
+    return { requestedModel, planModel, executionModel };
   };
   // Match by repository URI. Different checkouts can have the same project name.
   const projectFor = async (repo: string) => {
@@ -430,13 +466,17 @@ export function antigravityPanel(host: PanelHost): ProviderPanel {
       await runCommand("antigravity.toggleChatFocus", ["focus"], commandTimeoutMs, "The Antigravity panel").catch(() => undefined);
     }
   };
-  const sendDirect = async (conversation: string, text: string, requestedModel: string) => {
+  const sendDirect = async (conversation: string, text: string, planModel: string, executionModel?: string) => {
     await openInPanel(conversation);
     await hub("SendUserCascadeMessage", { cascadeId: conversation, items: [{ text }],
-      cascadeConfig: { plannerConfig: { planModel: requestedModel } } });
+      cascadeConfig: { plannerConfig: { planModel, ...(executionModel ? { planExecuteConfig: { executionModel } } : {}) } } });
   };
-  const send = async (conversation: string, text: string, _cwd?: string, model?: string, effort?: string) => {
-    if (platform === "linux") return sendDirect(conversation, text, await panelModel(model || antigravityChoices()[0][0], effort));
+  const send = async (conversation: string, text: string, _cwd?: string, model?: string, effort?: string, agyOrchestrator?: AgyOrchestratorConfig) => {
+    const hasOrch = !!model && isAntigravityOrchestrator(model) && !!normalizeAgyOrchestrator(agyOrchestrator);
+    if (platform === "linux" || hasOrch) {
+      const sel = await panelSelection(model || antigravityChoices()[0][0], effort, agyOrchestrator);
+      return sendDirect(conversation, text, sel.planModel, sel.executionModel);
+    }
     await openInPanel(conversation); // loads it too: a reloaded window's server has not read it yet
     await sleep(500);
     const was = (await conversations()).get(conversation)?.lastInput ?? 0;
@@ -461,19 +501,22 @@ export function antigravityPanel(host: PanelHost): ProviderPanel {
       if (!named(api) || openSeq !== 0 || isDisposed() || !host.webviewTab(ANTIGRAVITY_TAB)) return false;
       try { return await recreateTab(); } catch { return false; }
     },
-    async start(cwd, prompt, _title, repo, model, effort) {
+    async start(cwd, prompt, _title, repo, model, effort, agyOrchestrator) {
       // Older cards can lack a saved model. On Linux the hub requires one, so use the board menu's default.
       const pick = model || (platform === "linux" ? antigravityChoices()[0][0] : undefined);
-      const requestedModel = pick ? await panelModel(pick, effort) : undefined;
+      const selection = pick ? await panelSelection(pick, effort, agyOrchestrator) : undefined;
       const projectId = await projectFor(repo), uri = host.fileUri(cwd);
       // The panel's startNewConversation command accepts only one folder and makes that folder its project.
       const { cascadeId } = await hub("StartCascade", { source: "CORTEX_TRAJECTORY_SOURCE_VSCODE",
-        ...(requestedModel ? { requestedModel } : {}), projectEnvConfig: { projectId }, workspaceUris: [uri], overrideWorkspaceUris: [uri] }) as { cascadeId?: string };
+        ...(selection ? { requestedModel: selection.requestedModel } : {}), projectEnvConfig: { projectId }, workspaceUris: [uri], overrideWorkspaceUris: [uri] }) as { cascadeId?: string };
       if (!cascadeId) throw new Error("Antigravity did not return a conversation ID.");
       const conversation = (await conversations()).get(cascadeId);
       if (!conversation || conversation.projectId !== projectId || !conversation.folders.includes(normalFolder(uri, platform)))
         throw new Error("Antigravity did not open the conversation in the selected project and task worktree.");
-      if (requestedModel) await sendDirect(cascadeId, prompt, requestedModel);
+      if (selection?.executionModel) {
+        await hub("UpdateConversationAnnotations", { cascadeId, annotations: { planExecute: true }, mergeAnnotations: true }).catch(() => undefined);
+      }
+      if (selection) await sendDirect(cascadeId, prompt, selection.planModel, selection.executionModel);
       else await send(cascadeId, prompt);
       return cascadeId;
     },

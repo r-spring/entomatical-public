@@ -25,7 +25,7 @@ export interface AutoFinishDeps {
   closeTab: (t: Task) => Promise<void>;
   limits?: { closeMs: number; pollMs: number; resolveMs: number };
   /** Finish's own helpers (Board.complete); message also writes commits for children and the master before merge. */
-  helpers?: { message?: (diff: string) => Promise<string>; resolve?: (request: string) => Promise<{ code: number | null; output: string }> };
+  helpers?: { message?: (diff: string) => Promise<string>; resolve?: (request: string) => Promise<{ code: number | null; output: string }>; beforePush?: (cwd: string) => Promise<void> | void };
   /** Intended target branch in the main checkout; if set (or discoverable from master/repo), autoFinish refuses if main drifted off it. */
   expectedBranch?: string;
 }
@@ -116,6 +116,7 @@ async function finishOnce(board: Board, master: Task, deps: AutoFinishDeps): Pro
   const busy = () => running() || board.busyWith(master).length > 0;
   if (running() || master.checks?.status === "running") return "stopped";
   board.completing.set(master.id, "Finish"); // the user's Finish is refused until this run leaves
+  const heldChildren: string[] = [];
   const leave = () => { board.update(master, { selfFinish: undefined }); return "stopped" as const; };
   let landed = false; // Finish pushed and moved the master to Done: a later failure is an error on the card, never Needs input
   const limits = deps.limits ?? { closeMs: 60_000, pollMs: 1000, resolveMs: 900_000 };
@@ -138,6 +139,7 @@ async function finishOnce(board: Board, master: Task, deps: AutoFinishDeps): Pro
     // Only a run's master finishes unattended; any other card keeps Finish's dialog.
     if (!master.orchestrator || master.orchestrator.root) throw new Error("Only a run's master card finishes by itself.");
     if (master.planRun) throw new Error("A plan's own reviewer judges this card.");
+    if (master.paused) throw new Error(master.paused === "budget" ? "Run paused: points budget reached; Resume run continues it." : "Run paused");
     { const why = targetEffectRefusal(master, board.tasks, "Self-finish"); if (why) throw new Error(why); }
     if (!master.worktree || !master.branch) throw new Error("This card has no worktree of its own.");
     const worktree = master.worktree, branch = master.branch, run = runCards(master.id, board.tasks);
@@ -145,6 +147,12 @@ async function finishOnce(board: Board, master: Task, deps: AutoFinishDeps): Pro
     const blocking = run.filter((t) => !t.cancelled && t.status !== "done" && t.status !== "review");
     if (blocking.length) {
       throw new Error(`${blocking.map((t) => `"${t.title}" (${t.status})`).join(", ")} ${blocking.length === 1 ? "is" : "are"} not ready to finish (must be in Review, Done, or cancelled).`);
+    }
+    for (const c of run) {
+      const by = board.completing.get(c.id);
+      if (by) throw new Error(`${by} is active on "${c.title}". Wait for it before finishing the run.`);
+      board.completing.set(c.id, "Finish");
+      heldChildren.push(c.id);
     }
 
     // 1. Close the run's child sessions still open, and wait for their processes to end.
@@ -175,7 +183,7 @@ async function finishOnce(board: Board, master: Task, deps: AutoFinishDeps): Pro
       if (childUncommitted || childMerging) {
         step(`Committing ${child.title}`);
         await assertTaskCheckout(child.worktree, child.branch);
-        const { files, diff } = await stageAll(child.worktree);
+        const { files, diff } = await stageAll(child.worktree, true);
         if (!files.length && !childMerging) {
           const left = (await gitRaw(child.worktree, ["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none", "-z"])).split("\0").filter(Boolean).map(statusPath);
           throw new Error(`Nothing could be committed: what changed is inside ${left.join(", ")}. If that is a submodule, commit the change inside it and push it first, then Finish again.`);
@@ -192,7 +200,7 @@ async function finishOnce(board: Board, master: Task, deps: AutoFinishDeps): Pro
     if (uncommitted || merging) {
       step("Committing the orchestrator's work");
       await assertTaskCheckout(worktree, branch);
-      const { files, diff } = await stageAll(worktree);
+      const { files, diff } = await stageAll(worktree, true);
       if (!files.length && !merging) {
         const left = (await gitRaw(worktree, ["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none", "-z"])).split("\0").filter(Boolean).map(statusPath);
         throw new Error(`Nothing could be committed: what changed is inside ${left.join(", ")}. If that is a submodule, commit the change inside it and push it first, then Finish again.`);
@@ -226,7 +234,7 @@ async function finishOnce(board: Board, master: Task, deps: AutoFinishDeps): Pro
       await assertTaskCheckout(worktree, branch);
       const mergedHead = await git(worktree, ["rev-parse", "HEAD"]);
       const dirtyNow = !!(await git(worktree, ["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"]));
-      if (master.checks?.status !== "complete" || master.checks.revision !== mergedHead || !master.checks.clean || dirtyNow) {
+      if (master.checks?.status === "complete" && (master.checks.revision !== mergedHead || !master.checks.clean || dirtyNow)) {
         step("Running acceptance checks after merge");
         let ts = Date.now();
         while (fs.existsSync(path.join(board.dir, "checks", master.id, String(ts)))) ts++;
@@ -269,6 +277,7 @@ async function finishOnce(board: Board, master: Task, deps: AutoFinishDeps): Pro
 
     // 6. Finish master with no dialog. Any configured checks run again after merging the remote's latest, before the push.
     const beforePush = async (cwd: string) => {
+      await deps.helpers?.beforePush?.(cwd);
       if (!commands.length) return;
       const job = path.join(board.dir, "checks", master.id, String(Date.now()), "job.json");
       saveJson(job, { commands, cwd, phase: "delivery", at: new Date().toISOString(), limitsMs: checkLimitsMs(commands, readCatalogue(board.repo)) });
@@ -302,6 +311,7 @@ async function finishOnce(board: Board, master: Task, deps: AutoFinishDeps): Pro
           ? `refs/remotes/${finished.remote}/${finished.remoteBranch}`
           : (await git(board.repo, ["rev-parse", "--verify", "-q", "FETCH_HEAD"]).catch(() => "")) ? "FETCH_HEAD" : finished.target);
     const cleaned = [`The worktree and branch of "${master.title}" (Finish).`], left: string[] = [];
+    const withRepoLock = <T>(fn: () => Promise<T>) => ((board as { runRepoMutation?: (run: () => Promise<T>) => Promise<T> }).runRepoMutation?.(fn) ?? fn());
     let cleanupError: string | undefined;
     try {
       for (const t of run) {
@@ -312,7 +322,14 @@ async function finishOnce(board: Board, master: Task, deps: AutoFinishDeps): Pro
           try { await board.freeFolder(t); } catch (e) { left.push(`"${t.title}" (${t.id}): ${e instanceof Error ? e.message : String(e)} Its worktree was kept.`); continue; }
           const changed = await board.unmergedWork(t, ref) || await childCheckoutProblem(t, board.repo);
           if (changed) { left.push(`"${t.title}" (${t.id}): ${changed}. Its worktree was kept.`); continue; }
-          await discardWorktree(board.repo, t.worktree, t.branch, !!t.legacySpeechId);
+          try {
+            await withRepoLock(() => discardWorktree(board.repo, t.worktree!, t.branch!, !!t.legacySpeechId));
+          } catch (e) {
+            const code = (e as NodeJS.ErrnoException)?.code;
+            if (code !== "EPERM" && code !== "EBUSY" && code !== "ENOTEMPTY" && code !== "EACCES") throw e;
+            left.push(`"${t.title}" (${t.id}): ${e instanceof Error ? e.message : String(e)} Its worktree was kept.`);
+            continue;
+          }
           cleaned.push(`The worktree and branch ${t.branch} of "${t.title}".`);
         }
         removeTemp(board, t.id);
@@ -343,7 +360,8 @@ async function finishOnce(board: Board, master: Task, deps: AutoFinishDeps): Pro
     board.update(master, { selfFinish: { report: file, ...(cleanupError ? { error: cleanupError } : {}) }, finishAsked: undefined });
     if (cleanupError) board.runEvents.fire({ kind: "needsYou", master, task: master, text: cleanupError });
     if (waits) board.runEvents.fire({ kind: "needsYou", master, task: master, text: vaultStatus(vault!) });
-    const show = () => vscode.workspace.openTextDocument(vscode.Uri.file(file)).then((doc) => vscode.window.showTextDocument(doc, { viewColumn: vscode.ViewColumn.Beside, preview: true, preserveFocus: true }));
+    const show = () => Promise.resolve(vscode.workspace?.openTextDocument?.(vscode.Uri.file(file)))
+      .then((doc) => (doc ? vscode.window?.showTextDocument?.(doc, { viewColumn: vscode.ViewColumn.Beside, preview: true, preserveFocus: true }) : undefined));
     void Promise.resolve(vscode.window.showInformationMessage(`Entomatical: "${master.title}" finished by itself${sha ? `: ${sha.slice(0, 7)} is on ${displayRef}` : ""}${waits ? `; the upload to ${vault!.destination.name} is pending` : ""}.`, "Open report"))
       .then((pick) => (pick ? show() : undefined)).catch(() => undefined);
     await Promise.resolve(show()).catch(() => undefined);
@@ -357,7 +375,10 @@ async function finishOnce(board: Board, master: Task, deps: AutoFinishDeps): Pro
       selfFinish: { step: master.selfFinish?.step, error } });
     board.runEvents.fire({ kind: "needsYou", master, task: master, text: error, ...(landed ? {} : { failed: true }) });
     return landed ? "finished" : "stopped";
-  } finally { board.completing.delete(master.id); }
+  } finally {
+    for (const id of heldChildren) board.completing.delete(id);
+    board.completing.delete(master.id);
+  }
 }
 
 /** A child's recorded branch can be landed while another checkout, unfinished operation or unpushed submodule commit still holds work in its folder. */

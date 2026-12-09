@@ -113,13 +113,18 @@ function appendBoundedReading(file: string, line: string) {
   } catch { /* the next append retries compaction */ }
 }
 
-const changed = new vscode.EventEmitter<void>();
+let changed = new vscode.EventEmitter<void>();
+let changedDisposed = false;
 /** Fires after the account list was rescanned. */
-export const onAccountsChanged = changed.event;
+export const onAccountsChanged: vscode.Event<void> = (listener, thisArgs, disposables) => changed.event(listener, thisArgs, disposables);
 
 let state: vscode.Memento | undefined;
 let initTimer: ReturnType<typeof setTimeout> | undefined;
 export function initAccounts(globalState: vscode.Memento) {
+  if (changedDisposed) {
+    changed = new vscode.EventEmitter<void>();
+    changedDisposed = false;
+  }
   state = globalState;
   if (initTimer !== undefined) clearTimeout(initTimer);
   // Defer initial CLI scan briefly so activation & cached board render finish instantaneously.
@@ -245,7 +250,22 @@ export function refreshAccountUsage(dir: unknown): Promise<void> {
     return requestUsage(dir, async signal => {
       quota.attemptedAt = Date.now();
       const reading = await queryGrokWeeklyQuota(dir, signal);
-      if (!signal.aborted && grokQuotaState(dir) === quota) quota.reading = reading;
+      if (!signal.aborted && grokQuotaState(dir) === quota) {
+        quota.reading = reading;
+        if (reading && typeof reading.percentUsed === "number" && Number.isFinite(reading.percentUsed)) {
+          const resets = reading.resetsAt ? Date.parse(reading.resetsAt) : NaN;
+          const disk: Usage = {
+            week: reading.percentUsed,
+            ...(Number.isFinite(resets) ? { weekResets: Math.floor(resets / 1000) } : {}),
+            at: Number.isFinite(Date.parse(reading.readAt)) ? Date.parse(reading.readAt) : Date.now(),
+            source: "query",
+          };
+          try {
+            fs.mkdirSync(USAGE_DIR, { recursive: true });
+            writeFileAtomic(path.join(USAGE_DIR, `${usageKey(dir, "grok")}.json`), JSON.stringify(disk));
+          } catch { /* disk quota cache is best-effort */ }
+        }
+      }
     });
   }
   const codex = dir === CODEX_DIR;
@@ -308,6 +328,7 @@ export function disposeAccounts() {
   usageErrors.clear();
   usageCache.clear();
   if (typeof changed.dispose === "function") changed.dispose();
+  changedDisposed = true;
 }
 
 /** The email each named extra folder is meant for, as typed when logging in through Entomatical. Lower case, like the CLI's. Default ~/.claude is exempt. */
@@ -533,7 +554,8 @@ export async function logIn(dir: unknown, knownEmail?: string): Promise<void> {
   if (!newFolder && intended && requested && intended !== requested) {
     throw new Error(`The folder for ${requested} already belongs to ${intended}.`);
   }
-  const email = requested ?? intended ?? normal(accountStatuses().find((s) => s.configDir === configDir)?.email);
+  const prevEmail = accountStatuses().find((s) => s.configDir === configDir)?.email;
+  const email = requested ?? intended ?? normal(prevEmail);
   if (newFolder) {
     fs.mkdirSync(ACCOUNTS_ROOT, { recursive: true });
     fs.mkdirSync(newFolder);
@@ -561,7 +583,7 @@ export async function logIn(dir: unknown, knownEmail?: string): Promise<void> {
   if (!now) return void vscode.window.showWarningMessage(`Entomatical: Could not verify the current sign-in for ${label(configDir)}.`);
   if (configDir && !sameFolder(configDir, "") && email && !meantFor(configDir, expected())) await state?.update("expectedEmails", { ...expected(), [configDir]: email });
   cancelUsage(configDir);
-  clearAccountQuota("claude", configDir, [usageKey(configDir, "claude")]); // never show the previous login's quota
+  clearAccountQuota("claude", configDir, [usageKey(configDir, "claude"), prevEmail, now.email]); // never show the previous login's quota
   await rescan();
   const listed = accountStatuses().find(s => s.configDir === configDir);
   const wanted = meantFor(configDir, expected()) ?? email;
@@ -599,7 +621,7 @@ export async function logOut(dir: unknown): Promise<void> {
   const run = claudeCommand(claudeBinary(), ["auth", "logout"], env);
   await promisify(execFile)(run.file, run.args, { env, timeout: 30_000, windowsHide: true, ...(run.verbatim ? { windowsVerbatimArguments: true } : {}) });
   forgetAuthStatus(configDir);
-  clearAccountQuota("claude", configDir, [usageKey(configDir, "claude")]);
+  clearAccountQuota("claude", configDir, [usageKey(configDir, "claude"), row?.email]);
   await rescan();
 }
 
@@ -617,7 +639,7 @@ export async function removeAccount(dir: unknown): Promise<void> {
   cancelUsage(configDir);
   await vscode.workspace.fs.delete(vscode.Uri.file(configDir), { recursive: true, useTrash: true });
   forgetAuthStatus(configDir);
-  clearAccountQuota("claude", configDir, [usageKey(configDir, "claude")]);
+  clearAccountQuota("claude", configDir, [usageKey(configDir, "claude"), row?.email]);
   const { [configDir]: _, ...rest } = state?.get<Record<string, string>>("expectedEmails", {}) ?? {};
   await state?.update("expectedEmails", rest);
   await rescan();

@@ -275,26 +275,30 @@ export function dictateStream(options: SpeechOptions, on: VoiceEvents, recorder 
   const proc = spawn(programPath(exe), args, { env: speechEnv(exe), stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
   // Second capture only for silence detection: whisper-stream does not report silence. Its text is still from whisper-stream.
   const recognizer = trackSpeechChild(proc);
+  let cancelled = false, stopping = false;
+  let timer: NodeJS.Timeout | undefined;
+  const state = { pending: "" };
+  let monitor: ReturnType<typeof trackSpeechChild> | undefined;
+  const terminate = () => {
+    clearTimeout(timer);
+    recognizer.terminate();
+    monitor?.terminate();
+  };
+  const cancel = () => { cancelled = true; state.pending = ""; terminate(); };
+  const fail = (message: string) => { if (!cancelled) { cancel(); on.error(message); } };
+  proc.once("error", () => fail("Live Whisper could not start. Check the whisper-stream file and microphone permissions."));
   let meter: ReturnType<typeof startRecorder>;
   const meterError = "The microphone could not be opened for silence detection. Check microphone permissions.";
   try { meter = startRecorder(recorder); }
   catch {
+    cancelled = true;
     recognizer.terminate();
     on.error(meterError);
     return { stop: () => recognizer.closed, cancel: recognizer.terminate, closed: recognizer.closed };
   }
   const silenceMs = (options.silenceSeconds ?? 4) * 1000;
   let lastSpeech = Date.now(), ready = false;
-  let stopping = false, cancelled = false;
-  let timer: NodeJS.Timeout | undefined;
-  const state = { pending: "" };
-  const monitor = trackSpeechChild(meter);
-  const terminate = () => {
-    clearTimeout(timer);
-    recognizer.terminate(); monitor.terminate();
-  };
-  const cancel = () => { cancelled = true; state.pending = ""; terminate(); };
-  const fail = (message: string) => { if (!cancelled) { cancel(); on.error(message); } };
+  monitor = trackSpeechChild(meter);
   const stop = () => {
     if (!stopping && !cancelled) {
       stopping = true; on.transcribing(); terminate();
@@ -321,7 +325,6 @@ export function dictateStream(options: SpeechOptions, on: VoiceEvents, recorder 
     timer.unref?.();
     on.recording();
   });
-  proc.once("error", () => fail("Live Whisper could not start. Check the whisper-stream file and microphone permissions."));
   let diagnostic = "";
   proc.stderr?.on("data", (chunk: Buffer) => {
     const text = chunk.toString();

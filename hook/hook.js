@@ -215,7 +215,15 @@ function mailHint(destination, session, now = Date.now()) {
   let seen;
   try { seen = JSON.parse(fs.readFileSync(seenFile, "utf8")); } catch { /* not shown yet */ }
   if (seen && seen.key === mail.key && seen.session === session && Number.isFinite(seen.t) && now - seen.t >= 0 && now - seen.t < HINT_REPEAT_MS) return undefined;
-  try { fs.writeFileSync(seenFile, JSON.stringify({ key: mail.key, session, t: now })); } catch { /* shown again next time */ }
+  const tmp = `${seenFile}.${process.pid}.tmp`;
+  let renamed = false;
+  try {
+    fs.writeFileSync(tmp, JSON.stringify({ key: mail.key, session, t: now }));
+    fs.renameSync(tmp, seenFile);
+    renamed = true;
+  } catch { /* shown again next time */ } finally {
+    if (!renamed) try { fs.rmSync(tmp, { force: true }); } catch { /* gone */ }
+  }
   return mail.hint;
 }
 /** a and b, two hook outputs, as one: one additionalContext joined, the other fields kept. */
@@ -302,15 +310,15 @@ const append = (event, env = process.env, print = (text) => process.stdout.write
     if (typeof event.last_assistant_message === "string") line.asks = asks(event.last_assistant_message);
     const left = background(event);
     if (left) { line.background = left; const dir = event.scratchpad_dir; if (typeof dir === "string" && dir.length < 1024 && path.isAbsolute(dir)) line.scratchpad_dir = dir; }
-  } else if (evName === "PostToolUse") {
+  } else if (evName === "PostToolUse" || evName === "PostToolUseFailure") {
     if (typeof event.tool_name === "string") {
       line.hash = hash(event);
-      if (event.tool_name === "TodoWrite" && Array.isArray(event.tool_input?.todos)) {
+      if (evName === "PostToolUse" && event.tool_name === "TodoWrite" && Array.isArray(event.tool_input?.todos)) {
         const todos = event.tool_input.todos.slice(0, 20)
           .filter((item) => item && typeof item === "object" && typeof item.content === "string" && item.content.trim())
           .map((item) => ({ content: clipText(item.content.trim(), 120), status: typeof item.status === "string" ? item.status.slice(0, 24) : "unknown" }));
         if (todos.length) line.todos = todos;
-      } else if (event.tool_name === "Agent") {
+      } else if (evName === "PostToolUse" && event.tool_name === "Agent") {
         const a = agentSummary(event);
         if (a) line.agent = a;
       }

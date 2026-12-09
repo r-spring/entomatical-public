@@ -50,9 +50,11 @@ export interface HolderScan {
   failed: { pid: number; why: string }[];
   /** Processes whose open files could not be read: the system's and other users'. */
   unreadable: number;
+  /** Handle entries skipped after hitting the blocked-handle guard. */
+  skipped?: number;
 }
 
-const none = (): HolderScan => ({ holders: [], ancestors: [], ended: [], failed: [], unreadable: 0 });
+const none = (): HolderScan => ({ holders: [], ancestors: [], ended: [], failed: [], unreadable: 0, skipped: 0 });
 
 /** A folder nothing has open can be renamed to its own name, which moves nothing (Board.worktreeHeld). */
 function free(folder: string): boolean {
@@ -98,7 +100,7 @@ export async function scanHolders(folder: string, end: readonly Holder[] = [], t
           const r = JSON.parse(stdout);
           finish(undefined, { holders: (r.holders as (Holder & { count?: number; blocking?: number })[]).map((h) => ({ ...h, pid: Number(h.pid), parent: Number(h.parent), created: String(h.created),
               watching: !h.runs && Number(h.count) > 0 && Number(h.blocking) === 0 })),
-            ancestors: r.ancestors.map(Number), ended: r.ended.map(Number), failed: r.failed, unreadable: Number(r.unreadable) || 0 });
+            ancestors: r.ancestors.map(Number), ended: r.ended.map(Number), failed: r.failed, unreadable: Number(r.unreadable) || 0, skipped: Number(r.skipped) || 0 });
         } catch { failed("PowerShell gave no list"); }
       });
     // The process is ended at 60 s; should its output never close all the same, kill its full tree and still answer Finish.
@@ -134,14 +136,20 @@ const GROK_SERVER_CMD = /(^|\s)agent\s+stdio(\s|$)/;
 const ANTIGRAVITY_NAME = /^(antigravity|agy)(\.exe)?$/i;
 const ANTIGRAVITY_SERVER_CMD = /(^|\s)(--server|acp)(\s|$)/;
 
+const NODE_NAME = /^node(\.exe)?$/i;
+const CODEX_CMD = /(^|[\s"'\\/])codex(\.(exe|js|cmd))?([\s"']|$)/i;
+const GROK_CMD = /(^|[\s"'\\/])grok(\.(exe|js|cmd))?([\s"']|$)/i;
+const ANTIGRAVITY_CMD = /(^|[\s"'\\/])(antigravity|agy)(\.(exe|js|cmd))?([\s"']|$)/i;
+
 export function spared(h: Holder, self: { pid: number; ancestors: readonly number[] }): string | undefined {
   if (h.pid === self.pid || self.ancestors.includes(h.pid)) return "the VS Code window this board runs in";
   if (h.parent === self.pid && GIT_NAME.test(h.name)) return "a git command of the board's own";
   if (h.window) return "an app with a window";
   if (h.image && h.image.toLowerCase() === h.parentImage.toLowerCase() && CHROME_TYPE.test(h.command)) return "part of an app with a window";
-  if (CODEX_NAME.test(h.name) && APP_SERVER_CMD.test(h.command) && (h.watching || !h.paths.includes("."))) return "Codex's server for this window's conversations";
-  if (GROK_NAME.test(h.name) && GROK_SERVER_CMD.test(h.command) && (h.watching || !h.paths.includes("."))) return "Grok's shared server";
-  if (ANTIGRAVITY_NAME.test(h.name) && ANTIGRAVITY_SERVER_CMD.test(h.command) && (h.watching || !h.paths.includes("."))) return "Antigravity's shared server";
+  const nodeWrap = NODE_NAME.test(h.name);
+  if ((CODEX_NAME.test(h.name) || (nodeWrap && CODEX_CMD.test(h.command))) && APP_SERVER_CMD.test(h.command) && (h.watching || !h.paths.includes("."))) return "Codex's server for this window's conversations";
+  if ((GROK_NAME.test(h.name) || (nodeWrap && GROK_CMD.test(h.command))) && GROK_SERVER_CMD.test(h.command) && (h.watching || !h.paths.includes("."))) return "Grok's shared server";
+  if ((ANTIGRAVITY_NAME.test(h.name) || (nodeWrap && ANTIGRAVITY_CMD.test(h.command))) && ANTIGRAVITY_SERVER_CMD.test(h.command) && (h.watching || !h.paths.includes("."))) return "Antigravity's shared server";
   return undefined;
 }
 

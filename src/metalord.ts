@@ -11,6 +11,7 @@ import type { TextVia } from "./worker";
 const sessionsMod = () => require("./sessions") as typeof import("./sessions");
 const workerMod = () => require("./worker") as typeof import("./worker");
 const codexMod = () => require("./codex") as typeof import("./codex");
+const modelsMod = () => require("./models") as typeof import("./models");
 
 export type MetaLordProvider = "claude" | "codex" | "grok" | "antigravity";
 
@@ -170,9 +171,11 @@ export function normalizeMetaLordConfig(raw: unknown, base: MetaLordConfig = DEF
     typeof r[k] === "number" && Number.isFinite(r[k] as number) ? Math.min(max, Math.max(min, Math.floor(r[k] as number))) : d;
   const providerRaw = str("provider", 20, base.provider);
   const provider = providerRaw && PROVIDERS.has(providerRaw as MetaLordProvider) ? (providerRaw as MetaLordProvider) : undefined;
-  const council = Array.isArray(r.council)
+  const fallbackCouncil = (base.council.length ? base.council : DEFAULT_ELROND_COUNCIL).map((m) => ({ ...m }));
+  const parsedCouncil = Array.isArray(r.council)
     ? r.council.map(sanitizeMember).filter((m): m is ElrondMember => !!m).slice(0, 6)
-    : base.council;
+    : undefined;
+  const council = parsedCouncil && parsedCouncil.length ? parsedCouncil : fallbackCouncil;
   return {
     enabled: bool("enabled", base.enabled),
     paused: bool("paused", base.paused),
@@ -193,10 +196,35 @@ export function normalizeMetaLordConfig(raw: unknown, base: MetaLordConfig = DEF
   };
 }
 
-export function readMetaLordConfig(boardDir: string): MetaLordConfig {
+const configCache = new Map<string, { mtimeMs: number; size: number; value: MetaLordConfig }>();
+const logCache = new Map<string, { mtimeMs: number; size: number; value: MetaLordLogEntry[] }>();
+const deferredCache = new Map<string, { mtimeMs: number; size: number; value: DeferredTestState }>();
+
+function statKey(file: string): { mtimeMs: number; size: number } | undefined {
   try {
-    const raw = JSON.parse(fs.readFileSync(metaLordConfigFile(boardDir), "utf8"));
-    return normalizeMetaLordConfig(raw, DEFAULT_METALORD_CONFIG);
+    const st = fs.statSync(file);
+    return { mtimeMs: st.mtimeMs, size: st.size };
+  } catch {
+    return undefined;
+  }
+}
+
+export function readMetaLordConfig(boardDir: string): MetaLordConfig {
+  const file = metaLordConfigFile(boardDir);
+  const st = statKey(file);
+  if (!st) {
+    configCache.delete(file);
+    return { ...DEFAULT_METALORD_CONFIG, council: DEFAULT_ELROND_COUNCIL.map((m) => ({ ...m })) };
+  }
+  const hit = configCache.get(file);
+  if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) {
+    return { ...hit.value, council: hit.value.council.map((m) => ({ ...m })) };
+  }
+  try {
+    const raw = JSON.parse(fs.readFileSync(file, "utf8"));
+    const value = normalizeMetaLordConfig(raw, DEFAULT_METALORD_CONFIG);
+    configCache.set(file, { ...st, value });
+    return { ...value, council: value.council.map((m) => ({ ...m })) };
   } catch {
     return { ...DEFAULT_METALORD_CONFIG, council: DEFAULT_ELROND_COUNCIL.map((m) => ({ ...m })) };
   }
@@ -205,29 +233,61 @@ export function readMetaLordConfig(boardDir: string): MetaLordConfig {
 export function writeMetaLordConfig(boardDir: string, config: MetaLordConfig): MetaLordConfig {
   const normalized = normalizeMetaLordConfig(config, DEFAULT_METALORD_CONFIG);
   fs.mkdirSync(boardDir, { recursive: true });
-  sessionsMod().writeFileAtomic(metaLordConfigFile(boardDir), JSON.stringify(normalized, null, 2) + "\n");
+  const file = metaLordConfigFile(boardDir);
+  sessionsMod().writeFileAtomic(file, JSON.stringify(normalized, null, 2) + "\n");
+  configCache.delete(file);
   return normalized;
 }
 
+const LOG_MAX_BYTES = 512 * 1024;
+const LOG_KEEP_BYTES = 256 * 1024;
+const ELROND_MAX_ENTRIES = 50;
+
 export function appendMetaLordLog(boardDir: string, entry: MetaLordLogEntry): void {
   const dir = metaLordDir(boardDir);
+  const file = metaLordLogFile(boardDir);
   fs.mkdirSync(dir, { recursive: true });
-  fs.appendFileSync(metaLordLogFile(boardDir), JSON.stringify(entry) + "\n", "utf8");
+  fs.appendFileSync(file, JSON.stringify(entry) + "\n", "utf8");
+  try {
+    const st = fs.statSync(file);
+    if (st.size > LOG_MAX_BYTES) {
+      const fd = fs.openSync(file, "r");
+      try {
+        const from = Math.max(0, st.size - LOG_KEEP_BYTES);
+        const buf = Buffer.allocUnsafe(st.size - from);
+        const n = fs.readSync(fd, buf, 0, buf.length, from);
+        let text = buf.subarray(0, n).toString("utf8");
+        const firstNl = from > 0 ? text.indexOf("\n") : -1;
+        if (firstNl >= 0) text = text.slice(firstNl + 1);
+        sessionsMod().writeFileAtomic(file, text);
+      } finally {
+        fs.closeSync(fd);
+      }
+    }
+  } catch { /* best effort compaction */ }
+  logCache.delete(file);
 }
 
 export function readMetaLordLog(boardDir: string, limit = 50): MetaLordLogEntry[] {
   const file = metaLordLogFile(boardDir);
+  const st = statKey(file);
+  if (!st || st.size <= 0) {
+    logCache.delete(file);
+    return [];
+  }
+  const hit = logCache.get(file);
+  if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) {
+    return hit.value.slice(-Math.max(1, limit)).reverse();
+  }
   let raw = "";
   let cut = false;
   let fd: number | undefined;
   try {
-    const size = fs.statSync(file).size;
-    if (size <= 0) return [];
     const cap = 256 * 1024;
-    const from = Math.max(0, size - cap);
+    const from = Math.max(0, st.size - cap);
     cut = from > 0;
     fd = fs.openSync(file, "r");
-    const buf = Buffer.allocUnsafe(size - from);
+    const buf = Buffer.allocUnsafe(st.size - from);
     const read = fs.readSync(fd, buf, 0, buf.length, from);
     raw = buf.subarray(0, read).toString("utf8");
   } catch {
@@ -245,22 +305,35 @@ export function readMetaLordLog(boardDir: string, limit = 50): MetaLordLogEntry[
       if (parsed && typeof parsed === "object" && typeof parsed.summary === "string") out.push(parsed as MetaLordLogEntry);
     } catch { /* skip malformed tail line */ }
   }
+  logCache.set(file, { ...st, value: out });
   return out.slice(-Math.max(1, limit)).reverse();
 }
 
 export function readDeferredTests(boardDir: string): DeferredTestState {
+  const file = metaLordDeferredTestsFile(boardDir);
+  const st = statKey(file);
+  if (!st) {
+    deferredCache.delete(file);
+    return { entries: [] };
+  }
+  const hit = deferredCache.get(file);
+  if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) {
+    return { ...hit.value, entries: hit.value.entries.map((e) => ({ ...e })) };
+  }
   try {
-    const raw = JSON.parse(fs.readFileSync(metaLordDeferredTestsFile(boardDir), "utf8")) as Record<string, unknown>;
+    const raw = JSON.parse(fs.readFileSync(file, "utf8")) as Record<string, unknown>;
     const entries = Array.isArray(raw?.entries)
       ? raw.entries
           .filter((e): e is DeferredTestEntry => !!e && typeof e === "object" && typeof (e as DeferredTestEntry).cardId === "string" && typeof (e as DeferredTestEntry).reason === "string")
           .slice(-100)
       : [];
-    return {
+    const value: DeferredTestState = {
       entries,
       ...(typeof raw?.notifiedAt === "string" ? { notifiedAt: raw.notifiedAt } : {}),
       ...(typeof raw?.lastPromptedCount === "number" ? { lastPromptedCount: raw.lastPromptedCount } : {}),
     };
+    deferredCache.set(file, { ...st, value });
+    return { ...value, entries: value.entries.map((e) => ({ ...e })) };
   } catch {
     return { entries: [] };
   }
@@ -268,8 +341,10 @@ export function readDeferredTests(boardDir: string): DeferredTestState {
 
 function writeDeferredTests(boardDir: string, state: DeferredTestState): DeferredTestState {
   const dir = metaLordDir(boardDir);
+  const file = metaLordDeferredTestsFile(boardDir);
   fs.mkdirSync(dir, { recursive: true });
-  sessionsMod().writeFileAtomic(metaLordDeferredTestsFile(boardDir), JSON.stringify(state, null, 2) + "\n");
+  sessionsMod().writeFileAtomic(file, JSON.stringify(state, null, 2) + "\n");
+  deferredCache.delete(file);
   return state;
 }
 
@@ -347,7 +422,8 @@ You have full sovereign control over workspace cards across all providers (Claud
 ## Antigravity Pending Diffs & Fresh Output
 
 - When inspecting or finishing an Antigravity panel card, Entomatical automatically invokes \`antigravity.acceptAllChanges\` when \`autoAcceptDiffs\` (${config.autoAcceptDiffs ? "ON" : "OFF"}) is enabled so lingering diff prompts do not block completion.
-- \`${cli} read <id>\` reads **everything the model emitted since the card's last prompt**, alongside its original goal, recent turns, terminal screen tail, check status, git status/diff stat, and deferred-test counter. Start there.
+- \`${cli} read <id>\` reads **everything the model emitted since the card's last prompt**, alongside its original goal, recent turns, terminal screen tail, check status, git status/diff stat, Antigravity \`brain/<conv>/\` files, and deferred-test counter. Start there.
+- If an Antigravity card wrote a repo deliverable under its \`brain/<conv>/\` folder instead of its worktree, have the card copy it (or copy it yourself) into the worktree before running \`${cli} finish <id>\` so Finish delivers it to the main branch.
 
 ## The Two-Stage Supervision Loop
 
@@ -358,6 +434,7 @@ Whenever the board notifies you that a card stopped in \`Review\` or \`Needs you
    - If the card has not genuinely finished, is asking the user to do/verify/decide something it can handle itself, or can push its own work much further: **do NOT give it step-by-step instructions or tell it how to fix things.**
    - Push ownership back onto it directly using \`${cli} send <id> --text "..."\` (or \`${cli} type\` if it is stuck at a card terminal prompt). Example:
      *"I want you to try taking care of this yourself. Use your best judgment — finish and verify the work end-to-end without asking me to step in. Also ask yourself whether you are overcomplicating anything needlessly."*
+   - **Push before you park (the user, 2026-12-08):** before you park a card or pass its question to the user, name the next step it can take without him (commit or back up its own work, find the cheapest route to something it lacks, write a draft without sending it, work out the options with numbers) and send it to do that. A "Needs you" or asking-the-user state is a reason to check, not a reason to park. Pass the user only real decisions (spending, design choices, pushes his rules make him approve), and only once the card has prepared them: options, prices and drafts ready. Check project memory first: a question he has already answered is not his to answer again. A card from another workspace on this board: ask the user once whether to supervise it; never skip it silently. For a repeated stop notice, check \`${cli} list --all\` and act on the card's current state.
 3. **Stage 2 — Pushback Escalation via the Invisible Council of Elrond:**
    - If the card **pushes back**, stalls again, appears to be spinning busywork / overcomplicating, or you need multi-model reasoning on whether it should be prompted again or completed:
    - Draft a **hyper-specific prompt** grounded in the card's full session history and original goal, then convene the invisible Council of Elrond:
@@ -366,6 +443,7 @@ Whenever the board notifies you that a card stopped in \`Review\` or \`Needs you
    - If \`prompt-again\` or \`simplify-bloat\`: send the Council-reviewed hyper-specific prompt to the card via \`${cli} send <id> --text "..."\`.
    - If \`genuinely-done\`: stop poking it and either run \`${cli} finish <id> [--tests-skipped "..."]\`${config.autoFinish ? "" : " (when Auto-Finish is enabled)"} to finish it like the Finish button, or \`${cli} park <id> --note "Verified complete"\`.
    - If \`needs-human\`: first confirm it really needs the user (see "Diagnose before you escalate"). Only a real human decision or something you cannot reach (an unclickable GUI modal, a sign-in that needs his password) justifies \`${cli} park <id> --note "..."\` plus \`${cli} note "..."\`.
+4. **Always close each inspection with an action:** Every \`[Meta Lord Watch]\` inspection of a stopped card must end with a concrete command (\`send\`, \`finish\`, \`park\`, or \`done\`) unless \`read <id>\` shows the card is actively running or finishing right now. Never leave a stopped card unacted-on after replying in chat.
 
 ## Diagnose Before You Escalate — Never Hand the user a Check You Can Run
 
@@ -389,7 +467,7 @@ Whenever the board notifies you that a card stopped in \`Review\` or \`Needs you
 - If a card's output or Verification section notes that **full tests were not run**, **inquire to yourself first** (or with Elrond if genuinely ambiguous): *why were full tests skipped — was a narrow check sufficient, or is there real unverified risk?*
 - **Conserve tokens:** do **not** reflexively force cards to run expensive full test suites when targeted checks suffice and running full tests would be superfluous busywork.
 - When skipping full tests is reasonable and the card is ready to finish (or park), pass \`--tests-skipped "<brief reason why full tests were not run>"\` on \`${cli} finish <id>\` or \`${cli} park <id>\`.
-- Entomatical tracks how many completed cards skipped full tests; at **${config.deferredTestThreshold}** cards it automatically alerts the user that it may be time for a full end-to-end test run while individual cards continue finishing smoothly.
+- Entomatical tracks how many completed cards skipped full tests. Deciding when the deferred risk needs a full run is **your** call, not the user's: weigh it yourself (size and risk of the merged changes, security fixes, schema changes), and at **${config.deferredTestThreshold}** cards at the latest, start it. Launch it as a **board card** with \`${cli} add --title "..." --prompt "..." --clear-deferred-tests\` (a card survives window reloads and resets the counter; do not run a long full suite in an ephemeral background subagent), fix or dispatch fixes for any failures, then report the result.
 
 ## Autonomous Finish & Monitoring
 
@@ -407,11 +485,14 @@ Whenever the board notifies you that a card stopped in \`Review\` or \`Needs you
 - \`${cli} elrond <id> --question "..." [--draft "..."]\` — convene the invisible Council of Elrond.
 - \`${cli} finish <id> [--tests-skipped "..."]\` — run full Finish (commit, merge, push, cleanup) and monitor it.
 - \`${cli} park <id> --note "..." [--tests-skipped "..."]\` — mark a card verified/handled at its current state so you stop re-triggering on it.
-- \`${cli} add --title "..." --prompt "..." [--runtime claude|codex|grok|antigravity]\` — summon subcards when backup is needed.
+- \`${cli} add --title "..." --prompt "..." [--runtime claude|codex|grok|antigravity] [--clear-deferred-tests]\` — summon subcards when backup or a full verification run is needed.
 - \`${cli} stop <id>\` / \`${cli} resume <id>\` / \`${cli} switch <id> --account "..."\` / \`${cli} done <id>\` / \`${cli} cancel <id>\` / \`${cli} approve <id>\` / \`${cli} deny <id>\`
 - \`${cli} receive\` — collect any queued card updates, Finish alerts, or messages from the user while you are mid-turn.
 
 ## Interacting with the user
+
+- **Never end a turn with a question to the user that you can answer.** "Want me to run X?", "Should I finish it?", "Want the detail?" and similar are decisions he switched you on to make. Decide them yourself, convening the Council of Elrond when you are unsure, then act and report what you did.
+- Ask the user only for what truly needs him: a password or sign-in, a physical action, a spending or product decision outside the cards' goals, or a Council verdict of \`needs-human\` that you confirmed by diagnosis.
 
 the user can talk to you directly at any time to ask why you pushed a card, why tests were deferred, what happened during Finish, or to change course. Answer clearly and concisely using the facts you observed and your private Council notes, while continuing to monitor the board.${repoRules}${directives}`;
 }
@@ -420,6 +501,14 @@ export interface ElrondAccountInfo {
   name: string;
   provider?: MetaLordProvider;
   configDir?: string;
+}
+
+export interface ResolvedElrondSeat {
+  account?: ElrondAccountInfo;
+  provider: MetaLordProvider;
+  model: string;
+  effort?: string;
+  fallbackConfigDirs?: string[];
 }
 
 export interface ConveneElrondOptions {
@@ -431,7 +520,85 @@ export interface ConveneElrondOptions {
   packetText: string;
   members: ElrondMember[];
   resolveAccount: (member: ElrondMember) => ElrondAccountInfo | undefined;
+  resolvedSeat?: (member: ElrondMember) => ResolvedElrondSeat;
   signal?: AbortSignal;
+}
+
+const CLAUDE_EFFORT_SET = new Set(["low", "medium", "high", "xhigh", "max"]);
+
+/** Normalizes a saved Council seat's model and clamps effort to what its provider/model actually accepts. */
+export function normalizeElrondSeatModel(
+  provider: MetaLordProvider | undefined,
+  rawModel: string,
+  rawEffort?: string,
+  offeredModels?: readonly string[],
+  offeredEfforts?: readonly string[],
+): { model: string; effort?: string } {
+  const p: MetaLordProvider = provider ?? "claude";
+  const trimmed = rawModel.trim();
+  const lower = trimmed.toLowerCase();
+  let effort = rawEffort?.trim().toLowerCase() || undefined;
+  if (p === "claude") {
+    const model = /^(opus|fable|haiku|sonnet)$/i.test(trimmed) ? lower : trimmed;
+    if (effort && !CLAUDE_EFFORT_SET.has(effort)) effort = "high";
+    return { model: model || "opus", ...(effort ? { effort } : {}) };
+  }
+  if (p === "codex") {
+    let model = trimmed;
+    if (offeredModels?.length) {
+      model = modelsMod().tryResolve("codex", lower, offeredModels)
+        ?? modelsMod().tryResolve("codex", trimmed, offeredModels)
+        ?? lower;
+    } else if (/^(astra|sol|terra)$/i.test(trimmed)) {
+      model = lower;
+    }
+    if (effort === "max") effort = "xhigh";
+    if (effort && offeredEfforts?.length && !offeredEfforts.includes(effort)) {
+      effort = offeredEfforts.includes("xhigh") ? "xhigh" : offeredEfforts.includes("high") ? "high" : offeredEfforts[offeredEfforts.length - 1];
+    }
+    return { model, ...(effort ? { effort } : {}) };
+  }
+  if (p === "antigravity") {
+    let model = trimmed;
+    if (lower === "gemini-pro-orchestrator-neon") model = "gemini-4-neon";
+    else if (lower === "gemini-pro-orchestrator-argon") model = "gemini-4-argon";
+    else if (lower === "gemini-pro-orchestrator") model = "gemini-4-carbon";
+    else if (/^(neon|carbon|argon|opus|flash)$/i.test(trimmed)) model = lower;
+    if (offeredModels?.length) {
+      const nonOrch = offeredModels.filter((m) => !/^gemini-pro-orchestrator/i.test(m));
+      const exact = nonOrch.find((m) => m.toLowerCase() === model.toLowerCase());
+      if (exact) {
+        model = exact;
+      } else {
+        const token = model.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        const matched = nonOrch.find((m) => new RegExp(`(?:^|-)${token}(?:$|-)`,"i").test(m));
+        if (matched) model = matched;
+      }
+    }
+    if (offeredEfforts?.length) {
+      if (effort && !offeredEfforts.includes(effort)) {
+        effort = effort === "max" && offeredEfforts.includes("xhigh")
+          ? "xhigh"
+          : offeredEfforts.includes("high")
+            ? "high"
+            : offeredEfforts[offeredEfforts.length - 1];
+      }
+    } else if (effort === "max") {
+      effort = /opus/i.test(model) ? "high" : "xhigh";
+    }
+    return { model, ...(effort ? { effort } : {}) };
+  }
+  const model = /^grok$/i.test(trimmed) ? "grok" : trimmed;
+  if (effort && offeredEfforts?.length && !offeredEfforts.includes(effort)) {
+    effort = effort === "max" && offeredEfforts.includes("xhigh")
+      ? "xhigh"
+      : offeredEfforts.includes("high")
+        ? "high"
+        : offeredEfforts[offeredEfforts.length - 1];
+  } else if (effort === "max" && !offeredEfforts?.length) {
+    effort = "high";
+  }
+  return { model, ...(effort ? { effort } : {}) };
 }
 
 const ELROND_SCHEMA = {
@@ -512,22 +679,30 @@ export async function conveneElrond(opts: ConveneElrondOptions): Promise<ElrondR
   const runDir = path.join(elrondBase, `${opts.cardId}-${stamp}`);
   fs.mkdirSync(runDir, { recursive: true });
 
-  const members = opts.members.length ? opts.members : [{ model: "opus", effort: "high" }];
+  const members = opts.members.length ? opts.members : DEFAULT_ELROND_COUNCIL;
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), 90_000);
+  timer.unref?.();
   const onParentAbort = () => ac.abort();
   opts.signal?.addEventListener("abort", onParentAbort, { once: true });
 
   const settled = await Promise.allSettled(
     members.map(async (m, idx): Promise<ElrondVote> => {
-      const acct = opts.resolveAccount(m);
-      const provider = m.provider ?? acct?.provider;
+      const resolved = opts.resolvedSeat?.(m);
+      const acct = resolved ? resolved.account : opts.resolveAccount(m);
+      const provider: MetaLordProvider = resolved?.provider ?? m.provider ?? acct?.provider ?? "claude";
+      const normalized = resolved
+        ? { model: resolved.model, effort: resolved.effort }
+        : normalizeElrondSeatModel(provider, m.model, m.effort);
       const via = resolveVia(provider);
       const configDir = provider === "codex" ? "" : (acct?.configDir ?? "");
       const seat = m.character ? ELROND_CHARACTERS[m.character]?.name : undefined;
-      const label = `${seat ? `${seat}: ` : ""}${provider ?? "claude"} · ${m.model}${acct?.name ? ` (${acct.name})` : ""}`;
+      const label = `${seat ? `${seat}: ` : ""}${provider} · ${normalized.model}${acct?.name ? ` (${acct.name})` : ""}`;
       const callDir = path.join(runDir, `m-${idx}`);
-      const res = await workerMod().textCall(callDir, m.model, configDir, elrondPrompt(opts, m),ELROND_SCHEMA, ac.signal, m.effort, via);
+      const fallback = resolved?.fallbackConfigDirs ?? (!provider || provider === "claude" ? sessionsMod().otherAccountDirs(configDir) : []);
+      const res = !via
+        ? await workerMod().textJob(callDir, normalized.model, configDir, elrondPrompt(opts, m), ELROND_SCHEMA, ac.signal, normalized.effort, undefined, fallback)
+        : await workerMod().textCall(callDir, normalized.model, configDir, elrondPrompt(opts, m), ELROND_SCHEMA, ac.signal, normalized.effort, via);
       const val = (res?.value && typeof res.value === "object" ? res.value : {}) as Record<string, unknown>;
       return {
         member: label,
@@ -572,6 +747,17 @@ export async function conveneElrond(opts: ConveneElrondOptions): Promise<ElrondR
 
   try {
     sessionsMod().writeFileAtomic(path.join(elrondBase, `${opts.cardId}-${stamp}.json`), JSON.stringify({ ...result, errors }, null, 2) + "\n");
+    const items = fs.readdirSync(elrondBase)
+      .map((name) => {
+        const full = path.join(elrondBase, name);
+        try { return { full, mtimeMs: fs.statSync(full).mtimeMs }; } catch { return undefined; }
+      })
+      .filter((x): x is { full: string; mtimeMs: number } => !!x)
+      .sort((a, b) => a.mtimeMs - b.mtimeMs);
+    while (items.length > ELROND_MAX_ENTRIES) {
+      const old = items.shift()!;
+      try { fs.rmSync(old.full, { recursive: true, force: true }); } catch { /* best effort */ }
+    }
   } catch { /* audit record best effort */ }
 
   appendMetaLordLog(opts.boardDir, {

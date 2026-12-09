@@ -393,10 +393,7 @@ function syncChoices() {
   }
   if (typeof agyOrchRow !== "undefined") agyOrchRow.hidden = !agyOrchUi;
   if (typeof agyOrchNote !== "undefined") {
-    const note = !agyOrchCustom ? ""
-      : unattended ? "Custom Orchestrator settings run unattended via agy print mode (Bypass permissions)."
-      : state.providerPanels?.antigravity ? "Custom Orchestrator settings open in the agy terminal instead of the Antigravity panel."
-      : "";
+    const note = agyOrchCustom && unattended ? "Custom Orchestrator settings run unattended via agy print mode (Bypass permissions)." : "";
     agyOrchNote.textContent = note;
     agyOrchNote.hidden = !note;
   }
@@ -428,7 +425,7 @@ function syncChoices() {
   if (termOnly && !cardTerminal.box.disabled) { cardTerminal.box.dataset.was = String(cardTerminal.box.checked); cardTerminal.box.checked = true; cardTerminal.box.disabled = true; }
   else if (!termOnly && cardTerminal.box.disabled) { cardTerminal.box.checked = cardTerminal.box.dataset.was === "true"; cardTerminal.box.disabled = false; }
   cardTerminal.label.title = termOnly ? "Grok runs in the card's terminal." : providerPanel ? `Run this task in a terminal inside its card instead of ${providerPanel}.` : acp === "antigravity" && !unattended ? "Run agy inside the card. Leave unchecked to open agy in an editor tab." : CARD_TERMINAL_TIP;
-  launchBox.hidden = (orchestrator.box.checked && state.orchestratorEnabled !== false) || !!selectedPlan || cardTerminal.box.checked || agyOrchCustom || !hasProviderPanel(acp || (codex ? "codex" : undefined));
+  launchBox.hidden = (orchestrator.box.checked && state.orchestratorEnabled !== false) || !!selectedPlan || cardTerminal.box.checked || !hasProviderPanel(acp || (codex ? "codex" : undefined));
   syncPlanPrompt();
   syncPermissionHint();
   if (typeof syncAccountColor === "function") syncAccountColor();

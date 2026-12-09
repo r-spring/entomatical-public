@@ -330,27 +330,30 @@ function syncSleep(ms: number): void {
   Atomics.wait(syncSleepBuf, 0, 0, ms);
 }
 
+let tmpSeq = 0;
+
 // Adapted from vishalguptax/claude-code-manager src/core/atomicWrite.ts (commit 0e2d85f3,
 // Apache-2.0). Modified: trimmed to the write-temp-then-rename core.
-// Also retries the rename a few times: antivirus on Windows briefly locks files (EPERM/EBUSY).
+// Also retries the rename a few times: antivirus on Windows briefly locks files (EPERM/EBUSY/EACCES).
 export function writeFileAtomic(filePath: string, data: string | Buffer, durable = false): void {
-  const tmp = `${filePath}.${process.pid}.tmp`;
+  const tmp = `${filePath}.${process.pid}.${++tmpSeq}.tmp`;
+  let renamed = false;
   try {
     if (durable) { const fd = fs.openSync(tmp, "w"); try { writeWhole(fd, data); fs.fsyncSync(fd); } finally { fs.closeSync(fd); } }
     else fs.writeFileSync(tmp, data);
     for (let attempt = 1; ; attempt++) {
       try {
         fs.renameSync(tmp, filePath);
+        renamed = true;
         return;
       } catch (err) {
         const code = (err as NodeJS.ErrnoException).code;
-        if (attempt >= 4 || (code !== "EPERM" && code !== "EBUSY")) throw err;
+        if (attempt >= 4 || (code !== "EPERM" && code !== "EBUSY" && code !== "EACCES")) throw err;
         syncSleep(50 * attempt); // yields without 100% CPU busy-wait; at most 300 ms in total
       }
     }
-  } catch (err) {
-    try { fs.rmSync(tmp, { force: true }); } catch { /* preserve original error if temp is locked */ }
-    throw err;
+  } finally {
+    if (!renamed) try { fs.rmSync(tmp, { force: true }); } catch { /* preserve original error if temp is locked */ }
   }
 }
 
@@ -633,13 +636,22 @@ export function whileMachineOwner(everyMs: number, job: () => unknown, file = MA
   const claim = () => {
     try { fs.mkdirSync(path.dirname(file), { recursive: true }); owned = claimOwner(file, pid, Date.now(), 3 * claimMs, undefined, true, instanceId); } catch { owned = false; }
   };
-  // Another window may have taken the file since this one's last claim.
-  const mine = () => { try { const o = JSON.parse(fs.readFileSync(file, "utf8")); return typeof o?.pid !== "number" || (o.pid === pid && (!o.id || o.id === instanceId)); } catch { return true; } };
+  // Another window may have taken the file since this one's last claim; fail closed if unreadable or owned elsewhere.
+  const mine = () => {
+    try {
+      const o = JSON.parse(fs.readFileSync(file, "utf8"));
+      return typeof o?.pid === "number" && o.pid === pid && (!o.id || o.id === instanceId);
+    } catch {
+      return false;
+    }
+  };
   const claimer = setInterval(claim, claimMs), first = setTimeout(claim, 5_000);
   claimer.unref?.();
   first.unref?.();
   const runner = setInterval(() => {
-    if (owned && mine()) Promise.resolve().then(job).catch((e) => console.error(`Entomatical: scheduled job failed: ${e instanceof Error ? e.message : String(e)}`));
+    if (!owned) return;
+    if (!mine()) { owned = false; return; }
+    Promise.resolve().then(job).catch((e) => console.error(`Entomatical: scheduled job failed: ${e instanceof Error ? e.message : String(e)}`));
   }, everyMs);
   runner.unref?.();
   return { dispose: () => { clearInterval(claimer); clearTimeout(first); clearInterval(runner); } };
@@ -736,7 +748,7 @@ export const sameProcess = (s: { pid: number; procStart?: unknown }, platform: N
     } catch { return true; } // unreadable: alive() already said it runs
   }
   if (platform === "win32") {
-    if (!Number.isInteger(s.pid) || s.pid <= 0) return true;
+    if (!Number.isInteger(s.pid) || s.pid <= 0 || !/^\d{17,19}$/.test(s.procStart)) return true;
     const hit = winProcStartCache.get(s.pid);
     if (hit && now - hit.at < WIN_PROC_START_TTL_MS) {
       if (hit.start === null) return true; // start time truly could not be queried: conservative fallback
@@ -977,7 +989,9 @@ export function linkIntoHistory(transcript: string, configDirs: string[], repo: 
     try {
       fs.linkSync(transcript, seen);
     } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== "EXDEV") throw e;
+      const code = (e as NodeJS.ErrnoException).code;
+      if (code === "EEXIST") continue;
+      if (code !== "EXDEV") throw e;
       if (crossDevice.size >= CROSS_DEVICE_LIMIT) crossDevice.delete(crossDevice.values().next().value!);
       crossDevice.add(pair);
       if (created) fs.rmSync(created, { recursive: true, force: true }); // only the empty folders made just now

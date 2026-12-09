@@ -11,7 +11,7 @@
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
-import { samePath, type Inventory, type Item } from "./profiles";
+import { claudeMcpPolicy, samePath, type Inventory, type Item } from "./profiles";
 
 export interface StrictClaude { args: string[]; enabledPlugins: Record<string, boolean>; mcpConfig: { mcpServers: Record<string, unknown> }; copiedDefinitions: string[] }
 
@@ -44,7 +44,9 @@ export function strictClaude(items: Item[], inv: Inventory, configDir: string, c
   const other = items.filter((i) => i.kind !== "mcp");
   if (other.length) return `this launch recipe enforces only MCP servers; ${other.map((i) => `${i.kind} ${i.id}`).join(", ")} cannot be selected alone (--disable-slash-commands turns off every skill)`;
   // Read .claude.json and .mcp.json once per launch instead of once per selected MCP server.
+  const dir = configDir || path.join(os.homedir(), ".claude");
   const state = items.length ? (readJson(configDir ? path.join(configDir, ".claude.json") : path.join(os.homedir(), ".claude.json")) ?? {}) : {};
+  const policy = items.length ? claudeMcpPolicy(dir, cwd, state, platform) : undefined;
   const projectEntries = items.length
     ? Object.entries(servers(state.projects)).filter(([k]) => samePath(k, cwd, platform)).map(([, p]) => servers((p as { mcpServers?: unknown })?.mcpServers))
     : [];
@@ -54,8 +56,13 @@ export function strictClaude(items: Item[], inv: Inventory, configDir: string, c
   const copiedDefinitions: string[] = [];
   for (const i of items) {
     let def: unknown;
-    for (const s of projectEntries) { if (s[i.id]) { def = s[i.id]; break; } }
-    def = def ?? cwdServers[i.id] ?? userServers[i.id];
+    if (!policy?.disabledLocal.has(i.id)) {
+      for (const s of projectEntries) { if (s[i.id]) { def = s[i.id]; break; } }
+    }
+    if (!def && policy && !policy.disabledProject.has(i.id) && (policy.enableAllProject !== false || policy.enabledProject.has(i.id))) {
+      def = cwdServers[i.id];
+    }
+    def = def ?? userServers[i.id];
     if (!def) return `MCP server ${i.id} has no definition in this account's .claude.json or the worktree's .mcp.json (a plugin's server cannot be selected without its plugin)`;
     mcpServers[i.id] = def;
     if (serverHasEnvOrHeaders(def)) copiedDefinitions.push(i.id);
