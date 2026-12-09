@@ -669,6 +669,8 @@ export async function activate(context: vscode.ExtensionContext) {
     // FR2: the vault helpers, from the user's own user settings only. A value a workspace or folder sets (a file in a repo) is not read:
     // it names a program Finish runs.
     board.vaultOf = () => readUserVaultsSetting();
+    // F191: a repo's workspace settings may turn it on; it runs nothing but gh.
+    board.pullRequestFirst = () => vscode.workspace.getConfiguration("entomatical", vscode.Uri.file(board.repo)).get<boolean>("finish.pullRequest", false) === true;
     board.capsOf = () => orchestratorMod().capsFrom(vscode.workspace.getConfiguration("entomatical").get("orchestrator.caps"));
     if (!placeFiles) {
       board.briefPath = path.join(board.dir, "hook-dev", "BRIEF.md");
@@ -3786,6 +3788,9 @@ async function handleMessage(board: Board | undefined, m: Record<string, unknown
       break;
     case "createPr":
       await createGithubPrFlow(board, task, asked);
+      break;
+    case "openPullRequest": // F191: the pull request Finish opened, as F176's "Open PR" opens one
+      if (task.pullRequest && /^https?:\/\//i.test(task.pullRequest)) void vscode.env.openExternal(vscode.Uri.parse(task.pullRequest));
       break;
     case "finish": {
       const fin = finishMod();

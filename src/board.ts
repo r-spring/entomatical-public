@@ -58,6 +58,7 @@ const finishResolversMod = lazy(() => require("./finish-resolvers") as typeof im
 const errorLogMod = lazy(() => require("./error-log") as typeof import("./error-log"));
 const deliverMod = lazy(() => require("./deliver") as typeof import("./deliver"));
 const finishMod = lazy(() => require("./finish") as typeof import("./finish"));
+const githubMod = lazy(() => require("./github") as typeof import("./github"));
 const codexMod = lazy(() => require("./codex") as typeof import("./codex"));
 const acpSessionsMod = lazy(() => require("./acpSessions") as typeof import("./acpSessions"));
 const workspaceMod = lazy(() => require("./workspace") as typeof import("./workspace"));
@@ -296,6 +297,8 @@ export interface Task {
   stoppedForMove?: boolean;
   /** Its branch was merged into the repo. */
   merged?: boolean;
+  /** F191: the pull request Finish opened (or found open) for the card's branch, when it did not push to the main branch. */
+  pullRequest?: string;
   /** Merged, but Finish could not delete its worktree folder (something still used it): a second Finish only deletes the folder. */
   cleanupPending?: boolean;
   /**
@@ -8504,7 +8507,7 @@ export class Board implements vscode.Disposable {
     }
 
     // Work merged already (by the session itself, or an earlier Finish whose cleanup failed): nothing to merge or push.
-    let resolvedHead: string;
+    let resolvedHead: string, viaPr: string | undefined;
     const deliveryHead = this.checks.deliveryRevision(task);
     const candidate = deliveryHead ?? await gitMod().git(task.worktree!, ["rev-parse", "HEAD"]);
     if (!committed && await this.cleanAtResolution(task.worktree!, candidate) && await finishMod().landedIn(this.repo, candidate, plan)) {
@@ -8515,9 +8518,11 @@ export class Board implements vscode.Disposable {
       const vault = await this.vaultMerged(task, plan.target, plan.vault);
       owned();
       this.update(task, { merged: true, ...vault });
-    } else resolvedHead = await this.mergeFinished(task, plan, done, notes, step, at, resolve, recoveries, savedHead, owned, helpers.beforePush);
+    } else ({ head: resolvedHead, pr: viaPr } = await this.mergeFinished(task, plan, done, notes, step, at, resolve, recoveries, savedHead, owned, helpers.beforePush));
     // M-02: keep the delivered commit in the cleanup receipt even if the worktree moves after delivery.
-    const result = { sha: resolvedHead, into };
+    // F191: with a pull request the work landed on the remote's copy of the card's branch: what was pushed there must hold every commit.
+    const result = { sha: resolvedHead, into: viaPr ?? into };
+    const gateLanded = viaPr ? (rev: string) => finishMod().isAncestor(this.repo, rev, resolvedHead) : landed;
 
     await at("Telling related sessions", async () => {
       owned();
@@ -8525,7 +8530,7 @@ export class Board implements vscode.Disposable {
       let notified = 0;
       for (const t of told) {
         try {
-          this.send(t, finishMod().goingAwayNote(task.title, task.id, task.branch!, task.worktree!, plan));
+          this.send(t, finishMod().goingAwayNote(task.title, task.id, task.branch!, task.worktree!, plan, viaPr && task.pullRequest));
           notified++;
         } catch (e) {
           notes.push(`"${t.title}" could not be told that this task's worktree is gone (${e instanceof Error ? e.message : String(e)}).`);
@@ -8539,8 +8544,8 @@ export class Board implements vscode.Disposable {
       await finishMod().assertTaskCheckout(task.worktree!, task.branch!, false);
       if (recoveries.size && !await this.cleanAtResolution(task.worktree!, resolvedHead))
         throw new Error("The worktree changed after its conflict resolution landed.");
-      await this.withRepoMutationLock(() => removeWorktree({ limits, result, landed }));
-      this.update(task, { status: "done", transcript: this.transcriptOf(task), ...ranIn(task), worktree: undefined, branch: undefined, merged: true, cleanupPending: undefined, cleanup: undefined });
+      await this.withRepoMutationLock(() => removeWorktree({ limits, result, landed: gateLanded }));
+      this.update(task, { status: "done", transcript: this.transcriptOf(task), ...ranIn(task), worktree: undefined, branch: undefined, merged: viaPr ? undefined : true, cleanupPending: undefined, cleanup: undefined });
     });
     // FR2: last, with the merge, the card and its folder settled, so nothing the helper does (or a window that closes while it waits
     // for the PIN) can leave them half done. Only the user's own Finish runs it; any other route ends here with the upload pending.
@@ -8561,7 +8566,7 @@ export class Board implements vscode.Disposable {
     recoveries: Map<string, string>, verifiedHead: string | undefined, owned: () => void, beforePush?: (worktree: string) => Promise<void>) {
     const base = plan.remote ? `${plan.remote}/${plan.remoteBranch}` : plan.target;
     const worktree = task.worktree!, branch = task.branch!;
-    let checkedTarget: string | undefined;
+    let checkedTarget: string | undefined, pr: { url: string; note: string } | undefined;
     for (let attempt = 1; ; attempt++) {
       const previousHead = verifiedHead;
       let resolvedConflict = false;
@@ -8637,13 +8642,26 @@ export class Board implements vscode.Disposable {
       const pushed = await at(`Pushing to ${plan.remote}/${plan.remoteBranch}`, async () => {
         await finishMod().assertTaskCheckout(task.worktree!, task.branch!, false);
         owned();
-        const ok = await this.withRepoMutationLock(() => finishMod().pushTask(worktree, plan, checkedHead));
+        // F191: a pull request instead of the main branch, when the setting asks for one or the remote refuses the push (a protected branch).
+        if (this.pullRequestFirst()) return !!(pr = await this.finishPullRequest(task, plan, checkedHead));
+        let ok: boolean;
+        try { ok = await this.withRepoMutationLock(() => finishMod().pushTask(worktree, plan, checkedHead)); }
+        catch (e) {
+          if (!(e instanceof finishMod().RemoteRefused) || !/\[remote rejected\]/.test(e.said)) throw e;
+          return !!(pr = await this.finishPullRequest(task, plan, checkedHead, e));
+        }
         if (!ok && attempt >= 3) {
           const said = `${plan.remote}/${plan.remoteBranch} kept moving while Finish merged with it: its push was refused as not a fast-forward 3 times.`;
           throw new (finishMod().RemoteRefused)(`${said} Press Finish again.`, said, `${plan.remote}/${plan.remoteBranch}`);
         }
         return ok;
       });
+      if (pr) {
+        done.push(pr.note);
+        this.update(task, { pullRequest: pr.url });
+        // The local main does not change: the work is on the remote's copy of the card's branch, waiting for its pull request.
+        return { head: verifiedHead, pr: `${plan.remote}/${branch}` };
+      }
       if (pushed) {
         done.push(`Pushed to ${plan.remote}/${plan.remoteBranch}.`);
         this.update(task, { merged: true });
@@ -8665,7 +8683,32 @@ export class Board implements vscode.Disposable {
         });
       }
     });
-    return verifiedHead;
+    return { head: verifiedHead };
+  }
+
+  /**
+   * F191: Finish pushes the card's branch to the remote under its own name and opens a pull request for it into the main branch (or
+   * reuses one open for that branch). refused: the main branch's refusal, when that is why. Returns the URL and the line for the dialog.
+   */
+  private async finishPullRequest(task: Task, plan: FinishPlan, head: string, refused?: import("./finish").RemoteRefused): Promise<{ url: string; note: string }> {
+    const branch = task.branch!, gh = githubMod(), at = `${plan.remote}/${branch}`;
+    try { await this.withRepoMutationLock(() => finishMod().pushBranch(task.worktree!, plan, branch, head)); }
+    catch (e) {
+      if (!refused) throw e;
+      // The main branch's refusal stays the error (Try fixing it reads its words); why the branch could not go either is added.
+      throw new (finishMod().RemoteRefused)(`${refused.message}\nThe branch could not be pushed to ${at} for a pull request either: ${e instanceof Error ? e.message : String(e)}`, refused.said, refused.remoteRef);
+    }
+    try {
+      const open = await gh.findGithubPrForBranch(this.repo, branch, this.ghRun);
+      if (open && open.state.toUpperCase() === "OPEN") return { url: open.url, note: `Pull request ${open.url} already open; pushed the new commits to it.` };
+      // gh gets the body as an argument: 20,000 characters keeps the whole command under Windows' 32,767-character limit.
+      const body = (this.finalReply(task) ?? this.lastReply(task) ?? task.prompt).slice(0, 20_000);
+      const made = await gh.createGithubPr(this.repo, { head: branch, base: plan.remoteBranch, title: task.title, body }, this.ghRun);
+      return { url: made.url, note: `Opened pull request ${made.url}.` };
+    } catch (e) {
+      const why = (e instanceof Error ? e.message : String(e)).replace(/\.\s*$/, "");
+      throw new Error(`${refused ? `The remote refused the push to ${plan.remote}/${plan.remoteBranch} (a protected branch?), and no` : "No"} pull request could be opened: ${why}. The branch is pushed to ${at}.`);
+    }
   }
 
   private async cleanAtResolution(worktree: string, head: string): Promise<boolean> {
@@ -8673,6 +8716,11 @@ export class Board implements vscode.Disposable {
   }
 
   // ---- FR2 / GAP-02: the vault as Finish's destination (finish.ts, "the encrypted vault") ----
+
+  /** F191: entomatical.finish.pullRequest (workspace settings may turn it on); set by the extension. */
+  pullRequestFirst: () => boolean = () => false;
+  /** F191: how Finish runs gh for its pull request; undefined runs the real gh. A seam for tests. */
+  ghRun?: import("./github").GhRunner;
 
   /** entomatical.finish.vaults as the user's own user settings hold it; set by the extension. A workspace's settings are never read for it. */
   vaultOf: () => unknown = () => undefined;

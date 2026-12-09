@@ -505,6 +505,12 @@ export async function pushTask(worktree: string, plan: FinishPlan, source = "HEA
   }
 }
 
+/** F191: pushes the card's branch to the remote under its own name, for a pull request. Not a fast-forward there is an error, not a retry. */
+export async function pushBranch(worktree: string, plan: FinishPlan, branch: string, source = "HEAD"): Promise<void> {
+  if (!await pushTask(worktree, { ...plan, remoteBranch: branch }, source))
+    throw new Error(`The push to ${plan.remote}/${branch} was refused as not a fast-forward: that branch on the remote has commits this card lacks. Merge them into the card's branch, then press Finish again.`);
+}
+
 /**
  * Brings the local target up to date. With a remote: from the remote's branch, which now holds the task (fast-forward, or a merge
  * when the local branch has commits of its own). With none: merges the task branch. git refuses rather than overwrite uncommitted
@@ -594,8 +600,10 @@ export async function updateLocal(repo: string, branch: string, plan: FinishPlan
 }
 
 /** The follow-up a related session receives before the worktree goes. */
-export function goingAwayNote(title: string, id: string, branch: string, worktree: string, plan: FinishPlan): string {
-  const where = plan.remote ? `pushed to ${plan.remote}/${plan.remoteBranch}, and ${plan.target} was updated from there` : `merged into ${plan.target}`; // a vault repo: merged locally, as with no remote
+export function goingAwayNote(title: string, id: string, branch: string, worktree: string, plan: FinishPlan, pr?: string): string {
+  // F191: pr, the pull request it went to instead; plan.target does not have the work yet.
+  const where = pr ? `pushed to ${plan.remote}/${branch} for pull request ${pr}; ${plan.target} does not have it until that is merged`
+    : plan.remote ? `pushed to ${plan.remote}/${plan.remoteBranch}, and ${plan.target} was updated from there` : `merged into ${plan.target}`; // a vault repo: merged locally, as with no remote
   return `Entomatical note: the task "${title}" (${id}) is finished. Its branch ${branch} was ${where}. Its worktree ${worktree} is being removed now, so do not read or write files there; use ${plan.target} instead. No reply is needed.`;
 }
 

@@ -261,6 +261,13 @@ function cardActions(t, full) {
     pr.classList.add("secondary");
     add("createPr", pr);
   }
+  // F191: the pull request Finish opened when it did not push to the main branch.
+  if (t.status === "done" && /^https?:\/\//i.test(t.pullRequest || "")) {
+    const n = /\/pull\/(\d+)(?:[/?#]|$)/.exec(t.pullRequest);
+    const open = button(n ? `Pull request #${n[1]}` : "Pull request", () => send("openPullRequest", { id: t.id }), "Open the pull request Finish opened for this card");
+    open.classList.add("secondary");
+    add("openPullRequest", open);
+  }
   if (full && t.status !== "done" && (t.sessionId || t.providerPanel || t.cardTerminalStarted)) {
     const ho = button("Handoff & switch", () => send("handoffContinue", { id: t.id }), "Ask this session to write a handoff doc, then continue in a fresh session or on another account.");
     ho.classList.add("secondary");

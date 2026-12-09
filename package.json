@@ -3,7 +3,7 @@
   "displayName": "Entomatical",
   "description": "Manage Claude Code, Codex, Grok and Antigravity tasks in Git worktrees, with checks, orchestration and optional dictation.",
   "publisher": "r-spring",
-  "version": "0.11.3",
+  "version": "0.11.4",
   "license": "GPL-3.0-only",
   "repository": {
     "type": "git",
@@ -439,6 +439,12 @@
             "default": 3,
             "minimum": 0,
             "description": "Bring a card's work into the main folder at the end of every N turns, and when the card reaches Review. 0: only Finish does."
+          },
+          "entomatical.finish.pullRequest": {
+            "type": "boolean",
+            "default": false,
+            "scope": "resource",
+            "description": "Finish opens a pull request for each card instead of pushing to the main branch. Off: Finish pushes to the main branch, and opens a pull request only when the remote refuses that push (a protected branch)."
           },
           "entomatical.finish.vaults": {
             "type": "object",
