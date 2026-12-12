@@ -1,6 +1,6 @@
 # Entomatical user guide
 
-**New here?** Follow your first task in five screenshots. [https://github.com/r-spring/entomatical-public/blob/main/docs/visual-guide.md](https://github.com/r-spring/entomatical-public/blob/main/docs/visual-guide.md)
+**Visual guide** · Open cards, focus a session and review changes inside VS Code or VSCodium. [https://github.com/r-spring/entomatical-public/blob/main/docs/visual-guide.md](https://github.com/r-spring/entomatical-public/blob/main/docs/visual-guide.md)
 
 The detailed reference below began with Entomatical 0.10.2. Availability and native verification vary by provider, editor and operating system. Start with the [README](https://github.com/r-spring/entomatical-public#readme) for prerequisites and VSIX installation.
 
