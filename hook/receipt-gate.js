@@ -10,16 +10,8 @@ const FORMATS = {
   "ab-parity-checker": { prefix: "RESULT: ", lines: 40 },
   "ab-mapper": { prefix: "RESULT: ", lines: 40 },
 };
-let _fs, _path;
-const getFs = () => (_fs ??= require("fs"));
-const getPath = () => (_path ??= require("path"));
-
-/** Finding 15 guard: only gate ab-* sub-agents inside a repo that defines docs/parity/FEATURES.md and .claude/agents/<type>.md. */
-function isEntomaticalAgent(cwd, type) {
-  const fs = getFs(), path = getPath();
-  return fs.existsSync(path.join(cwd, "docs", "parity", "FEATURES.md"))
-    && fs.existsSync(path.join(cwd, ".claude", "agents", `${type}.md`));
-}
+let _common;
+const getCommon = () => (_common ??= require("./common.js"));
 
 /** The SubagentStop output that sends an ab-* sub-agent back to fix its reply, or undefined to let it stop. */
 function gate(event) {
@@ -28,7 +20,7 @@ function gate(event) {
   if (typeof type !== "string" || !type.startsWith("ab-") || !Object.hasOwn(FORMATS, type) || event.stop_hook_active === true) return undefined;
   const message = event.last_assistant_message;
   if (typeof message !== "string" || message === "") return undefined;
-  if (!isEntomaticalAgent(event.cwd || process.cwd(), type)) return undefined;
+  if (!getCommon().isEntomaticalAgent(event.cwd || process.cwd(), type)) return undefined;
   const all = message.split("\n");
   const first = all.findIndex((line) => line.trim() !== "");
   if (first < 0) return undefined; // a reply of blank lines only counts as empty
@@ -43,29 +35,13 @@ function gate(event) {
 }
 
 if (require.main === module) {
-  const fs = getFs();
-  const runData = (data) => {
+  const { readStdin, parseJsonSafe } = getCommon();
+  readStdin((data) => {
     try {
       if (!data || !data.includes("ab-")) return;
-      const out = gate(JSON.parse(data) ?? {});
+      const out = gate(parseJsonSafe(data));
       if (out) process.stdout.write(JSON.stringify(out));
     } catch { /* fail open: the sub-agent stops with the reply it gave */ }
-  };
-  const chunks = [], buf = Buffer.allocUnsafe(8192);
-  try {
-    for (;;) {
-      let n = 0;
-      try { n = fs.readSync(0, buf, 0, buf.length, null); } catch (e) { if (e && e.code === "EOF") break; throw e; }
-      if (n === 0) break;
-      chunks.push(Buffer.from(buf.subarray(0, n)));
-    }
-  } catch (e) {
-    if (e && e.code === "EAGAIN") {
-      process.stdin.on("error", () => {}).on("data", (c) => chunks.push(typeof c === "string" ? Buffer.from(c) : c))
-        .on("end", () => runData(Buffer.concat(chunks).toString("utf8")));
-    }
-    return;
-  }
-  runData(Buffer.concat(chunks).toString("utf8"));
+  });
 }
 module.exports = { FORMATS, gate };

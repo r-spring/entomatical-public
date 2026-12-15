@@ -1,5 +1,3 @@
-/* Meta Lord: three configurable looks (crown default, drawer, dock) + shared chat/report/params panes. */
-
 .vs .ml-dot { width: 7px; height: 7px; border-radius: 999px; flex: none; background: var(--muted); display: inline-block; }
 .vs .ml-dot.on { background: var(--review); }
 .vs .ml-dot.paused { background: var(--needs); }
@@ -19,42 +17,33 @@
 .vs .ml-toggle.on:hover { background: var(--btn-hover); }
 .vs .ml-toggle.on .ml-dot { background: var(--btn-fg); }
 
-/* Look 3 (default): Watchtower Crown bar above the board's lanes + centered Bring Forward modal */
-.vs .ml-crown { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px;
-  padding: 6px 10px; border-radius: 6px; border: 1px solid color-mix(in srgb, var(--btn) 45%, var(--hair2));
-  border-left: 3px solid var(--btn); background: color-mix(in srgb, var(--btn) 6%, var(--card)); }
+.vs .ml-crown { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 10px; border-radius: 6px;
+  border: 1px solid color-mix(in srgb, var(--btn) 45%, var(--hair2)); border-left: 3px solid var(--btn); background: color-mix(in srgb, var(--btn) 6%, var(--card)); }
 .vs .ml-crown-left { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; flex: 1 1 260px; }
 .vs .ml-crown-info { display: flex; flex-direction: column; gap: 1px; min-width: 0; flex: 1; }
-.vs .ml-crown-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.vs :is(.ml-crown-head, .ml-crown-acts) { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .vs .ml-crown-title { font-size: 12px; font-weight: 700; letter-spacing: .03em; text-transform: uppercase; color: var(--strong); }
 .vs .ml-crown-sub { font-size: 12px; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.vs .ml-crown-acts { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 
 .vs .ml-shade { position: absolute; inset: 0; z-index: 6; background: var(--shadow); }
 .vs .ml-modal { position: absolute; top: 24px; left: 50%; transform: translateX(-50%); z-index: 7;
   width: min(760px, calc(100% - 24px)); max-height: calc(100% - 48px); display: flex; flex-direction: column;
   background: var(--raise); border: 1px solid var(--hair2); border-radius: 8px; box-shadow: 0 16px 40px -8px var(--shadow); overflow: hidden; }
 
-/* Look 1: Top-Bar Split Pill + Right Slide-Over Drawer */
-.vs .ml-pill { display: inline-flex; align-items: stretch; border: 1px solid var(--sec-b); border-radius: 4px;
-  background: var(--sec); overflow: hidden; flex: none; }
-.vs .ml-pill-sw, .vs .ml-pill-open { display: inline-flex; align-items: center; gap: 5px; min-height: 24px; padding: 2px 7px;
+.vs .ml-pill { display: inline-flex; align-items: stretch; border: 1px solid var(--sec-b); border-radius: 4px; background: var(--sec); overflow: hidden; flex: none; }
+.vs :is(.ml-pill-sw, .ml-pill-open) { display: inline-flex; align-items: center; gap: 5px; min-height: 24px; padding: 2px 7px;
   border: 0; background: none; color: var(--strong); font: inherit; font-size: 12px; font-weight: 500; cursor: pointer; }
 .vs .ml-pill-sw { border-right: 1px solid var(--hair2); }
-.vs .ml-pill-sw:hover, .vs .ml-pill-open:hover { background: color-mix(in srgb, var(--fg) 8%, var(--sec)); }
+.vs :is(.ml-pill-sw, .ml-pill-open):hover { background: color-mix(in srgb, var(--fg) 8%, var(--sec)); }
 .vs .ml-pill-n { color: var(--muted); font-family: var(--font-mono); font-size: 11px; }
 
-.vs .ml-drawer { position: absolute; top: 0; right: 0; bottom: 0; z-index: 6; width: min(480px, 100%);
-  display: flex; flex-direction: column; background: var(--raise); border-left: 1px solid var(--hair2);
-  box-shadow: -8px 0 32px -8px var(--shadow); }
+.vs .ml-drawer { position: absolute; top: 0; right: 0; bottom: 0; z-index: 6; width: min(480px, 100%); display: flex; flex-direction: column;
+  background: var(--raise); border-left: 1px solid var(--hair2); box-shadow: -8px 0 32px -8px var(--shadow); }
 .vs[data-mode="narrow"] .ml-drawer { left: 0; width: auto; border-left: 0; }
 
-/* Look 2: Persistent Bottom Command Dock */
-.vs[data-ml-dock="collapsed"] .scroll,
-.vs[data-ml-dock="collapsed"] .ib { bottom: 38px; }
-.vs[data-ml-dock="expanded"] .scroll,
-.vs[data-ml-dock="expanded"] .ib { bottom: min(44%, 360px); }
+.vs[data-ml-dock="collapsed"] :is(.scroll, .ib),
 .vs[data-look="focus"][data-ml-dock="collapsed"] .dock { bottom: 38px; }
+.vs[data-ml-dock="expanded"] :is(.scroll, .ib),
 .vs[data-look="focus"][data-ml-dock="expanded"] .dock { bottom: min(44%, 360px); }
 
 .vs .ml-dock { position: absolute; left: 0; right: 0; bottom: 0; z-index: 4; display: flex; flex-direction: column;
@@ -67,51 +56,41 @@
 .vs .ml-dock-acts { display: flex; align-items: center; gap: 6px; flex: none; }
 .vs .ml-dock-body { flex: 1; min-height: 0; display: grid; grid-template-columns: 1fr 1fr; gap: 10px; padding: 8px 10px; overflow: hidden; }
 .vs[data-mode="narrow"] .ml-dock-body { grid-template-columns: 1fr; overflow: auto; }
-.vs .ml-dock-col { display: flex; flex-direction: column; min-height: 0; overflow: auto; gap: 8px;
-  padding: 8px; border: 1px solid var(--hair); border-radius: 6px; background: var(--bg); }
+.vs .ml-dock-col { display: flex; flex-direction: column; min-height: 0; overflow: auto; gap: 8px; padding: 8px; border: 1px solid var(--hair); border-radius: 6px; background: var(--bg); }
 
-/* Shared Panel Chrome */
-.vs .ml-head { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 8px;
-  padding: 6px 10px; border-bottom: 1px solid var(--hair); }
+.vs .ml-head { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 10px; border-bottom: 1px solid var(--hair); }
 .vs .ml-head-left { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .vs .ml-head-right { display: flex; align-items: center; gap: 6px; }
 .vs .ml-tabs { flex: none; display: flex; align-items: center; gap: 4px; padding: 6px 10px; border-bottom: 1px solid var(--hair); }
-.vs .ml-tab { padding: 3px 9px; border-radius: 4px; border: 1px solid transparent; background: none; color: var(--muted);
-  font: inherit; font-size: 12px; font-weight: 500; cursor: pointer; }
+.vs .ml-tab { padding: 3px 9px; border-radius: 4px; border: 1px solid transparent; background: none; color: var(--muted); font: inherit; font-size: 12px; font-weight: 500; cursor: pointer; }
 .vs .ml-tab:hover { background: var(--sec); color: var(--strong); }
 .vs .ml-tab.on { background: var(--btn); color: var(--btn-fg); }
-.vs .ml-body { flex: 1; min-height: 0; overflow: auto; padding: 10px; display: flex; flex-direction: column; gap: 8px;
-  scrollbar-width: thin; scrollbar-color: var(--hair2) transparent; }
+.vs .ml-body { flex: 1; min-height: 0; overflow: auto; padding: 10px; display: flex; flex-direction: column; gap: 8px; }
 
-/* Inner panes */
 .vs .ml-pane { display: flex; flex-direction: column; gap: 8px; min-height: 0; flex: 1; }
 .vs .ml-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; }
 .vs .ml-chips { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .vs .ml-term-host { min-height: 180px; border: 1px solid var(--hair); border-radius: 6px; overflow: hidden; background: var(--bg); }
 .vs .ml-empty-chat { padding: 12px; border: 1px dashed var(--hair2); border-radius: 6px; font-size: 12px; color: var(--muted); }
 .vs .ml-chat-form { display: flex; gap: 6px; align-items: center; margin-top: auto; padding-top: 6px; border-top: 1px solid var(--hair); }
-.vs .ml-chat-form input { flex: 1; min-width: 0; height: 28px; padding: 0 8px; border: 1px solid var(--inb);
-  border-radius: 4px; background: var(--input); color: var(--fg); font: inherit; font-size: 12px; }
+.vs .ml-chat-form input { flex: 1; min-width: 0; height: 28px; padding: 0 8px; border: 1px solid var(--inb); border-radius: 4px; background: var(--input); color: var(--fg); font: inherit; font-size: 12px; }
 .vs .ml-chat-form input:focus { border-color: var(--focus); outline: none; }
 
-.vs .ml-e2e-banner { padding: 8px 10px; border: 1px solid var(--hair); border-radius: 6px; background: var(--card);
-  display: flex; flex-direction: column; gap: 6px; font-size: 12px; }
+.vs .ml-e2e-banner { padding: 8px 10px; border: 1px solid var(--hair); border-radius: 6px; background: var(--card); display: flex; flex-direction: column; gap: 6px; font-size: 12px; }
 .vs .ml-e2e-banner.ml-e2e-due { border-color: var(--warn); background: color-mix(in srgb, var(--warn) 10%, var(--card)); }
 .vs .ml-e2e-list { display: flex; flex-direction: column; gap: 3px; font-size: 11px; color: var(--muted); }
 .vs .ml-e2e-item { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .vs .ml-report-list { display: flex; flex-direction: column; gap: 8px; }
-.vs .ml-report-item { padding: 8px 10px; border: 1px solid var(--hair); border-radius: 6px; background: var(--card);
-  display: flex; flex-direction: column; gap: 4px; font-size: 12px; }
+.vs .ml-report-item { padding: 8px 10px; border: 1px solid var(--hair); border-radius: 6px; background: var(--card); display: flex; flex-direction: column; gap: 4px; font-size: 12px; }
 .vs .ml-report-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; }
 .vs .ml-report-meta { font-size: 11px; color: var(--muted); font-family: var(--font-mono); }
-.vs .ml-pill.ml-err, .vs .ml-crown.ml-err { box-shadow: inset 0 0 0 2px var(--vscode-errorForeground, #f14c4c); }
+.vs :is(.ml-pill, .ml-crown).ml-err { box-shadow: inset 0 0 0 2px var(--vscode-errorForeground, #f14c4c); }
 .vs .ml-report-filters { display: flex; flex-wrap: wrap; gap: 4px; margin: 0 0 6px; }
 .vs .ml-report-open { all: unset; cursor: pointer; }
-.vs .ml-report-open:hover strong, .vs .ml-report-open:focus-visible strong { text-decoration: underline; }
+.vs .ml-report-open:is(:hover, :focus-visible) strong { text-decoration: underline; }
 .vs .ml-report-why { margin: 2px 0 0; font-style: italic; opacity: .85; }
-.vs .ml-report-detail { margin: 2px 0 0; padding: 6px 8px; border-radius: 4px; background: var(--code);
-  font-family: var(--font-mono); font-size: 11px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.vs .ml-report-detail { margin: 2px 0 0; padding: 6px 8px; border-radius: 4px; background: var(--code); font-family: var(--font-mono); font-size: 11px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .vs .ml-elrond { margin-top: 4px; padding-top: 4px; border-top: 1px solid var(--hair); display: flex; flex-direction: column; gap: 3px; }
 .vs .ml-vote { font-size: 11px; color: var(--muted); }
 
@@ -124,17 +103,13 @@
 .vs .ml-params-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px; }
 .vs .ml-field { display: flex; flex-direction: column; gap: 3px; }
 .vs .ml-field > span { font-size: 11px; color: var(--muted); }
-.vs .ml-field :is(input, select, textarea) { padding: 4px 7px; border: 1px solid var(--inb); border-radius: 4px;
-  background: var(--input); color: var(--fg); font: inherit; font-size: 12px; box-sizing: border-box; }
+.vs .ml-field :is(input, select, textarea) { padding: 4px 7px; border: 1px solid var(--inb); border-radius: 4px; background: var(--input); color: var(--fg); font: inherit; font-size: 12px; box-sizing: border-box; }
 .vs .ml-section { display: flex; flex-direction: column; gap: 6px; padding: 8px 10px; border: 1px solid var(--hair); border-radius: 6px; background: var(--card); }
 .vs .ml-brain { display: grid; grid-template-columns: 2fr 1fr; gap: 8px; }
-.vs .ml-params select { height: 26px; padding: 0 6px; border: 1px solid var(--inb); border-radius: 4px;
-  background: var(--input); color: var(--fg); font: inherit; font-size: 12px; min-width: 0; }
+.vs .ml-params select { height: 26px; padding: 0 6px; border: 1px solid var(--inb); border-radius: 4px; background: var(--input); color: var(--fg); font: inherit; font-size: 12px; min-width: 0; }
 
-/* Switch tiles (in place of the old checkboxes) */
 .vs .ml-switches { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 6px; }
-.vs .ml-switch { display: flex; align-items: center; gap: 8px; padding: 6px 8px; text-align: left; cursor: pointer;
-  border: 1px solid var(--hair2); border-radius: 6px; background: var(--card); color: var(--fg); font: inherit; }
+.vs .ml-switch { display: flex; align-items: center; gap: 8px; padding: 6px 8px; text-align: left; cursor: pointer; border: 1px solid var(--hair2); border-radius: 6px; background: var(--card); color: var(--fg); font: inherit; }
 .vs .ml-switch:hover { border-color: var(--focus); }
 .vs .ml-switch.on { border-color: color-mix(in srgb, var(--btn) 60%, var(--hair2)); background: color-mix(in srgb, var(--btn) 8%, var(--card)); }
 .vs .ml-sw-track { flex: none; width: 26px; height: 14px; border-radius: 999px; background: var(--hair2); position: relative; transition: background .15s; }
@@ -145,10 +120,9 @@
 .vs .ml-sw-text strong { font-size: 12px; color: var(--strong); }
 .vs .ml-sw-text span { font-size: 11px; color: var(--muted); }
 
-/* Council of Elrond: seats drawn round a table, then one row per seat */
 .vs .ml-table { position: relative; height: 150px; margin: 2px 0; }
-.vs .ml-table-top { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); width: 46%; height: 52%;
-  border-radius: 50%; display: flex; flex-direction: column; align-items: center; justify-content: center;
+.vs .ml-table-top { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); width: 46%; height: 52%; border-radius: 50%;
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
   background: radial-gradient(ellipse at center, color-mix(in srgb, var(--btn) 14%, var(--bg)), var(--bg));
   border: 1px solid color-mix(in srgb, var(--btn) 40%, var(--hair2)); color: var(--muted); font-size: 11px; }
 .vs .ml-table-top strong { font-size: 20px; color: var(--strong); line-height: 1; }
@@ -157,14 +131,9 @@
   font-size: 11px; font-weight: 700; color: #1a1a1a; background: var(--seat, #888); box-shadow: 0 0 0 2px var(--raise); }
 .vs .ml-seat-name { font-size: 10px; color: var(--strong); white-space: nowrap; }
 .vs .ml-seats { display: flex; flex-direction: column; gap: 4px; }
-.vs .ml-seat-row { display: grid; grid-template-columns: 26px minmax(0, 1.1fr) minmax(0, 1.3fr) minmax(0, 1.4fr) minmax(0, .8fr) auto;
-  align-items: center; gap: 6px; padding: 4px 6px; border-radius: 4px; background: var(--sec); }
+.vs .ml-seat-row { display: grid; grid-template-columns: 26px minmax(0, 1.1fr) minmax(0, 1.3fr) minmax(0, 1.4fr) minmax(0, .8fr) auto; align-items: center; gap: 6px; padding: 4px 6px; border-radius: 4px; background: var(--sec); }
 .vs[data-mode="narrow"] .ml-seat-row { grid-template-columns: 26px 1fr 1fr; }
 .vs .ml-seat-row > .ml-report-meta { grid-column: 1 / -1; }
 
-body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .ml-crown,
-body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .ml-modal,
-body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .ml-drawer,
-body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .ml-dock { background: var(--bg); border-color: var(--vscode-contrastBorder); }
-body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .ml-tab.on,
-body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .ml-toggle.on { outline: 1px solid var(--vscode-contrastActiveBorder); }
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs :is(.ml-crown, .ml-modal, .ml-drawer, .ml-dock) { background: var(--bg); border-color: var(--vscode-contrastBorder); }
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs :is(.ml-tab, .ml-toggle).on { outline: 1px solid var(--vscode-contrastActiveBorder); }

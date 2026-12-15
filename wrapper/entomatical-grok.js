@@ -10,31 +10,12 @@
 // Node built-ins only: it runs before Entomatical's own code is loaded.
 "use strict";
 const fs = require("fs"), os = require("os"), path = require("path"), { spawn } = require("child_process");
-const NL_RE = /\r?\n/;
-const MEM_LIMIT_RE = /^mem=([1-9][0-9]*[MG])$/;
+const { NL_RE, real, readInner, findBinary, memLimitEnv, lines, makeWriter, parse, writeJsonAtomic, passthrough, makeStop, drainExit } = require("./relay-core.js");
 const SAFE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
 const RESERVED_PREFIX_RE = /^(taken|failed)-/;
 const PENDING_ID_RE = /^[A-Za-z0-9-]{1,64}$/;
-let _waitBuf, _tmpSeq = 0;
-const waitMs = (ms) => Atomics.wait((_waitBuf ??= new Int32Array(new SharedArrayBuffer(4))), 0, 0, ms);
 
 const self = fs.realpathSync(__filename);
-const real = (f) => { try { return fs.realpathSync(f); } catch { return undefined; } };
-const runnable = (f) => {
-  try { if (!fs.statSync(f).isFile()) return false; fs.accessSync(f, fs.constants.X_OK); return real(f) !== self; } catch { return false; }
-};
-function readInner() {
-  try { return fs.readFileSync(path.join(os.homedir(), ".entomatical", "grok-inner"), "utf8").split(NL_RE, 2); } catch { return []; }
-}
-/** ~/.entomatical/grok-inner's first line, else the first runnable grok on PATH that is not this relay. */
-function realGrok(inner) {
-  if (inner && runnable(inner)) return inner;
-  for (const dir of (process.env.PATH ?? "").split(":")) {
-    if (path.isAbsolute(dir) && runnable(path.join(dir, "grok"))) return path.join(dir, "grok");
-  }
-  return undefined;
-}
-
 const win = process.platform === "win32";
 const MAX_STDIO_LINE = 64 * 1024 * 1024;
 const MAX_CLIENT_LINE = 1024 * 1024;
@@ -42,108 +23,22 @@ const CLIENT_IDLE_MS = 30_000;
 const MAX_SESSIONS = 16;
 const MAX_PROMPTS = 256;
 
-function lines(stream, on, { maxLen = Infinity, onOverflow } = {}) {
-  const parts = [];
-  let len = 0, skipping = false;
-  stream.setEncoding("utf8");
-  stream.on("data", (d) => {
-    let from = 0;
-    for (let nl; (nl = d.indexOf("\n", from)) >= 0; from = nl + 1) {
-      const tail = d.slice(from, nl);
-      if (skipping) {
-        onOverflow(tail + "\n");
-        skipping = false;
-        continue;
-      }
-      if (len + tail.length > maxLen) {
-        if (onOverflow) {
-          for (const p of parts) onOverflow(p);
-          parts.length = 0;
-          len = 0;
-          onOverflow(tail + "\n");
-          continue;
-        }
-        stream.destroy();
-        return;
-      }
-      const line = parts.length ? (parts.push(tail), parts.join("")) : tail;
-      parts.length = 0;
-      len = 0;
-      on(line);
-      if (stream.destroyed) return;
-    }
-    if (from < d.length) {
-      const rest = from === 0 ? d : d.slice(from);
-      if (skipping) { onOverflow(rest); return; }
-      len += rest.length;
-      if (len > maxLen) {
-        if (onOverflow) {
-          for (const p of parts) onOverflow(p);
-          parts.length = 0;
-          len = 0;
-          skipping = true;
-          onOverflow(rest);
-          return;
-        }
-        stream.destroy();
-        return;
-      }
-      parts.push(rest);
-    }
-  });
-}
-const makeWriter = (src, dst) => {
-  let paused = false;
-  return (data) => {
-    if (dst.destroyed || dst.writableEnded) return;
-    if (!dst.write(data) && !paused) {
-      paused = true;
-      src.pause();
-      dst.once("drain", () => {
-        paused = false;
-        if (!src.destroyed) src.resume();
-      });
-    }
-  };
-};
-const parse = (line) => { try { const m = JSON.parse(line); return m && typeof m === "object" ? m : {}; } catch { return {}; } };
-const exitCode = (code, signal) => code ?? (signal ? 128 + (os.constants.signals[signal] ?? 0) : 1);
-
 const args = process.argv.slice(2);
-const [inner, memory] = readInner();
-const grok = realGrok(inner?.trim());
+const [inner, memory] = readInner("grok-inner");
+const grok = findBinary("grok", inner?.trim(), self, undefined, ":");
 if (!grok) {
   process.stderr.write("entomatical-grok: no grok found (~/.entomatical/grok-inner names none, and none is on PATH)\n");
   process.exit(127);
 }
-const limit = process.platform === "linux" ? MEM_LIMIT_RE.exec(memory)?.[1] : undefined;
-const env = limit ? { ...process.env, CLAUDE_SCOPE_MEM_MAX: limit } : undefined;
+const env = memLimitEnv(memory);
 
 if (!(args[0] === "agent" && args.includes("stdio"))) { // --version, login and the like: straight through
-  const child = spawn(grok, args, { env, stdio: "inherit", windowsHide: true });
-  child.on("error", (e) => { process.stderr.write(`entomatical-grok: ${e.message}\n`); process.exit(127); });
-  child.on("exit", (code, signal) => process.exit(exitCode(code, signal)));
-  for (const s of win ? ["SIGTERM", "SIGINT"] : ["SIGTERM", "SIGINT", "SIGHUP"]) process.on(s, () => { try { child.kill(s); } catch { /* gone */ } });
+  passthrough(grok, args, { env, name: "entomatical-grok", win });
 } else {
   const net = require("net");
   const dir = path.join(os.homedir(), ".entomatical", "grok-relay");
   const quietMs = Number(process.env.ENTOMATICAL_GROK_QUIET_MS) || 2500; // the extension's own setup requests come first; tests shorten it
   const warn = (what, e) => process.stderr.write(`entomatical-grok: ${what}: ${e instanceof Error ? e.message : e}\n`);
-  const writeAtomic = (file, text) => {
-    const tmp = `${file}.${process.pid}.${++_tmpSeq}.tmp`;
-    let renamed = false;
-    try {
-      fs.writeFileSync(tmp, text, { mode: 0o600 });
-      for (let attempt = 1; ; attempt++) {
-        try { fs.renameSync(tmp, file); renamed = true; return; } catch (e) {
-          if (attempt >= 5 || (e.code !== "EPERM" && e.code !== "EBUSY" && e.code !== "EACCES")) throw e;
-          waitMs(25 * attempt);
-        }
-      }
-    } finally {
-      if (!renamed) try { fs.rmSync(tmp, { force: true }); } catch { /* gone */ }
-    }
-  };
   // Session ids become file names here.
   const safeId = (id) => typeof id === "string" && SAFE_ID_RE.test(id) && id !== "pending" && !RESERVED_PREFIX_RE.test(id);
 
@@ -212,9 +107,9 @@ if (!(args[0] === "agent" && args.includes("stdio"))) { // --version, login and 
     const s = sessions.get(id);
     if (!s) return;
     try {
-      writeAtomic(path.join(dir, `${id}.json`), JSON.stringify({ pid: process.pid, cwd, running: s.running,
+      writeJsonAtomic(path.join(dir, `${id}.json`), { pid: process.pid, cwd, running: s.running,
         ...(s.waiting ? { waiting: true } : {}),
-        ...(s.cancelled ? { cancelled: true } : {}), ...(s.failed ? { failed: true } : {}), ...(s.launch ? { launch: s.launch } : {}), updated: new Date().toISOString() }));
+        ...(s.cancelled ? { cancelled: true } : {}), ...(s.failed ? { failed: true } : {}), ...(s.launch ? { launch: s.launch } : {}), updated: new Date().toISOString() }, { mode: 0o600 });
     } catch (e) { warn(`state ${id}`, e); } // the extension's traffic still passes
   };
   const clearWaiting = (id, s) => {
@@ -264,7 +159,7 @@ if (!(args[0] === "agent" && args.includes("stdio"))) { // --version, login and 
   let stop;
   const command = (id, line, c) => {
     const answer = (o) => { if (!c.destroyed) c.write(JSON.stringify(o) + "\n"); };
-    if (stopping) return answer({ error: "This Grok relay is shutting down." });
+    if (stop.isStopping()) return answer({ error: "This Grok relay is shutting down." });
     const m = parse(line), s = sessions.get(id);
     if (!s) return answer({ error: "This Grok session is no longer carried by this relay." });
     if (m.op === "prompt" && typeof m.text === "string") {
@@ -389,7 +284,7 @@ if (!(args[0] === "agent" && args.includes("stdio"))) { // --version, login and 
         launched = true;
         pending = undefined;
         if (failed) {
-          try { writeAtomic(path.join(dir, `failed-${failed.id}.json`), JSON.stringify({ error: m.error })); } catch (e) { warn("failed resume", e); }
+          try { writeJsonAtomic(path.join(dir, `failed-${failed.id}.json`), { error: m.error }, { mode: 0o600 }); } catch (e) { warn("failed resume", e); }
           try { fs.rmSync(failed.taken, { force: true }); } catch { /* gone */ }
         }
         return;
@@ -423,28 +318,13 @@ if (!(args[0] === "agent" && args.includes("stdio"))) { // --version, login and 
     if (pending) try { fs.rmSync(pending.taken, { force: true }); } catch { /* gone */ }
   };
   process.on("exit", cleanup);
-  let stopping = false;
-  const killGroup = (sig) => {
-    try { process.kill(win ? child.pid : -child.pid, sig); } catch { /* already gone */ }
-  };
-  stop = (sig) => {
-    if (stopping) return;
-    stopping = true;
-    if (win) {
-      killGroup(sig);
-      process.exit(128 + (os.constants.signals[sig] ?? 0));
-    }
-    killGroup(sig);
-    setTimeout(() => {
-      killGroup("SIGKILL");
-      process.exit(128 + (os.constants.signals[sig] ?? 0));
-    }, 3000).unref();
-  };
+  stop = makeStop(child, { win });
   for (const s of win ? ["SIGTERM", "SIGINT"] : ["SIGTERM", "SIGINT", "SIGHUP"]) process.on(s, () => stop(s));
   process.stdout.on("error", () => stop("SIGTERM"));
   child.on("close", (code, signal) => {
-    if (stopping && !win) killGroup("SIGKILL");
+    if (stop.isStopping() && !win) stop.killGroup("SIGKILL");
     cleanup();
-    process.exit(exitCode(code, signal));
+    // Exit once the extension has every line already queued: process.exit drops what is still queued (as entomatical-claude.js).
+    drainExit(code, signal);
   });
 }

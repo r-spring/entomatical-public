@@ -9,7 +9,7 @@
       "id": "fix",
       "title": "Fix failing tests: {{area}}",
       "each": "areas",
-      "goal": "Fix the failing tests of this area: {{area}} (`all` means the whole suite).\n\nRun `npm run build:wrapper` on Windows first. The packages are already installed: never run `npm ci`.Run the area's tests (`npm test` for all), find the cause of each failure, fix the code (or the test, when the test is wrong and you can say why), and run them again until they pass. Keep the change inside {{area}}.\n\nNever run `npm run install-global` or `npm run install-linux`.",
+      "goal": "Fix the failing tests of this area: {{area}} (`all` means the whole suite).\n\nRun `npm run build:wrapper` on Windows first. The packages are already installed: never run `npm ci`.Run the area's tests (`npm test` for all), find the cause of each failure, fix the code (or the test, when the test is wrong and you can say why), and run them again until they pass. Keep the change inside {{area}}.\n\nNever install a build.",
       "checks": ["build"],
       "model": "opus",
       "effort": "high",

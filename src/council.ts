@@ -32,7 +32,7 @@ export const canonical = (v: unknown): string => Array.isArray(v) ? `[${v.map(ca
   : v && typeof v === "object" ? `{${Object.keys(v).sort().filter((k) => (v as Record<string, unknown>)[k] !== undefined).map((k) => `${JSON.stringify(k)}:${canonical((v as Record<string, unknown>)[k])}`).join(",")}}`
   : JSON.stringify(v);
 export const sha = (v: unknown) => crypto.createHash("sha256").update(typeof v === "string" ? v : canonical(v)).digest("hex");
-const contentOf = (r: CouncilContent): CouncilContent => ({ name: r.name, description: r.description, members: r.members, rubric: r.rubric, checkpoints: r.checkpoints, passing: r.passing, limits: r.limits, equivalence: r.equivalence });
+const contentOf = (r: CouncilContent): CouncilContent => ({ name: r.name, ...(r.description !== undefined ? { description: r.description } : {}), members: r.members, rubric: r.rubric, checkpoints: r.checkpoints, passing: r.passing, limits: r.limits, equivalence: r.equivalence });
 export const councilHash = (r: CouncilContent) => sha(contentOf(r));
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -180,7 +180,7 @@ export function pinCouncil(file: string, ref: string, pinProfile: (id: string) =
     if (prev !== undefined && sel.mode === "strict" && Number(prev) !== sel.snapshot.revision) throw new Error(`Council ${ref}: member ${m.key}'s judge profile ${m.judgeProfile} is unavailable; ${pid} is at revision ${sel.snapshot.revision}.`);
     profiles[m.judgeProfile] = sel;
   }
-  return JSON.parse(JSON.stringify({ ...contentOf(r), id: `workspace:${bare}`, revision: r.revision, hash, profiles, pinnedAt: now.toISOString() }));
+  return structuredClone({ ...contentOf(r), id: `workspace:${bare}`, revision: r.revision, hash, profiles, pinnedAt: now.toISOString() });
 }
 /** Different providers among the members, as configured. Two models of one provider are never called diverse; native diversity is unverified. */
 export const diversity = (providers: (string | undefined)[]) => { const p = [...new Set(providers.filter(Boolean))]; return p.length >= 2 ? `${p.length} providers configured (${p.join(", ")}); not natively verified` : `single provider${p.length ? ` (${p[0]})` : ""}: not diverse`; };

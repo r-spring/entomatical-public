@@ -31,15 +31,14 @@ const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const { spawn } = require("child_process");
-let _crypto, _StringDecoder, _waitBuf, _tmpSeq = 0;
+const { NL_RE, retry, writeAtomic, makeWriter, passthrough, drainExit } = require("./relay-core.js");
+let _crypto, _StringDecoder;
 const getCrypto = () => (_crypto ??= require("crypto"));
-const waitMs = (ms) => Atomics.wait((_waitBuf ??= new Int32Array(new SharedArrayBuffer(4))), 0, 0, ms);
 
 const WIN = process.platform === "win32";
 const LINE_CAP = 1 << 20; // longest stdout line scanned for usage readings
 const SESSION_ID = /^[0-9a-fA-F-]{8,64}$/;
 const LAUNCH_KEY_RE = /^[A-Za-z0-9_-]{1,64}$/;
-const NL_RE = /\r?\n/;
 const MEM_LIMIT_RE = /^[1-9][0-9]*[MG]$/;
 const JSON_EXT_RE = /\.json$/;
 const TRAILING_SEP_RE = /[\\/]+$/;
@@ -87,7 +86,7 @@ function safePromptFile(dir, candidate) {
   if (!candidate) return undefined;
   let realDir, resolved, st, realFile;
   try {
-    realDir = fs.realpathSync(dir);
+    realDir = fs.realpathSync.native(dir);
     resolved = path.resolve(dir, candidate);
     st = retry(() => fs.lstatSync(resolved));
   } catch {
@@ -95,7 +94,7 @@ function safePromptFile(dir, candidate) {
   }
   if (!st.isFile() || st.isSymbolicLink()) return undefined;
   try {
-    realFile = fs.realpathSync(resolved);
+    realFile = fs.realpathSync.native(resolved);
   } catch {
     return undefined;
   }
@@ -121,18 +120,6 @@ function log(line) {
     fs.appendFileSync(file, `${new Date().toISOString()} [${process.pid}] ${line}\n`, { mode: 0o600 }); // it names folders and args
   } catch {
     // unwritable: launches still go ahead
-  }
-}
-
-/** fn(), retried for up to half a second while Windows antivirus holds a just-written file (EPERM, EBUSY). */
-function retry(fn) {
-  for (let attempt = 1; ; attempt++) {
-    try {
-      return fn();
-    } catch (e) {
-      if (attempt >= 10 || (e.code !== "EPERM" && e.code !== "EBUSY" && e.code !== "EACCES")) throw e;
-      waitMs(50);
-    }
   }
 }
 
@@ -496,14 +483,7 @@ function recordAllowedRateLimit(dir, key, info, now, configDir) {
     store.refusals = store.refusals.filter((r) => typeof r.until === "number" && r.until > now);
     store.successes = store.successes.filter((s) => sKey(s) !== target && now - s.at < 8 * 86_400_000);
     store.successes.push(entry);
-    const tmp = `${limitsPath}.${process.pid}.${++_tmpSeq}.tmp`;
-    let renamed = false;
-    try {
-      fs.writeFileSync(tmp, JSON.stringify(store, null, 2));
-      retry(() => fs.renameSync(tmp, limitsPath));
-      renamed = true;
-    } catch { /* ignore */ }
-    finally { if (!renamed) try { fs.rmSync(tmp, { force: true }); } catch { /* gone */ } }
+    try { writeAtomic(limitsPath, JSON.stringify(store, null, 2), { attempts: 10, delayMs: () => 50 }); } catch { /* ignore */ }
   } catch { /* best effort */ }
 }
 
@@ -557,23 +537,9 @@ function noteRateLimit(line, key, m, configDir) {
       fs.mkdirSync(dir, { recursive: true });
       fs.appendFileSync(readingsFile, readingLine);
     }
-    const tmp = `${file}.${process.pid}.${++_tmpSeq}.tmp`;
-    let renamed = false;
-    try {
-      // Per-model limits (Fable, Opus, Sonnet): preserve earlier scoped rows and include any newly rejected model bucket.
-      const payload = JSON.stringify({ ...next, ...(scoped && scoped.length ? { scoped } : {}) });
-      try {
-        fs.writeFileSync(tmp, payload);
-      } catch (e) {
-        if (e.code !== "ENOENT") throw e;
-        fs.mkdirSync(dir, { recursive: true });
-        fs.writeFileSync(tmp, payload);
-      }
-      retry(() => fs.renameSync(tmp, file));
-      renamed = true;
-    } finally {
-      if (!renamed) try { fs.rmSync(tmp, { force: true }); } catch { /* gone */ }
-    }
+    // Per-model limits (Fable, Opus, Sonnet): preserve earlier scoped rows and include any newly rejected model bucket.
+    const payload = JSON.stringify({ ...next, ...(scoped && scoped.length ? { scoped } : {}) });
+    writeAtomic(file, payload, { ensureDir: dir, attempts: 10, delayMs: () => 50 });
   } catch (e) {
     log(`usage not written: ${e.message}`);
   }
@@ -726,15 +692,7 @@ function main() {
       process.stderr.write(`entomatical-claude: could not start ${command[0]}: ${e.message}\n`);
       process.exit(127);
     };
-    let child;
-    try {
-      child = spawn(command[0], command.slice(1), { cwd: run.cwd, env: run.env, stdio: "inherit", windowsHide: true });
-    } catch (e) {
-      failed(e);
-    }
-    child.on("error", failed);
-    child.on("exit", (code, signal) => process.exit(code ?? (signal ? 128 + (os.constants.signals[signal] ?? 0) : 1)));
-    for (const sig of WIN ? ["SIGTERM", "SIGINT"] : ["SIGTERM", "SIGINT", "SIGHUP"]) process.on(sig, () => { try { child.kill(sig); } catch { /* gone */ } });
+    passthrough(command[0], command.slice(1), { cwd: run.cwd, env: run.env, win: WIN, onError: failed });
     return;
   }
   let firstPrompt;
@@ -786,18 +744,7 @@ function main() {
   let inject = firstPrompt === undefined ? undefined : Buffer.from(JSON.stringify({ type: "user", message: { role: "user", content: firstPrompt } }) + "\n");
   child.stdin.on("error", () => {}); // claude already gone
   process.stdin.on("error", () => {});
-  let stdinPaused = false;
-  const writeChild = (chunk) => {
-    if (!chunk.length || child.stdin.destroyed || child.stdin.writableEnded) return;
-    if (!child.stdin.write(chunk) && !stdinPaused) {
-      stdinPaused = true;
-      process.stdin.pause();
-      child.stdin.once("drain", () => {
-        stdinPaused = false;
-        if (!process.stdin.destroyed) process.stdin.resume();
-      });
-    }
-  };
+  const writeChild = makeWriter(process.stdin, child.stdin);
   _StringDecoder ??= require("string_decoder").StringDecoder;
   const inDecoder = new _StringDecoder("utf8");
   let inPending = "", inSkipping = false;
@@ -971,9 +918,7 @@ function main() {
     if (stopping) killGroup("SIGKILL"); // a tool child left in claude's group that ignored the signal
     cleanStrictMcp(); // the strict card's MCP file goes with its session (strictArgs)
     // Exit once VSCodium has everything claude printed: process.exit drops what is still queued.
-    const exit = () => process.exit(code ?? 128 + (os.constants.signals[signal] ?? 0));
-    process.stdout.write("", exit);
-    setTimeout(exit, 3000).unref(); // a reader that is alive but never reads again
+    drainExit(code, signal);
   });
 }
 

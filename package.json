@@ -3,13 +3,13 @@
   "displayName": "Entomatical",
   "description": "Manage Claude Code, Codex, Grok and Antigravity tasks in Git worktrees, with checks, orchestration and optional dictation.",
   "publisher": "r-spring",
-  "version": "0.11.4",
+  "version": "0.15.4",
   "license": "GPL-3.0-only",
   "repository": {
     "type": "git",
     "url": "https://github.com/r-spring/entomatical-public.git"
   },
-  "homepage": "https://entomati.com",
+  "homepage": "https://entomati.ca",
   "bugs": {
     "url": "https://github.com/r-spring/entomatical-public/issues"
   },
@@ -36,8 +36,10 @@
   },
   "main": "./out/extension.js",
   "activationEvents": [
+    "workspaceContains:.entomatical/tasks.json",
     "onStartupFinished",
-    "onWebviewPanel:entomatical.boardTab"
+    "onWebviewPanel:entomatical.boardTab",
+    "onWebviewPanel:entomatical.antigravityTab"
   ],
   "capabilities": {
     "untrustedWorkspaces": {
@@ -45,11 +47,22 @@
     }
   },
   "contributes": {
+    "jsonValidation": [
+      {
+        "fileMatch": "*.entomatical-theme.json",
+        "url": "./media/board/theme.schema.json"
+      }
+    ],
     "keybindings": [
       {
         "key": "f8",
         "command": "entomatical.dictateTerminal",
         "when": "terminalFocus"
+      },
+      {
+        "key": "ctrl+alt+e",
+        "mac": "cmd+alt+e",
+        "command": "entomatical.focusBoard"
       }
     ],
     "viewsContainers": {
@@ -93,12 +106,24 @@
         "title": "Put Claude Code, Codex and Grok Settings Back"
       },
       {
+        "command": "entomatical.task.resume",
+        "title": "Resume"
+      },
+      {
         "command": "entomatical.task.rename",
         "title": "Rename"
       },
       {
         "command": "entomatical.task.generateTitle",
         "title": "Generate title with Haiku"
+      },
+      {
+        "command": "entomatical.task.viewTranscript",
+        "title": "View transcript"
+      },
+      {
+        "command": "entomatical.task.reviewDiff",
+        "title": "Review diff with…"
       },
       {
         "command": "entomatical.task.writeHandoff",
@@ -163,10 +188,6 @@
       {
         "command": "entomatical.task.archiveRun",
         "title": "Archive run"
-      },
-      {
-        "command": "entomatical.task.makeOrchestrator",
-        "title": "Allow delegation"
       },
       {
         "command": "entomatical.speechSettings",
@@ -269,6 +290,23 @@
         "title": "Create Pull Request"
       },
       {
+        "command": "entomatical.openPrs",
+        "category": "Entomatical",
+        "title": "Pull Requests",
+        "icon": "$(git-pull-request)"
+      },
+      {
+        "command": "entomatical.openPrsInTab",
+        "category": "Entomatical",
+        "title": "Pull Requests",
+        "icon": "$(git-pull-request)"
+      },
+      {
+        "command": "entomatical.prRefresh",
+        "category": "Entomatical",
+        "title": "Refresh Pull Requests"
+      },
+      {
         "command": "entomatical.openBoardTab",
         "category": "Entomatical",
         "title": "Open Board in Editor Tab",
@@ -314,6 +352,25 @@
         "icon": "$(gear)"
       },
       {
+        "command": "entomatical.featureSettings",
+        "title": "Settings"
+      },
+      {
+        "command": "entomatical.restoreBoardVisibility",
+        "category": "Entomatical",
+        "title": "Restore default visibility"
+      },
+      {
+        "command": "entomatical.editPromptTemplates",
+        "category": "Entomatical",
+        "title": "Edit prompt templates"
+      },
+      {
+        "command": "entomatical.editBoardThemes",
+        "category": "Entomatical",
+        "title": "Edit board themes"
+      },
+      {
         "command": "entomatical.openErrorLog",
         "category": "Entomatical",
         "title": "Open Error Log"
@@ -322,6 +379,11 @@
         "command": "entomatical.uploadVault",
         "category": "Entomatical",
         "title": "Upload to Vault"
+      },
+      {
+        "command": "entomatical.focusBoard",
+        "category": "Entomatical",
+        "title": "Focus Board"
       }
     ],
     "views": {
@@ -366,7 +428,7 @@
           "entomatical.prompts.checkLeads": {
             "type": "boolean",
             "default": true,
-            "description": "After a prompt button (Fix, Build, Review, Investigate) writes its prompt, one call to Claude Opus at low effort says which of the related cards, register sections, recorded decisions and backlog rows the board found by matching words really bear on the request, and only those are added. About five seconds and 7,000 tokens a press; the prompt itself lands at once. Off: the word matches are added at once, unchecked."
+            "description": "After a prompt template button (Fix, Build, Review, Investigate) writes its prompt, one call to Claude Opus at low effort says which of the related cards, register sections, recorded decisions and backlog rows the board found by matching words really bear on the request, and only those are added. About five seconds and 7,000 tokens a press; the prompt itself lands at once. Off: the word matches are added at once, unchecked."
           },
           "entomatical.memory": {
             "type": "object",
@@ -396,7 +458,12 @@
             "type": "number",
             "default": 0,
             "minimum": 0,
-            "description": "How many cards may be in Running before a new auto-started or Start after card waits in Queued for a slot. 0: no limit. Start on a card always goes ahead."
+            "description": "Hard work-in-progress limit across Running, Needs you, and Review for root cards: when that many root cards are active, a new auto-started or Start after root card waits in Queued until one reaches Done. 0: no limit. Start on a card always goes ahead."
+          },
+          "entomatical.maxRunning.includeSubtasks": {
+            "type": "boolean",
+            "default": false,
+            "description": "Also count and gate parent-generated subtasks/subcards under entomatical.maxRunning. Off (default): only root cards count toward maxRunning, while subtasks stay governed by entomatical.orchestrator.caps."
           },
           "entomatical.workflow.localBudget": {
             "type": "integer",
@@ -426,13 +493,13 @@
             "type": "string",
             "default": "",
             "scope": "resource",
-            "description": "The local Obsidian vault or folder whose Markdown notes cards can link to. Set it with Entomatical: Choose Obsidian Folder."
+            "description": "The local Obsidian vault or folder used as the Obsidian context source for new cards. Set it with Entomatical: Choose Obsidian Folder."
           },
           "entomatical.asana.project": {
             "type": "string",
             "default": "",
             "scope": "resource",
-            "description": "The Asana project (its id or link) whose tasks cards can be linked to. Set it with Entomatical: Choose Asana Project. The token comes from ASANA_PAT, else Entomatical: Set Asana Token."
+            "description": "The Asana project (its id or link) used as the Asana context source for new cards. Set it with Entomatical: Choose Asana Project. The token comes from ASANA_PAT, else Entomatical: Set Asana Token."
           },
           "entomatical.deliver.everyTurns": {
             "type": "integer",
@@ -445,6 +512,26 @@
             "default": false,
             "scope": "resource",
             "description": "Finish opens a pull request for each card instead of pushing to the main branch. Off: Finish pushes to the main branch, and opens a pull request only when the remote refuses that push (a protected branch)."
+          },
+          "entomatical.pr.host": {
+            "type": "string",
+            "enum": [
+              "auto",
+              "github",
+              "gitlab",
+              "azure",
+              "bitbucket"
+            ],
+            "enumDescriptions": [
+              "Detect from the Git remote URL (GitHub, GitLab, Azure DevOps, Bitbucket)",
+              "GitHub (gh CLI, including GitHub Enterprise)",
+              "GitLab (glab CLI, including self-hosted GitLab)",
+              "Azure DevOps (az CLI)",
+              "Bitbucket Cloud (REST API via git credentials or BITBUCKET_TOKEN)"
+            ],
+            "default": "auto",
+            "scope": "resource",
+            "description": "Git host used for Pull Requests / Merge Requests. Auto detects from the remote URL; set explicitly for self-hosted GitHub Enterprise or GitLab domains."
           },
           "entomatical.finish.vaults": {
             "type": "object",
@@ -491,23 +578,75 @@
             },
             "markdownDescription": "Finish to an encrypted vault, for a repo with no Git remote to push to. An object from a repo's main folder (full path) to its upload helper, for example `{ \"/home/user/sample-project\": { \"name\": \"recovery vault\", \"command\": \"/home/user/.local/bin/sample-vault\", \"args\": [\"push\"] } }`.\n\nFinish of a repo listed here merges into the local branch only, whatever the branch tracks: no Git remote is fetched or pushed. After the merge, your own Finish (its dialog shows the vault and the command) runs the helper in a terminal, where it asks for your PIN and a touch itself. The helper gets the window's own environment; `terminal.integrated.env.*` is not applied to it. If it does not finish, the merge stays and the card says the upload is pending; **Entomatical: Upload to Vault** tries it again. An automatic finish and `board.js finish <id>` merge and stop at upload pending.\n\nRead from your user settings only: a workspace's or folder's settings cannot set it. A repo not listed here finishes as before."
           },
-          "entomatical.orchestrator.enabled": {
-            "type": "boolean",
-            "default": true,
-            "description": "Enable card delegation and saved plan runs. Turning this off hides Allow delegation and disables agent requests through the board inbox."
-          },
           "entomatical.orchestrator.caps": {
             "type": "object",
             "default": {
               "open": 4,
-              "total": 600,
+              "total": 100,
               "depth": 4,
               "followUps": 3,
               "pending": 3,
               "watchers": 3,
               "perWatcher": 4
             },
-            "description": "Caps the board enforces on every run (docs/agents/README.md): open (unfinished, uncancelled cards at once), total (default 600; root-wide cards over the run; adjustable at plan approval), depth (default 4, maximum 8), followUps (per child), pointsFiveHour (refuse opening a card on an account past this many points of its 5-hour window; unset = no limit), points (the run's measured budget: points of the 5-hour window its cards' runs moved, across accounts; at 80 % the master is told, at 100 % the run is paused, each once; unset = no budget). pending (notices before a watcher), watchers (maximum coordinators) and perWatcher (cards per watcher) apply only when automatic watchers are explicitly enabled during run approval."
+            "properties": {
+              "open": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Unfinished, uncancelled cards a run may have at once. Also the most unfinished cards made with new-task that one card's chain may have."
+              },
+              "total": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Cards a run may open over its whole life, its root's descendants included."
+              },
+              "depth": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 8,
+                "description": "Levels of cards under a run's root. Maximum 8."
+              },
+              "followUps": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Follow-up messages per child card."
+              },
+              "pending": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Notices waiting before a pressure watcher is opened (only when automatic watchers are enabled at run approval)."
+              },
+              "watchers": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Most coordinators a run may have (automatic watchers only)."
+              },
+              "perWatcher": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Cards per watcher (automatic watchers only)."
+              },
+              "pointsFiveHour": {
+                "type": "number",
+                "exclusiveMinimum": 0,
+                "description": "Refuse opening a card on an account past this many points of its 5-hour window. Unset: no limit."
+              },
+              "points": {
+                "type": "number",
+                "exclusiveMinimum": 0,
+                "description": "The run's measured points budget. Unset: no limit."
+              },
+              "mayClaim": {
+                "type": "integer",
+                "enum": [
+                  0,
+                  1
+                ],
+                "description": "1: a run's coordinators may claim cards too, not only its root."
+              }
+            },
+            "additionalProperties": false,
+            "description": "Caps the board enforces on every run (docs/agents/README.md): open (unfinished, uncancelled cards at once; also the most unfinished cards one card's new-task chain may have), total (default 100; root-wide cards over the run; adjustable at plan approval), depth (default 4, maximum 8), followUps (per child), pointsFiveHour (refuse opening a card on an account past this many points of its 5-hour window; unset = no limit), points (the run's measured budget: points of the 5-hour window its cards' runs moved, across accounts; at 80 % the master is told, at 100 % the run is paused, each once; unset = no budget). pending (notices before a watcher), watchers (maximum coordinators) and perWatcher (cards per watcher) apply only when automatic watchers are explicitly enabled during run approval."
           },
           "entomatical.orchestrator.childNotifications": {
             "type": "boolean",
@@ -525,6 +664,12 @@
       {
         "title": "Meta Lord",
         "properties": {
+          "entomatical.metaLord.experimental": {
+            "type": "boolean",
+            "default": false,
+            "order": 0,
+            "markdownDescription": "**Experimental.** Show Meta Lord on the board. When a card goes idle in Review or Needs you and its reply ends with one plain offer, such as \"Would you like me to draft the email?\", Meta Lord answers \"Yes, please draft the email.\" It leaves anything that deletes, sends, publishes, merges, installs or spends for you, and its report says why. Turn it on for each workspace with the Meta Lord switch on the board."
+          },
           "entomatical.metaLord.look": {
             "type": "string",
             "enum": [
@@ -533,12 +678,13 @@
               "dock"
             ],
             "enumDescriptions": [
-              "Watchtower Crown Card: dedicated Meta Lord bar above the lanes with chat, reports and settings.",
-              "Top-Bar Pill + Right Drawer: compact On/Off pill in the top bar that slides open a right-hand drawer.",
-              "Persistent Bottom Command Dock: collapsible bottom telemetry bar that expands into a split chat and report console."
+              "Crown bar: a Meta Lord bar above the lanes with its switch and report.",
+              "Top-bar pill: a compact On/Off pill in the top bar that opens the report in a right-hand drawer.",
+              "Bottom dock: a collapsible bar at the bottom that expands into the report."
             ],
             "default": "crown",
-            "markdownDescription": "Choose the board layout for Meta Lord. [Open Meta Lord settings](command:entomatical.metaLordSettings) to change how it supervises cards in this workspace."
+            "order": 1,
+            "markdownDescription": "Where Meta Lord appears on the board, when `#entomatical.metaLord.experimental#` is on."
           }
         }
       },
@@ -580,6 +726,89 @@
             "default": true,
             "description": "Blocks catastrophic deletes, force-push, pipe-to-shell, and secret reads in Bypass/terminal sessions.",
             "order": 5
+          }
+        }
+      },
+      {
+        "title": "Tabs",
+        "properties": {
+          "entomatical.openTabs.claude": {
+            "type": "string",
+            "enum": [
+              "otherTabs",
+              "first",
+              "active",
+              "right"
+            ],
+            "enumItemLabels": [
+              "With my other tabs",
+              "First editor group",
+              "Editor group I used last",
+              "Editor group on the right"
+            ],
+            "enumDescriptions": [
+              "Where your conversation tabs already are; with none open, where your other tabs are. A board open as a tab is not covered.",
+              "Always the first editor group.",
+              "The editor group you used last.",
+              "The editor group furthest right, made when there is only one."
+            ],
+            "default": "otherTabs",
+            "description": "Where a Claude Code conversation opens as a tab. A tab that is already open stays where it is. Terminals are not affected.",
+            "order": 1
+          },
+          "entomatical.openTabs.codex": {
+            "type": "string",
+            "enum": [
+              "otherTabs",
+              "first",
+              "active",
+              "right"
+            ],
+            "enumItemLabels": [
+              "With my other tabs",
+              "First editor group",
+              "Editor group I used last",
+              "Editor group on the right"
+            ],
+            "enumDescriptions": [
+              "Where your conversation tabs already are; with none open, where your other tabs are. A board open as a tab is not covered.",
+              "Always the first editor group.",
+              "The editor group you used last.",
+              "The editor group furthest right, made when there is only one."
+            ],
+            "default": "otherTabs",
+            "description": "Where a Codex conversation opens as a tab. A tab that is already open stays where it is. Terminals are not affected.",
+            "order": 2
+          },
+          "entomatical.openTabs.antigravity": {
+            "type": "string",
+            "enum": [
+              "otherTabs",
+              "first",
+              "active",
+              "right"
+            ],
+            "enumItemLabels": [
+              "With my other tabs",
+              "First editor group",
+              "Editor group I used last",
+              "Editor group on the right"
+            ],
+            "enumDescriptions": [
+              "Where your conversation tabs already are; with none open, where your other tabs are. A board open as a tab is not covered.",
+              "Always the first editor group.",
+              "The editor group you used last.",
+              "The editor group furthest right, made when there is only one."
+            ],
+            "default": "otherTabs",
+            "description": "Where a Antigravity conversation opens as a tab. A tab that is already open stays where it is. Terminals are not affected.",
+            "order": 3
+          },
+          "entomatical.openTabs.antigravityNewTab": {
+            "type": "boolean",
+            "default": true,
+            "description": "Open each Antigravity panel task in its own new editor tab instead of switching the single Antigravity panel tab. Turn off to reuse the Antigravity extension's single tab.",
+            "order": 4
           }
         }
       },
@@ -948,19 +1177,19 @@
           "entomatical.appearance.show.pinMarks": {
             "type": "boolean",
             "default": true,
-            "description": "Show the pin on pinned cards.",
+            "description": "Show the pin mark on pinned cards.",
             "order": 8
           },
           "entomatical.appearance.show.providerBadges": {
             "type": "boolean",
             "default": true,
-            "description": "Show the agent's initial in a small colored box before the agent's name on cards.",
+            "description": "Show the agent's initial badge in a small colored box before the agent's name on cards.",
             "order": 9
           },
           "entomatical.appearance.show.providerStrip": {
             "type": "boolean",
             "default": true,
-            "description": "Show each agent's usage pill in the top bar. Off: only the All accounts button stays there.",
+            "description": "Show each agent's usage meter pill in the top bar. Off: only the All accounts button stays there.",
             "order": 10
           },
           "entomatical.appearance.show.agentKey": {
@@ -1053,6 +1282,384 @@
             "maximum": 4000,
             "description": "Height, in pixels, of the terminal in an open card. Dragging its corner changes it until the card is drawn again.",
             "order": 6
+          }
+        }
+      },
+      {
+        "title": "Customize board · Board",
+        "properties": {
+          "entomatical.boardVisibility.theme": {
+            "type": "boolean",
+            "scope": "application",
+            "default": true,
+            "order": 1,
+            "markdownDescription": "Show the Theme shortcut on the board. [Restore default visibility](command:entomatical.restoreBoardVisibility)."
+          },
+          "entomatical.boardVisibility.openBoardTab": {
+            "type": "boolean",
+            "scope": "application",
+            "default": true,
+            "order": 2,
+            "description": "Show the sidebar shortcut that opens the board in an editor tab."
+          },
+          "entomatical.boardVisibility.filters": {
+            "type": "boolean",
+            "scope": "application",
+            "default": true,
+            "order": 3,
+            "description": "Show the advanced Filters control beside card search."
+          },
+          "entomatical.boardVisibility.usageSummary": {
+            "type": "boolean",
+            "scope": "application",
+            "default": true,
+            "order": 4,
+            "description": "Show the provider usage meters on the board. Accounts remains available."
+          },
+          "entomatical.boardVisibility.dailyUsage": {
+            "type": "boolean",
+            "scope": "application",
+            "default": true,
+            "order": 5,
+            "description": "Show Daily usage inside the Accounts pop-up."
+          }
+        }
+      },
+      {
+        "title": "Customize board",
+        "properties": {
+          "entomatical.experimental.longHorizon": {
+            "type": "boolean",
+            "scope": "application",
+            "default": false,
+            "description": "Show Long Horizon beside Task and in the composer. Preview an editable test case for the current draft using local aggregate evidence."
+          },
+          "entomatical.boardVisibility.runPlan": {
+            "type": "boolean",
+            "scope": "application",
+            "default": true,
+            "order": 1,
+            "markdownDescription": "Show **Run a plan…** in the new-task form. Existing plans keep their card controls. [Restore default visibility](command:entomatical.restoreBoardVisibility)."
+          },
+          "entomatical.boardVisibility.loadHandoff": {
+            "type": "boolean",
+            "scope": "application",
+            "default": true,
+            "order": 2,
+            "description": "Show Load handoff in the new-task form and on the empty board."
+          },
+          "entomatical.boardVisibility.dictate": {
+            "type": "boolean",
+            "scope": "application",
+            "default": true,
+            "order": 3,
+            "description": "Show the Dictate button for speech dictation in the new-task form."
+          },
+          "entomatical.boardVisibility.attach": {
+            "type": "boolean",
+            "scope": "application",
+            "default": true,
+            "order": 4,
+            "description": "Show the Attach button in the new-task form. Pasting files into the prompt still works."
+          },
+          "entomatical.boardVisibility.contextLinks": {
+            "type": "boolean",
+            "scope": "application",
+            "default": true,
+            "order": 5,
+            "description": "Show context source choices for new tasks and the Asana and Obsidian card menu actions."
+          },
+          "entomatical.boardVisibility.autoTitle": {
+            "type": "boolean",
+            "scope": "application",
+            "default": true,
+            "order": 6,
+            "markdownDescription": "Show the automatic title control for new tasks. Hidden controls use the default automatic naming behavior. Requires `#entomatical.autoStart#`."
+          },
+          "entomatical.boardVisibility.planFirst": {
+            "type": "boolean",
+            "scope": "application",
+            "default": true,
+            "order": 7,
+            "description": "Show the Plan first control for new tasks. Plans already created from cards keep their actions."
+          },
+          "entomatical.boardVisibility.cardTerminal": {
+            "type": "boolean",
+            "scope": "application",
+            "default": true,
+            "order": 8,
+            "description": "Show the Card terminal choice for new tasks. Existing cards keep their session location."
+          },
+          "entomatical.boardVisibility.refineDraft": {
+            "type": "boolean",
+            "scope": "application",
+            "default": true,
+            "order": 9,
+            "description": "Show the shortcut to start a draft refinement. Work already in progress can be completed."
+          },
+          "entomatical.boardVisibility.goalMode": {
+            "type": "boolean",
+            "scope": "application",
+            "default": true,
+            "order": 10,
+            "description": "Show the Goal mode switch for Codex tasks in the new-task form."
+          },
+          "entomatical.boardVisibility.promptButtons": {
+            "type": "boolean",
+            "scope": "application",
+            "default": true,
+            "order": 11,
+            "markdownDescription": "Show the Prompts buttons (Review, Compact Code and personal prompt templates) in the new-task form. [Edit prompt templates](command:entomatical.editPromptTemplates)."
+          }
+        }
+      },
+      {
+        "title": "Customize board · Prompts",
+        "properties": {
+          "entomatical.prompts.templates": {
+            "type": "array",
+            "scope": "application",
+            "default": [],
+            "markdownDescription": "Manage the shortcuts under Prompts in the new-task composer. [Edit prompt templates](command:entomatical.editPromptTemplates).",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "id",
+                "name",
+                "prompt",
+                "enabled"
+              ],
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                },
+                "description": {
+                  "type": "string",
+                  "description": "One-line tooltip explaining what this prompt template is for."
+                },
+                "prompt": {
+                  "type": "string"
+                },
+                "enabled": {
+                  "type": "boolean"
+                }
+              }
+            }
+          }
+        }
+      },
+      {
+        "title": "Customize board · Appearance",
+        "properties": {
+          "entomatical.appearance.boardThemes": {
+            "type": "object",
+            "scope": "application",
+            "default": {},
+            "markdownDescription": "[Edit board themes](command:entomatical.editBoardThemes) to preview, save, import, export or restore a board theme."
+          }
+        }
+      },
+      {
+        "title": "Customize board · Cards",
+        "properties": {
+          "entomatical.boardVisibility.pinCards": {
+            "type": "boolean",
+            "scope": "application",
+            "default": true,
+            "order": 1,
+            "markdownDescription": "Show card pinning, pin marks and the Pinned only filter. [Restore default visibility](command:entomatical.restoreBoardVisibility)."
+          },
+          "entomatical.boardVisibility.renameCard": {
+            "type": "boolean",
+            "scope": "application",
+            "default": true,
+            "order": 2,
+            "description": "Show Rename in a card's menu."
+          },
+          "entomatical.boardVisibility.generateTitle": {
+            "type": "boolean",
+            "scope": "application",
+            "default": true,
+            "order": 3,
+            "description": "Show Generate title in a card's menu."
+          },
+          "entomatical.boardVisibility.scheduleReset": {
+            "type": "boolean",
+            "scope": "application",
+            "default": true,
+            "order": 4,
+            "description": "Show the shortcut for scheduling a queued card after its usage limit resets."
+          },
+          "entomatical.boardVisibility.createPr": {
+            "type": "boolean",
+            "scope": "application",
+            "default": true,
+            "order": 5,
+            "description": "Show the Create PR shortcut on cards. Finish can still create a pull request."
+          },
+          "entomatical.boardVisibility.writeHandoff": {
+            "type": "boolean",
+            "scope": "application",
+            "default": true,
+            "order": 6,
+            "description": "Show Write handoff in a card's menu."
+          },
+          "entomatical.boardVisibility.handoffContinue": {
+            "type": "boolean",
+            "scope": "application",
+            "default": true,
+            "order": 7,
+            "description": "Show Handoff & switch on cards and in their menus."
+          },
+          "entomatical.boardVisibility.activity": {
+            "type": "boolean",
+            "scope": "application",
+            "default": true,
+            "order": 8,
+            "description": "Show the Activity section (observed activity strip, counts, context usage, todos and touched files) on open cards."
+          },
+          "entomatical.boardVisibility.reviewEvidence": {
+            "type": "boolean",
+            "scope": "application",
+            "default": true,
+            "order": 9,
+            "description": "Show the Review evidence panel (changed files, check receipt, View diff and Merge) on open cards."
+          },
+          "entomatical.boardVisibility.cardUsage": {
+            "type": "boolean",
+            "scope": "application",
+            "default": true,
+            "order": 10,
+            "description": "Show the Usage cost line on open cards."
+          }
+        }
+      },
+      {
+        "title": "Card order",
+        "properties": {
+          "entomatical.cards.order.queued": {
+            "type": "string",
+            "default": "updated",
+            "enum": [
+              "waiting",
+              "updated",
+              "newest",
+              "oldest"
+            ],
+            "enumItemLabels": [
+              "Longest in this column first",
+              "Latest activity first",
+              "Newest card first",
+              "Oldest card first"
+            ],
+            "enumDescriptions": [
+              "The card that entered this column first is at the top.",
+              "The card that changed last is at the top.",
+              "By when the card was made, the newest at the top.",
+              "By when the card was made, the oldest at the top."
+            ],
+            "description": "How the cards in Queued are ordered. Pinned cards stay on top. In Lanes you can also drag a card up or down; picking another order here drops what you dragged.",
+            "order": 1
+          },
+          "entomatical.cards.order.running": {
+            "type": "string",
+            "default": "updated",
+            "enum": [
+              "waiting",
+              "updated",
+              "newest",
+              "oldest"
+            ],
+            "enumItemLabels": [
+              "Longest in this column first",
+              "Latest activity first",
+              "Newest card first",
+              "Oldest card first"
+            ],
+            "enumDescriptions": [
+              "The card that entered this column first is at the top.",
+              "The card that changed last is at the top.",
+              "By when the card was made, the newest at the top.",
+              "By when the card was made, the oldest at the top."
+            ],
+            "description": "How the cards in Running are ordered. Pinned cards stay on top. In Lanes you can also drag a card up or down; picking another order here drops what you dragged.",
+            "order": 2
+          },
+          "entomatical.cards.order.review": {
+            "type": "string",
+            "default": "waiting",
+            "enum": [
+              "waiting",
+              "updated",
+              "newest",
+              "oldest"
+            ],
+            "enumItemLabels": [
+              "Longest in this column first",
+              "Latest activity first",
+              "Newest card first",
+              "Oldest card first"
+            ],
+            "enumDescriptions": [
+              "The card that entered this column first is at the top.",
+              "The card that changed last is at the top.",
+              "By when the card was made, the newest at the top.",
+              "By when the card was made, the oldest at the top."
+            ],
+            "description": "How the cards in Review are ordered. Pinned cards stay on top. In Lanes you can also drag a card up or down; picking another order here drops what you dragged.",
+            "order": 3
+          },
+          "entomatical.cards.order.needsYou": {
+            "type": "string",
+            "default": "waiting",
+            "enum": [
+              "waiting",
+              "updated",
+              "newest",
+              "oldest"
+            ],
+            "enumItemLabels": [
+              "Longest in this column first",
+              "Latest activity first",
+              "Newest card first",
+              "Oldest card first"
+            ],
+            "enumDescriptions": [
+              "The card that entered this column first is at the top.",
+              "The card that changed last is at the top.",
+              "By when the card was made, the newest at the top.",
+              "By when the card was made, the oldest at the top."
+            ],
+            "description": "How the cards in Needs you are ordered. Pinned cards stay on top. In Lanes you can also drag a card up or down; picking another order here drops what you dragged.",
+            "order": 4
+          },
+          "entomatical.cards.order.done": {
+            "type": "string",
+            "default": "updated",
+            "enum": [
+              "waiting",
+              "updated",
+              "newest",
+              "oldest"
+            ],
+            "enumItemLabels": [
+              "Longest in this column first",
+              "Latest activity first",
+              "Newest card first",
+              "Oldest card first"
+            ],
+            "enumDescriptions": [
+              "The card that entered this column first is at the top.",
+              "The card that changed last is at the top.",
+              "By when the card was made, the newest at the top.",
+              "By when the card was made, the oldest at the top."
+            ],
+            "description": "How the cards in Done are ordered. Pinned cards stay on top. In Lanes you can also drag a card up or down; picking another order here drops what you dragged.",
+            "order": 5
           }
         }
       },
@@ -1154,7 +1761,7 @@
             "order": 15
           },
           "entomatical.cards.repeatStopAfter": {
-            "type": "number",
+            "type": "integer",
             "default": 10,
             "minimum": 0,
             "description": "Pause a running card and move it to Needs you after this many identical consecutive tool calls; 0 disables.",
@@ -1339,28 +1946,62 @@
             "order": 5
           }
         }
+      },
+      {
+        "title": "Accounts & Retention",
+        "properties": {
+          "entomatical.accounts.autoFailover": {
+            "type": "boolean",
+            "default": true,
+            "description": "Automatically move a card to the next available account in priority order when it hits a 5-hour or weekly usage limit. Turn off to keep cards on their chosen account and wait for Resume or Switch account.",
+            "order": 1
+          },
+          "entomatical.retention.doneDays": {
+            "type": "integer",
+            "default": 90,
+            "minimum": 0,
+            "maximum": 3650,
+            "description": "Days to keep .entomatical/events logs and helper/review receipts for finished cards before automatic pruning. Set to 0 to disable automatic pruning.",
+            "order": 2
+          }
+        }
       }
     ],
     "menus": {
       "webview/context": [
         {
+          "command": "entomatical.task.resume",
+          "when": "webviewId =~ /^entomatical\\.board/ && webviewSection == 'entomaticalTask' && entomaticalResumeColumn",
+          "group": "entomatical@0"
+        },
+        {
           "command": "entomatical.task.rename",
-          "when": "webviewId =~ /^entomatical\\.board/ && webviewSection == 'entomaticalTask'",
+          "when": "webviewId =~ /^entomatical\\.board/ && webviewSection == 'entomaticalTask' && config.entomatical.boardVisibility.renameCard != false",
           "group": "entomatical@0"
         },
         {
           "command": "entomatical.task.generateTitle",
-          "when": "webviewId =~ /^entomatical\\.board/ && webviewSection == 'entomaticalTask'",
+          "when": "webviewId =~ /^entomatical\\.board/ && webviewSection == 'entomaticalTask' && config.entomatical.boardVisibility.generateTitle != false",
+          "group": "entomatical@1"
+        },
+        {
+          "command": "entomatical.task.viewTranscript",
+          "when": "webviewId =~ /^entomatical\\.board/ && webviewSection == 'entomaticalTask' && entomaticalHasTranscript",
+          "group": "entomatical@1"
+        },
+        {
+          "command": "entomatical.task.reviewDiff",
+          "when": "webviewId =~ /^entomatical\\.board/ && webviewSection == 'entomaticalTask' && entomaticalReviewDiff",
           "group": "entomatical@1"
         },
         {
           "command": "entomatical.task.writeHandoff",
-          "when": "webviewId =~ /^entomatical\\.board/ && webviewSection == 'entomaticalTask' && entomaticalCanAsk",
+          "when": "webviewId =~ /^entomatical\\.board/ && webviewSection == 'entomaticalTask' && entomaticalCanAsk && config.entomatical.boardVisibility.writeHandoff != false",
           "group": "entomatical@2"
         },
         {
           "command": "entomatical.task.handoffContinue",
-          "when": "webviewId =~ /^entomatical\\.board/ && webviewSection == 'entomaticalTask' && entomaticalCanHandoffContinue",
+          "when": "webviewId =~ /^entomatical\\.board/ && webviewSection == 'entomaticalTask' && entomaticalCanHandoffContinue && config.entomatical.boardVisibility.handoffContinue != false",
           "group": "entomatical@2"
         },
         {
@@ -1370,12 +2011,12 @@
         },
         {
           "command": "entomatical.task.asana",
-          "when": "webviewId =~ /^entomatical\\.board/ && webviewSection == 'entomaticalTask' && entomaticalAsana",
+          "when": "webviewId =~ /^entomatical\\.board/ && webviewSection == 'entomaticalTask' && entomaticalAsana && config.entomatical.boardVisibility.contextLinks != false",
           "group": "entomatical@2"
         },
         {
           "command": "entomatical.task.obsidian",
-          "when": "webviewId =~ /^entomatical\\.board/ && webviewSection == 'entomaticalTask' && entomaticalObsidian",
+          "when": "webviewId =~ /^entomatical\\.board/ && webviewSection == 'entomaticalTask' && entomaticalObsidian && config.entomatical.boardVisibility.contextLinks != false",
           "group": "entomatical@2"
         },
         {
@@ -1400,7 +2041,7 @@
         },
         {
           "command": "entomatical.githubCreatePr",
-          "when": "webviewId =~ /^entomatical\\.board/ && webviewSection == 'entomaticalTask' && entomaticalCanCreatePr",
+          "when": "webviewId =~ /^entomatical\\.board/ && webviewSection == 'entomaticalTask' && entomaticalCanCreatePr && config.entomatical.boardVisibility.createPr != false",
           "group": "entomatical@6"
         },
         {
@@ -1439,18 +2080,30 @@
           "group": "entomatical@3"
         },
         {
-          "command": "entomatical.task.makeOrchestrator",
-          "when": "webviewId =~ /^entomatical\\.board/ && webviewSection == 'entomaticalTask' && entomaticalCanOrchestrate",
-          "group": "entomatical@3"
+          "command": "entomatical.featureSettings",
+          "when": "webviewId =~ /^entomatical\\.board/ && entomaticalFeatureSettings",
+          "group": "z_settings@1"
         }
       ],
       "commandPalette": [
+        {
+          "command": "entomatical.task.resume",
+          "when": "false"
+        },
         {
           "command": "entomatical.task.rename",
           "when": "false"
         },
         {
           "command": "entomatical.task.generateTitle",
+          "when": "false"
+        },
+        {
+          "command": "entomatical.task.viewTranscript",
+          "when": "false"
+        },
+        {
+          "command": "entomatical.task.reviewDiff",
           "when": "false"
         },
         {
@@ -1515,10 +2168,6 @@
         },
         {
           "command": "entomatical.task.archiveRun",
-          "when": "false"
-        },
-        {
-          "command": "entomatical.task.makeOrchestrator",
           "when": "false"
         },
         {
@@ -1580,6 +2229,14 @@
         {
           "command": "entomatical.searchCardsInTab",
           "when": "false"
+        },
+        {
+          "command": "entomatical.openPrsInTab",
+          "when": "false"
+        },
+        {
+          "command": "entomatical.featureSettings",
+          "when": "false"
         }
       ],
       "view/title": [
@@ -1589,13 +2246,18 @@
           "group": "navigation@2"
         },
         {
+          "command": "entomatical.openPrs",
+          "when": "view == 'entomatical.board' && config.entomatical.boardVisibility.createPr != false",
+          "group": "navigation@2.5"
+        },
+        {
           "command": "entomatical.openBoardTab",
-          "when": "view == 'entomatical.board'",
+          "when": "view == 'entomatical.board' && config.entomatical.boardVisibility.openBoardTab != false",
           "group": "navigation@3"
         },
         {
           "command": "entomatical.chooseTheme",
-          "when": "view == 'entomatical.board'",
+          "when": "view == 'entomatical.board' && config.entomatical.boardVisibility.theme != false",
           "group": "navigation@4"
         },
         {
@@ -1611,8 +2273,13 @@
           "group": "navigation@2"
         },
         {
+          "command": "entomatical.openPrsInTab",
+          "when": "activeWebviewPanelId == 'entomatical.boardTab' && config.entomatical.boardVisibility.createPr != false",
+          "group": "navigation@2.5"
+        },
+        {
           "command": "entomatical.chooseTheme",
-          "when": "activeWebviewPanelId == 'entomatical.boardTab'",
+          "when": "activeWebviewPanelId == 'entomatical.boardTab' && config.entomatical.boardVisibility.theme != false",
           "group": "navigation@3"
         },
         {
@@ -1628,13 +2295,8 @@
     "watch": "tsc -p . --watch",
     "build:wrapper": "pwsh -NoProfile -File wrapper/build.ps1",
     "package": "node tools/package.js",
-    "package:linux": "node tools/package.js --os linux",
-    "package:windows": "node tools/package.js --os windows",
     "vsix-check": "node tools/vsix-check.js",
-    "install-global": "npm run package:windows && code --install-extension dist/entomatical-windows.vsix --force",
-    "install-linux": "npm run package:linux && ${ENTOMATICAL_EDITOR:-codium} --install-extension dist/entomatical-linux.vsix --force",
-    "install-marketplace:windows": "code --install-extension r-spring.entomatical",
-    "install-marketplace:linux": "${ENTOMATICAL_EDITOR:-codium} --install-extension r-spring.entomatical"
+    "install-release": "node -e \"const e=process.env.ENTOMATICAL_EDITOR||(process.platform==='win32'?'code':'codium');require('child_process').execSync(e+' --install-extension r-spring.entomatical --force',{stdio:'inherit'})\""
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

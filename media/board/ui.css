@@ -1,68 +1,37 @@
-/* Entomatical board, shared pieces (media/board/ui.js): tokens, resets, buttons, status colours, chips, ages, meters, group heads,
-   filter chips and the card summaries. Ported from the four-looks mock (docs/ui-critique/four-looks.html), its fixed colours
-   replaced by VS Code theme variables, so the board follows the user's theme. */
-
-/* Tokens on body, not .vs: the action menu is a body child outside the board and uses them too.
-   Only the tokens that differ between the side bar and the editor tab sit on .vs, by its data-mode. */
 body {
   --side: var(--vscode-sideBar-background, var(--vscode-editor-background));
   --editor: var(--vscode-editor-background);
   --raise: var(--vscode-editorWidget-background, var(--surface));
   --card-side: color-mix(in srgb, var(--vscode-foreground) 6%, var(--side));
   --card-ed: color-mix(in srgb, var(--vscode-foreground) 4%, var(--editor));
-  --fg: var(--text);
-  --strong: var(--vscode-editor-foreground, var(--text));
-  --muted: var(--text-muted);
+  --fg: var(--text); --strong: var(--vscode-editor-foreground, var(--text)); --muted: var(--text-muted);
   --hair: color-mix(in srgb, var(--vscode-foreground) 10%, transparent);
   --hair2: color-mix(in srgb, var(--vscode-foreground) 20%, transparent);
   --sec: color-mix(in srgb, var(--vscode-foreground) 8%, transparent);
   --sec-b: color-mix(in srgb, var(--vscode-foreground) 22%, transparent);
   --track: color-mix(in srgb, var(--vscode-foreground) 14%, transparent);
-  --input: var(--vscode-input-background);
-  --inb: var(--vscode-input-border, var(--hair2));
-  --btn: var(--vscode-button-background);
-  --btn-fg: var(--vscode-button-foreground);
-  --btn-hover: var(--vscode-button-hoverBackground);
-  --accent: var(--btn);
-  --focus: var(--vscode-focusBorder);
-  --link: var(--vscode-textLink-foreground);
+  --input: var(--vscode-input-background); --inb: var(--vscode-input-border, var(--hair2));
+  --btn: var(--vscode-button-background); --btn-fg: var(--vscode-button-foreground); --btn-hover: var(--vscode-button-hoverBackground);
+  --accent: var(--btn); --focus: var(--vscode-focusBorder); --link: var(--vscode-textLink-foreground);
   --selbg: color-mix(in srgb, var(--vscode-focusBorder) 16%, transparent);
-  --code: var(--vscode-textCodeBlock-background);
-  --shadow: var(--vscode-widget-shadow, rgba(0, 0, 0, .36));
-  /* Status palette (F52): matches media/board.css so every look speaks the original colours:
-     Needs you = orange, Review = green, Running = blue, Queued = grey, Done = muted. */
-  --needs: var(--status-needs-input);
-  --review: var(--status-review);
-  --running: var(--status-running);
-  --queued: var(--status-queued);
-  --done: var(--status-done);
-  --err: var(--vscode-errorForeground);
-  --meter-ok: var(--vscode-charts-green, #3fa95a);
-  --meter-warn: var(--vscode-charts-yellow, #cca700);
-  --meter-hot: var(--vscode-errorForeground, #f14c4c);
-  /* Bypass permissions (7 December 2026): a light red, pinker than Claude's orange and the amber of Needs you, so none is taken for another. */
-  --bypass: #ff7f8a;
-  --font-ui: var(--vscode-font-family);
-  --font-mono: var(--vscode-editor-font-family);
+  --code: var(--vscode-textCodeBlock-background); --shadow: var(--vscode-widget-shadow, rgba(0, 0, 0, .36));
+  --needs: var(--status-needs-input); --review: var(--status-review); --running: var(--status-running);
+  --queued: var(--status-queued); --done: var(--status-done); --err: var(--vscode-errorForeground);
+  --meter-ok: var(--vscode-charts-green, #3fa95a); --meter-warn: var(--vscode-charts-yellow, #cca700);
+  --meter-hot: var(--vscode-errorForeground, #f14c4c); --bypass: #ff7f8a;
+  --font-ui: var(--vscode-font-family); --font-mono: var(--vscode-editor-font-family);
 }
-/* Light themes: darken warm/traffic-light tones toward readable contrast on light backgrounds. */
 body.vscode-light {
   --needs: color-mix(in srgb, var(--vscode-charts-orange, #d18616) 65%, var(--strong));
-  --meter-ok: #1a7f37;
-  --meter-warn: #9a6700;
-  --meter-hot: var(--vscode-errorForeground, #cf222e);
-  --bypass: #c4314b;
+  --meter-ok: #1a7f37; --meter-warn: #9a6700; --meter-hot: var(--vscode-errorForeground, #cf222e); --bypass: #c4314b;
 }
 .vs[data-mode="narrow"] { --bg: var(--side); --card: var(--card-side); --pad: 8px; }
 .vs[data-mode="wide"] { --bg: var(--editor); --card: var(--card-ed); --pad: 10px; }
-/* High contrast: no fills and no tints. Filled pieces get a border instead (below), and hover an outline. On body with the other
-   tokens, so the pieces outside .vs follow it too. */
 body:is(.vscode-high-contrast, .vscode-high-contrast-light) {
   --hair: var(--vscode-contrastBorder); --hair2: var(--vscode-contrastBorder);
   --card-side: transparent; --card-ed: transparent; --sec: transparent; --selbg: transparent; --track: transparent;
 }
 
-/* Resets. media/board.css still styles every h3 small and upper-case; the board's headings undo that here. */
 .vs * { min-width: 0; }
 .vs :where(h2, h3) { margin: 0; text-transform: none; letter-spacing: normal; }
 .vs :where(.kids, .srows, .rows, .dense, .ib-nav) { list-style: none; margin: 0; padding: 0; }
@@ -71,13 +40,12 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) {
 
 .vs .ic { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.4; stroke-linecap: round; stroke-linejoin: round; }
 .vs .spin { animation: rot 1.4s linear infinite; }
+.vs .s-running .spin { animation-duration: 7s; }
+body.page-hidden .vs .spin { animation-play-state: paused; }
 .vs .vh { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .vs .sp { flex: 1; }
 .vs kbd { font: 11px var(--font-mono); padding: 1px 5px; border: 1px solid var(--hair2); border-radius: 3px; color: var(--muted); }
 
-/* Buttons. The global button rules of media/board.css still reach every button here, so each class below sets again every property
-   they set, and the kinds use two classes (.b.b-pri) to win over button.primary:hover and button.danger:hover whatever order the
-   stylesheets load in. A label wider than its row wraps inside the button instead of pushing past the edge. */
 .vs .b { display: inline-flex; align-items: center; justify-content: center; gap: 4px; min-height: 24px; max-width: 100%; box-sizing: border-box;
   padding: 2px 6px; border: 1px solid transparent; border-radius: 4px; background: none; color: var(--fg); cursor: pointer;
   font: inherit; font-size: 13px; font-weight: 500; line-height: 18px; text-align: center; flex: none; }
@@ -93,7 +61,7 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) {
 .vs .b.b-warn:enabled:hover { background: color-mix(in srgb, var(--needs) 12%, transparent); }
 .vs .b.b-ico { width: 24px; padding: 0; }
 .vs .b:disabled { opacity: .5; cursor: default; }
-/* A main button and its arrow (helpers.js withArrow): one shape, the arrow 24 px wide, a thin line between them. */
+
 .vs .split { display: inline-flex; flex: none; max-width: 100%; }
 .vs .split > .b:not(:last-child) { border-top-right-radius: 0; border-bottom-right-radius: 0; }
 .vs .split > .b.split-arrow { width: 24px; padding: 0; margin-left: -1px; border-top-left-radius: 0; border-bottom-left-radius: 0; }
@@ -102,25 +70,19 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) {
 .vs .lnk { min-height: 0; padding: 0; border: 0; border-radius: 0; background: none; color: var(--link); cursor: pointer;
   font: inherit; text-decoration: underline; text-underline-offset: 2px; }
 .vs .lnk:hover { text-decoration-thickness: 2px; }
-/* Every New task button (Lanes' Task pill, Inbox, Table, Focus's dock, the empty board) and Add task share one look: the shiny primary
-   button with a faint golden edge that slowly breathes (9 December 2026). The class is repeated to outweigh .b.b-pri, .newbar
-   and .task-pill whatever order the stylesheets load in; radius is left to each (Add task's split keeps its flat side). */
+
 .vs :where(.task-btn) { border-radius: 4px; }
 .vs .task-btn.task-btn.task-btn { --gold: #e3b341; display: inline-flex; align-items: center; justify-content: center; gap: 4px; min-height: 24px;
   box-sizing: border-box; padding: 2px 8px; border: 1px solid color-mix(in srgb, var(--gold) 50%, var(--btn));
   background: linear-gradient(180deg, color-mix(in srgb, var(--btn) 80%, white 20%), var(--btn)); color: var(--btn-fg); cursor: pointer;
-  font: inherit; font-size: 13px; font-weight: 600; line-height: 18px; white-space: nowrap; animation: task-glow 3.2s ease-in-out infinite; }
+  font: inherit; font-size: 13px; font-weight: 600; line-height: 18px; white-space: nowrap;
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / .2), 0 0 0 0.5px rgb(227 179 65 / .45), 0 0 4px rgb(227 179 65 / .3); }
 .vs .task-btn.task-btn.task-btn:enabled:hover { background: linear-gradient(180deg, color-mix(in srgb, var(--btn-hover) 75%, white 25%), var(--btn-hover)); }
-@keyframes task-glow {
-  0%, 100% { box-shadow: inset 0 1px 0 rgb(255 255 255 / .2), 0 0 0 0.5px rgb(227 179 65 / .3), 0 0 3px rgb(227 179 65 / .2); }
-  50% { box-shadow: inset 0 1px 0 rgb(255 255 255 / .2), 0 0 0 0.5px rgb(227 179 65 / .6), 0 0 6px rgb(227 179 65 / .4); }
+@media (prefers-reduced-motion: reduce) {
+  .vs .spin { animation: none; }
 }
-@media (prefers-reduced-motion: reduce) { .vs .task-btn.task-btn.task-btn { animation: none;
-  box-shadow: inset 0 1px 0 rgb(255 255 255 / .2), 0 0 0 0.5px rgb(227 179 65 / .45), 0 0 4px rgb(227 179 65 / .3); } }
-body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .task-btn.task-btn.task-btn { animation: none; box-shadow: none;
-  background: var(--btn); border-color: var(--vscode-contrastBorder); }
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .task-btn.task-btn.task-btn { box-shadow: none; background: var(--btn); border-color: var(--vscode-contrastBorder); }
 
-/* Status, provider and level colours: status sets --c, provider sets --p, which the pieces inside read. */
 .vs :is(.s-needs, [data-status="needs-input"]) { --c: var(--needs); }
 .vs :is(.s-review, [data-status="review"]) { --c: var(--review); }
 .vs :is(.s-running, [data-status="running"]) { --c: var(--running); }
@@ -137,8 +99,6 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .task-btn.task-b
   font-size: 12px; font-weight: 600; color: var(--c); background: color-mix(in srgb, var(--c) 15%, transparent); white-space: nowrap; flex: none; }
 .vs .sti { display: inline-flex; color: var(--c); flex: none; }
 
-/* Chips replace media/board.css's .chip look. In a tile (below) or a table row a chip keeps to one line and ends in an ellipsis,
-   its tooltip holding the whole text (ui.js chipEl, titledChips); elsewhere a chip wider than its row wraps inside itself. */
 .vs .chip { display: inline-flex; align-items: center; gap: 4px; min-height: 20px; max-width: 100%; box-sizing: border-box; padding: 0 6px;
   border: 1px solid var(--hair2); border-radius: 4px; background: none; color: var(--fg); font-size: 12px; line-height: 16px; flex: none; }
 .vs .chip.warn { color: var(--needs); border-color: color-mix(in srgb, var(--needs) 50%, transparent); }
@@ -147,13 +107,10 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .task-btn.task-b
 .vs .agent-tag { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; font-size: 12px; color: var(--muted); white-space: nowrap; flex: none; }
 .vs .agent-tag > :not(.pb) { overflow: hidden; text-overflow: ellipsis; }
 .vs .pb { display: inline-grid; place-items: center; width: 16px; height: 16px; box-sizing: border-box; border-radius: 3px;
-  background: color-mix(in srgb, var(--p, var(--fg)) 16%, transparent);
-  border: 1px solid color-mix(in srgb, var(--p, var(--hair2)) 60%, transparent);
+  background: color-mix(in srgb, var(--p, var(--fg)) 16%, transparent); border: 1px solid color-mix(in srgb, var(--p, var(--hair2)) 60%, transparent);
   font-size: 10px; font-weight: 700; color: var(--p, var(--fg)); flex: none; }
-.vs .provider-name { color: var(--p, var(--fg)); font-weight: 600; }
-/* The model in the agent line is the provider's too (7 December 2026: anything that names Claude is orange). */
-.vs .provider-model { color: var(--p, var(--fg)); }
-/* Compact agent colour key (F166): shows all four providers in their configured colours; clicking opens entomatical.agentColors in Settings. */
+.vs :is(.provider-name, .provider-model) { color: var(--p, var(--fg)); }
+.vs .provider-name { font-weight: 600; }
 .vs .agent-key { display: inline-flex; flex-wrap: wrap; align-items: center; align-self: flex-start; gap: 4px 8px; max-width: 100%; min-height: 22px;
   margin: 0; padding: 2px 4px; border: 1px solid transparent; border-radius: 4px; background: none; color: var(--muted); cursor: pointer; font: inherit; font-size: 11px; line-height: 16px; }
 .vs .agent-key:hover { background: var(--sec); border-color: var(--hair); }
@@ -165,25 +122,31 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .task-btn.task-b
 .vs .count { min-width: 20px; box-sizing: border-box; padding: 0 6px; border-radius: 9px; background: var(--sec); color: var(--muted);
   font-size: 12px; font-weight: 600; line-height: 18px; text-align: center; flex: none; }
 
-/* The one status line: a single line, cut with an ellipsis (its tooltip has all of it). */
 .vs .ln { display: flex; align-items: center; gap: 6px; margin: 0; font-size: 13px; color: var(--fg); }
 .vs .ln > span:last-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .vs .ln.warn { color: var(--needs); }
 .vs .ln.err { color: var(--err); }
 .vs .ln.plain { color: var(--muted); }
 .vs .ln.live > span:last-child { font-family: var(--font-mono); font-size: 12px; }
+.vs .goal-mark { display: inline-flex; gap: 3px; align-items: center; flex: none; color: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.vs .goal-mark[data-phase="active"] { color: var(--accent); }
+.vs .goal-mark meter { width: 32px; height: 10px; }
+.vs .goal-mark[data-phase="paused"], .vs .goal-mark[data-phase="blocked"] { color: var(--needs); }
+.vs .goal-mark .b.b-ico { min-width: 18px; width: 18px; height: 18px; min-height: 18px; padding: 0; color: inherit; }
+.vs .goal-details { overflow-wrap: anywhere; font-size: 12px; }
+.vs .goal-details .goal-mark { white-space: normal; flex-wrap: wrap; }
+.vs .kids > li:has(.goal-mark) { display: flex; align-items: center; padding-right: 4px; }
+.vs .kids .k-open { min-width: 0; }
 
 .vs .meter { display: inline-block; width: 36px; height: 6px; border-radius: 3px; background: var(--track); overflow: hidden; flex: none; }
 .vs .meter > i { display: block; height: 100%; border-radius: 3px; background: var(--c); }
 .vs .meter > i[data-zero] { min-width: 3px; }
-
 .vs .none { margin: 0; padding: 6px 0; color: var(--muted); }
 .vs .empty { margin: auto; display: flex; flex-direction: column; align-items: center; gap: 6px; text-align: center; padding: 20px 12px; max-width: 360px; }
 .vs .empty h3 { font-size: 16px; font-weight: 600; color: var(--strong); }
 .vs .empty p { margin: 0; color: var(--muted); }
 .vs .empty .acts { justify-content: center; margin-top: 6px; }
 
-/* Filter chips wrap onto a second line in a narrow panel rather than scroll sideways out of sight. */
 .vs .fchips { display: flex; flex-wrap: wrap; gap: 4px; flex: none; }
 .vs .fc { display: inline-flex; align-items: center; gap: 4px; min-height: 24px; box-sizing: border-box; padding: 2px 6px; border: 1px solid var(--hair2);
   border-radius: 12px; background: none; color: var(--fg); cursor: pointer; font: inherit; font-size: 12px; white-space: nowrap; flex: none; }
@@ -204,37 +167,27 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .task-btn.task-b
   background: none; color: inherit; cursor: pointer; font: inherit; text-align: left; }
 .vs .grp-btn:hover { background: var(--sec); }
 
-/* The top row and its New task bar. The row wraps in a very narrow panel instead of squeezing the bar to nothing. */
 .vs .l-top { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 .vs[data-mode="narrow"] .l-top { gap: 4px; }
 .vs .newbar { flex: 0 0 auto; display: inline-flex; align-items: center; gap: 4px; min-height: 24px; box-sizing: border-box; padding: 2px 6px;
-  border: 1px solid var(--inb); border-radius: 4px; background: var(--input); color: var(--fg); cursor: pointer;
-  font: inherit; font-weight: 500; text-align: left; white-space: nowrap; }
+  border: 1px solid var(--inb); border-radius: 4px; background: var(--input); color: var(--fg); cursor: pointer; font: inherit; font-weight: 500; text-align: left; white-space: nowrap; }
 .vs .newbar:hover { background: var(--sec); color: var(--strong); }
 .vs .newbar > span { overflow: hidden; text-overflow: ellipsis; }
 
-/* Tiles (Lanes). F52 skin: 3 px left stripe in status colour, 2 px top edge in provider colour, Needs you tint/title, Done muted title. */
 .vs .tile { position: relative; display: flex; flex-direction: column; gap: 5px; padding: 8px 10px; background: var(--card); border: 1px solid var(--hair);
-  border-radius: 6px; overflow: hidden; cursor: pointer; contain: layout style; content-visibility: auto; contain-intrinsic-size: auto 130px; }
-.vs .tile { border-left: 3px solid var(--c); }
-.vs .tile::before { content: ""; position: absolute; top: 0; left: 0; right: 0; height: 2px; background: var(--p); pointer-events: none; }
-.vs .tile:hover { border-color: var(--hair2); }
-.vs .tile:hover { border-left-color: var(--c); }
-.vs .tile.on { border-color: var(--focus); box-shadow: 0 0 0 1px var(--focus); }
-.vs .tile.on { border-left-color: var(--c); }
+  border-left: 3px solid var(--c); border-radius: 6px; overflow: hidden; cursor: pointer; contain: layout style; content-visibility: auto; contain-intrinsic-size: auto 130px; }
+.vs :is(.tile, .srow)::before { content: ""; position: absolute; top: 0; left: 0; right: 0; height: 2px; background: var(--p); pointer-events: none; }
+.vs .tile:hover { border-color: var(--hair2); border-left-color: var(--c); }
+.vs .tile.on { border-color: var(--focus); border-left-color: var(--c); box-shadow: 0 0 0 1px var(--focus); }
 .vs .tile.s-needs { background: color-mix(in srgb, var(--needs) 8%, var(--card)); }
-.vs .tile.s-needs .tt { color: var(--needs); }
-.vs .tile.s-done .tt { color: var(--muted); font-weight: 500; }
+.vs :is(.tile, .srow).s-needs .tt { color: var(--needs); }
+.vs :is(.tile, .srow).s-done .tt { color: var(--muted); font-weight: 500; }
 .vs .t-h { display: flex; gap: 8px; align-items: baseline; justify-content: space-between; }
 .vs .tt { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; min-height: 0; padding: 0; border: 0; border-radius: 0;
   background: none; color: var(--strong); cursor: pointer; font: inherit; font-size: 14px; font-weight: 600; line-height: 1.3; text-align: left; }
 .vs .t-m { display: flex; flex-wrap: wrap; gap: 4px 6px; align-items: center; }
 .vs .acts { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
-/* Stop and More stay together at the right end, also when the row wraps. In a row narrower than the two of them
-   (a 180 px Focus hero), More drops below Stop at the right instead of sticking out of the row. */
-.vs .acts-end { display: inline-flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; align-items: center; margin-left: auto; flex: none;
-  max-width: 100%; }
-/* In a tile a chip keeps to one line and ends in an ellipsis when the tile is narrower; the full card shows it whole. */
+.vs .acts-end { display: inline-flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px; align-items: center; margin-left: auto; flex: none; max-width: 100%; }
 .vs .t-m .chip:not(details) { display: inline-block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; line-height: 18px; }
 .vs .t-m .chip:not(details) > .ic { vertical-align: top; margin: 1px 4px 0 0; }
 .vs .kids { display: flex; flex-direction: column; border: 1px solid var(--hair); border-radius: 4px; overflow: hidden; }
@@ -246,18 +199,13 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .task-btn.task-b
 .vs .k-t { flex: 1; color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .vs .k-s { color: var(--c); font-weight: 600; white-space: nowrap; flex: none; }
 
-/* List rows (Inbox, Focus, Table narrow, a card's run section). F52 skin: 3 px status stripe on left, 2 px provider edge on top. */
-.vs .srow { position: relative; display: flex; gap: 8px; padding: 6px 10px; border-left: 3px solid transparent; cursor: pointer;
+.vs .srow { position: relative; display: flex; gap: 8px; padding: 6px 10px; border-left: 3px solid var(--c); cursor: pointer;
   contain: layout style; content-visibility: auto; contain-intrinsic-size: auto 56px; }
-.vs .srow { border-left-color: var(--c); }
-.vs .srow::before { content: ""; position: absolute; top: 0; left: 0; right: 0; height: 2px; background: var(--p); pointer-events: none; }
 .vs .srow:hover { background: var(--sec); }
 .vs .srow.on { background: var(--selbg); border-left-color: var(--c); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--focus) 55%, transparent); }
 .vs .srow.s-needs { background: color-mix(in srgb, var(--needs) 8%, transparent); }
 .vs .srow.s-needs:hover { background: color-mix(in srgb, var(--needs) 14%, transparent); }
 .vs .srow.s-needs.on { background: color-mix(in srgb, var(--needs) 12%, var(--selbg)); }
-.vs .srow.s-needs .tt { color: var(--needs); }
-.vs .srow.s-done .tt { color: var(--muted); font-weight: 500; }
 .vs .srow > .sti { margin-top: 1px; }
 .vs .row-m { flex: 1; display: flex; flex-direction: column; gap: 2px; }
 .vs .row-t { display: flex; gap: 6px; align-items: baseline; justify-content: space-between; }
@@ -272,7 +220,6 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .task-btn.task-b
 .vs .rows > .srow + .srow { border-top: 1px solid var(--hair); }
 .vs .rows > .srow.kid { padding-left: 30px; }
 
-/* High contrast, the pieces: borders where the fills were, a dashed outline on hover, a solid one on the selected summary. */
 body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs :is(.b-pri, .b-sec) { border-color: var(--vscode-contrastBorder); }
 body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .b-danger { border-color: var(--err); }
 body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .b-warn { border-color: var(--needs); }
@@ -292,10 +239,6 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs :is(.b, .fc, .gr
 body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs :is(.tile, .srow):hover { outline: 1px dashed var(--vscode-contrastActiveBorder); outline-offset: -1px; }
 body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs :is(.tile, .srow).on { outline: 1px solid var(--vscode-contrastActiveBorder); outline-offset: -1px; }
 
-@media (prefers-reduced-motion: reduce) {
-  .vs .spin { animation: none; }
-}
-/* FR-04 pin indicator on summaries (without altering F52 status/provider skins). */
 .vs .pin-mark { display: inline-flex; align-items: center; color: var(--muted); flex: none; }
 .vs .pin-mark .ic { width: 13px; height: 13px; }
 .vs .fc-stale { --c: var(--needs); }

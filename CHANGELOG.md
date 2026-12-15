@@ -4,6 +4,34 @@ Source changes are listed below. Check [GitHub Releases](https://github.com/r-sp
 
 ## Unreleased
 
+- **Global Focus Board command (`entomatical.focusBoard`)**: Press `Ctrl+Alt+E` (`Cmd+Alt+E` on macOS) or run *Entomatical: Focus Board* from any tab to focus the board for immediate `j`/`k` navigation (F200).
+- **Codex & Grok automatic usage-limit failover**: Multi-account Codex and Grok cards automatically fall back to the next non-limited priority account instead of waiting an hour (F201).
+- **Deterministic Finish push-race retry**: Transient `cannot lock ref` / `atomic push failed` push races automatically fetch, merge cleanly, and retry without spawning an agent or opening a premature PR (F202).
+- **Stale-window reload banner**: Shows a dismissible `Newer version vX.Y.Z installed` banner with **Reload window** when a newer build is installed on disk (F203).
+- **Context-budget Handoff link**: Warm/hot context meters (`>=65%` or `>=100k` tokens) on active cards now include an inline **Handoff & switch** button (F204).
+- **Zero-LLM duplicate-work warning (`FR-09`)**: Alerts in the New task composer (with an **Open card** jump) and on `board.js add` / `new-task` when a draft overlaps an active card's feature ID, path, or title without blocking Start (F205).
+- **New card from selection**: Highlighting reply or prompt text on an open card offers **New card from selection** beside Copy-on-select to prefill a fresh subtask without auto-starting (F206).
+- **Plain-word Timeline & open-todos cue**: Timelines translate tool calls into plain words (`running tests (pass)`), fold consecutive identical events (`Read ×6`), and flag Review cards that stopped with unchecked agent todos (F207).
+- **Live-line heartbeat & subagent progress**: Running card live lines show elapsed command time, last-output age (`cmd 4m12s · output 3s ago`), and `N/M subagents` progress ticking in place every second (F208).
+- **Position-locked Live Lanes & Review Rounds**: Hovering a Lanes column holds background reorders until released, and an opt-in **Freeze batch** toggle holds newly arrived Needs you/Review cards for **Next round** (F209).
+- **Full Antigravity prompt, reply & tool capture**: Antigravity conversations extract structured prompts, tool calls, errors, and final replies into `.entomatical/events/<id>.jsonl` and `.entomatical/index/cards.jsonl` for Activity strips and `board.js search` (F210).
+- **Native subagent child cards for all providers**: Passive native subagent child-card tracking now covers Codex, Grok, and Antigravity alongside Claude, and error/limit-ended subagents settle cleanly out of Running (F211).
+- **Visible in-card terminals for board-run Grok & Antigravity**: Delegated child and plan-step cards on Grok and Antigravity run in visible in-card terminals with Stop, input, and Resume, retiring unattended hidden ACP runs (F212).
+- **Account limit burn-rate ETA**: The Accounts popover displays an inline `runs out ~HH:MM` estimate beside usage meters burning fast (`>=20%` used, positive slope, before reset) with zero model calls (F213).
+- **Zero-token Handoff extraction & indexing**: Load handoff extracts `## Handoff prompt` and referenced paths when present, and `board.js search` / F180 prompt buttons index `docs/handoffs/*.md` (F214).
+- **Read-only transcript viewer tab**: Open Review and Done cards offer **View transcript** to inspect saved `.jsonl` or event-log turns in a read-only editor tab without spawning or resuming a session (F215).
+- **Opt-in diff review action**: Review cards offer **Review diff with…** in the card menu to open a standalone visible read-only card scoped to the branch's `git diff` on any account and model (F216).
+- **Public-release hardening**: Launch/API billing and past-due subscription failures surface actionable notices instead of raw exit codes, settings cover automatic account failover (`entomatical.accounts.autoFailover`) and retention pruning (`entomatical.retention.doneDays`), and public export CI runs a clean-`HOME` smoke check (F217).
+- **Card order** has its own group in Settings: a drop-down per column with Longest in this column first (Review and Needs you start on it), Latest activity first, Newest card first and Oldest card first (F197).
+- Lanes: **drag a card up or down** to put it where you want it, or press Alt with an arrow key. A button in the column heading undoes it (F197).
+- Lanes: **resize any card** by its bottom edge, a column by the gap beside it, and the open card by its left edge. A taller card shows more of its newest answer. Double-click an edge for the automatic size (F197).
+- **Conversations open with your other tabs.** A Claude Code, Codex or Antigravity conversation opens in the editor group that holds your other conversation tabs, instead of sometimes making a new group on the right. Settings › Entomatical › Tabs changes it for each provider (F196).
+- **Any card delegates, on any runtime.** `board.js add` opens a subtask with any provider, model, effort and account, from any card; a subtask may open its own. A child's permission is never wider than its parent's, and only the cards above a subtask control it. Only a primary card (one with no parent) acts on other cards (F189, F193).
+- **`board.js new-task`** is the Add task form for a card: a separate card that stands on its own, named when untitled, with `--plan-first`, `--handoff F` and `--attach a,b` (F193).
+- **`board.js run-plan <plan.json>`** is Run a plan…: `--setup F.json` takes the setup screen's fields and `--preview` shows what Run would make without running (F193).
+- `entomatical.orchestrator.caps` lists each cap in Settings; the default `total` is 100 (was 600).
+- The approval card scrolls through the submitted plan to **Approve**. Refreshing the same proposal keeps it open at the line you were reading.
+
 ## 0.11.0
 
 ### Changed

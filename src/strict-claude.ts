@@ -8,10 +8,10 @@
 // So only a manifest of MCP servers can be enforced; a skill or plugin in it is refused. Whether the CLI really honours all three is
 // what the dev-host probe checks (docs/evidence/capability-profiles-gap-closure/strict-terminal-probe.md); until then nothing but a
 // developer host uses this.
-import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import { claudeMcpPolicy, samePath, type Inventory, type Item } from "./profiles";
+import { readJson } from "./util";
 
 export interface StrictClaude { args: string[]; enabledPlugins: Record<string, boolean>; mcpConfig: { mcpServers: Record<string, unknown> }; copiedDefinitions: string[] }
 
@@ -19,7 +19,7 @@ export interface StrictClaude { args: string[]; enabledPlugins: Record<string, b
  * it is a security default that seats itself only under managed settings or a Team or Enterprise organization. */
 const BUILTIN_PLUGINS = ["easel@builtin", "plugin-authoring@builtin"];
 
-const readJson = (f: string): Record<string, unknown> | undefined => { try { return JSON.parse(fs.readFileSync(f, "utf8")); } catch { return undefined; } };
+const readObj = (f: string): Record<string, unknown> | undefined => { const v = readJson<unknown>(f, undefined); return v && typeof v === "object" && !Array.isArray(v) ? v as Record<string, unknown> : undefined; };
 const servers = (o: unknown): Record<string, unknown> => o && typeof o === "object" && !Array.isArray(o) ? o as Record<string, unknown> : {};
 
 /** Whether an MCP server definition carries env or headers (copied into the mode-0600 per-launch file by default). */
@@ -30,13 +30,6 @@ export function serverHasEnvOrHeaders(def: unknown): boolean {
   return nonEmpty(o.env) || nonEmpty(o.headers);
 }
 
-/** Where a selected MCP server is defined, in the CLI's order of precedence: local (this folder in .claude.json), project (.mcp.json), user. */
-export function mcpDefinition(id: string, configDir: string, cwd: string, platform: string = process.platform): unknown {
-  const state = readJson(configDir ? path.join(configDir, ".claude.json") : path.join(os.homedir(), ".claude.json")) ?? {};
-  for (const [k, p] of Object.entries(servers(state.projects))) if (samePath(k, cwd, platform) && servers((p as { mcpServers?: unknown })?.mcpServers)[id]) return servers((p as { mcpServers?: unknown }).mcpServers)[id];
-  return servers(readJson(path.join(cwd, ".mcp.json"))?.mcpServers)[id] ?? servers(state.mcpServers)[id];
-}
-
 /**
  * The recipe for a strict manifest, or why it cannot be enforced. mcpFile is where the caller writes mcpConfig (named in the args).
  */
@@ -45,12 +38,12 @@ export function strictClaude(items: Item[], inv: Inventory, configDir: string, c
   if (other.length) return `this launch recipe enforces only MCP servers; ${other.map((i) => `${i.kind} ${i.id}`).join(", ")} cannot be selected alone (--disable-slash-commands turns off every skill)`;
   // Read .claude.json and .mcp.json once per launch instead of once per selected MCP server.
   const dir = configDir || path.join(os.homedir(), ".claude");
-  const state = items.length ? (readJson(configDir ? path.join(configDir, ".claude.json") : path.join(os.homedir(), ".claude.json")) ?? {}) : {};
+  const state = items.length ? (readObj(configDir ? path.join(configDir, ".claude.json") : path.join(os.homedir(), ".claude.json")) ?? {}) : {};
   const policy = items.length ? claudeMcpPolicy(dir, cwd, state, platform) : undefined;
   const projectEntries = items.length
     ? Object.entries(servers(state.projects)).filter(([k]) => samePath(k, cwd, platform)).map(([, p]) => servers((p as { mcpServers?: unknown })?.mcpServers))
     : [];
-  const cwdServers = items.length ? servers(readJson(path.join(cwd, ".mcp.json"))?.mcpServers) : {};
+  const cwdServers = items.length ? servers(readObj(path.join(cwd, ".mcp.json"))?.mcpServers) : {};
   const userServers = servers(state.mcpServers);
   const mcpServers: Record<string, unknown> = {};
   const copiedDefinitions: string[] = [];

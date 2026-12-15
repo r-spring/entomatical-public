@@ -1,18 +1,10 @@
-/* Stage 1 of the shared UI style contract: tokens, a status palette, stripes, button weights, hierarchy by colour.
-   Everything builds on VS Code's theme variables, so the board follows the user's theme; the few own colours have a
-   light-theme variant and step aside in high contrast. */
-
-/* Tokens: one spacing scale, three type sizes. */
 :root {
   --s1: 4px; --s2: 8px; --s3: 12px; --s4: 16px;
   --fs-small: 11px; --fs-base: var(--vscode-font-size); --fs-title: 13px;
-  --text: var(--vscode-foreground);
-  --text-muted: var(--vscode-descriptionForeground);
+  --text: var(--vscode-foreground); --text-muted: var(--vscode-descriptionForeground);
   --line: var(--vscode-widget-border, var(--vscode-panel-border, transparent));
-  --surface: var(--vscode-editorWidget-background);
-  --radius: 4px;
+  --surface: var(--vscode-editorWidget-background); --radius: 4px;
 }
-/* Status palette: --vscode-charts-* exist in every theme and are made for exactly this. */
 body {
   --status-queued: var(--vscode-descriptionForeground);
   --status-running: var(--vscode-charts-blue, #3794ff);
@@ -20,27 +12,20 @@ body {
   --status-review: var(--vscode-charts-green, #89d185);
   --status-done: var(--vscode-disabledForeground, var(--vscode-descriptionForeground));
   --claude-color: #d97757; --codex-color: #4fa8ff; --grok-color: #3fa95a; --antigravity-color: #b392f0;
+  padding: var(--s2); font-family: var(--vscode-font-family); font-size: var(--fs-base); color: var(--text); overflow-wrap: anywhere;
 }
-/* Provider colours (25 November 2026): Claude orange, Codex blue, Grok dark green, Antigravity purple; darker on light themes so each stays readable (about 5:1 or better). */
 body.vscode-light { --claude-color: #b5512a; --codex-color: #0069a8; --grok-color: #1a7f37; --antigravity-color: #7e4fc9; }
 
-/* overflow-wrap is inherited: a path or an identifier with no spaces breaks where it must, in every card line, chip, button and summary,
-   instead of being cut at the card's edge or widening the panel (13 November 2026, measured from 180 px to 1400 px). */
-body { padding: var(--s2); font-family: var(--vscode-font-family); font-size: var(--fs-base); color: var(--text); overflow-wrap: anywhere; }
 input, textarea, select { width: 100%; box-sizing: border-box; margin-bottom: var(--s1); padding: var(--s1);
   color: var(--vscode-input-foreground); background: var(--vscode-input-background); border: 1px solid var(--vscode-input-border, transparent); font: inherit; }
-/* max-width caps a flex item's content-sized minimum, so a long account name truncates in the select instead of widening the panel (F03). */
 select { width: auto; flex: 1; max-width: 100%; text-overflow: ellipsis; }
-/* F132: Panel or Terminal, beside Allow delegation and beside Resume: as wide as its word, on the buttons' line. */
 select.open-in { flex: none; margin-bottom: 0; font-size: calc(var(--fs-base) - 2px); min-height: 24px; padding: 0 var(--s1); }
 textarea { resize: vertical; overflow-y: auto; min-height: 3em; max-height: 40vh; caret-color: var(--vscode-input-foreground); }
 input:focus-visible, textarea:focus-visible { outline: 1px solid var(--vscode-focusBorder); outline-offset: 1px; }
 ::selection { background: var(--vscode-editor-selectionBackground); }
 
-/* Buttons by weight. The default is secondary; .primary is the one thing to do next; .danger ends something. */
 button { color: var(--vscode-button-secondaryForeground, var(--vscode-button-foreground)); background: var(--vscode-button-secondaryBackground, var(--vscode-button-background));
   border: 1px solid transparent; border-radius: 2px; padding: 2px 6px; cursor: pointer; font: inherit; }
-/* Every button and toggle is one size, 2 px under the text around it (the user, 14 November 2026). */
 button, .toggle { font-size: calc(var(--fs-base) - 2px); }
 button:hover { background: var(--vscode-button-secondaryHoverBackground, var(--vscode-button-hoverBackground)); }
 button.primary { color: var(--vscode-button-foreground); background: var(--vscode-button-background); }
@@ -48,38 +33,33 @@ button.primary:hover { background: var(--vscode-button-hoverBackground); }
 button.danger { color: var(--vscode-errorForeground); background: transparent; border-color: var(--vscode-errorForeground); }
 button.danger:hover { background: var(--vscode-inputValidation-errorBackground, transparent); }
 button:disabled { opacity: 0.6; cursor: default; }
-/* 24 px is the smallest target WCAG 2.2 accepts (2.5.8); buttons and toggles were 22 px. Text links stay in their line. */
 button:not(.link), .toggle { min-height: 24px; box-sizing: border-box; }
 button.link { background: none; border: none; color: var(--vscode-textLink-foreground); padding: 0; }
 button.link:hover { background: none; text-decoration: underline; }
 button:focus-visible, summary:focus-visible, select:focus-visible { outline: 1px solid var(--vscode-focusBorder); outline-offset: 2px; }
-body.vscode-high-contrast button, body.vscode-high-contrast-light button { border-color: var(--vscode-contrastBorder, currentColor); }
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) button { border-color: var(--vscode-contrastBorder, currentColor); }
 
 .row { display: flex; flex-wrap: wrap; gap: var(--s1); align-items: center; }
 .muted { color: var(--text-muted); font-size: 0.9em; margin-bottom: var(--s1); }
 h3 { font-size: var(--fs-small); text-transform: uppercase; letter-spacing: 0.04em; margin: var(--s2) 0 var(--s1); color: var(--text-muted); font-weight: 600; }
 
-/* Toggle buttons (the user, 11 November 2026): every on/off choice (Title: Haiku, Plan first, Card terminal, Orchestrator,
-   Watchers) is a button, outlined with a hollow dot when off and filled with a solid dot when on. The checkbox
-   inside keeps keyboard focus and state; it is just not drawn. The explanation is the label's title (mouse-over). */
 .toggle { position: relative; display: inline-flex; align-items: center; gap: 4px; cursor: pointer; user-select: none; padding: 2px 6px;
   border: 1px solid var(--vscode-checkbox-border, var(--vscode-input-border, var(--text-muted))); border-radius: 2px; color: var(--text-muted); background: transparent; }
 .toggle::before { content: ""; width: 7px; height: 7px; border-radius: 50%; border: 1px solid currentColor; flex: none; }
 .toggle:hover { color: var(--text); background: var(--vscode-toolbar-hoverBackground, transparent); }
 .toggle input[type="checkbox"] { position: absolute; opacity: 0; width: 1px; height: 1px; margin: 0; padding: 0; pointer-events: none; }
-/* On uses VS Code's own toggle colours (Match Case in Find), so an on toggle does not look like the Add task button. */
 .toggle:has(input:checked) { color: var(--vscode-inputOption-activeForeground, var(--vscode-button-foreground));
   background: var(--vscode-inputOption-activeBackground, var(--vscode-button-background)); border-color: var(--vscode-inputOption-activeBorder, var(--vscode-focusBorder)); }
 .toggle:has(input:checked)::before { background: currentColor; }
 .toggle:has(input:disabled) { opacity: 0.5; cursor: not-allowed; }
 .toggle:has(input:focus-visible) { outline: 1px solid var(--vscode-focusBorder); outline-offset: 2px; }
-body.vscode-high-contrast .toggle:has(input:checked), body.vscode-high-contrast-light .toggle:has(input:checked) { border-color: var(--vscode-contrastActiveBorder, currentColor); }
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .toggle:has(input:checked) { border-color: var(--vscode-contrastActiveBorder, currentColor); }
+
 .split-menu { position: absolute; top: calc(100% + 2px); left: 0; z-index: 20; display: flex; flex-direction: column; gap: 2px; padding: var(--s1);
   width: max-content; max-width: calc(100vw - 2 * var(--s2)); box-sizing: border-box; color: var(--vscode-menu-foreground, var(--text));
-  background: var(--vscode-menu-background, var(--vscode-editorWidget-background, var(--vscode-editor-background, Canvas))); /* never see-through */
+  background: var(--vscode-menu-background, var(--vscode-editorWidget-background, var(--vscode-editor-background, Canvas)));
   border: 1px solid var(--vscode-menu-border, var(--vscode-widget-border, var(--text-muted))); border-radius: 3px; box-shadow: 0 2px 8px var(--vscode-widget-shadow, rgba(0, 0, 0, 0.36)); }
 .split-menu[hidden] { display: none; }
-/* F102: the one right-click menu of the helper buttons (board.js openActionMenu), placed at the pointer inside the panel. */
 .split-menu.action-menu { position: fixed; z-index: 30; max-height: calc(100vh - 2 * var(--s2)); overflow-y: auto; }
 .split-note { flex-basis: 100%; font-size: var(--fs-small); color: var(--text-muted); white-space: normal; }
 .split-menu button[disabled] { opacity: 0.5; }
@@ -97,7 +77,6 @@ body.vscode-high-contrast .toggle:has(input:checked), body.vscode-high-contrast-
 .card-terminal:focus-within { outline: 1px solid var(--vscode-focusBorder); }
 .error, summary.error { color: var(--vscode-errorForeground); }
 
-/* The helper tab (media/helper-tab.js): live model output, activity log, the sent packet and the result, wrapped and scrollable. */
 .helper-tab pre { white-space: pre-wrap; word-break: break-word; font-family: var(--vscode-editor-font-family); font-size: var(--fs-small);
   background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); padding: var(--s2); }
 .helper-tab .helper-log { max-height: 30vh; overflow-y: auto; }
@@ -105,6 +84,4 @@ body.vscode-high-contrast .toggle:has(input:checked), body.vscode-high-contrast-
 .helper-tab .helper-stream.thinking { color: var(--text-muted); font-style: italic; }
 .helper-tab .helper-text { font-size: var(--fs-base); }
 .helper-tab .helper-source { border-left: 2px solid var(--line); padding-left: var(--s2); margin-bottom: var(--s3); }
-
-/* A chip stays on one line while it fits its card; one wider than the card wraps (9 px keeps one line a pill and two lines rounded). */
 .chip { font-size: var(--fs-small); color: var(--text-muted); border: 1px solid var(--line); border-radius: 9px; padding: 0 7px; line-height: 16px; max-width: 100%; box-sizing: border-box; }

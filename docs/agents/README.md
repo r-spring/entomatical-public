@@ -18,7 +18,10 @@ schemas mirror it and `test/agent-schemas.test.js` fails when they drift.
 |---|---|---|
 | One bounded job | **A single card** (`board.js add`, or the user's Add task form) | One worktree, one session, optional checks. |
 | Steps known in advance, same shape each time (per feature, per question, fix then verify) | **A workflow plan file** in `workflows/*.plan.json` | No model plans at run time: the board checks the file, writes each prompt from one template, makes the cards, and (with `"review": "checks"`) merges each step when its checks pass. the user approves by pressing Run. |
-| Work you must plan, split, review and re-plan as results come in | **Allow delegation** on a new or existing card (`ORCHESTRATION.md` and `board.js plan`, then `add`, `wait`, `integrate`) | A model decides the cards. the user approves one plan and caps for the whole tree. |
+| Help inside a Claude session | Use Claude's Agent tool | The board shows the native agent as a child card and follows its activity until it stops. |
+| Separate work for another session, on any runtime | From any card, use `board.js add` (`--runtime`, `--model`, `--effort`, `--account`, `--permission`) | The child gets its own worktree and session and may open its own subtasks. Its permission is never wider than its parent's, the run's caps apply, and only the cards above it control it. |
+| A separate card of its own, not a child | From any card, use `board.js new-task` with the same options, plus `--handoff F` (Load handoff), `--attach a,b` (Attach) and `--plan-first`; leave out `--title` and the board names it. `board.js run-plan <plan.json>` is Run a plan… | An ordinary card, as the Add task form makes: it answers to no card and may open its own subtasks. Its permission is no wider than the caller's; one card's chain of new-task cards counts against `open`. |
+| Work you want approved as a plan | Use `board.js plan`, then `add`, `wait`, `integrate` | the user approves one plan and caps for the whole tree. |
 
 A saved plan supplies the initial assignments. Two explicit v1 opt-ins allow `board.js add` inside a plan run: top-level `"mayOpen": true` on a v1 model-reviewed plan lets its reviewer open extra workers, and step-level `"mayOpen": true` on a v1 step (F119) lets that step open its own child cards within the run's limits (it accepts its children before `board.js ready`). In v2, neither is supported: every governed assignment is listed as its own step. To bring work from an earlier run under review, use `claim`, `claim-tree` or `request-takeover` (see “When another card holds the card you need”).
 
@@ -51,7 +54,7 @@ Rules the schema cannot show, all checked by the board before it makes any card:
 - `{{name}}` must be a `vars` key, or the item of the step's `each` (`as`, else the list name minus its plural `s`, or `item`).
   `each` splits on `;` or new lines when present, else on spaces and commas; 1 to 20 items.
 - `account`, `model`, `effort`, `permission` are checked per card against that card's account (step overrides plan). See Models.
-- Cards (steps × items, plus `judge` and `scribe`) ≤ `entomatical.orchestrator.caps` `total` (default 600).
+- Cards (steps × items, plus `judge` and `scribe`) ≤ `entomatical.orchestrator.caps` `total` (default 100).
 - `"judge": true` on a step needs the plan's `judge` model and at least one check.
 - Top-level `"mayOpen": true` lets a v1 model reviewer open additional workers using `board.js add` after the operator approves the plan. The preview shows this permission. A file without this permission keeps its original assignments. Checks-only plans have no reviewer session, and v2 approval pins its assignments.
 - In v1, `"mayOpen": true` on a step lets that step open its own cards with `board.js add` (F119). The step accepts its children before `board.js ready`. Each child counts against the same run limits, including when it uses a different provider. In v2, list each governed assignment as a separate step.
@@ -118,8 +121,12 @@ and exits 1: the board answered and did not carry the request out. Write verbs o
 | `events` | `<id\|self>`, `--from N` | `board.js events self --from 40` |
 | `search` | `"<words>"`, `[--n 5]`, `[--files a,b]`, `[--json]`; Done cards related to the words, best first, from the Done-card index (F181) | `board.js search "parser F89"` |
 | `index` | `[--rebuild]`; writes the Done-card index if it is missing (F181) | `board.js index` |
-| `add` | `--title T` and `--prompt-file F` (or `--prompt T`); `--parent id`, `--account A`, `--runtime claude\|codex\|grok\|antigravity`, `--model M`, `--effort E`, `--permission P`, `--rule-file F.json` or `--autoRule`, `--after a,b`, `--start auto\|manual`, `--json`, `--may-open` (or `--orchestrator`), `--role judge\|scribe\|research`, `--judge`, `--watch id,id`, `--clear-deferred-tests` (Meta Lord) | `board.js add --title "Fix parser" --prompt-file p.md --runtime codex --model gpt-6.1-sol --rule-file rule.json` |
+| `features` | `[<file>]`, `[--json]`; lists the features still to build from `docs/FEATURE-FILE.md` and checks their format | `board.js features` |
+| `add` | `--title T` and `--prompt-file F` (or `--prompt T`); `--parent id`, `--account A`, `--runtime claude\|codex\|grok\|antigravity`, `--model M`, `--effort E`, `--permission P`, `--rule-file F.json` or `--autoRule`, `--after a,b`, `--start auto\|manual`, `--json`, `--may-open` (or `--orchestrator`), `--role judge\|scribe\|research`, `--judge`, `--watch id,id` | `board.js add --title "Fix parser" --prompt-file p.md --runtime codex --model gpt-6.1-sol --rule-file rule.json` |
+| `new-task` | the Add task form: `--prompt-file F` (or `--prompt T`) or `--handoff F`; `--title T` (left out: the board names it), `--attach a,b`, `--plan-first`, `--runtime`, `--account A`, `--model M`, `--effort E`, `--permission P` (no wider than yours). The card stands on its own; you do not control it | `board.js new-task --runtime codex --model sol --prompt-file brief.md` |
+| `run-plan` | Run a plan…: a `.json` plan file, run with its own settings after the same checks as its preview | `board.js run-plan workflows/review.plan.json` |
 | `send` | `<id>` `--text-file F` or `--text T` | `board.js send 744cc3 --text "Step 2 is merged."` |
+| `chat` | Read board chat. Use `chat post` with `--to` for named parent cards. Priority posts require explicit targets. | `board.js chat read --n 20` |
 | `receive` | Collect your card's pending messages, direct messages first. Safe to call during a turn. | `board.js receive` |
 | `mcp` | Start the card's stdio MCP server. `board_send({id, text})` and `board_receive({})` use the same inbox as the CLI. | `board.js mcp` |
 | `stop` / `start` / `resume` / `cancel` | `<id>`; any card of the board when you are told to (F153): `start` is `resume`, and also starts a card that never ran; on a card you do not hold the board acts as the user's terminal does and tells its holder; not a governed run's card | `board.js stop 5c41bc` |
@@ -127,7 +134,7 @@ and exits 1: the board answered and did not carry the request out. Write verbs o
 | `focus` | `<id>`; the card's Focus button, on any card of the board (F187); a card whose terminal is inside the card gets it focused on the board | `board.js focus 5c41bc` |
 | `rename` | `<id>` `--title T` (required); the card menu's Rename without its input box | `board.js rename 5c41bc --title "Parser fix"` |
 | `switch-account` | `<id>`, `--account A` (without it the user picks); the menu's Switch account | `board.js switch-account 5c41bc --account "Codex · Work"` |
-| `mark-done` / `reopen` / `finish` / `merge` / `delete-task` / `discard-worktree` / `write-handoff` / `generate-title` / `new-subtask` / `asana-task` / `obsidian-note` / `create-pull-request` / `pause-run` / `resume-run` / `stop-run` / `archive-run` / `allow-delegation` | `<id>`; the card menu's item of that name, on any card of the board, as the user's click (F187, op `ui`). Finish, Merge, Delete task, Discard worktree, Stop run, Archive run, Create Pull Request, the pickers and New subtask ask the user, and the answer says so; the holder is told. Refused when the menu would not offer it for that card, in a governed run, and for ending your own card or one you hold (use `done`, `integrate`, `cancel`, `finish self`). `finish <id>` keeps its meaning below and is the Finish button only where that refuses you | `board.js mark-done 5c41bc` |
+| `mark-done` / `reopen` / `finish` / `merge` / `delete-task` / `discard-worktree` / `write-handoff` / `generate-title` / `new-subtask` / `asana-task` / `obsidian-note` / `create-pull-request` / `pause-run` / `resume-run` / `stop-run` / `archive-run` | `<id>`; the card menu's item of that name, on any card of the board, as the user's click (F187, op `ui`). Finish, Merge, Delete task, Discard worktree, Stop run, Archive run, Create Pull Request, the pickers and New subtask ask the user, and the answer says so; the holder is told. Refused when the menu would not offer it for that card, in a governed run, and for ending your own card or one you hold (use `done`, `integrate`, `cancel`, `finish self`). `finish <id>` keeps its meaning below and is the Finish button only where that refuses you | `board.js mark-done 5c41bc` |
 | `done` / `adopt` | `<id>`; only a card you hold (adopt: one you may take) | `board.js done 5c41bc` |
 | `claim` | `<id>` `--reason T`; the card's holders finished (see below) | `board.js claim 5b3cc6 --reason "run 9126b7 is done; I cancel its leftover"` |
 | `claim-tree` | `<root>` `--reason T`; every open card a finished or idle run left behind | `board.js claim-tree 9126b7 --reason "superseded by this run"` |
@@ -138,7 +145,7 @@ and exits 1: the board answered and did not carry the request out. Write verbs o
 | `note` | `"<text>"` | `board.js note "Plan ready for review"` |
 | `plan` | `--caps-file F.json`, `--policy-file F.json` | `board.js plan --caps-file caps.json --policy-file policy.json` |
 | `switch` | `<id>` `--account A` | `board.js switch 1a2b3c --account "Codex · Work"` |
-| `finish` | `self`: your own run, reviewed when the turn ends. `<id>` (F120): the root of an approved run closes a card of its run or of the user's whose work is in the target already (in Review, session ended, clean worktree, every commit landed); Meta Lord triggers full monitored Finish and accepts `[--tests-skipped T]` | `board.js finish self`, `board.js finish 5c41bc` |
+| `finish` | `self`: your own run, reviewed when the turn ends. `<id>` (F120): the root of an approved run closes a card of its run or of the user's whose work is in the target already (in Review, session ended, clean worktree, every commit landed) | `board.js finish self`, `board.js finish 5c41bc` |
 | `screen` | `<id>`, `--lines N` (1–500); any ancestor, orchestrator or not | `board.js screen 5c41bc --lines 60` |
 | `type` | `<id>`, `--text T` or `--text-file F`, `--key K` (repeatable: `escape`, `ctrl-c`, …), `--enter`, `--override`; refused if the user typed there since your last `screen` | `board.js type 5c41bc --key escape --text "yes" --enter` |
 | `turn-done` | — ; only your own Grok or Antigravity card terminal while it is Running (works with the orchestrator off); moves it to Review, not Interrupted; Enter typed in the terminal runs it again | `board.js turn-done` |
@@ -148,11 +155,24 @@ and exits 1: the board answered and did not carry the request out. Write verbs o
 | `council` | governed root with a council only: `convene <checkpoint>`, `reconcile <checkpoint> --file F.json`, `retry <checkpoint> <member>`, `show [<checkpoint>]` | `board.js council convene final` |
 | `overview` | governed run only: `[<root>\|self]`, `--since <seq>`; JSON brief, project state and the material events after your cursor | `board.js overview --since 42` |
 | `read` | `<id>`, `[--turns N]`; card goal, recent turns, last reply, terminal tail, diff stat and check status | `board.js read 5c41bc --turns 5` |
-| `elrond` | Meta Lord can ask the Council an evidence question with `<id>`, `--question T` (or `--question-file`), and `[--draft T]` when **Allow Council consultations** is on. Votes and unavailable seats appear in the report. | `board.js elrond 5c41bc --question "Which requested deliverable is missing?"` |
-| `park` | Meta Lord records the settled outcome with `--reason ready\|needs-human\|provider-blocked` and `--note T`. For ready, Done, or Finish, cite the latest worker result with `--evidence T` or `--evidence-file F` when the board has no current completion receipt. Only a human decision raises a popup. | `board.js park 5c41bc --reason needs-human --note "The draft is ready for your approval to send."` |
-| `approve` / `deny` | `<id>` answers a pending plan or takeover. Under F188 an ordinary card can relay the user's explicit instruction outside its own run and governed runs. Meta Lord leaves these decisions in the card's approval control. | `board.js approve 5c41bc` |
-| `discard` | With **Allow discard** enabled, Meta Lord can request confirmation. The board asks the user before discarding the worktree and branch. | — |
+| `approve` / `deny` | `<id>` answers a pending plan or takeover. Under F188 an ordinary card can relay the user's explicit instruction outside its own run and governed runs. | `board.js approve 5c41bc` |
+| `discard` | Refused: the board keeps a card's worktree and branch for the user, who discards them with Discard on the board. | — |
 | `reload-windows` | — (reloads every Entomatical window and ends their sessions; only when told to) | `board.js reload-windows` |
+
+### Preparing a run (`board.js run-plan`)
+
+This is the Run a plan… setup screen, for a card. Do it in this order:
+
+1. Read the plan file (`workflows/*.plan.json`): its step `id`s, and the `vars` (v1) or `inputs` (v2) it declares. `board.js accounts` and `board.js models` list what may be named.
+2. Write a setup file. Every field may be left out; a left-out field keeps the plan file's value, and `null` or `""` removes an override.
+   - `defaults`: `{ "account", "model", "effort", "permission" }` for every step.
+   - `steps`: `{ "<step id>": { "account", "model", "effort", "permission" } }`, one step each.
+   - `vars` (v1) `{ "<name>": "text" }`, or `inputs` (v2) `{ "<name>": "text" or ["item", ...] }`: only names the plan declares.
+   - `order`: every step id exactly once, in the order to run.
+   - `dependencies`: `{ "<step id>": ["<step id or card id>", ...] }`; replaces that step's `after`.
+   - `reviewer` `{ "account", "model", "effort" }`, `judge` `"<model>"`, `scribe` `{ "model", "documents", "after" }`.
+3. `board.js run-plan <plan.json> --setup setup.json --preview`. Nothing runs. Fix every error it prints, then read the lines: they are what the board's preview shows.
+4. The same command without `--preview` runs it. The board checks it all again first (`applyPlanSetup`, `Board.checkPlan`).
 
 A `--rule-file` holds `{ "commands": ["test"], "doneWhen": "…", "goal": "…" }`; each command must be a `workflows/checks.json` name
 or its exact `run` text. The assigning card chooses per child. It can omit both `--rule-file` and `--autoRule` when a person will judge the result.
@@ -185,15 +205,17 @@ Before a Grok or Antigravity account has advertised anything, a model or effort 
 unknown one fails that card. A Claude or Codex card the board runs is in the terminal inside its card, never out of sight (the user,
 8 December 2026): the user can watch it and type there, and `board.js screen <id>` and `board.js type <id>` reach it while its turn runs. The session ends a few seconds after each turn; its last screen stays on the card, and the next follow-up resumes the conversation in a new terminal. Nobody waits at its
 prompt, though: in `ask` it stops at its first tool request, in Needs you, and its parent is told. A Grok or Antigravity card the board
-runs is unattended over ACP: in `ask` its request is raised to its parent and refused. Orchestrated cards default to Bypass; a Grok or
+runs is unattended over ACP: in `ask` its request is raised to its parent and refused. Children in an on-demand Claude run inherit their parent's permission setting, defaulting to Ask. Planned orchestrator cards default to Bypass. A Grok or
 Antigravity child given a mode it lacks gets `ask`, never something wider.
 
 ## Run approval: caps and policy
 
 `board.js plan` proposes your plan; the user approves it once for the whole tree. Only the root sends caps or policy.
-No Allow delegation is needed first (F189): a card of the user's own becomes a run's root when it sends `plan`, and a card another card opened becomes a coordinator of its opener's approved run when it sends `add`.
+Any card can also start an ordinary run with its first `add`, on any runtime. Its children can open further cards within the same limits. A fixed or governed plan defines its own assignments. To inspect native Claude agents, open their cards, or use `board.js list --all` and `board.js show <id>`. Their work stays in the originating Claude session.
 
-- **Caps file** (`capsFile` in the schema): `{ "open": 4, "total": 600, "depth": 4 }`. Keys `open`, `total`, `depth` (≤ 8),
+A Claude card with a strict capability profile opens separate sessions through a governed run, which defines the profiles its children can use.
+
+- **Caps file** (`capsFile` in the schema): `{ "open": 4, "total": 100, "depth": 4 }`. Keys `open`, `total`, `depth` (≤ 8),
   `followUps`, `pending`, `watchers`, `perWatcher`, `pointsFiveHour`, `points`, `mayClaim` (0 or 1); whole numbers ≥ 0. Omitted keys keep their value.
 - **Policy file** (`policyFile`): `{ "allow": ["…"], "deny": ["…"], "noSync": true }`, all three required, up to 30 items of 200
   characters each. It is copied into every child's first prompt as "Run instructions"; it states scope, it does not change tool rights.

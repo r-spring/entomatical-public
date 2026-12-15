@@ -1,0 +1,244 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Entomatical board theme",
+  "description": "Portable board appearance. Omitted properties use the built-in board and VS Code theme defaults.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "version",
+    "name",
+    "properties"
+  ],
+  "properties": {
+    "version": {
+      "const": 1
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 80,
+      "pattern": "^(?!\\s*$)[^\\u0000-\\u001F\\u007F]+$"
+    },
+    "properties": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "boardBackground": {
+          "title": "Board background",
+          "x-group": "Colors",
+          "type": "string",
+          "pattern": "^#(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$",
+          "x-control": "color"
+        },
+        "columnBackground": {
+          "title": "Column background",
+          "x-group": "Colors",
+          "type": "string",
+          "pattern": "^#(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$",
+          "x-control": "color"
+        },
+        "cardBackground": {
+          "title": "Card background",
+          "x-group": "Colors",
+          "type": "string",
+          "pattern": "^#(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$",
+          "x-control": "color"
+        },
+        "popupBackground": {
+          "title": "Pop-up and settings background",
+          "x-group": "Colors",
+          "type": "string",
+          "pattern": "^#(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$",
+          "x-control": "color"
+        },
+        "inputBackground": {
+          "title": "Field background",
+          "x-group": "Colors",
+          "type": "string",
+          "pattern": "^#(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$",
+          "x-control": "color"
+        },
+        "text": {
+          "title": "Text",
+          "x-group": "Colors",
+          "type": "string",
+          "pattern": "^#(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$",
+          "x-control": "color"
+        },
+        "mutedText": {
+          "title": "Secondary text",
+          "x-group": "Colors",
+          "type": "string",
+          "pattern": "^#(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$",
+          "x-control": "color"
+        },
+        "titleText": {
+          "title": "Titles",
+          "x-group": "Colors",
+          "type": "string",
+          "pattern": "^#(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$",
+          "x-control": "color"
+        },
+        "link": {
+          "title": "Links",
+          "x-group": "Colors",
+          "type": "string",
+          "pattern": "^#(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$",
+          "x-control": "color"
+        },
+        "border": {
+          "title": "Border color",
+          "x-group": "Borders and corners",
+          "type": "string",
+          "pattern": "^#(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$",
+          "x-control": "color"
+        },
+        "borderWidth": { "title": "Border width (px)", "x-group": "Borders and corners", "type": "integer", "minimum": 0, "maximum": 4 },
+        "cornerRadius": { "title": "Corner radius (px)", "x-group": "Borders and corners", "type": "integer", "minimum": 0, "maximum": 24 },
+        "accent": {
+          "title": "Primary button",
+          "x-group": "Interactive states",
+          "type": "string",
+          "pattern": "^#(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$",
+          "x-control": "color"
+        },
+        "accentText": {
+          "title": "Primary button text",
+          "x-group": "Interactive states",
+          "type": "string",
+          "pattern": "^#(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$",
+          "x-control": "color"
+        },
+        "accentHover": {
+          "title": "Primary button hover",
+          "x-group": "Interactive states",
+          "type": "string",
+          "pattern": "^#(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$",
+          "x-control": "color"
+        },
+        "hoverBackground": {
+          "title": "Hover background",
+          "x-group": "Interactive states",
+          "type": "string",
+          "pattern": "^#(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$",
+          "x-control": "color"
+        },
+        "selectionBackground": {
+          "title": "Selection background",
+          "x-group": "Interactive states",
+          "type": "string",
+          "pattern": "^#(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$",
+          "x-control": "color"
+        },
+        "focus": {
+          "title": "Focus outline",
+          "x-group": "Interactive states",
+          "type": "string",
+          "pattern": "^#(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$",
+          "x-control": "color"
+        },
+        "error": {
+          "title": "Errors and destructive actions",
+          "x-group": "Interactive states",
+          "type": "string",
+          "pattern": "^#(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$",
+          "x-control": "color"
+        },
+        "needsYou": {
+          "title": "Needs you color",
+          "x-group": "Status and provider colors",
+          "type": "string",
+          "pattern": "^#(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$",
+          "x-control": "color"
+        },
+        "review": {
+          "title": "Review color",
+          "x-group": "Status and provider colors",
+          "type": "string",
+          "pattern": "^#(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$",
+          "x-control": "color"
+        },
+        "running": {
+          "title": "Running color",
+          "x-group": "Status and provider colors",
+          "type": "string",
+          "pattern": "^#(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$",
+          "x-control": "color"
+        },
+        "queued": {
+          "title": "Queued color",
+          "x-group": "Status and provider colors",
+          "type": "string",
+          "pattern": "^#(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$",
+          "x-control": "color"
+        },
+        "done": {
+          "title": "Done color",
+          "x-group": "Status and provider colors",
+          "type": "string",
+          "pattern": "^#(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$",
+          "x-control": "color"
+        },
+        "claude": {
+          "title": "Claude color",
+          "x-group": "Status and provider colors",
+          "type": "string",
+          "pattern": "^#(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$",
+          "x-control": "color"
+        },
+        "codex": {
+          "title": "Codex color",
+          "x-group": "Status and provider colors",
+          "type": "string",
+          "pattern": "^#(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$",
+          "x-control": "color"
+        },
+        "grok": {
+          "title": "Grok color",
+          "x-group": "Status and provider colors",
+          "type": "string",
+          "pattern": "^#(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$",
+          "x-control": "color"
+        },
+        "antigravity": {
+          "title": "Antigravity color",
+          "x-group": "Status and provider colors",
+          "type": "string",
+          "pattern": "^#(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$",
+          "x-control": "color"
+        },
+        "fontFamily": {
+          "title": "Board font stack",
+          "x-group": "Typography and spacing",
+          "type": "string",
+          "pattern": "^(?:[-A-Za-z0-9][ A-Za-z0-9_-]*|\"[-A-Za-z0-9][ A-Za-z0-9_-]*\"|'[-A-Za-z0-9][ A-Za-z0-9_-]*')(?: *, *(?:[-A-Za-z0-9][ A-Za-z0-9_-]*|\"[-A-Za-z0-9][ A-Za-z0-9_-]*\"|'[-A-Za-z0-9][ A-Za-z0-9_-]*'))*$",
+          "maxLength": 160,
+          "x-control": "font"
+        },
+        "monoFontFamily": {
+          "title": "Monospace font stack",
+          "x-group": "Typography and spacing",
+          "type": "string",
+          "pattern": "^(?:[-A-Za-z0-9][ A-Za-z0-9_-]*|\"[-A-Za-z0-9][ A-Za-z0-9_-]*\"|'[-A-Za-z0-9][ A-Za-z0-9_-]*')(?: *, *(?:[-A-Za-z0-9][ A-Za-z0-9_-]*|\"[-A-Za-z0-9][ A-Za-z0-9_-]*\"|'[-A-Za-z0-9][ A-Za-z0-9_-]*'))*$",
+          "maxLength": 160,
+          "x-control": "font"
+        },
+        "scale": { "title": "Board scale (%)", "x-group": "Typography and spacing", "type": "integer", "minimum": 50, "maximum": 250 },
+        "density": {
+          "title": "Density",
+          "x-group": "Typography and spacing",
+          "type": "string",
+          "enum": [
+            "compact",
+            "comfortable",
+            "spacious"
+          ]
+        },
+        "composerWidth": { "title": "Composer width (px)", "x-group": "Typography and spacing", "type": "integer", "minimum": 360, "maximum": 2000 },
+        "statusStripeWidth": { "title": "Status stripe width (px)", "x-group": "Borders and corners", "type": "integer", "minimum": 0, "maximum": 12 },
+        "providerEdgeWidth": { "title": "Provider stripe width (px)", "x-group": "Borders and corners", "type": "integer", "minimum": 0, "maximum": 8 },
+        "needsYouTint": { "title": "Needs you tint (%)", "x-group": "Status and provider colors", "type": "integer", "minimum": 0, "maximum": 60 }
+      }
+    }
+  }
+}

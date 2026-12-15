@@ -10,7 +10,7 @@ import { spawn } from "child_process";
 import type { Board, Task } from "./board";
 import type { CodexModel } from "./codex";
 import type { ActionPick } from "./action-picks";
-import { git, gitRaw, gitWorktreeState } from "./git";
+import { git, gitRaw, gitWorktreeState, sanitizedGitEnv } from "./git";
 import type { Receipt } from "./jobs";
 import type { HelperOutput, TextVia } from "./worker";
 import { programPath } from "./program";
@@ -495,6 +495,8 @@ export async function workBase(worktree: string, against: string, merged?: strin
   if (baseRead.status === "rejected") throw baseRead.reason;
   const base = baseRead.value, plain = { base };
   const log = lines(logText.status === "fulfilled" ? logText.value : "").map((l) => l.split(" ")).map(([hash, ...action]) => ({ hash, action: action.join(" ") })); // newest first
+  const start = log.at(-1)?.hash;
+  if (!start || start !== (born.status === "fulfilled" ? born.value : undefined)) return plain;
   const made = new Set(log.filter((e) => MADE_HERE.test(e.action)).map((e) => e.hash));
   // Each merge of a card under this one: the commits it added, all merges read at once.
   await Promise.all(log.map(async (e, i) => {
@@ -504,8 +506,6 @@ export async function workBase(worktree: string, against: string, merged?: strin
     const before = await sh("rev-parse", "--verify", "-q", `${e.hash}^2`).then(() => `${e.hash}^1`, () => log[i + 1]?.hash);
     if (before) for (const c of lines(await sh("rev-list", "--no-merges", `${before}..${e.hash}`).catch(() => ""))) made.add(c);
   }));
-  const start = log.at(-1)?.hash;
-  if (!start || start !== (born.status === "fulfilled" ? born.value : undefined)) return plain;
   // An amended or rebased commit's old hash is in the log but no longer in HEAD.
   const [ownText, since] = await Promise.all([sh("rev-list", "--topo-order", "--no-merges", `${start}..HEAD`).catch(() => ""),
     merged ? undefined : sh("rev-list", "--no-merges", `${base}..HEAD`)]);
@@ -520,8 +520,42 @@ export async function workBase(worktree: string, against: string, merged?: strin
   return sh("rev-parse", `${oldest}^`).then((parent) => ({ base: parent, own }), () => plain);
 }
 
+/** Bound concurrent filesystem/Git reads while retaining the input order for review evidence. */
+async function mapConcurrent<T, R>(items: readonly T[], limit: number, read: (item: T) => Promise<R>): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (next < items.length) {
+      const index = next++;
+      results[index] = await read(items[index]);
+    }
+  }));
+  return results;
+}
+
+/** Git's exact diff per requested path. Unrecognised headers, paths needing quoting, and an overlarge batch fall back to individual reads. */
+async function reviewDiffs(worktree: string, base: string, files: string[]): Promise<(string | undefined)[]> {
+  const args = ["diff", "--no-renames", "--no-ext-diff", "--no-textconv", base, "--"];
+  const read = (paths: string[]) => git(worktree, [...args, ...paths.map(f => `:(literal)${f}`)]);
+  const found = new Map<string, string>();
+  // Keep batched arguments well inside Windows' command-line limit. Every path still gets read.
+  if (files.length > 1 && files.join("").length < 12_000 && files.every(f => /^[\x20-\x7e]+$/.test(f) && !/["\\]/.test(f))) {
+    const headers = new Map(files.map(f => [`diff --git a/${f} b/${f}`, f]));
+    const raw = await read(files).catch(() => undefined);
+    if (raw) {
+      for (const chunk of raw.split(/^(?=diff --git )/m)) {
+        const firstLine = chunk.split("\n", 1)[0].trimEnd();
+        const file = headers.get(firstLine);
+        if (file === undefined || found.has(file)) { found.clear(); break; }
+        found.set(file, chunk.trim());
+      }
+    }
+  }
+  return Promise.all(files.map(f => found.get(f) ?? read([f]).catch(() => undefined)));
+}
+
 /**
- * The worktree's work since base, with the diff taken file by file (report 2.6); reviewRule's helper reads it too (extension.ts
+ * The worktree's work since base, with the diff kept file by file (report 2.6); reviewRule's helper reads it too (extension.ts
  * workSummary). Order: files the hint names, then other source, then tests, then Markdown, then logs and data (DATA),
  * then the smaller first within each; untracked files take their place in the same order. Each goes in whole while cap.diff allows; one
  * that does not fit, or whose diff git cannot produce, is cut whole, never in the middle, and a later smaller file may still fit. An
@@ -569,7 +603,7 @@ export async function gatherWork(worktree: string, base: string, hint = "", cap:
   const untrackedFiles = others.split("\0").filter(Boolean);
   const untrackedItems: { file: string; rank: number; size: number; order: number }[] = [];
   // Only regular files are read: a symlink, FIFO or device is left out, and so is a nested repository's folder. Stat them all at once.
-  const stats = await Promise.all(untrackedFiles.map((f) => noise(f, false) ? "noise" as const : fs.promises.lstat(path.join(worktree, f)).catch(() => undefined)));
+  const stats = await mapConcurrent(untrackedFiles, 32, async f => noise(f, false) ? "noise" as const : fs.promises.lstat(path.join(worktree, f)).catch(() => undefined));
   for (const [i, f] of untrackedFiles.entries()) {
     const st = stats[i];
     if (st === "noise" || !st?.isFile()) { skipped.push(f); continue; } // left out by rule, gone since the listing, or no regular file
@@ -603,7 +637,7 @@ export async function gatherWork(worktree: string, base: string, hint = "", cap:
       return Math.max(remaining - sim, lastKeptLen);
     };
     let cutoff = Math.max(0, remaining);
-    // Eight git processes at a time: one after another took 36 s for card 20071c's 284 files on Windows.
+    // Group eight paths per read, preserving the existing per-file evidence budget and fallback concurrency.
     const toDiff: typeof rTracked = [];
     for (const item of rTracked) {
       if (remaining <= 0 || item.minLen > cap.diff) entries.push({ file: item.file, len: Infinity, order: item.order });
@@ -618,7 +652,7 @@ export async function gatherWork(worktree: string, base: string, hint = "", cap:
       }
       if (!batch.length) continue;
       // A diff git cannot give (one over git()'s output buffer) is cut like one too big. Git's own diff, not a user's tool.
-      const got = await Promise.all(batch.map((item) => sh("diff", "--no-renames", "--no-ext-diff", "--no-textconv", base, "--", `:(literal)${item.file}`).catch(() => undefined)));
+      const got = await reviewDiffs(worktree, base, batch.map(item => item.file));
       got.forEach((d, j) => {
         const len = d !== undefined && d.length <= cap.diff ? d.length : Infinity;
         entries.push({ file: batch[j].file, len, text: len <= remaining ? d : undefined, order: batch[j].order });
@@ -853,8 +887,8 @@ export async function reviewInput(board: Board, task: Task, answers?: string): P
   // The work and the child cards are read at the same time (both read-only); a failure is taken in that order, as before.
   const reading = gatherWork(worktree, base, [top ? originalPrompt(task) : task.prompt, ...followUps, ...(task.reviewScope?.additions ?? []), c?.doneWhen ?? "", answers ?? "", ...unseen].join("\n"), undefined, own);
   const childCards = top
-    ? Promise.all(orchestratorMod().runCards(task.id, board.tasks).map(async (t): Promise<ReviewChild> => ({ id: t.id, title: t.title, column: column(t), doneWhen: t.completion?.doneWhen, prompt: t.prompt, unmerged: await board.unmergedWork(t, task.branch ?? "HEAD") })))
-    : Promise.all(board.tasks.filter((t) => t.parentId === task.id).map(async (t): Promise<ReviewChild> => {
+    ? mapConcurrent(orchestratorMod().runCards(task.id, board.tasks), 6, async (t): Promise<ReviewChild> => ({ id: t.id, title: t.title, column: column(t), doneWhen: t.completion?.doneWhen, prompt: t.prompt, unmerged: await board.unmergedWork(t, task.branch ?? "HEAD") }))
+    : mapConcurrent(board.tasks.filter((t) => t.parentId === task.id), 6, async (t): Promise<ReviewChild> => {
       const receipt = t.integrated?.into === task.id ? t.integrated : undefined;
       const candidate = task.branch && `refs/heads/${task.branch}`;
       const contains = (head: string) => git(board.repo, ["merge-base", "--is-ancestor", head, candidate!]).then(() => true, () => false);
@@ -862,7 +896,7 @@ export async function reviewInput(board: Board, task: Task, answers?: string): P
         ? await contains(`refs/heads/${t.branch}`) && !await board.unmergedWork(t, task.branch!)
         : !!receipt && (await Promise.all([contains(receipt.head), contains(receipt.after)])).every(Boolean));
       return { id: t.id, title: t.title, column: column(t), ...(accepted ? { accepted, doneWhen: t.completion?.doneWhen } : {}) };
-    }));
+    });
   const [work, children] = await allInOrder([reading, childCards] as const);
   const reply = board.finalReply(task);
   const lastReply = reply && reply.length > REPLY_KEPT ? `(earlier part of the reply cut)\n${reply.slice(-REPLY_KEPT)}` : reply;
@@ -1109,11 +1143,11 @@ export async function worktreeSnapshot(worktree: string): Promise<string> {
     if (entry.startsWith("?? ")) untracked.push(entry.slice(3));
   }
   // The untracked files' sizes and times are read while git produces the diff; they go into the hash after it, in status order.
-  const stats = Promise.all(untracked.map((f) => fs.promises.lstat(path.join(worktree, f)).catch(() => undefined)));
+  const stats = mapConcurrent(untracked, 32, f => fs.promises.lstat(path.join(worktree, f)).catch(() => undefined));
   // Stream the binary diff directly into the hash so large modified binaries never spike memory or exceed git()'s maxBuffer.
   await new Promise<void>((resolve, reject) => {
     const child = spawn(programPath("git"), ["diff", "HEAD", "--binary", "--no-ext-diff", "--no-textconv"], {
-      cwd: worktree, windowsHide: true, env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" }, stdio: ["ignore", "pipe", "pipe"],
+      cwd: worktree, windowsHide: true, env: sanitizedGitEnv(), stdio: ["ignore", "pipe", "pipe"],
     });
     let stderr = "";
     child.stdout.on("data", (chunk: Buffer) => h.update(chunk));
@@ -1139,59 +1173,4 @@ export function writeReview(boardDir: string, taskId: string, at: string, markdo
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, markdown);
   return file;
-}
-
-/** GAP-04 (E6): elapsed time and provider-reported cost read from one individual review receipt (no token counts). */
-export interface ReviewReceiptMeta { elapsedMs: number | null; costUsd: number | null }
-const nonNeg = (n: unknown): n is number => typeof n === "number" && Number.isFinite(n) && n >= 0;
-export function parseReviewReceiptMeta(raw: unknown): ReviewReceiptMeta | undefined {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
-  const r = raw as Record<string, unknown>;
-  const attempts = Array.isArray(r.attempts) ? r.attempts.filter((a): a is Record<string, unknown> => !!a && typeof a === "object") : [];
-  let elapsedMs: number | null = null;
-  if (nonNeg(r.durationMs)) elapsedMs = r.durationMs;
-  else if (nonNeg(r.callDurationMs)) elapsedMs = r.callDurationMs;
-  else if (nonNeg(r.elapsedMs)) elapsedMs = r.elapsedMs;
-  else if (attempts.some((a) => nonNeg(a.elapsedMs)))
-    elapsedMs = attempts.reduce((sum, a) => sum + (nonNeg(a.elapsedMs) ? a.elapsedMs : 0), 0);
-
-  let costUsd: number | null = null;
-  const usageCost = r.usage && typeof r.usage === "object" ? (r.usage as Record<string, unknown>).totalCostUsd : undefined;
-  if (attempts.length) {
-    const answered = attempts.filter((a) => a.outcome === "answered");
-    if (answered.length > 0 && answered.every((a) => nonNeg(a.costUsd)))
-      costUsd = attempts.reduce((sum, a) => sum + (nonNeg(a.costUsd) ? a.costUsd : 0), 0);
-    else if (answered.length <= 1 && nonNeg(usageCost)) costUsd = usageCost;
-  } else if (nonNeg(usageCost)) {
-    costUsd = usageCost;
-  }
-  return { elapsedMs, costUsd };
-}
-
-const REVIEW_META_CACHE_MAX = 200;
-const reviewMetaCache = new Map<string, ReviewReceiptMeta>();
-/** Reads per-review elapsed time and available cost from a finished receipt (LRU-cached; missing or unreadable returns unknown). */
-export function reviewReceiptMeta(receiptFile?: string): ReviewReceiptMeta {
-  if (!receiptFile) return { elapsedMs: null, costUsd: null };
-  const hit = reviewMetaCache.get(receiptFile);
-  if (hit) {
-    reviewMetaCache.delete(receiptFile);
-    reviewMetaCache.set(receiptFile, hit);
-    return hit;
-  }
-  try {
-    const raw = jobsMod().readJson<Record<string, unknown>>(receiptFile);
-    const meta = parseReviewReceiptMeta(raw) ?? { elapsedMs: null, costUsd: null };
-    if (raw?.receiptStatus === "done") {
-      while (reviewMetaCache.size >= REVIEW_META_CACHE_MAX) {
-        const oldest = reviewMetaCache.keys().next().value;
-        if (oldest === undefined) break;
-        reviewMetaCache.delete(oldest);
-      }
-      reviewMetaCache.set(receiptFile, meta);
-    }
-    return meta;
-  } catch {
-    return { elapsedMs: null, costUsd: null };
-  }
 }

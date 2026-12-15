@@ -1,16 +1,13 @@
-// The board's end of the Codex relay (wrapper/entomatical-codex.js, F37): a connection to the socket the relay opens for this window,
-// shaped like the one tools/codex-panel-bridge.cjs was given inside the Codex extension. No vscode import, so a node test can run it.
+// Board's end of the Codex relay (wrapper/entomatical-codex.js, F37). No vscode import.
 import * as fs from "fs";
 import { createHash } from "crypto";
 import * as net from "net";
 import * as os from "os";
 import * as path from "path";
+import { tryOr } from "./util";
 
-/** Where installed windows place the relay; chatgpt.cliExecutable names this path while the relay is on. */
 export const RELAY = path.join(os.homedir(), ".entomatical", process.platform === "win32" ? "entomatical-codex.exe" : "entomatical-codex");
-/** The real codex the relay starts: this file's first line. */
 export const CODEX_INNER = path.join(os.homedir(), ".entomatical", "codex-inner");
-/** The per-host Unix socket, or on Windows the private file announcing the named pipe. */
 export const relaySocket = (pid: number) => path.join(os.homedir(), ".entomatical", "codex-relay", `${pid}.${process.platform === "win32" ? "endpoint" : "sock"}`);
 
 type Message = { id?: unknown; method?: string; params?: Record<string, unknown>; result?: unknown; error?: unknown };
@@ -38,17 +35,13 @@ export function relayConnection(socket = relaySocket(process.pid)): RelayConnect
   const watchers = new Set<{ threadId: string; done: (v: boolean) => void }>();
   let sock: net.Socket | undefined, ready = false, disposed = false, connecting: Promise<boolean> | undefined, connectEnd = 0;
   const each = (fn: (h: RelayHandlers) => void) => {
-    if (!providers.size) return;
     for (const h of [...providers]) try { fn(h); } catch { /* one provider's fault */ }
   };
-  const clearWatchers = () => {
-    if (!watchers.size) return;
-    for (const w of [...watchers]) w.done(false);
-  };
+  const clearWatchers = () => { for (const w of [...watchers]) w.done(false); };
 
   const receive = (raw: string, first: () => void) => {
-    let e: { dir?: string; line?: string; ready?: boolean };
-    try { e = JSON.parse(raw); } catch { return; }
+    const e = tryOr<{ dir?: string; line?: string; ready?: boolean } | undefined>(() => JSON.parse(raw), undefined);
+    if (!e) return;
     if (e.dir === "relay") {
       const was = ready;
       ready = !!e.ready;
@@ -56,16 +49,12 @@ export function relayConnection(socket = relaySocket(process.pid)): RelayConnect
       if (ready && !was) each((h) => h.onInitialized?.());
       return;
     }
-    if (e.dir === "ext>" && !watchers.size) return;
-    if (e.dir === "srv>" && !providers.size) return;
-    let m: Message;
-    try { m = JSON.parse(e.line ?? ""); } catch { return; }
+    if ((e.dir === "ext>" && !watchers.size) || (e.dir === "srv>" && !providers.size)) return;
+    const m = tryOr<Message | undefined>(() => JSON.parse(e.line ?? ""), undefined);
     if (!m || typeof m !== "object") return;
     if (e.dir === "srv>") {
-      if (m.method === undefined && typeof m.id === "string" && m.id.startsWith("ento-")) {
-        const msg = { ...m, id: m.id.slice(5) };
-        each((h) => h.onResult?.(msg));
-      } else if (m.method !== undefined && m.id === undefined) each((h) => h.onNotification?.(m));
+      if (m.method === undefined && typeof m.id === "string" && m.id.startsWith("ento-")) each((h) => h.onResult?.({ ...m, id: (m.id as string).slice(5) }));
+      else if (m.method !== undefined && m.id === undefined) each((h) => h.onNotification?.(m));
       else if (m.method !== undefined && m.id !== undefined) each((h) => h.onServerRequest?.(m));
     } else if (e.dir === "ext>" && m.method !== undefined && m.id !== undefined) {
       const p = m.params ?? {};
@@ -77,7 +66,7 @@ export function relayConnection(socket = relaySocket(process.pid)): RelayConnect
     if (disposed) return resolve(false);
     let address = socket, proof: string | undefined;
     if (process.platform === "win32") {
-      try { proof = fs.readFileSync(socket, "utf8"); } catch { return resolve(false); }
+      proof = tryOr(() => fs.readFileSync(socket, "utf8"), "");
       if (!PROOF_RE.test(proof)) return resolve(false);
       address = `\\\\.\\pipe\\entomatical-codex-${createHash("sha256").update(proof).digest("hex")}`;
     }
@@ -96,24 +85,16 @@ export function relayConnection(socket = relaySocket(process.pid)): RelayConnect
     if (proof) c.once("connect", () => { if (!c.destroyed && c.writable) c.write(proof + "\n"); });
     c.setEncoding("utf8");
     c.on("data", (d: string) => {
-      if (buf.length + d.length > MAX_RELAY_BUFFER) {
-        buf = "";
-        c.destroy();
-        return;
-      }
+      if (buf.length + d.length > MAX_RELAY_BUFFER) { buf = ""; c.destroy(); return; }
       buf += d;
       let pos = 0;
-      for (;;) {
-        const nl = buf.indexOf("\n", pos);
-        if (nl < 0) break;
-        const line = buf.slice(pos, nl);
-        pos = nl + 1;
-        receive(line, first);
+      for (let nl: number; (nl = buf.indexOf("\n", pos)) >= 0; pos = nl + 1) {
+        receive(buf.slice(pos, nl), first);
         if (c.destroyed) { buf = ""; return; }
       }
       if (pos > 0) buf = buf.slice(pos);
     });
-    c.on("error", () => { /* close follows */ });
+    c.on("error", () => {});
     c.on("close", () => {
       clearTimeout(timeout);
       buf = "";
@@ -135,7 +116,6 @@ export function relayConnection(socket = relaySocket(process.pid)): RelayConnect
       if (!sock || sock.destroyed || !sock.writable) throw new Error("Codex's panel process is not connected");
       sock.write(JSON.stringify({ jsonrpc: "2.0", id: `ento-${id}`, method, params }) + "\n");
     },
-    /** Resolves true once connected and the relay has said whether its server is ready; polls for the socket until waitMs. */
     connect(waitMs) {
       if (disposed) return Promise.resolve(false);
       if (sock && !sock.destroyed && sock.writable) return Promise.resolve(true);
@@ -150,10 +130,7 @@ export function relayConnection(socket = relaySocket(process.pid)): RelayConnect
             if (disposed || Date.now() >= connectEnd) return false;
             const wait = Math.min(pollMs, Math.max(1, connectEnd - Date.now()));
             pollMs = Math.min(200, Math.round(pollMs * 1.5));
-            await new Promise((r) => {
-              const t = setTimeout(r, wait);
-              t.unref?.();
-            });
+            await new Promise((r) => setTimeout(r, wait).unref?.());
           }
         } finally { connecting = undefined; connectEnd = 0; }
       })();
@@ -183,10 +160,9 @@ export function relayConnection(socket = relaySocket(process.pid)): RelayConnect
       sock = undefined;
       clearWatchers();
       providers.clear();
-      try { current?.destroy(); } catch { /* already closed */ }
+      tryOr(() => current?.destroy(), undefined);
     },
   };
 }
 
-/** This window's connection (the relay's parent is this extension host). */
 export const relay = relayConnection();

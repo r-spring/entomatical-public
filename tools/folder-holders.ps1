@@ -1,19 +1,4 @@
-# Which processes have a folder open, and, when asked, the end of the ones named. Windows only; src/holders.ts runs it for Finish.
-#
-# A folder on Windows cannot be renamed or deleted while a process has it as its working folder, has a file or folder inside it open
-# (an editor's language server watching it, a log being written), or runs a program stored in it. The process list tells none of
-# that: a helper started by a session names the folder nowhere on its command line. So this reads the system's handle table, copies
-# each file handle of each process it may open, and asks Windows for the path behind it.
-#
-# Input, in environment variables so that no path is quoted on a command line:
-#   ENTOMATICAL_HOLDERS_FOLDER  the folder
-#   ENTOMATICAL_HOLDERS_SELF    a process id: its parents are listed, so the caller never ends the window it runs in
-#   ENTOMATICAL_HOLDERS_END     "pid:created pid:created ...": each is ended first, then the folder is read again. A process is ended
-#                               through a handle whose creation time is the one given, so an id Windows has handed to another
-#                               process since is never ended.
-# Output: one line of JSON in ASCII (other characters as \uXXXX). created is a string: a FILETIME does not fit a JSON number.
-# Per holder, count is how many handles it has in the folder and blocking how many of those are in a delete's way (see Watched).
-# The C# is C# 5: Windows PowerShell 5.1 compiles it with the .NET Framework compiler.
+# Windows only; src/holders.ts runs it for Finish (C# 5 for Windows PowerShell 5.1).
 $ErrorActionPreference = 'Stop'
 $source = @'
 using System;
@@ -47,14 +32,11 @@ namespace Entomatical {
     [DllImport("user32.dll")] static extern int GetWindowTextLengthW(IntPtr window);
 
     const uint DUP_HANDLE = 0x0040, QUERY_LIMITED = 0x1000, TERMINATE = 0x0001, SYNCHRONIZE = 0x00100000;
-    static readonly IntPtr Invalid = new IntPtr(-1);
-    // A file handle whose owner is blocked in a read (a helper waiting on its input pipe) blocks whoever asks about it. The thread
-    // that asked is then left where it is and another takes over; the process's exit ends it.
     const int HangMs = 150, Workers = 8, PathChars = 4096;
-
+    static readonly IntPtr Invalid = new IntPtr(-1);
     class Item { public int Pid; public IntPtr Process; public long Handle; }
-    class Holder { public int Pid; public int Count; public int Blocking; public bool Runs; public List<string> Paths = new List<string>(); }
-    class Worker { public volatile int Item = -1; public volatile int Since; public volatile bool Done; public volatile bool Abandoned; }
+    class Holder { public int Pid, Count, Blocking; public bool Runs; public List<string> Paths = new List<string>(); }
+    class Worker { public volatile int Item = -1, Since; public volatile bool Done, Abandoned; }
 
     static string Root = "", RootDos = "";
     static List<Item> Items = new List<Item>();
@@ -63,34 +45,26 @@ namespace Entomatical {
     static Dictionary<int, Holder> Found = new Dictionary<int, Holder>();
 
     static bool Inside(string path, string root) {
-      return path.Length >= root.Length && string.Compare(path, 0, root, 0, root.Length, StringComparison.OrdinalIgnoreCase) == 0
-        && (path.Length == root.Length || path[root.Length] == '\\');
+      return path.Length >= root.Length && string.Compare(path, 0, root, 0, root.Length, StringComparison.OrdinalIgnoreCase) == 0 && (path.Length == root.Length || path[root.Length] == '\\');
     }
-
     static Holder Get(int pid) {
       Holder h;
       if (!Found.TryGetValue(pid, out h)) { h = new Holder(); h.Pid = pid; Found[pid] = h; }
       return h;
     }
-
-    // A program that only watches a folder for changes opens it with delete shared, and Windows deletes a folder under such a handle
-    // (4 December 2026: Codex's server watches .agents\skills of each conversation it has loaded). So a handle is in a delete's way
-    // unless it is on a folder that can be opened for deleting right now, which Windows grants only while every handle open on that
-    // folder shares delete. A working folder does not. Nothing is deleted: the handle asked for is closed at once.
     static bool Watched(string path) {
       uint attributes = GetFileAttributesW(path);
-      if (attributes == 0xFFFFFFFF || (attributes & 0x10) == 0) return false; // gone, or a file
-      IntPtr h = CreateFileW(path, 0x00010000, 7, IntPtr.Zero, 3, 0x02000000 | 0x00200000, IntPtr.Zero); // DELETE, shared with everything
+      if (attributes == 0xFFFFFFFF || (attributes & 0x10) == 0) return false;
+      IntPtr h = CreateFileW(path, 0x00010000, 7, IntPtr.Zero, 3, 0x02000000 | 0x00200000, IntPtr.Zero);
       if (h == Invalid) return false;
       CloseHandle(h);
       return true;
     }
-
     static void Probe(Item item, IntPtr buffer) {
       IntPtr copy;
       if (!DuplicateHandle(item.Process, new IntPtr(item.Handle), GetCurrentProcess(), out copy, 0, false, 2)) return;
       try {
-        if (GetFileType(copy) != 1) return; // a pipe, a console, a device: only files and folders on a disk have a place in the folder
+        if (GetFileType(copy) != 1) return;
         uint n = GetFinalPathNameByHandleW(copy, buffer, PathChars, 0);
         if (n == 0 || n >= PathChars) return;
         string path = Marshal.PtrToStringUni(buffer, (int)n);
@@ -98,15 +72,13 @@ namespace Entomatical {
         string shown = path.Length == Root.Length ? "." : path.Substring(Root.Length + 1);
         bool watched = Watched(path);
         lock (Gate) {
-          Holder h = Get(item.Pid);
-          h.Count++;
+          Holder h = Get(item.Pid); h.Count++;
           if (!watched) h.Blocking++;
           if (h.Paths.Count < 5 && !h.Paths.Contains(shown)) h.Paths.Add(shown);
           else if (shown == "." && h.Paths.Count > 0 && !h.Paths.Contains(".")) h.Paths[h.Paths.Count - 1] = ".";
         }
       } finally { CloseHandle(copy); }
     }
-
     static void Work(object state) {
       Worker w = (Worker)state;
       IntPtr buffer = Marshal.AllocHGlobal(PathChars * 2);
@@ -115,92 +87,56 @@ namespace Entomatical {
           if (w.Abandoned) break;
           int i = Interlocked.Increment(ref Cursor) - 1;
           if (i >= Items.Count || w.Abandoned) break;
-          w.Since = Environment.TickCount;
-          w.Item = i;
+          w.Since = Environment.TickCount; w.Item = i;
           try { Probe(Items[i], buffer); } catch (Exception) { }
           w.Item = -1;
         }
-      } finally {
-        w.Done = true;
-        Marshal.FreeHGlobal(buffer);
-      }
+      } finally { w.Done = true; Marshal.FreeHGlobal(buffer); }
     }
-
-    static Worker Start() {
-      Worker w = new Worker();
-      Thread t = new Thread(Work, 256 * 1024);
-      t.IsBackground = true;
-      t.Start(w);
-      return w;
-    }
-
+    static Worker Start() { Worker w = new Worker(); Thread t = new Thread(Work, 256 * 1024); t.IsBackground = true; t.Start(w); return w; }
     static IntPtr Table(out int length) {
-      int size = 1 << 23;
-      for (;;) {
+      for (int size = 1 << 23;;) {
         IntPtr buffer = Marshal.AllocHGlobal(size);
-        int returned;
-        int status = NtQuerySystemInformation(64, buffer, size, out returned); // SystemExtendedHandleInformation
+        int returned, status = NtQuerySystemInformation(64, buffer, size, out returned);
         if (status == 0) { length = returned; return buffer; }
         Marshal.FreeHGlobal(buffer);
         if (status != unchecked((int)0xC0000004) || size >= (1 << 30)) throw new InvalidOperationException("Windows did not list its handles (0x" + status.ToString("X8") + ").");
         size = Math.Max(size * 2, returned + (1 << 20));
       }
     }
-
-    static long Created(IntPtr process) {
-      long created, exited, kernel, user;
-      return GetProcessTimes(process, out created, out exited, out kernel, out user) ? created : 0;
-    }
-
-    static long CreatedOf(int pid) {
-      IntPtr p = OpenProcess(QUERY_LIMITED, false, pid);
-      if (p == IntPtr.Zero) return 0;
-      try { return Created(p); } finally { CloseHandle(p); }
-    }
-
+    static long Created(IntPtr process) { long c, e, k, u; return GetProcessTimes(process, out c, out e, out k, out u) ? c : 0; }
+    static long CreatedOf(int pid) { IntPtr p = OpenProcess(QUERY_LIMITED, false, pid); if (p == IntPtr.Zero) return 0; try { return Created(p); } finally { CloseHandle(p); } }
     static int ParentOf(IntPtr process) {
-      int size = IntPtr.Size * 6, returned;
-      IntPtr buffer = Marshal.AllocHGlobal(size);
+      int size = IntPtr.Size * 6, returned; IntPtr buffer = Marshal.AllocHGlobal(size);
       try { return NtQueryInformationProcess(process, 0, buffer, size, out returned) == 0 ? (int)Marshal.ReadIntPtr(buffer, IntPtr.Size * 5).ToInt64() : 0; }
       finally { Marshal.FreeHGlobal(buffer); }
     }
-
     static string ImageOf(IntPtr process) {
       IntPtr buffer = Marshal.AllocHGlobal(PathChars * 2);
       try { uint size = PathChars; return QueryFullProcessImageNameW(process, 0, buffer, ref size) ? Marshal.PtrToStringUni(buffer, (int)size) : ""; }
       finally { Marshal.FreeHGlobal(buffer); }
     }
-
     static string CommandOf(IntPtr process) {
-      int size = 1 << 16, returned;
-      IntPtr buffer = Marshal.AllocHGlobal(size);
+      int size = 1 << 16, returned; IntPtr buffer = Marshal.AllocHGlobal(size);
       try {
-        if (NtQueryInformationProcess(process, 60, buffer, size, out returned) != 0) return ""; // ProcessCommandLineInformation
-        int length = (ushort)Marshal.ReadInt16(buffer, 0);
-        IntPtr text = Marshal.ReadIntPtr(buffer, IntPtr.Size);
+        if (NtQueryInformationProcess(process, 60, buffer, size, out returned) != 0) return "";
+        int length = (ushort)Marshal.ReadInt16(buffer, 0); IntPtr text = Marshal.ReadIntPtr(buffer, IntPtr.Size);
         return text == IntPtr.Zero ? "" : Marshal.PtrToStringUni(text, length / 2);
       } finally { Marshal.FreeHGlobal(buffer); }
     }
-
-    /** The parents of a process, nearest first. A parent that started after its child is another process with a reused id: the chain ends there. */
     static List<int> Ancestors(int pid) {
-      List<int> list = new List<int>();
-      long created = CreatedOf(pid);
+      List<int> list = new List<int>(); long created = CreatedOf(pid);
       for (int n = 0; n < 32 && pid > 4; n++) {
         IntPtr p = OpenProcess(QUERY_LIMITED, false, pid);
         if (p == IntPtr.Zero) break;
-        int parent;
-        try { parent = ParentOf(p); } finally { CloseHandle(p); }
+        int parent; try { parent = ParentOf(p); } finally { CloseHandle(p); }
         if (parent <= 4 || list.Contains(parent)) break;
         long was = CreatedOf(parent);
         if (was == 0 || (created != 0 && was > created)) break;
-        list.Add(parent);
-        pid = parent;
-        created = was;
+        list.Add(parent); pid = parent; created = was;
       }
       return list;
     }
-
     static HashSet<int> Windowed() {
       HashSet<int> pids = new HashSet<int>();
       EnumWindows(delegate(IntPtr window, IntPtr state) {
@@ -209,7 +145,6 @@ namespace Entomatical {
       }, IntPtr.Zero);
       return pids;
     }
-
     static void Text(StringBuilder o, string s) {
       o.Append('"');
       foreach (char c in s ?? "") {
@@ -219,28 +154,21 @@ namespace Entomatical {
       }
       o.Append('"');
     }
-
     static void End(string spec, List<int> ended, List<KeyValuePair<int, string>> failed) {
       List<KeyValuePair<int, IntPtr>> waiting = new List<KeyValuePair<int, IntPtr>>();
       foreach (string token in spec.Split(new char[] { ' ' }, StringSplitOptions.RemoveEmptyEntries)) {
-        string[] parts = token.Split(':');
-        int pid; long created;
+        string[] parts = token.Split(':'); int pid; long created;
         if (parts.Length != 2 || !int.TryParse(parts[0], out pid) || !long.TryParse(parts[1], out created) || pid <= 4 || pid == GetCurrentProcessId()) continue;
         IntPtr p = OpenProcess(TERMINATE | QUERY_LIMITED | SYNCHRONIZE, false, pid);
         if (p == IntPtr.Zero) {
           int error = Marshal.GetLastWin32Error();
-          if (error == 87) ended.Add(pid); // no such process: it ended by itself
-          else failed.Add(new KeyValuePair<int, string>(pid, new Win32Exception(error).Message));
+          if (error == 87) ended.Add(pid); else failed.Add(new KeyValuePair<int, string>(pid, new Win32Exception(error).Message));
           continue;
         }
-        if (Created(p) != created) { CloseHandle(p); ended.Add(pid); continue; } // gone: its id is another process's now, which is left alone
+        if (Created(p) != created) { CloseHandle(p); ended.Add(pid); continue; }
         if (!TerminateProcess(p, 1)) {
           int error = Marshal.GetLastWin32Error();
-          if (WaitForSingleObject(p, 0) != 0) {
-            failed.Add(new KeyValuePair<int, string>(pid, new Win32Exception(error).Message));
-            CloseHandle(p);
-            continue;
-          }
+          if (WaitForSingleObject(p, 0) != 0) { failed.Add(new KeyValuePair<int, string>(pid, new Win32Exception(error).Message)); CloseHandle(p); continue; }
         }
         waiting.Add(new KeyValuePair<int, IntPtr>(pid, p));
       }
@@ -252,16 +180,12 @@ namespace Entomatical {
         CloseHandle(w.Value);
       }
     }
-
     public static string Run(string folder, string self, string end) {
       int began = Environment.TickCount;
       List<int> ended = new List<int>();
       List<KeyValuePair<int, string>> failed = new List<KeyValuePair<int, string>>();
       if (!string.IsNullOrEmpty(end)) End(end, ended, failed);
-
       StringBuilder o = new StringBuilder();
-      // No access asked for and shared with everything, so this holds nothing. A folder that is a link is opened as the link, never
-      // as where it leads: what is open behind a link belongs to that other place, and nothing there is listed.
       IntPtr root = CreateFileW(folder, 0, 7, IntPtr.Zero, 3, 0x02000000 | 0x00200000, IntPtr.Zero);
       bool missing = root == Invalid;
       if (!missing) {
@@ -271,34 +195,26 @@ namespace Entomatical {
           if (n == 0 || n >= PathChars) throw new InvalidOperationException("Windows did not give the folder's full path.");
           Root = Marshal.PtrToStringUni(buffer, (int)n).TrimEnd('\\');
           RootDos = Root.StartsWith("\\\\?\\UNC\\") ? "\\\\" + Root.Substring(8) : Root.StartsWith("\\\\?\\") ? Root.Substring(4) : Root;
-        } finally {
-          CloseHandle(root);
-          Marshal.FreeHGlobal(buffer);
-        }
+        } finally { CloseHandle(root); Marshal.FreeHGlobal(buffer); }
       }
-
       int own = GetCurrentProcessId(), unreadable = 0, processes = 0;
       Dictionary<int, IntPtr> open = new Dictionary<int, IntPtr>();
       List<Worker> allWorkers = new List<Worker>();
       try {
         if (!missing) {
-          // The type number of a file handle differs between Windows versions: it is read off a handle of this process's own.
           IntPtr nul = CreateFileW("NUL", 0x80000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero);
           if (nul == Invalid) throw new InvalidOperationException("Windows did not open NUL.");
           IntPtr table = IntPtr.Zero;
           HashSet<int> denied = new HashSet<int>();
           try {
-            int length;
+            int length, p = IntPtr.Size, entry = 3 * p + 16, header = 2 * p, type = -1;
             table = Table(out length);
-            int p = IntPtr.Size, entry = 3 * p + 16, header = 2 * p;
             long count = Marshal.ReadIntPtr(table, 0).ToInt64();
-            int type = -1;
             for (long i = 0; i < count && type < 0; i++) {
               IntPtr at = new IntPtr(table.ToInt64() + header + i * entry);
               if ((int)Marshal.ReadIntPtr(at, p).ToInt64() == own && Marshal.ReadIntPtr(at, 2 * p).ToInt64() == nul.ToInt64()) type = (ushort)Marshal.ReadInt16(at, 3 * p + 6);
             }
-            CloseHandle(nul);
-            nul = Invalid;
+            CloseHandle(nul); nul = Invalid;
             if (type < 0) throw new InvalidOperationException("Windows did not list this process's own handle.");
             for (long i = 0; i < count; i++) {
               IntPtr at = new IntPtr(table.ToInt64() + header + i * entry);
@@ -307,24 +223,17 @@ namespace Entomatical {
               IntPtr process;
               if (!open.TryGetValue(pid, out process)) {
                 process = OpenProcess(DUP_HANDLE | QUERY_LIMITED | SYNCHRONIZE, false, pid);
-                if (process == IntPtr.Zero) { denied.Add(pid); continue; } // another user's, the system's, or one that ended meanwhile
+                if (process == IntPtr.Zero) { denied.Add(pid); continue; }
                 open[pid] = process;
               }
               if ((ushort)Marshal.ReadInt16(at, 3 * p + 6) != type) continue;
-              Item item = new Item();
-              item.Pid = pid; item.Process = process; item.Handle = Marshal.ReadIntPtr(at, 2 * p).ToInt64();
+              Item item = new Item(); item.Pid = pid; item.Process = process; item.Handle = Marshal.ReadIntPtr(at, 2 * p).ToInt64();
               Items.Add(item);
             }
-          } finally {
-            if (nul != Invalid) CloseHandle(nul);
-            if (table != IntPtr.Zero) Marshal.FreeHGlobal(table);
-          }
-          unreadable = denied.Count;
-          processes = open.Count;
-
+          } finally { if (nul != Invalid) CloseHandle(nul); if (table != IntPtr.Zero) Marshal.FreeHGlobal(table); }
+          unreadable = denied.Count; processes = open.Count;
           List<Worker> live = new List<Worker>();
           for (int i = 0; i < Workers; i++) { Worker w = Start(); live.Add(w); allWorkers.Add(w); }
-          // Past 256 blocked threads the rest of the handles are left unread (skipped says so): a list that is short beats no answer.
           while (live.Count > 0 && Skipped < 256) {
             Thread.Sleep(10);
             for (int i = live.Count - 1; i >= 0; i--) {
@@ -334,13 +243,11 @@ namespace Entomatical {
             }
           }
           foreach (Worker w in live) w.Abandoned = true;
-          // A program stored in the folder keeps its file from being deleted while it runs.
           foreach (KeyValuePair<int, IntPtr> each in open) {
             string image = ImageOf(each.Value);
             if (image.Length > 0 && Inside(image, RootDos)) lock (Gate) { Holder h = Get(each.Key); h.Runs = true; }
           }
         }
-
         HashSet<int> windowed = Windowed();
         o.Append("{\"folder\":"); Text(o, RootDos);
         o.Append(",\"missing\":").Append(missing ? "true" : "false");
@@ -357,31 +264,19 @@ namespace Entomatical {
         List<Holder> holders = new List<Holder>();
         lock (Gate) {
           foreach (Holder src in Found.Values) {
-            Holder copy = new Holder();
-            copy.Pid = src.Pid;
-            copy.Count = src.Count;
-            copy.Blocking = src.Blocking;
-            copy.Runs = src.Runs;
-            copy.Paths = new List<string>(src.Paths);
+            Holder copy = new Holder(); copy.Pid = src.Pid; copy.Count = src.Count; copy.Blocking = src.Blocking; copy.Runs = src.Runs; copy.Paths = new List<string>(src.Paths);
             holders.Add(copy);
           }
         }
         holders.Sort(delegate(Holder a, Holder b) { return a.Pid.CompareTo(b.Pid); });
         foreach (Holder h in holders) {
           IntPtr process;
-          if (!open.TryGetValue(h.Pid, out process)) continue;
-          if (WaitForSingleObject(process, 0) == 0) continue; // it ended while the others were read
+          if (!open.TryGetValue(h.Pid, out process) || WaitForSingleObject(process, 0) == 0) continue;
           string image = ImageOf(process), command = CommandOf(process), parentImage = "";
           if (command.Length > 4096) command = command.Substring(0, 4096);
-          int parent = ParentOf(process);
-          long created = Created(process);
-          // The parent's program, when the parent is still the process that started this one (its id may be another's by now).
+          int parent = ParentOf(process); long created = Created(process);
           IntPtr up = parent > 4 ? OpenProcess(QUERY_LIMITED, false, parent) : IntPtr.Zero;
-          if (up != IntPtr.Zero) {
-            long was = Created(up);
-            if (was != 0 && was <= created) parentImage = ImageOf(up);
-            CloseHandle(up);
-          }
+          if (up != IntPtr.Zero) { if (Created(up) != 0 && Created(up) <= created) parentImage = ImageOf(up); CloseHandle(up); }
           o.Append(first ? "" : ",").Append("{\"pid\":").Append(h.Pid).Append(",\"parent\":").Append(parent);
           o.Append(",\"name\":"); Text(o, image.Substring(image.LastIndexOf('\\') + 1));
           o.Append(",\"image\":"); Text(o, image);
@@ -401,21 +296,31 @@ namespace Entomatical {
         foreach (Worker w in allWorkers) w.Abandoned = true;
         bool allDone = true;
         for (int wait = 0; wait < 10; wait++) {
-          allDone = true;
-          foreach (Worker w in allWorkers) if (!w.Done) { allDone = false; break; }
-          if (allDone) break;
-          Thread.Sleep(5);
+          allDone = true; foreach (Worker w in allWorkers) if (!w.Done) { allDone = false; break; }
+          if (allDone) break; Thread.Sleep(5);
         }
-        if (allDone) {
-          foreach (KeyValuePair<int, IntPtr> each in open) CloseHandle(each.Value);
-        }
+        if (allDone) foreach (KeyValuePair<int, IntPtr> each in open) CloseHandle(each.Value);
       }
     }
   }
 }
 '@
 try {
-  Add-Type -TypeDefinition $source -Language CSharp
+  $loaded = $false
+  try {
+    $sha = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes($source))).Replace("-", "").Substring(0, 16)
+    $cacheDir = Join-Path (Join-Path ([Environment]::GetFolderPath("UserProfile")) ".entomatical") "cache"
+    $dll = Join-Path $cacheDir ("folder-holders-" + $sha + ".dll")
+    if (Test-Path -LiteralPath $dll) { Add-Type -Path $dll; $loaded = $true }
+    else {
+      if (-not (Test-Path -LiteralPath $cacheDir)) { [void](New-Item -ItemType Directory -Path $cacheDir -Force) }
+      $tmpDll = Join-Path $cacheDir ("folder-holders-" + $sha + "." + $PID + ".tmp.dll")
+      Add-Type -TypeDefinition $source -Language CSharp -OutputAssembly $tmpDll -OutputType Library
+      try { [IO.File]::Move($tmpDll, $dll) } catch { Remove-Item -LiteralPath $tmpDll -Force -ErrorAction SilentlyContinue }
+      if (Test-Path -LiteralPath $dll) { Add-Type -Path $dll; $loaded = $true }
+    }
+  } catch { $loaded = $false }
+  if (-not $loaded) { Add-Type -TypeDefinition $source -Language CSharp }
   [Console]::Out.Write([Entomatical.FolderHolders]::Run([string]$env:ENTOMATICAL_HOLDERS_FOLDER, [string]$env:ENTOMATICAL_HOLDERS_SELF, [string]$env:ENTOMATICAL_HOLDERS_END))
   exit 0
 } catch {

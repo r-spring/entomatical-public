@@ -162,6 +162,8 @@ export function seen(file: string): ObservedCapabilities {
       nonEmpty++;
       const o = JSON.parse(line) as Record<string, unknown>;
       if (!o || typeof o !== "object" || Array.isArray(o) || !named(o.type)) throw new Error("unrecognized transcript record");
+      if (["event_msg", "response_item", "session_meta", "turn_context"].includes(o.type) && "payload" in o)
+        throw new Error("foreign transcript record");
       if (named(o.version) && !out.cliVersion) out.cliVersion = o.version;
       if (named(o.claude_code_version) && !out.cliVersion) out.cliVersion = o.claude_code_version;
 
@@ -177,10 +179,12 @@ export function seen(file: string): ObservedCapabilities {
         continue;
       }
 
-      // Subsequent lines in a headless stream-json file (assistant, user, result, rate_limit_event, system).
-      if (headlessInit && !("parentUuid" in o)) {
+      // Subsequent lines in a headless stream-json file (assistant, user, result, rate_limit_event, system),
+      // and system hook events (SessionStart hook output) that stream-json emits before system/init.
+      if ((headlessInit || o.type === "system") && !("parentUuid" in o)) {
         if ("session_id" in o && o.session_id !== undefined) {
           if (!validId(o.session_id) || (out.sessionId && o.session_id !== out.sessionId)) throw new Error("invalid or mixed session IDs");
+          out.sessionId = o.session_id;
         }
         recordHeadlessCapabilities(o, false);
         continue;
@@ -191,8 +195,9 @@ export function seen(file: string): ObservedCapabilities {
         out.sessionId = o.sessionId;
       }
       if (!["attachment", "user", "assistant", "system"].includes(o.type) && !("parentUuid" in o)) {
-        if (!["file-history-snapshot", "queue-operation", "last-prompt", "ai-title", "custom-title"].includes(o.type) ||
-            "attachment" in o || "message" in o || "session_id" in o) throw new Error("unrecognized transcript envelope");
+        // Claude Code keeps adding metadata record types (session-owner, api-request-route, atis-latch, ...), so any
+        // unchained type is skipped unless it carries turn content.
+        if ("attachment" in o || "message" in o || "session_id" in o) throw new Error("unrecognized transcript envelope");
         continue; // Auxiliary metadata such as file-history-snapshot does not advance the message chain.
       }
       if (!validId(o.sessionId) || !validId(o.uuid) || o.isSidechain !== false ||

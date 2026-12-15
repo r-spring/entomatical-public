@@ -2,31 +2,21 @@ import * as crypto from "crypto";
 import * as fs from "fs";
 import * as path from "path";
 import * as os from "os";
-import { spawn, execFileSync } from "child_process";
+import { spawn, execFile, execFileSync } from "child_process";
 import { writeFileAtomic } from "./sessions";
 import { programPath } from "./program";
+import { tryOr } from "./util";
 
 export interface Receipt {
-  status: "running" | "complete" | "error";
-  pid?: number; heartbeat?: number; error?: string;
-  checksPassed?: boolean;
-  commands?: string[];
-  bootTime?: number;
-  failure?: CheckFailure;
-  revision?: string;
-  ruleId?: string;
-  phase?: "task" | "delivery";
-  at?: string;
+  status: "running" | "complete" | "error"; pid?: number; heartbeat?: number; error?: string; checksPassed?: boolean;
+  commands?: string[]; bootTime?: number; failure?: CheckFailure; revision?: string; ruleId?: string; phase?: "task" | "delivery"; at?: string;
 }
 
 /** The acceptance check that failed: its command and exit code, the log lines that name the failure, the end of its output, its log. */
 export interface CheckFailure { command: string; exitCode: number | null; lines: string[]; tail: string; log: string }
 
 export const readJson = <T>(file: string): T => JSON.parse(fs.readFileSync(file, "utf8"));
-export const saveJson = (file: string, value: unknown) => {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  writeFileAtomic(file, JSON.stringify(value, null, 2), true);
-};
+export const saveJson = (file: string, value: unknown) => { fs.mkdirSync(path.dirname(file), { recursive: true }); writeFileAtomic(file, JSON.stringify(value, null, 2), true); };
 
 /**
  * The repository's tracked files, cached for 30 seconds per repository and bounded by a 10-second timeout: every Refine and
@@ -34,6 +24,7 @@ export const saveJson = (file: string, value: unknown) => {
  */
 const TRACKED_TTL_MS = 30_000, TRACKED_MAX_ENTRIES = 8;
 const tracked = new Map<string, { at: number; files?: string[]; error?: Error; timer: ReturnType<typeof setTimeout> }>();
+const trackedInFlight = new Map<string, Promise<string[]>>();
 function deleteTracked(repo: string) {
   const prev = tracked.get(repo);
   if (prev) { clearTimeout(prev.timer); tracked.delete(repo); }
@@ -54,127 +45,113 @@ function setTracked(repo: string, entry: { at: number; files?: string[]; error?:
   timer.unref?.();
   tracked.set(repo, { ...entry, timer });
 }
-function trackedFiles(repo: string): string[] {
+const LS_FILES_OPTS = { encoding: "utf8" as const, maxBuffer: 16 * 1024 * 1024, windowsHide: true, timeout: 10_000 };
+const lsFilesOpts = (cwd: string) => ({ ...LS_FILES_OPTS, cwd, env: { ...process.env, GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0" } });
+function cachedTracked(repo: string): { files?: string[]; error?: Error } | undefined {
   const hit = tracked.get(repo);
-  // A failure is cached for the same 30 seconds, so a folder git cannot list does not run it on every call (item 5, second review).
-  if (hit && Date.now() - hit.at < TRACKED_TTL_MS) {
-    tracked.delete(repo); tracked.set(repo, hit);
-    if (hit.error) throw hit.error;
-    return hit.files!;
-  }
-  if (hit) deleteTracked(repo);
+  if (!hit || Date.now() - hit.at >= TRACKED_TTL_MS) { if (hit) deleteTracked(repo); return undefined; }
+  tracked.delete(repo); tracked.set(repo, hit);
+  return hit;
+}
+function trackedFiles(repo: string): string[] {
+  const hit = cachedTracked(repo);
+  if (hit) { if (hit.error) throw hit.error; return hit.files!; }
   try {
-    const files = execFileSync(programPath("git"), ["ls-files", "-z"], { cwd: repo, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 16 * 1024 * 1024, windowsHide: true, timeout: 10_000, env: { ...process.env, GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0" } })
-      .split("\0").filter(Boolean);
+    const files = execFileSync(programPath("git"), ["ls-files", "-z"], { ...lsFilesOpts(repo), stdio: ["ignore", "pipe", "pipe"] }).split("\0").filter(Boolean);
     setTracked(repo, { at: Date.now(), files });
     return files;
   } catch (e) { const error = e instanceof Error ? e : new Error(String(e)); setTracked(repo, { at: Date.now(), error }); throw error; }
 }
-/** Tracked files and package.json script names, for the advisory prompt lint (src/prompt-lint.ts). Undefined when git cannot list. */
+/** Non-blocking async `git ls-files -z` sharing the 30-second cache and deduplicating concurrent in-flight probes. */
+function trackedFilesAsync(repo: string): Promise<string[]> {
+  const hit = cachedTracked(repo);
+  if (hit) return hit.error ? Promise.reject(hit.error) : Promise.resolve(hit.files!);
+  const existing = trackedInFlight.get(repo);
+  if (existing) return existing;
+  const p = new Promise<string[]>((resolve, reject) => {
+    execFile(programPath("git"), ["ls-files", "-z"], lsFilesOpts(repo), (err, stdout) => {
+      if (err) { const error = err instanceof Error ? err : new Error(String(err)); setTracked(repo, { at: Date.now(), error }); reject(error); }
+      else { const files = stdout.split("\0").filter(Boolean); setTracked(repo, { at: Date.now(), files }); resolve(files); }
+    });
+  }).finally(() => trackedInFlight.delete(repo));
+  trackedInFlight.set(repo, p);
+  return p;
+}
+const readScripts = (raw: string) => tryOr(() => Object.keys(JSON.parse(raw).scripts || {}), [] as string[]);
 export function projectInventory(repo: string): { files: string[]; scripts: string[] } | undefined {
+  return tryOr(() => ({ files: trackedFiles(repo), scripts: tryOr(() => Object.keys(readJson<any>(path.join(repo, "package.json")).scripts || {}), []) }), undefined);
+}
+export async function projectInventoryAsync(repo: string): Promise<{ files: string[]; scripts: string[] } | undefined> {
   try {
-    let scripts: string[] = [];
-    try { scripts = Object.keys(readJson<any>(path.join(repo, "package.json")).scripts || {}); } catch { /* not every project uses Node */ }
-    return { files: trackedFiles(repo), scripts };
+    const [files, pkgRaw] = await Promise.all([trackedFilesAsync(repo), fs.promises.readFile(path.join(repo, "package.json"), "utf8").catch(() => "")]);
+    return { files, scripts: pkgRaw ? readScripts(pkgRaw) : [] };
   } catch { return undefined; }
 }
-
-export function projectContext(repo: string) {
+function buildProjectContext(files: string[] | undefined, pkg: any): Record<string, unknown> {
   const context: Record<string, unknown> = {};
-  try {
-    const files = trackedFiles(repo);
+  if (files) {
     const extensions: Record<string, number> = {};
     for (const file of files) { const ext = path.extname(file) || "[no extension]"; extensions[ext] = (extensions[ext] || 0) + 1; }
-    context.trackedFiles = files.length; context.fileTypes = extensions;
-    context.rootEntries = files.filter(f => !f.includes("/")).slice(0, 80);
-  } catch { context.repositoryInventory = "unavailable"; }
-  try {
-    const pkg = readJson<any>(path.join(repo, "package.json"));
-    context.package = { name: pkg.name, scripts: pkg.scripts, dependencies: Object.keys(pkg.dependencies || {}), devDependencies: Object.keys(pkg.devDependencies || {}) };
-  } catch { /* not every project uses Node */ }
+    Object.assign(context, { trackedFiles: files.length, fileTypes: extensions, rootEntries: files.filter(f => !f.includes("/")).slice(0, 80) });
+  } else context.repositoryInventory = "unavailable";
+  if (pkg) context.package = { name: pkg.name, scripts: pkg.scripts, dependencies: Object.keys(pkg.dependencies || {}), devDependencies: Object.keys(pkg.devDependencies || {}) };
   return context;
 }
+export const projectContext = (repo: string) => buildProjectContext(tryOr(() => trackedFiles(repo), undefined), tryOr(() => readJson<any>(path.join(repo, "package.json")), undefined));
+export async function projectContextAsync(repo: string): Promise<Record<string, unknown>> {
+  const [files, pkgRaw] = await Promise.all([trackedFilesAsync(repo).catch(() => undefined), fs.promises.readFile(path.join(repo, "package.json"), "utf8").catch(() => "")]);
+  return buildProjectContext(files, pkgRaw ? tryOr(() => JSON.parse(pkgRaw), undefined) : undefined);
+}
 
-/** Runs a job file (acceptance checks) in a detached worker that writes receipt.json beside it. */
 export function startWorker(input: string, env: Record<string, string> = {}) {
   const dir = path.dirname(input);
-  // Parent and child write different files: a fast completion cannot be overwritten by its launch record.
   const child = spawn(process.execPath, [path.join(__dirname, "worker.js"), input], {
-    cwd: dir, detached: true, stdio: "ignore", windowsHide: true,
-    env: { ...process.env, ...env, ELECTRON_RUN_AS_NODE: "1" }, // env: the card's temporary folder in the workspace (workspace.ts)
+    cwd: dir, detached: true, stdio: "ignore", windowsHide: true, env: { ...process.env, ...env, ELECTRON_RUN_AS_NODE: "1" },
   });
   saveJson(path.join(dir, "launch.json"), { status: "running", pid: child.pid, heartbeat: Date.now(), bootTime: Date.now() - os.uptime() * 1000 });
   child.once("error", e => saveJson(path.join(dir, "receipt.json"), { status: "error", error: e.message }));
   child.unref();
 }
 
-/** A process is running (EPERM: it is, under another user). The one check, in sessions.ts; kept here for older importers. */
 export { alive } from "./sessions";
 
 const lockSleepBuf = new Int32Array(new SharedArrayBuffer(4));
 
-/** Runs fn while holding `<file>.lock` (created exclusively), so a read, change and write of file by two windows cannot interleave. */
 export function withLock<T>(file: string, fn: () => T): T {
-  const lock = `${file}.lock`, reap = `${lock}.reap`;
-  const token = `${process.pid}:${crypto.randomBytes(6).toString("hex")}\n`;
-  const start = Date.now(), hardUntil = start + 25_000;
+  const lock = `${file}.lock`, reap = `${lock}.reap`, token = `${process.pid}:${crypto.randomBytes(6).toString("hex")}\n`;
+  const start = Date.now(), hardUntil = start + 45_000;
   let stallUntil = start + 5_000, lastStamp = "";
   for (;;) {
     try { fs.writeFileSync(lock, token, { flag: "wx" }); break; } catch (e) {
-      // Windows answers EPERM or EBUSY, not EEXIST, while the holder is deleting or releasing the lock: the name stays taken until the
-      // delete completes (18 November 2026: "three processes saving at once" failed there). It is held, so wait like any other.
       const code = (e as NodeJS.ErrnoException).code;
       if (code !== "EEXIST" && !(process.platform === "win32" && (code === "EPERM" || code === "EBUSY"))) throw e;
     }
     let st: fs.BigIntStats;
     try { st = fs.statSync(lock, { bigint: true }); }
-    catch {
-      // Gone meanwhile: reset stall deadline and take the lock immediately without sleeping.
-      stallUntil = Math.min(hardUntil, Date.now() + 5_000);
-      continue;
-    }
+    catch { stallUntil = Math.min(hardUntil, Date.now() + 5_000); continue; }
     const stamp = `${st.dev}:${st.ino}:${st.mtimeNs}:${st.ctimeNs}`;
-    if (stamp !== lastStamp) {
-      lastStamp = stamp;
-      stallUntil = Math.min(hardUntil, Date.now() + 5_000);
-    }
-    // shortcut: a lock older than 10 s is taken as left by a crashed window (a save takes milliseconds); reap under a separate lock.
-    const now = Date.now(), mtimeMs = Number(st.mtimeNs / 1_000_000n);
-    if (now - mtimeMs > 10_000) {
+    if (stamp !== lastStamp) { lastStamp = stamp; stallUntil = Math.min(hardUntil, Date.now() + 5_000); }
+    const now = Date.now();
+    if (now - Number(st.mtimeNs / 1_000_000n) > 10_000) {
       let reaping = false;
       try { fs.writeFileSync(reap, token, { flag: "wx" }); reaping = true; }
-      catch {
-        try {
-          const rst = fs.statSync(reap, { bigint: true });
-          if (Date.now() - Number(rst.mtimeNs / 1_000_000n) > 10_000) fs.rmSync(reap, { force: true });
-        } catch { /* gone */ }
-      }
+      catch { try { const rst = fs.statSync(reap, { bigint: true }); if (Date.now() - Number(rst.mtimeNs / 1_000_000n) > 10_000) fs.rmSync(reap, { force: true }); } catch {} }
       if (reaping) {
         try {
           const st2 = fs.statSync(lock, { bigint: true });
-          if (Date.now() - Number(st2.mtimeNs / 1_000_000n) > 10_000) {
-            fs.rmSync(lock, { force: true });
-            lastStamp = "";
-            stallUntil = Math.min(hardUntil, Date.now() + 5_000);
-            continue;
-          }
-        } catch { /* gone meanwhile */ }
-        finally { try { fs.rmSync(reap, { force: true }); } catch { /* ignore */ } }
+          if (Date.now() - Number(st2.mtimeNs / 1_000_000n) > 10_000) { fs.rmSync(lock, { force: true }); lastStamp = ""; stallUntil = Math.min(hardUntil, Date.now() + 5_000); continue; }
+        } catch {} finally { try { fs.rmSync(reap, { force: true }); } catch {} }
       }
     }
     if (now > stallUntil || now > hardUntil) throw new Error(`${file} is being saved by another window; try again.`);
-    // Short jittered backoff avoids lock starvation when multiple processes save back-to-back under load.
     Atomics.wait(lockSleepBuf, 0, 0, 2 + Math.floor(Math.random() * 6));
   }
   try { return fn(); } finally {
     for (let i = 0; i < 5; i++) {
-      try {
-        if (fs.readFileSync(lock, "utf8") === token) fs.rmSync(lock, { force: true, maxRetries: 5, retryDelay: 20 });
-        break;
-      } catch (e) {
+      try { if (fs.readFileSync(lock, "utf8") === token) fs.rmSync(lock, { force: true, maxRetries: 5, retryDelay: 20 }); break; }
+      catch (e) {
         const code = (e as NodeJS.ErrnoException).code;
-        if (code === "ENOENT") break;
-        if (process.platform === "win32" && (code === "EBUSY" || code === "EPERM") && i < 4) Atomics.wait(lockSleepBuf, 0, 0, 10);
+        if (code !== "ENOENT" && process.platform === "win32" && (code === "EBUSY" || code === "EPERM") && i < 4) Atomics.wait(lockSleepBuf, 0, 0, 10);
         else break;
       }
     }

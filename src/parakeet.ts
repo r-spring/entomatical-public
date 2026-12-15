@@ -29,18 +29,12 @@ const SPEECH_ENV_SECRET = /(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD|AUTH|CREDENTIAL|C
 export function speechEnv(executable?: string, sourceEnv: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   for (const [k, v] of Object.entries(sourceEnv)) {
-    if (v === undefined) continue;
-    const upper = k.toUpperCase();
-    if (SPEECH_ENV_EXACT.has(upper) || (SPEECH_ENV_PREFIX.test(k) && !SPEECH_ENV_SECRET.test(k))) {
-      env[k] = v;
-    }
+    if (v !== undefined && (SPEECH_ENV_EXACT.has(k.toUpperCase()) || (SPEECH_ENV_PREFIX.test(k) && !SPEECH_ENV_SECRET.test(k)))) env[k] = v;
   }
-  if (platform === "linux" && executable && path.isAbsolute(executable)) {
-    env.LD_LIBRARY_PATH = [path.dirname(executable), env.LD_LIBRARY_PATH].filter(Boolean).join(":");
-  }
+  if (platform === "linux" && executable && path.isAbsolute(executable)) env.LD_LIBRARY_PATH = [path.dirname(executable), env.LD_LIBRARY_PATH].filter(Boolean).join(":");
   return env;
 }
-let lastDetails ="No Parakeet transcription has run in this window yet.";
+let lastDetails = "No Parakeet transcription has run in this window yet.";
 let running = false;
 export const parakeetDetails = () => lastDetails;
 
@@ -54,8 +48,7 @@ export function validateParakeetControls(options: SpeechOptions): void {
 
 export function parakeetArgs(options: SpeechOptions, files: string[], outputPrefix?: string): string[] {
   validateParakeetControls(options);
-  const p = options.parakeet ?? {};
-  const args = ["-m", options.modelPath!, "-t", String(p.threads ?? 4), "-dev", String(p.gpuDevice ?? 0)];
+  const p = options.parakeet ?? {}, args = ["-m", options.modelPath!, "-t", String(p.threads ?? 4), "-dev", String(p.gpuDevice ?? 0)];
   if (p.useGpu === false) args.push("-ng");
   if (p.printSegments) args.push("-ps");
   if (p.quiet) args.push("-np");
@@ -83,14 +76,13 @@ export async function runParakeet(options: SpeechOptions, files: string[], signa
     result = await runSpeechFile(options.executable!, args, speechEnv(options.executable!), signal);
   } catch (e) {
     if (e && typeof e === "object" && "stderr" in e) {
-      const failed = e as { stderr?: string; stdout?: string };
-      lastDetails = `Parakeet failed after ${Date.now() - started} ms.\n\n${failed.stderr ?? ""}\n${failed.stdout ?? ""}`;
+      const f = e as { stderr?: string; stdout?: string };
+      lastDetails = `Parakeet failed after ${Date.now() - started} ms.\n\n${f.stderr ?? ""}\n${f.stdout ?? ""}`;
     }
     if (signal.aborted) throw e;
     throw new Error("Parakeet transcription failed. Check the model, audio and GPU settings, or open Parakeet details.");
   } finally { running = false; }
   lastDetails = `Parakeet completed in ${Date.now() - started} ms.\n\n${result.stderr}\nTranscript:\n${result.stdout}`;
-  // This CLI can exit zero after a per-file read/decode/write failure.
   if (/^error:/mi.test(result.stderr)) throw new Error("Parakeet failed to process every selected file. Open Parakeet details for the result.");
   return result;
 }

@@ -23,4 +23,3 @@ C;*entomatical-acp-*/
 # Isolated Grok probe profiles must stay out of the repository.
 *entomatical-acp-auth-*/
 *entomatical-acp-probe-*/
-website/.wrangler/

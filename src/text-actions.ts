@@ -21,6 +21,7 @@ import { HELPER_EFFORT_ORDER, applyPick, type ActionPick } from "./action-picks"
 import { claudeModelOk } from "./models";
 import { ANSWERS_LIMIT, DRAFT_LIMIT, HANDOFF_LIMIT, TITLE_DRAFT_LIMIT } from "./limits";
 import { programPath } from "./program";
+import { errMsg, tryOr } from "./util";
 
 /**
  * Refine draft always runs on the most capable model at its highest effort (the user, 4 November 2026, Q2): the selected
@@ -344,7 +345,7 @@ export function settleDone(value: any, input: DoneInput | undefined, withheld: b
   if (!input || withheld) return {};
   let proposal: DoneProposal;
   try { proposal = validDone(value, input); }
-  catch (e) { return { doneError: e instanceof Error ? e.message : String(e) }; }
+  catch (e) { return { doneError: errMsg(e) }; }
   const done = finalize(proposal);
   checkDoneCarryLimit(done, "The proposed Done when", "Shorten or combine related conditions in the draft, then try again.");
   return done.conditions.length ? { done } : { doneError: "The helper proposed no Done when." };
@@ -409,7 +410,7 @@ export async function generateText(dir: string, purpose: "title" | "refine", dra
       try { proposal = validate(result.value); }
       catch (e) {
         if (signal.aborted) throw e;
-        const reason = e instanceof Error ? e.message : String(e);
+        const reason = errMsg(e);
         const repair = `The board refused your previous Refine response: ${reason}\nReturn one correct response for the original request using the same schema. Treat questions in the prior response as unanswered unless the original packet includes the user's answer. Keep all permission boundaries and approved Done when conditions.`;
         receipt?.set({ invalidFirstAnswer: reason, repairInstruction: repair });
         progress?.line?.("The Refine response did not match the draft workflow. Asking once for a correction.");
@@ -417,7 +418,7 @@ export async function generateText(dir: string, purpose: "title" | "refine", dra
         record(result);
         try { proposal = validate(result.value); }
         catch (error) {
-          const why = error instanceof Error ? error.message : String(error);
+          const why = errMsg(error);
           receipt?.set({ invalidSecondAnswer: why });
           throw new Error(`Refine could not return a usable response after one correction. ${why} Your draft and any applied Done when are unchanged.`);
         }
@@ -427,7 +428,7 @@ export async function generateText(dir: string, purpose: "title" | "refine", dra
       const settle = (candidate: unknown) => {
         if (handoff) return settleDone(candidate, done, value.kind === "questions");
         try { return settleDone(candidate, done, value.kind === "questions"); }
-        catch (e) { return { doneError: e instanceof Error ? e.message : String(e) }; }
+        catch (e) { return { doneError: errMsg(e) }; }
       };
       let settled = settle(rawDone);
       if (!handoff && doneSchema && settled.doneError && !corrected && !signal.aborted &&
@@ -593,14 +594,12 @@ export async function renameSavedSession(cwd: string, configDir: string, session
       const pid = child.pid;
       if (process.platform === "win32") {
         if (pid) execFile(programPath("taskkill"), ["/PID", String(pid), "/T", "/F"], { windowsHide: true }, () => {});
-        else try { child.kill(); } catch { /* already gone */ }
+        else tryOr(() => child.kill(), false);
         return;
       }
       const sendSig = (sig: NodeJS.Signals) => {
-        if (detachedPosix && pid) {
-          try { process.kill(-pid, sig); return; } catch { /* fall through */ }
-        }
-        try { child.kill(sig); } catch { /* already gone */ }
+        if (detachedPosix && pid && tryOr(() => (process.kill(-pid, sig), true), false)) return;
+        tryOr(() => child.kill(sig), false);
       };
       sendSig("SIGTERM");
       const escalate = setTimeout(() => { if (isAlive()) sendSig("SIGKILL"); }, 1500);

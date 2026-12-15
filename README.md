@@ -16,9 +16,38 @@ Entomatical officially supports Windows 11 with VS Code and Linux with VSCodium 
 
 Switch layouts anytime from **Theme** or `entomatical.theme`: **Lanes** (status columns with folded Done), **Inbox** (grouped list beside the open card), **Focus** (the waiting card fills the board), or **Table** (one row per card). Narrow sidebar views adapt automatically.
 
-Apply any of five F178 color presets (**Follow VS Code**, **Vivid**, **Soft**, **Color-blind safe**, **Monochrome**), adjust density and scale, or customize individual status stripes and provider bars. [Screenshot gallery](https://entomati.com/#looks)
+Apply any of five F178 color presets (**Follow VS Code**, **Vivid**, **Soft**, **Color-blind safe**, **Monochrome**), adjust density and scale, or customize individual status stripes and provider bars. See the screenshot gallery at [https://entomati.ca/#looks](https://entomati.ca/#looks).
 
 ![Open card drawer showing Resume, Resume with Bypass, and Finish actions](https://raw.githubusercontent.com/r-spring/entomatical-public/main/docs/img/entomatical-card.png)
+
+## Board themes
+
+Open VS Code **Settings → Customize board · Appearance → Edit board themes**, or pick **Edit board themes** from the board’s **Theme** menu. The editor starts from the active appearance. Changes preview on that board while you work. **Save theme** saves and activates a named theme across the sidebar and editor tab, including when you reopen them. Pick a saved theme and choose **Use theme** to activate it, or choose **Duplicate theme** to save a separate copy. **Cancel preview** returns the board to its active theme. **Restore default theme** brings back the original VS Code appearance and existing appearance settings. Your saved themes stay in the picker.
+
+Choose **Import theme** to open a JSON file as a preview. Save it to add it to your library. If validation fails, the editor reports the field and keeps your current theme. **Export theme** writes the appearance in the editor as a JSON file. VS Code and VSCodium associate files named `*.entomatical-theme.json` with the extension’s bundled schema at `media/board/theme.schema.json`. The schema lists every property, allowed value and range.
+
+An agent can write a theme directly. Put the format version, display name and appearance properties in a UTF-8 JSON file of up to 64 KiB. Colors use six hex digits with an optional two-digit alpha channel. Font stacks can include a generic fallback such as `system-ui` or `monospace`. Omitted properties use the built-in board and active VS Code theme defaults. High-contrast modes use the editor’s colors and outlines. The file contains only appearance data and can move between machines as-is.
+
+```json
+{
+  "version": 1,
+  "name": "Harbour at night",
+  "properties": {
+    "boardBackground": "#121B24",
+    "columnBackground": "#192632",
+    "cardBackground": "#233342",
+    "text": "#E9F1F8",
+    "titleText": "#FFFFFF",
+    "mutedText": "#BACBDA",
+    "accent": "#8DD9F0",
+    "accentText": "#14212B",
+    "border": "#527189",
+    "fontFamily": "system-ui, sans-serif",
+    "density": "comfortable",
+    "cornerRadius": 8
+  }
+}
+```
 
 ## Quotas, plans, and dictation
 
@@ -40,4 +69,4 @@ Entomatical is free, open-source software (GNU GPL v3) built by one person. [Spo
 
 Also from the same maker: [Wyarden 3D Monitor](https://wyarden.com), which draws live Claude Code, Codex, Grok, Antigravity, and Gemini CLI sessions as a 3D scene across your open editor windows.
 
-[Website](https://entomati.com/) · [Source and releases](https://github.com/r-spring/entomatical-public) · [User guide](https://github.com/r-spring/entomatical-public/blob/main/docs/user-guide.md) · [Issues](https://github.com/r-spring/entomatical-public/issues) · [GitHub Sponsors](https://github.com/sponsors/r-spring) · [LICENSE](https://github.com/r-spring/entomatical-public/blob/main/LICENSE) · [THIRD_PARTY_NOTICES.md](https://github.com/r-spring/entomatical-public/blob/main/THIRD_PARTY_NOTICES.md)
+[https://entomati.ca/](https://entomati.ca/) · [Source and releases](https://github.com/r-spring/entomatical-public) · [User guide](https://github.com/r-spring/entomatical-public/blob/main/docs/user-guide.md) · [Issues](https://github.com/r-spring/entomatical-public/issues) · [GitHub Sponsors](https://github.com/sponsors/r-spring) · [LICENSE](https://github.com/r-spring/entomatical-public/blob/main/LICENSE) · [THIRD_PARTY_NOTICES.md](https://github.com/r-spring/entomatical-public/blob/main/THIRD_PARTY_NOTICES.md)

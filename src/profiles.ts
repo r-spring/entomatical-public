@@ -197,7 +197,8 @@ export function pin(files: Partial<Record<Scope, string>>, ref: string, now = ne
   if (p.archived) throw new Error(`Capability profile ${ref} is archived; existing tasks keep it, new tasks cannot select it.`);
   const r = p.revisions.at(-1)!, hash = revisionHash(r);
   if (r.hash && r.hash !== hash) throw new Error(`Capability profile ${ref} r${r.revision} was edited in place; save a new revision instead.`);
-  const snapshot: Snapshot = JSON.parse(JSON.stringify({ id: ref, revision: r.revision, hash, name: r.name, description: r.description, variants: r.variants }));
+  const snapshot: Snapshot = structuredClone({ id: ref, revision: r.revision, hash, name: r.name,
+    ...(r.description !== undefined ? { description: r.description } : {}), variants: r.variants });
   return { mode: "strict", snapshot, pinnedAt: now.toISOString() };
 }
 
@@ -494,9 +495,9 @@ export function antigravityInventory(cwd: string): Inventory {
     "rules and hooks", "~/.gemini/skills and the Antigravity app's folder (~/.gemini/antigravity)", "workspace settings"] };
 }
 
-/** Inventory for a provider, read from its own files. What a reader cannot see is listed as unknown, which never counts as empty. configDir: Claude's account folder, or the Grok profile's GROK_HOME. */
+/** Inventory for a provider, read from its own files. What a reader cannot see is listed as unknown, which never counts as empty. configDir: Claude's account folder, the Grok profile's GROK_HOME, or an extra Codex home ("" for the default). */
 export function inventory(provider: Provider, configDir: string, cwd: string): Inventory {
-  return provider === "claude" ? claudeInventory(configDir, cwd) : provider === "codex" ? codexInventory(CODEX_DIR, cwd)
+  return provider === "claude" ? claudeInventory(configDir, cwd) : provider === "codex" ? codexInventory(configDir || CODEX_DIR, cwd)
     : provider === "grok" ? grokInventory(configDir, cwd) : antigravityInventory(cwd);
 }
 

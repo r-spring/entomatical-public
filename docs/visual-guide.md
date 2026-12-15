@@ -12,7 +12,7 @@ Install **Entomatical** from Extensions. Have Git, Node.js 18+ and a signed-in a
 
 If prompted, choose **Local → Set up** to prepare a local Git workspace. The window reopens.
 
-<img src="../site/assets/guide/workspace.png" width="455" alt="The workspace prompt with Local selected and Set up below it.">
+<img src="img/guide/workspace.png" width="455" alt="The workspace prompt with Local selected and Set up below it.">
 
 ### 2. Give the board more room
 
@@ -20,7 +20,7 @@ Keep the board in the sidebar beside your code, or press **Ctrl+Shift+P** and ru
 
 Both views show the same tasks. Look for orange **Needs you** cards and green **Review** cards.
 
-<img src="../site/assets/guide/board.png" width="540" alt="Entomatical in a Code OSS editor tab with the Activity Bar on the left and task columns across the editor.">
+<img src="img/guide/board.png" width="540" alt="Entomatical in a Code OSS editor tab with the Activity Bar on the left and task columns across the editor.">
 
 ### 3. Connect an account
 
@@ -28,7 +28,7 @@ Click a provider meter or **Accounts**. Choose **Add account**, select Claude, C
 
 Check the usage bars before starting a big job. Expand **Manage login** to sign in again, log out or remove an eligible account.
 
-<img src="../site/assets/guide/accounts.png" width="320" alt="Claude and Codex usage bars, Manage login expanded and Add account at the bottom.">
+<img src="img/guide/accounts.png" width="320" alt="Claude and Codex usage bars, Manage login expanded and Add account at the bottom.">
 
 ## Start a task
 
@@ -38,7 +38,7 @@ Select **+ Task** or **New task**. Name the file and the result you want. Use **
 
 Choose an account, model, effort and permissions. Use **Refine draft → Apply proposal** to tidy a rough request, then edit it before sending.
 
-<img src="../site/assets/guide/request.png" width="540" alt="The task form asks for a Quick start section in README.md and shows Attach, Dictate, prompt helpers and launch options.">
+<img src="img/guide/request.png" width="540" alt="The task form asks for a Quick start section in README.md and shows Attach, Dictate, prompt helpers and launch options.">
 
 ### 5. Choose where it opens
 
@@ -46,7 +46,7 @@ Where available, choose **Panel** or **Terminal** beside **Add task**. To type i
 
 Most tasks start automatically. If the card says **Not started**, click **Start**. Each new task gets a separate Git working copy.
 
-<img src="../site/assets/guide/start.png" width="410" alt="The queued Quick start card with Start and the Terminal choice beside it.">
+<img src="img/guide/start.png" width="410" alt="The queued Quick start card with Start and the Terminal choice beside it.">
 
 ## Move between a card and its session
 
@@ -56,7 +56,7 @@ Click the **card title or body**. In Lanes, a drawer opens on the right. In the 
 
 Read **Latest reply**, expand **Prompts**, or check **Activity** for files and tools used. Choose **Close** or **Board** to return.
 
-<img src="../site/assets/guide/details.png" width="540" alt="The Quick start card expanded on the right, with the agent’s question, prompts and terminal visible.">
+<img src="img/guide/details.png" width="540" alt="The Quick start card expanded on the right, with the agent’s question, prompts and terminal visible.">
 
 ### 7. Click Focus to return to work
 
@@ -64,7 +64,7 @@ Click **Focus** or **Focus terminal** on the card. Entomatical brings forward th
 
 Here, **Focus** reveals the **Quick start** terminal below the board. The agent is waiting for an answer.
 
-<img src="../site/assets/guide/focus-terminal.png" width="540" alt="The orange Quick start card and the matching integrated Terminal panel asking which command to use.">
+<img src="img/guide/focus-terminal.png" width="540" alt="The orange Quick start card and the matching integrated Terminal panel asking which command to use.">
 
 ### 8. Reply in the original tab
 
@@ -72,7 +72,7 @@ If the session is in an editor tab, **Focus** selects that tab. The board can st
 
 Type your answer in the session and press **Enter**. Here the reply is “Use npm run dev.” The card updates as the agent continues.
 
-<img src="../site/assets/guide/tab.png" width="530" alt="The sidebar card beside its active Quick start editor tab, with an answer typed at the prompt.">
+<img src="img/guide/tab.png" width="530" alt="The sidebar card beside its active Quick start editor tab, with an answer typed at the prompt.">
 
 ### 9. Work inside the card
 
@@ -80,7 +80,7 @@ With **Card terminal** on, open the card and choose **Focus terminal**. Type dir
 
 For voice input, set up **Entomatical → Speech** and use **Dictate** in New task. In the editor’s integrated terminal, press **F8** to start and again to insert text. Review it before pressing Enter.
 
-<img src="../site/assets/guide/inside.png" width="530" alt="An expanded running task with Focus terminal and an embedded terminal reporting file reads and edits.">
+<img src="img/guide/inside.png" width="530" alt="An expanded running task with Focus terminal and an embedded terminal reporting file reads and edits.">
 
 ### 10. Pause or hand off
 
@@ -88,7 +88,7 @@ Use **Stop** to interrupt the session. Choose **Resume** when it’s available t
 
 To continue with a fresh session or another account, choose **Handoff & switch**. The current agent writes a handoff first.
 
-<img src="../site/assets/guide/reply.png" width="365" alt="The expanded card shows Focus, Handoff and switch, Stop and the latest reply.">
+<img src="img/guide/reply.png" width="365" alt="The expanded card shows Focus, Handoff and switch, Stop and the latest reply.">
 
 ## Review the result
 
@@ -98,7 +98,7 @@ Open a **Review** card and select **View diff** under **Review evidence**. The e
 
 Compare the edits with your request. If something’s missing, return to the session with **Focus** or **Resume** and ask for the correction.
 
-<img src="../site/assets/guide/diff.png" width="535" alt="A review card alongside the editor’s diff with new lines highlighted in green.">
+<img src="img/guide/diff.png" width="535" alt="A review card alongside the editor’s diff with new lines highlighted in green.">
 
 ### 12. Choose how to finish
 
@@ -106,7 +106,7 @@ Compare the edits with your request. If something’s missing, return to the ses
 
 **Finish** can commit, merge, push and remove the working copy. Read the confirmation before proceeding. **Mark done** only changes the card’s status.
 
-<img src="../site/assets/guide/review.png" width="345" alt="The Quick start card showing Finish, Resume, Create PR and the README.md review evidence with View diff and Merge.">
+<img src="img/guide/review.png" width="345" alt="The Quick start card showing Finish, Resume, Create PR and the README.md review evidence with View diff and Merge.">
 
 ## Manage several tasks
 
@@ -116,7 +116,7 @@ Right-click a card or open **… → New subtask**. Give the child one job, such
 
 Review the child’s changes and merge them into the parent before finishing the parent.
 
-<img src="../site/assets/guide/menu.png" width="360" alt="The card menu offers Rename, Switch account, New subtask and Mark done.">
+<img src="img/guide/menu.png" width="360" alt="The card menu offers Rename, Switch account, New subtask and Mark done.">
 
 ### 14. Plan a larger job
 
@@ -124,7 +124,7 @@ Turn on **Plan first** before adding the task. Watch the planner in its tab and 
 
 For a saved plan, choose **New task → Run a plan…**. Check assignments and dependencies, then select **Run plan**. Follow each step on its own card.
 
-<img src="../site/assets/guide/plan.png" width="360" alt="A three-step plan ready for preview, with Run this plan now and Plan again.">
+<img src="img/guide/plan.png" width="360" alt="A three-step plan ready for preview, with Run this plan now and Plan again.">
 
 ### 15. Pick a layout
 
@@ -132,7 +132,7 @@ Open **Theme** from the layout icon. **Lanes** groups cards by status. **Inbox**
 
 Use **Edit board themes** to preview colors and spacing. Name the theme and choose **Save theme**.
 
-<img src="../site/assets/guide/table.png" width="540" alt="Table layout with status filters, account meters and a row for each task.">
+<img src="img/guide/table.png" width="540" alt="Table layout with status filters, account meters and a row for each task.">
 
 ### 16. Find a card quickly
 
@@ -140,4 +140,4 @@ Use **Search cards** to find a title, account or provider. Open **Filters** to n
 
 Use the pin on an open card to keep it at the top of its group. Press **↑** or **↓** to move, **Enter** to open and **Esc** to close.
 
-<img src="../site/assets/guide/filters.png" width="270" alt="Filters for provider, account and state with Clear filters and keyboard shortcuts.">
+<img src="img/guide/filters.png" width="270" alt="Filters for provider, account and state with Clear filters and keyboard shortcuts.">

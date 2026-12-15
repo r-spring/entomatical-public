@@ -1,4 +1,5 @@
 import type { RuleEntry, RuleJudgment } from "./text-actions";
+import { errMsg, lazy, readJson, tryOr, writeJsonAtomic } from "./util";
 import * as vscode from "vscode";
 import * as fs from "fs";
 import * as path from "path";
@@ -20,7 +21,7 @@ import type { Exchange, LiveSession, Subagent, readUsage, Operations, RequestJou
 import type { UsageRun } from "./usage-history";
 import type { Context as WorkflowContext, RunReceipt, Step, WorkflowStore } from "./workflow";
 
-import type { StatusRecord } from "./status-line";
+import type { LiveHeartbeat, StatusRecord } from "./status-line";
 import type { Request, RunSummary, Runtime, RightsContext, Transfer, Governance, Waiter } from "./orchestrator";
 import type { Manifest } from "./run-record";
 import type { AcpOption, AcpProvider, AcpSession, AgyOrchestratorConfig } from "./acp";
@@ -29,6 +30,7 @@ import type { Checkpoint, CouncilSnapshot, MemberRun, PackageContent, ReviewPack
 import type { StrictClaude } from "./strict-claude";
 import type { ActivitySummary, ChildActivityInput } from "./activity-summary";
 import type { McpHealth } from "./mcp-health";
+import type { ChatMessage } from "./chat-board";
 /** Profile refusals the strict-route probe's recipe answers (Board.profileProblem); every other reason still refuses. */
 const PROBE_WAIVES = ["route-unverified", "inherited-extras", "inventory-unknown"];
 /**
@@ -49,7 +51,42 @@ import type { CardTerminals } from "./cardTerminal";
 import type { PanelConversation, PanelRecord, ProviderPanel } from "./providerPanel";
 import type { PlanApproval, InputValues, Contract } from "./plan-contract";
 // Cold modules load on first use (require board.js loads only what a redraw needs); types come from the import type lines above.
-const lazy = <T>(load: () => T) => { let m: T | undefined; return () => m ??= load(); };
+const isAcp = (p?: string): p is AcpProvider => p === "grok" || p === "antigravity";
+const normPath = (p: string) => process.platform === "win32" ? path.resolve(p).toLowerCase() : path.resolve(p);
+function lruPut<K, V>(map: Map<K, V>, key: K, value: V, max: number) {
+  map.delete(key);
+  map.set(key, value);
+  while (map.size > max) {
+    const oldest = map.keys().next().value;
+    if (oldest !== undefined) map.delete(oldest); else break;
+  }
+}
+function mergeSubagentLifecycle(map: Map<string, HookEvent>, e: HookEvent) {
+  const id = e.agent_id;
+  if (typeof id !== "string" || (e.hook_event_name !== "SubagentStart" && e.hook_event_name !== "SubagentStop")) return;
+  const previous = map.get(id);
+  const namedType = typeof e.agent_type === "string" && e.agent_type.trim() ? e.agent_type : undefined;
+  map.set(id, {
+    ...e,
+    agent_type: namedType ?? (typeof previous?.agent_type === "string" && previous.agent_type.trim() ? previous.agent_type : e.agent_type),
+    model: typeof e.model === "string" ? e.model : previous?.model,
+    effort: typeof e.effort === "string" ? e.effort : typeof e.effort_level === "string" ? e.effort_level : previous?.effort,
+    agent_transcript_path: typeof e.agent_transcript_path === "string" ? e.agent_transcript_path : previous?.agent_transcript_path,
+    last_assistant_message: typeof e.last_assistant_message === "string" ? e.last_assistant_message
+      : e.hook_event_name === "SubagentStop" ? previous?.last_assistant_message : undefined,
+  });
+}
+function resolveGitDirs(cwd: string): { gitDir: string; commonDir: string; hasCommondir: boolean } | undefined {
+  const dotGit = path.join(cwd, ".git");
+  const st = fs.lstatSync(dotGit);
+  if (st.isDirectory()) return { gitDir: dotGit, commonDir: dotGit, hasCommondir: false };
+  if (!st.isFile()) return undefined;
+  const m = /^gitdir:\s*(.+)$/m.exec(fs.readFileSync(dotGit, "utf8"));
+  if (!m) return undefined;
+  const gitDir = path.resolve(cwd, m[1].trim());
+  const rel = tryOr(() => fs.readFileSync(path.join(gitDir, "commondir"), "utf8").trim(), "");
+  return { gitDir, commonDir: rel ? path.resolve(gitDir, rel) : gitDir, hasCommondir: !!rel };
+}
 const checksMod = lazy(() => require("./checks") as typeof import("./checks"));
 const gitMod = lazy(() => require("./git") as typeof import("./git"));
 const workerMod = lazy(() => require("./worker") as typeof import("./worker"));
@@ -59,7 +96,12 @@ const errorLogMod = lazy(() => require("./error-log") as typeof import("./error-
 const deliverMod = lazy(() => require("./deliver") as typeof import("./deliver"));
 const finishMod = lazy(() => require("./finish") as typeof import("./finish"));
 const githubMod = lazy(() => require("./github") as typeof import("./github"));
+const prProviderMod = lazy(() => require("./pr-provider") as typeof import("./pr-provider"));
 const codexMod = lazy(() => require("./codex") as typeof import("./codex"));
+/** A Codex account's home (F194): its configDir for an extra home in ~/.codex-accounts, else the default CODEX_DIR. */
+const codexHome = (configDir: string | undefined) => configDir || codexMod().CODEX_DIR;
+/** CODEX_HOME for a Codex card on an extra home; nothing on the default home, which keeps the inherited environment. */
+const codexHomeVars = (configDir: string | undefined): Record<string, string> => (configDir ? codexMod().codexHomeEnv(configDir) : {});
 const acpSessionsMod = lazy(() => require("./acpSessions") as typeof import("./acpSessions"));
 const workspaceMod = lazy(() => require("./workspace") as typeof import("./workspace"));
 const holdersMod = lazy(() => require("./holders") as typeof import("./holders"));
@@ -77,6 +119,7 @@ const operatorMod = lazy(() => require("./operator") as typeof import("./operato
 const runRecordMod = lazy(() => require("./run-record") as typeof import("./run-record"));
 const acpMod = lazy(() => require("./acp") as typeof import("./acp"));
 const doneReviewMod = lazy(() => require("./done-review") as typeof import("./done-review"));
+const chatBoardMod = lazy(() => require("./chat-board") as typeof import("./chat-board"));
 const councilMod = lazy(() => require("./council") as typeof import("./council"));
 /** hook/hook.js, for its asks() (F79): the board reads the reply of a Stop it wrote itself with the hook's own heuristic. */
 const hookMod = lazy(() => require("../hook/hook.js") as { asks(text: unknown): boolean });
@@ -105,14 +148,20 @@ const limitsMod = lazy(() => require("./limits") as typeof import("./limits"));
 const folderTrustMod = lazy(() => require("./folder-trust") as typeof import("./folder-trust"));
 const metalordMod = lazy(() => require("./metalord") as typeof import("./metalord"));
 const metalordQuestionMod = lazy(() => require("./metalord-question") as typeof import("./metalord-question"));
-const metalordTargetMod = lazy(() => require("./metalord-target") as typeof import("./metalord-target"));
-const metalordAuthorityMod = lazy(() => require("./metalord-authority") as typeof import("./metalord-authority"));
+const metalordAnswerMod = lazy(() => require("./metalord-answer") as typeof import("./metalord-answer"));
+/** The sender recorded on an answer Meta Lord gives an idle card itself (F179, experimental); there is no supervising session. */
+const METALORD_ANSWER_SENDER = "metalord-answer";
 const loopBreakerMod = lazy(() => require("./loop-breaker") as typeof import("./loop-breaker"));
 
 export type Status = "queued" | "running" | "needs-input" | "review" | "done";
+type PromptHistory = { merged: readonly Exchange[]; outside: { text: string; at: number }[]; lastIsOutside: boolean };
 type TerminalSubmission = "automatic-submit";
-type PanelAction = "followUp" | "steer" | "stop";
-type PanelActivity = { threadId: string; turnId?: string; method: string; status?: any };
+type PanelAction = "followUp" | "steer" | "stop" | "pauseGoal" | "resumeGoal";
+type CodexGoal = {
+  threadId: string; objective: string; status: string;
+  tokensUsed: number; timeUsedSeconds: number; tokenBudget?: number | null;
+};
+type PanelActivity = { threadId: string; launchToken?: string; turnId?: string; method: string; status?: any };
 
 type TakeoverAsk = Readonly<{ id?: string; by: string; reason: string; at: string }>;
 type WorktreeAllocation = { card: Task; worktree: string; branch: string; addedBaseBranch?: boolean; state: "new" | "rollback" | "kept" | "preexisting" };
@@ -122,11 +171,6 @@ type WorktreeAllocation = { card: Task; worktree: string; branch: string; addedB
  * could confirm the pid is still that session's (Board.endByPid).
  */
 export interface StillLive { session: LiveSession; unread?: boolean }
-
-export type MetaLordHostEvent =
-  | { kind: "e2eSuggested"; count: number; threshold: number; entries: import("./metalord").DeferredTestEntry[] }
-  | { kind: "finishLatency"; taskId: string; title: string; stage: string; elapsedMs: number }
-  | { kind: "finishFailedNeedsHuman"; taskId: string; title: string; error: string };
 
 export interface Task {
   id: string;
@@ -184,10 +228,13 @@ export interface Task {
   codexEditor?: boolean;
   /** The thread uses editor defaults. A sandbox records a verified editor start (approval never unless approvalPolicy says otherwise,
    *  recorded since the Codex relay of 29 November 2026); a terminal recovery keeps only the id. */
-  codexEditorPolicy?: { threadId: string; sandbox?: CodexPermissions["sandbox"]; approvalPolicy?: CodexPermissions["approvalPolicy"] };
+  codexEditorPolicy?: { threadId: string; launchToken?: string; turnId?: string; sandbox?: CodexPermissions["sandbox"]; approvalPolicy?: CodexPermissions["approvalPolicy"] };
   codexMessaging?: { launch: string; threadId: string };
   /** Its first turn was started through the private panel bridge. */
   codexPanelBridge?: boolean;
+  /** F195. The choice belongs to the launch. Progress belongs only to this exact IDE thread. */
+  goalMode?: boolean;
+  codexGoal?: CodexGoal;
   /** The rollout's turn count when Stop cut off that first turn, which then never closes in the rollout (an older build's hidden first turn, or a Stop in Codex's editor). */
   codexStopped?: number;
   /** The capability profile pinned when the card was added (profiles.ts, master plan phase 2). Unset on older cards: Provider defaults. */
@@ -297,8 +344,22 @@ export interface Task {
   stoppedForMove?: boolean;
   /** Its branch was merged into the repo. */
   merged?: boolean;
-  /** F191: the pull request Finish opened (or found open) for the card's branch, when it did not push to the main branch. */
+  /** F191 / PR support: the pull request URL linked to this card (opened by Finish, Create PR, or Work/Review PR). */
   pullRequest?: string;
+  /** PR/MR number on the remote host. */
+  pullRequestNumber?: number;
+  /** Remote PR host (github, gitlab, azure, bitbucket). */
+  pullRequestHost?: import("./pr-provider").PrHost;
+  /** PR/MR title as last known from the host. */
+  pullRequestTitle?: string;
+  /** Set when this card was opened from an existing PR to review or work on it. */
+  pullRequestMode?: "review" | "work";
+  /** F191 / PR support: the pushed or checked-out PR branch name and remote. */
+  pullRequestBranch?: string;
+  pullRequestRemote?: string;
+  /** F191: the commit pushed for this PR and its target, used only to prove a deleted PR branch was merged. */
+  pullRequestHead?: string;
+  pullRequestBase?: string;
   /** Merged, but Finish could not delete its worktree folder (something still used it): a second Finish only deletes the folder. */
   cleanupPending?: boolean;
   /**
@@ -320,6 +381,8 @@ export interface Task {
   obsidian?: { folder: string; note: string };
   /** Linked GitHub issue metadata (FR-21). */
   github?: { issueNumber: number; issueUrl?: string; issueTitle?: string };
+  /** F219: opt-in Long Horizon classification metadata attached when the author clicks Use test case (src/long-horizon.ts). */
+  longHorizon?: import("./long-horizon").LongHorizonMeta;
   /**
    * Steps whose accepted result this step needs (workflow.ts). Controls execution; parentId only groups. On an ordinary card it is
    * Start after (queue.ts): the cards that must finish first.
@@ -332,11 +395,13 @@ export interface Task {
   /** A failed allocation remains inspectable and cancellable; it is never a delivered result. */
   launchError?: string;
   /** The session the host dispatched to a terminal. An exit before a matching SessionStart is shown separately. */
-  terminalLaunch?: { sessionId: string; exited?: boolean; exitCode?: number };
+  terminalLaunch?: { sessionId: string; exited?: boolean; exitCode?: number; billingError?: string };
   /** One automatic retry of an unstarted held card is due at this time. A second failure waits for explicit Start. */
   startRetryAt?: number;
   /** F184: pending handoff-and-continue request waiting for the session's Write handoff turn to settle into Review. */
   pendingHandoff?: { requestedAt: number; mode: "fresh" | "switch"; targetAccount?: string };
+  /** F15: deferred Generate title with Haiku waiting for the card to become idle for any reason. */
+  pendingTitle?: { requestedAt: number };
   cancelled?: boolean;
   /** The controller explicitly declared that all delegated work is ready for final acceptance. */
   deliveryReady?: boolean;
@@ -350,6 +415,8 @@ export interface Task {
   statusAt?: string;
   /** The orchestrator card that opened this card (F69, spec 5.1); shown as the chip. Cards without it are the user's. */
   openedBy?: string;
+  /** F193: the card whose agent made this one with board.js new-task. It is not a child: no run, no parent; shown for provenance. */
+  madeBy?: string;
   /** The orchestrator card that receives this card's settle notices; defaults to openedBy (phase 5 routes it elsewhere). */
   watchedBy?: string;
   /** Original watched set, kept for ancestry checks even after ownership returns to root. */
@@ -386,10 +453,8 @@ export interface Task {
   /** The developer's own draft, before board instructions and generated Done text are attached. */
   reviewPromptText?: string;
   /** On an orchestrator card: its caps and how many cards it opened (F69). root names the run's top orchestrator for a --may-open child. */
-  orchestrator?: { caps: Caps; opened: number; root?: string; /** The session `board.js rebind` bound after the user took the card over; else its own sessionId acts. */ session?: string; reboundAt?: string;
+  orchestrator?: { caps: Caps; opened: number; root?: string; /** An ordinary Claude root created by its first add, without a plan. */ adHoc?: true; /** The session `board.js rebind` bound after the user took the card over; else its own sessionId acts. */ session?: string; reboundAt?: string;
     /** F132: the user chose the Claude Code panel for this orchestrator (Add task, Resume) in place of its card terminal. Claude cards he adds only. */ panel?: true };
-  /** Workspace-wide Meta Lord singleton card. */
-  metaLord?: true;
   /** Per-card Meta Lord mute toggle ("Hands off"). */
   metaLordMuted?: boolean;
   /** A deliberate Stop holds automation until the worker runs again or the user chooses Review again. */
@@ -402,8 +467,10 @@ export interface Task {
   metaLordRetry?: { key: string; attempts: number; exhausted?: boolean };
   /** Last continuation requested by the monitor, kept across reloads until a worker turn acknowledges it. */
   metaLordDelivery?: MetaLordDelivery;
-  /** Meta Lord supervision state for this card (pushback rounds, parked status key, and autonomous Finish retries). */
-  metaLordState?: { rounds: number; parkedKey?: string; parkReason?: Request["parkReason"]; parkProgress?: string; outcomeEvidence?: string; lastNote?: string; lastAt?: string; finishFixAttempts?: number };
+  /** Meta Lord's record for this card: answers delivered (rounds), and its last note. */
+  metaLordState?: { rounds: number; lastNote?: string; lastAt?: string;
+    /** F179 (experimental): the idle turn Meta Lord last looked at, and what it did: answered the offer, or left it for the user (lastNote says why). */
+    handledTurn?: string; outcome?: "answered" | "left" };
   /** On a master: the run is paused (F75): no card opens, settle notices are held. "budget": the board paused it at 100 % of caps.points (F76). */
   paused?: boolean | "budget";
   /** Automatic watchers pause after a failed watcher until the run owner resumes them. */
@@ -419,7 +486,7 @@ export interface Task {
    * a run's master whose automatic finish stopped; its own `finish self` finishes it as before. raised: the card was moved to Bypass
    * so the session may do whatever the fix needs, from `before` (unset: the account's default), which the next Finish puts back.
    */
-  finishFix?: { at: string; asked?: string; auto?: true; raised?: true; before?: string };
+  finishFix?: { at: string; asked?: string; auto?: true; manual?: true; raised?: true; before?: string; settled?: true };
   doneReview?: DoneReview;
   doneReviewRun?: DoneReviewRun;
   /** Automatic review corrections. Older records include any merge retries in this count. */
@@ -542,6 +609,7 @@ interface CardEventSummary {
   lastEventT: number;
   codexNamed?: string;
   hasSessionStart: boolean;
+  lastSessionModel?: string;
   transcriptByBase?: Map<string, string>;
   promptsCapped: readonly Exchange[];
   promptsBare: readonly Exchange[];
@@ -555,11 +623,33 @@ interface CardEventSummary {
   memo?: Map<string, unknown>;
 }
 
-function buildCardSummary(events: readonly HookEvent[], sig: string): CardEventSummary {
+/** Session IDs that belong to this Claude card (current session plus any predecessor cleared via /clear), excluding foreign background sub-sessions that inherited --settings. */
+function ownClaudeSessions(events: readonly HookEvent[], ownSessionId?: string): Set<string> | undefined {
+  if (!ownSessionId) return undefined;
+  const known = new Set<string>([ownSessionId]);
+  // Walk backwards so chained /clear transitions include the prior session_id(s) of the same card.
+  for (let i = events.length - 1; i >= 0; i--) {
+    const e = events[i];
+    if (e.agent_id === undefined && e.hook_event_name === "SessionStart" && e.source === "clear" && typeof e.session_id === "string" && known.has(e.session_id)) {
+      for (let j = i - 1; j >= 0; j--) {
+        const prev = events[j];
+        if (prev.agent_id === undefined && typeof prev.session_id === "string" && prev.session_id !== e.session_id) {
+          known.add(prev.session_id);
+          break;
+        }
+      }
+    }
+  }
+  return known;
+}
+
+function buildCardSummary(events: readonly HookEvent[], sig: string, ownSessionId?: string): CardEventSummary {
   const { typedText, REPLY_CAP } = sessionsMod();
+  const ownSessions = ownClaudeSessions(events, ownSessionId);
   let lastEventT = 0;
   let codexNamed: string | undefined;
   let hasSessionStart = false;
+  let lastSessionModel: string | undefined;
   let transcriptByBase: Map<string, string> | undefined;
   const promptsCapped: Exchange[] = [];
   const promptsBare: Exchange[] = [];
@@ -568,8 +658,10 @@ function buildCardSummary(events: readonly HookEvent[], sig: string): CardEventS
   let prevMainT = -Infinity;
   let mainSorted = true;
   const lifecycleRaw = new Map<string, HookEvent>();
+  const isForeignMain = (e: HookEvent) => !!ownSessions && e.agent_id === undefined && typeof e.session_id === "string" && !ownSessions.has(e.session_id);
   for (let i = 0; i < events.length; i++) {
     const e = events[i];
+    if (isForeignMain(e)) continue;
     if (e.t > lastEventT) lastEventT = e.t;
     if (typeof e.transcript_path === "string") {
       codexNamed = e.transcript_path;
@@ -578,7 +670,10 @@ function buildCardSummary(events: readonly HookEvent[], sig: string): CardEventS
       }
     }
     const name = e.hook_event_name;
-    if (name === "SessionStart") hasSessionStart = true;
+    if (name === "SessionStart") {
+      hasSessionStart = true;
+      if (typeof e.model === "string") lastSessionModel = e.model;
+    }
     if (e.agent_id === undefined) {
       if (e.t < prevMainT) mainSorted = false;
       prevMainT = e.t;
@@ -605,30 +700,18 @@ function buildCardSummary(events: readonly HookEvent[], sig: string): CardEventS
           lastStop = { line: headline.trim().split("\n")[0].slice(0, 160), full: trimmed };
         }
       }
-    } else if (typeof e.agent_id === "string" && (name === "SubagentStart" || name === "SubagentStop")) {
-      const previous = lifecycleRaw.get(e.agent_id);
-      const namedType = typeof e.agent_type === "string" && e.agent_type.trim() ? e.agent_type : undefined;
-      lifecycleRaw.set(e.agent_id, {
-        ...e,
-        agent_type: namedType ?? (typeof previous?.agent_type === "string" && previous.agent_type.trim() ? previous.agent_type : e.agent_type),
-        model: typeof e.model === "string" ? e.model : previous?.model,
-        effort: typeof e.effort === "string" ? e.effort : typeof e.effort_level === "string" ? e.effort_level : previous?.effort,
-        agent_transcript_path: typeof e.agent_transcript_path === "string" ? e.agent_transcript_path : previous?.agent_transcript_path,
-        last_assistant_message: typeof e.last_assistant_message === "string" ? e.last_assistant_message
-          : name === "SubagentStop" ? previous?.last_assistant_message : undefined,
-      });
-    }
+    } else mergeSubagentLifecycle(lifecycleRaw, e);
   }
   const tailMainEvents: HookEvent[] = [];
-  for (let i = events.length - 1; i >= 0 && tailMainEvents.length < 20; i--) {
-    if (events[i].agent_id === undefined) tailMainEvents.push(events[i]);
+  for (let i = events.length - 1; i >= 0 && tailMainEvents.length < 80; i--) {
+    if (events[i].agent_id === undefined && !isForeignMain(events[i])) tailMainEvents.push(events[i]);
   }
   tailMainEvents.reverse();
   let tailMainSorted: HookEvent[] | undefined;
   if (!mainSorted) {
-    tailMainSorted = events.filter((e) => e.agent_id === undefined).sort((a, b) => a.t - b.t).slice(-20);
+    tailMainSorted = events.filter((e) => e.agent_id === undefined && !isForeignMain(e)).sort((a, b) => a.t - b.t).slice(-80);
   }
-  return { sig, lastEventT, codexNamed, hasSessionStart, transcriptByBase, promptsCapped, promptsBare, lastStop, lastTurnEvent, tailMainEvents, tailMainSorted, lifecycleRaw };
+  return { sig, lastEventT, codexNamed, hasSessionStart, lastSessionModel, transcriptByBase, promptsCapped, promptsBare, lastStop, lastTurnEvent, tailMainEvents, tailMainSorted, lifecycleRaw };
 }
 
 /** A conversation ID survives Resume. Only hooks inherited from this terminal belong to its new process. */
@@ -677,6 +760,13 @@ function stripOperatorTokenTerminal(inherited: NodeJS.ProcessEnv = process.env):
   const names = Object.keys(inherited).filter((k) => k.toUpperCase() === OPERATOR_TOKEN_ENV);
   return Object.fromEntries(names.map((k) => [k, null]));
 }
+function scrubSessionEnv(base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...base };
+  for (const k of Object.keys(env)) {
+    if (["ENTOMATICAL_SESSION", "CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID", OPERATOR_TOKEN_ENV].includes(k.toUpperCase())) delete env[k];
+  }
+  return env;
+}
 /** Returns a copy of `env` with ENTOMATICAL_OPERATOR_TOKEN removed (case-insensitively). */
 function stripOperatorToken(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   const out: NodeJS.ProcessEnv = { ...env };
@@ -719,8 +809,8 @@ export const ACP_PERMISSIONS: Record<string, string> = { ask: "Ask", bypass: "Al
  * where he can watch it and type, never hidden and never in the Claude panel or Codex's editor. Grok and Antigravity stay headless
  * (ACP, agy's print mode) until a later step replaces them.
  */
-export function managedRoute(provider?: string): { headless?: true; cardTerminal?: true; unattended?: true } {
-  return provider === "grok" || provider === "antigravity" ? { headless: true } : { cardTerminal: true, unattended: true };
+export function managedRoute(_provider?: string): { headless?: true; cardTerminal?: true; unattended?: true } {
+  return { cardTerminal: true, unattended: true };
 }
 /** The permission a child or adopted card takes when none is asked for: never wider than its parent's (childPermission). */
 export function inheritedPermission(parent: { permission?: string; provider?: string }, childAcp: boolean): string {
@@ -728,13 +818,14 @@ export function inheritedPermission(parent: { permission?: string; provider?: st
 }
 /** How much each permission choice allows, narrowest first, so a child is never given wider permission than its parent. */
 const PERMISSION_RANK: Record<string, number> = { plan: 0, dontAsk: 0, ask: 0, edits: 1, auto: 2, bypass: 3 };
+const PROFILED_CHILD_REFUSAL = "A card with a capability profile can open cards only in a governed run: children would otherwise run with the provider's defaults.";
 /**
  * The permission an orchestrator's new child gets, or an error. The parent's own level caps it. An unset level on a Grok or
  * Antigravity parent means its agent asks, so it counts as ask; on Claude or Codex it keeps the unattended default, bypass.
  * A child on Grok or Antigravity cannot take a mode they lack (edits, auto): it asks instead.
  */
 export function childPermission(parent: { permission?: string; provider?: string }, childAcp: boolean, requested?: string | null): { permission: string } | { error: string } {
-  const parentAcp = parent.provider === "grok" || parent.provider === "antigravity";
+  const parentAcp = isAcp(parent.provider);
   const cap = parent.permission ?? (parentAcp ? "ask" : "bypass");
   if (requested && (PERMISSION_RANK[requested] ?? 0) > (PERMISSION_RANK[cap] ?? 0))
     return { error: `Permission ${requested} is wider than this coordinator's own (${cap}); a child never gets wider permission than its parent.` };
@@ -745,6 +836,12 @@ export function childPermission(parent: { permission?: string; provider?: string
 const ACP_PICKS = [["model", "model"], ["thought_level", "effort"]] as const;
 /** modelEfforts: Grok's effort levels for each model it advertised, "" for its default model (Board.grokEfforts); absent until read. */
 type AcpCatalog = { at: string; options: AcpOption[]; defaultModel?: string; loginId?: string; modelEfforts?: Record<string, { value: string; name: string }[]> };
+const writeAtomic = (file: string, data: string | Buffer, durable = false, mode?: number) => {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  sessionsMod().writeFileAtomic(file, data, durable, mode);
+};
+const gitAnc = (cwd: string, base: string, head: string): Promise<boolean> => gitMod().git(cwd, ["merge-base", "--is-ancestor", base, head]).then(() => true, () => false);
+const sha256 = (v: string | Buffer): string => crypto.createHash("sha256").update(v).digest("hex");
 const sleep = (ms: number) => sessionsMod().sleep(ms);
 const COMPILER_TAGS = /<\/?(task|goal|context|requirements|acceptance|permissions|deliverable|unresolved|source_content|document)\b[^>]*>/g;
 // Metadata like { type: "text" } alone does not identify an operation for an approval.
@@ -769,7 +866,7 @@ const LATE_PANEL = "The Claude panel took this task but its session has not repo
 const LOCATE_FRESH_MS = 15_000;
 /** Added to the prompt when a started task moves to the other provider, which cannot continue the old conversation. */
 /** Kept by Finish for a Grok or Antigravity card: their usage files are found by the session's folder (F93). */
-const ranIn = (t: Task) => (t.provider === "grok" || t.provider === "antigravity") && t.worktree ? { ranIn: t.worktree } : {};
+const ranIn = (t: Task) => isAcp(t.provider) && t.worktree ? { ranIn: t.worktree } : {};
 export const CARD_TERMINAL_RESUME_NOTE = "Your earlier terminal session on this task was interrupted. Its work so far is already in this worktree: check git status and git log before you start, and do not redo work that is finished. The task:";
 /**
  * F87: the line after a Grok or Antigravity card terminal's first prompt (and a resume's). Neither CLI fires a hook and the board does
@@ -816,6 +913,13 @@ export async function claudeCommand(command: string, ...args: unknown[]): Promis
   }
 }
 
+/**
+ * Opens a Claude Code tab: a new chat, or the session's own (an open one is only revealed). Its third argument is the editor column,
+ * which Claude Code passes itself for "new conversation tab" (read from 2.1.346; not documented). Without one it picks the group (F196).
+ */
+export const openClaudeTab = (column: number | undefined, sessionId?: string) =>
+  claudeCommand("claude-vscode.editor.open", ...(column !== undefined ? [sessionId, undefined, column] : sessionId ? [sessionId] : []));
+
 // Hook event -> card status. Notification matches permission_prompt and elicitation dialogs; PreToolUse matches interactive
 // user-question / plan-approval tools (AskUserQuestion, ExitPlanMode) which pause work even in bypassPermissions/acceptEdits modes.
 // Interrupt is Codex's (Esc during a turn). StopFailure fires instead of Stop when an API error (usage limit, overload, sign-in) ended the turn.
@@ -850,6 +954,64 @@ const refusedPrompt = (events: HookEvent[], failure: HookEvent): string | undefi
   const prompt = events.slice(0, events.indexOf(failure)).findLast((e) => e.hook_event_name === "UserPromptSubmit" && e.agent_id === undefined)?.prompt;
   return typeof prompt === "string" ? prompt : undefined;
 };
+
+/** Prunes expired `.entomatical/events`, `reviews`, and `helpers` artifacts for Done/cancelled cards. Set `maxAgeDays <= 0` to disable. */
+export function pruneBoardArtifacts(
+  boardDir: string,
+  tasks: readonly Pick<Task, "id" | "status" | "cancelled">[],
+  maxAgeDays: number,
+  now = Date.now(),
+): { events: number; receipts: number } {
+  if (!Number.isFinite(maxAgeDays) || maxAgeDays <= 0) return { events: 0, receipts: 0 };
+  const cutoffMs = now - maxAgeDays * 86_400_000;
+  const protectedIds = new Set(tasks.filter((t) => t.status !== "done" && !t.cancelled).map((t) => t.id));
+  const pruneDir = (dir: string, recursive: boolean, stemOf: (entry: fs.Dirent) => string | undefined) => {
+    let count = 0;
+    tryOr(() => {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const stem = stemOf(entry);
+        if (stem === undefined || (stem && protectedIds.has(stem))) continue;
+        tryOr(() => {
+          const full = path.join(dir, entry.name);
+          if (fs.statSync(full).mtimeMs < cutoffMs) { fs.rmSync(full, { recursive, force: true }); count++; }
+        }, undefined);
+      }
+    }, undefined);
+    return count;
+  };
+  const events = pruneDir(path.join(boardDir, "events"), false, (e) => e.isFile() && e.name.endsWith(".jsonl") ? e.name.slice(0, -6) : undefined);
+  let receipts = 0;
+  for (const sub of ["reviews", "helpers"]) receipts += pruneDir(path.join(boardDir, sub), true, (e) => e.name === "done-bindings" ? undefined : e.name.split(/[-_.]/)[0]);
+  return { events, receipts };
+}
+
+/** Builds the read-only fresh-context prompt for an opt-in branch diff review card. */
+export function diffReviewPrompt(opts: {
+  title: string;
+  id: string;
+  branch: string;
+  base?: string;
+  diff: string;
+  untracked?: readonly string[];
+  maxChars?: number;
+}): string {
+  const cap = opts.maxChars ?? 48_000;
+  const raw = opts.diff || "";
+  const truncated = raw.length > cap;
+  const shown = truncated ? raw.slice(0, cap) : raw;
+  const baseRef = opts.base || "HEAD";
+  const parts = [
+    `Review the branch diff for card "${opts.title}" (${opts.id}, branch ${opts.branch}${opts.base ? `, base ${opts.base}` : ""}).`,
+    "Read-only review: do not edit files, create commits, push, or run destructive commands.",
+    "Check for correctness bugs, edge-case regressions, missing error handling, security/privacy leaks, or unintended side effects. Cite exact file paths and line numbers.",
+    ...(opts.untracked?.length ? [`Untracked files (not in git diff): ${opts.untracked.join(", ")}`] : []),
+    shown
+      ? `\`\`\`diff\n${shown}\n\`\`\``
+      : "(No tracked diff content; inspect the listed untracked files only.)",
+    ...(truncated ? [`Note: diff truncated from ${raw.length} to ${cap} characters. Run \`git diff ${baseRef}..${opts.branch}\` in read-only mode to inspect the rest.`] : []),
+  ];
+  return parts.join("\n\n");
+}
 
 export function statusFromEvents(events: HookEvent[]): Status | undefined {
   for (let i = events.length - 1; i >= 0; i--) {
@@ -892,6 +1054,12 @@ function confirmedCodexThread(task: Task): string | undefined {
   return task.codexEditorPolicy?.threadId ?? (task.codexPanelBridge || task.adopted ? task.sessionId : undefined);
 }
 
+// Switching to the terminal drops editor permissions but keeps the identity of the same launch.
+function resumedThread(task: Task, threadId: string) {
+  const policy = task.codexEditorPolicy;
+  return policy?.threadId === threadId && policy.launchToken ? { threadId, launchToken: policy.launchToken } : { threadId };
+}
+
 export function ownThread(events: HookEvent[], thread = codexThread(events)): HookEvent[] {
   return events.filter((e) => e.session_id === undefined || e.session_id === thread);
 }
@@ -905,7 +1073,10 @@ const leftoverText = (task: Task) => task.merged || task.cleanupPending ? LEFTOV
 export function leftoverFiles(dir: string, max = 10): string[] {
   const found: string[] = [];
   const walk = (rel: string) => {
-    for (const e of fs.readdirSync(path.join(dir, rel), { withFileTypes: true })) {
+    let entries: fs.Dirent[];
+    try { entries = fs.readdirSync(path.join(dir, rel), { withFileTypes: true }); }
+    catch (e) { if ((e as NodeJS.ErrnoException)?.code === "ENOENT") return; throw e; }
+    for (const e of entries) {
       if (found.length >= max) return;
       const at = rel ? path.join(rel, e.name) : e.name;
       if (!rel && e.name === "node_modules" && e.isSymbolicLink()) continue;
@@ -1078,7 +1249,7 @@ const ROLE_RECOVERY_HOLD = "The previous role delivery may have started before t
  * there fails silently and the card stops moving. Same approach as placeCodexHook in codex.ts. When the scripts cannot be copied
  * (none bundled, as in tests, or the folder is not writable) the bundled path is used as before.
  */
-const HOOK_SCRIPTS = ["hook.js", "statusline.js", "subagent-brief.js", "receipt-gate.js", "agent-fence.js", "plan-folder.js"];
+const HOOK_SCRIPTS = ["hook.js", "common.js", "statusline.js", "subagent-brief.js", "receipt-gate.js", "agent-fence.js", "plan-folder.js"];
 /** placeHookScripts' last answer per (bundled hook, folder), with the size and mtime of every script on both sides when it gave it. */
 const placedHooks = new Map<string, { sig: string; result: string }>();
 export function placeHookScripts(bundledHook: string, dir = path.join(os.homedir(), ".entomatical", "hook")): string {
@@ -1096,13 +1267,10 @@ function placeHookScriptsNow(bundledHook: string, dir: string): string {
     for (const name of HOOK_SCRIPTS) {
       const from = path.join(path.dirname(bundledHook), name);
       let data: string;
-      try { data = fs.readFileSync(from, "utf8"); } catch { return bundledHook; }
+      try { data = fs.readFileSync(from, "utf8"); } catch { if (name === "common.js") continue; return bundledHook; }
       const to = path.join(dir, name);
-      let current: string | undefined;
-      try { current = fs.readFileSync(to, "utf8"); } catch { /* not placed yet */ }
-      if (current === data) continue;
-      fs.mkdirSync(dir, { recursive: true });
-      sessionsMod().writeFileAtomic(to, data); // a window running another version may read it at the same moment
+      if (tryOr(() => fs.readFileSync(to, "utf8"), undefined) === data) continue;
+      writeAtomic(to, data); // a window running another version may read it at the same moment
     }
     try { fs.rmSync(path.join(dir, "agent-router.js"), { force: true }); } catch { /* retired hook; ignore if locked */ }
     return path.join(dir, "hook.js");
@@ -1174,22 +1342,22 @@ export class Board implements vscode.Disposable {
     }
     if (!this._cardTerminals) {
       const ct = new (cardTerminalMod().CardTerminals)((id) => this.ownsNow() && !!this.get(id));
-      ct.onState((state) => {
+      ct.onState((state) => this.guard(() => {
         if (state.state !== "exited" || state.retired) return;
         this.terminalPromptWaiting.delete(state.id);
         if (!this.owned || !this.isOwner()) return;
         const task = this.get(state.id);
         if (task?.cardTerminalStarted && ["running", "needs-input"].includes(task.status) && !this.interruptedNeedsInputHold(task)) {
           if (task.sessionId && !task.provider) this.guard(() => this.syncStatus(task.id));
-          if (["running", "needs-input"].includes(task.status) && !this.interruptedNeedsInputHold(task))
+          if (this.owned && this.isOwner() && this.get(state.id) === task && ["running", "needs-input"].includes(task.status) && !this.interruptedNeedsInputHold(task))
             this.update(task, { status: "review", interrupted: true }, undefined, true);
         }
-      });
+      }));
       ct.onUserInput(({ id, enter }) => this.guard(() => this.userTyped(id, enter)));
       ct.onData(({ id }) => {
         if (!this.owned || this.disposed) return;
         const task = this.get(id);
-        if (task?.cardTerminalStarted && (task.provider === "grok" || task.provider === "antigravity")) this.scheduleProviderTerminalSync();
+        if (task?.cardTerminalStarted && isAcp(task.provider)) this.scheduleProviderTerminalSync();
       });
       // F89: an unattended card's terminal (an orchestrator or a card a run opened) answers its dialogs past the first minute, and a
       // prompt it cannot answer becomes one card event (status-line.ts shows its desc); any other card terminal is watched for its first minute.
@@ -1239,7 +1407,7 @@ export class Board implements vscode.Disposable {
   private readonly terminalUser = new Map<string, number>();
   private readonly terminalSeen = new Map<string, number>();
   private readonly typingTimers = new Map<string, NodeJS.Timeout>();
-  private readonly status = new vscode.EventEmitter<{ task: Task; from: Status; to: Status; quiet?: boolean; error?: string; prevBranch?: string }>();
+  private readonly status = new vscode.EventEmitter<{ task: Task; from: Status; to: Status; quiet?: boolean; error?: string; prevBranch?: string; usageStamped?: boolean }>();
   /**
    * A card's status changed (by hooks, the session scan, or the user). quiet: the scan found a board task's process gone, or its turn
    * interrupted at the terminal, which is no news. error: an API error ended the turn (StopFailure's error, e.g. "rate_limit").
@@ -1266,13 +1434,29 @@ export class Board implements vscode.Disposable {
       const count = fs.readSync(fd, buf, 0, len, size - len);
       const text = buf.subarray(0, count).toString("utf8");
       return text.includes('"Stop"') || text.includes('"StopFailure"')
+        || text.includes('"SessionStart"')
         || text.includes('"PermissionRequest"') || text.includes('"Notification"')
         || text.includes('"AskUserQuestion"') || text.includes('"ExitPlanMode"');
     } catch { return false; } finally { if (fd !== undefined) fs.closeSync(fd); }
   }
+  private readonly eventWaiters = new Map<string, Set<() => void>>();
+  private wakeEventWaiters(id?: string) {
+    if (id !== undefined) {
+      const set = this.eventWaiters.get(id);
+      if (!set) return;
+      this.eventWaiters.delete(id);
+      for (const fn of set) fn();
+      return;
+    }
+    if (!this.eventWaiters.size) return;
+    const all = [...this.eventWaiters.values()];
+    this.eventWaiters.clear();
+    for (const set of all) for (const fn of set) fn();
+  }
   private queueWatched(id: string | undefined) {
     if (id === undefined) this.watchedAll = true; else this.watchedIds.add(id);
-    // Immediate flush for Stop / StopFailure / question & permission prompts (throttled peek at most every 25 ms so rapid tool bursts stay coalesced).
+    if (id === undefined || this.eventWaiters.has(id)) this.wakeEventWaiters(id);
+    // Immediate flush for Stop / StopFailure / SessionStart / question & permission prompts (throttled peek at most every 25 ms so rapid tool bursts stay coalesced).
     if (id !== undefined) {
       const now = Date.now();
       if (now - this.lastStopPeekAt >= 25) {
@@ -1316,7 +1500,10 @@ export class Board implements vscode.Disposable {
   /** hook.js at its fixed path (placeHookScripts); statusline.js and the F96 sub-agent hooks sit beside it. */
   readonly hookScript: string;
   /** Workflow records (workflow.ts) under the main repository, shared by its worktrees' windows; a worktree's own .entomatical holds only its board. */
-  readonly workflow: WorkflowStore;
+  private _workflow?: WorkflowStore;
+  get workflow(): WorkflowStore {
+    return this._workflow ??= new (workflowMod().WorkflowStore)(path.join(commonRoot(this.repo), ".entomatical", "workflow"));
+  }
   /** How many local preparation steps may run at once (entomatical.workflow.localBudget); set by the extension. */
   localBudget = 3;
   /** Strict-route probe (the user, 17 November 2026): in a development host with entomatical.dev.strictProbe, a strict profile on Claude's
@@ -1334,7 +1521,6 @@ export class Board implements vscode.Disposable {
   constructor(readonly repo: string, bundledHook: string, hookDir?: string, start = true) {
     this.dir = path.join(repo, ".entomatical");
     this.hookScript = placeHookScripts(bundledHook, hookDir);
-    this.workflow = new (workflowMod().WorkflowStore)(path.join(commonRoot(repo), ".entomatical", "workflow"));
     fs.mkdirSync(path.join(this.dir, "events"), { recursive: true });
     fs.mkdirSync(path.join(this.dir, "hooks"), { recursive: true });
     fs.mkdirSync(path.join(this.dir, "inbox", "done"), { recursive: true });
@@ -1372,89 +1558,91 @@ export class Board implements vscode.Disposable {
       for (const [id, tab] of this.cliTabs) if (tab === t) { this.cliTabs.delete(id); return; }
       this.terminalClosed(t);
     });
-    this.status.event((e) => this.guard(() => this.stampUsage(e.task, e.from, e.to)));
-    // Deliver (the user, 15 November 2026): every main-session turn end puts the card in Review (a sub-agent's Stop never moves it), so a
-    // plain move to Review is a finished turn. A quiet or failed one (Esc, the session gone, an API error) delivers at once.
-    this.status.event((e) => this.guard(() => { if (e.to === "review" && e.from !== "review") this.deliveryTrigger(e.task, e.quiet || e.error ? "review" : "turn"); }));
-    // Any status change (the idle scan, a closed session, Stop) accounts for the hook events so far: a poll must not replay them over it.
-    this.status.event((e) => {
-      if (!e.quiet) {
-        this.applied.set(e.task.id, Math.max(this.applied.get(e.task.id) ?? 0, this.cardSummary(e.task).lastEventT));
-      } else {
-        const prev = this.applied.get(e.task.id) ?? 0;
-        let safeT = prev;
-        for (const ev of this.readEvents(e.task.id)) {
-          if (ev.t <= prev) continue;
-          if (ev.agent_id === undefined && (ev.hook_event_name === "Stop" || ev.hook_event_name === "StopFailure")) break;
-          safeT = ev.t;
-        }
-        if (safeT > prev) this.applied.set(e.task.id, safeT);
-      }
-      if (e.to === "done" && !this.hasProcess(e.task)) this.evictEventCache(this.eventsFile(e.task.id));
-    });
-    // A step's attempt follows its conversation: running once the session works, ended at Review or Done. A quiet end (the session gone or
-    // interrupted) leaves the outcome unknown: nothing here credits an operation as done, and its claims stay until Record result.
-    this.status.event((e) => this.guard(() => {
-      if (!e.task.workflow) return;
-      if (e.to === "running") workflowMod().mark(e.task, this.workflow, "running");
-      else if (e.to === "review" || e.to === "done") workflowMod().mark(e.task, this.workflow, "ended", e.quiet ? "session gone or interrupted" : undefined);
-      else return;
-      this.save();
-    }));
-    this.status.event((e) => this.guard(() => { if (e.task.role === "sub" && e.to === "review" && (e.quiet || e.error)) this.recoverPressureWatcher(e.task, e.error || "interrupted"); }));
-    // A quiet Review is unfinished work: the card says Interrupted and releases no Start after card until it runs again (queue.ts).
-    // So is a turn an API error ended (StopFailure, or a Fable limit that resumes on Opus).
-    this.status.event((e) => this.guard(() => {
-      const interrupted = e.to === "review" ? e.quiet || e.error ? true : undefined : e.to === "running" || e.to === "done" ? undefined : e.task.interrupted;
-      if (interrupted !== e.task.interrupted) { e.task.interrupted = interrupted; this.save(); }
-    }));
-    // Asked you something (F79) holds for the Review it came with: the card running again, or Done, clears it.
-    this.status.event((e) => this.guard(() => { if (e.to !== "review" && e.task.asks) { e.task.asks = undefined; this.save(); } }));
-    // A card that runs again starts a new turn: its next settle is news even when it reads the same as the last one (the same checks
-    // failing with the same last reply; F72's second automatic fix never went before this). A plan step no longer waits for the user.
-    this.status.event((e) => this.guard(() => {
-      if (e.to !== "running") return;
-      this.notified.delete(e.task.id);
-      if (e.task.stepHold) { e.task.stepHold = undefined; this.save(); }
-    }));
-    // Work came to Review: run the task's own acceptance checks. Not after a stop, a closed session (quiet) or an API error: that work is unfinished.
-    // An orchestrator's own checks are its delivery's: not at its plan stop, nor while cards of its run are still open (checksWait).
-    this.status.event((e) => this.guard(() => {
-      if (e.to !== "review" || e.quiet || e.error || this.approving.has(e.task.id) || orchestratorMod().checksWait(e.task, this.tasks)) return;
-      const root = orchestratorMod().masterOf(e.task, this.tasks);
-      // Only the plan's own steps (F119: a card a step opened is checked as any orchestrator's child is; its opener accepts it).
-      if (root && this.isPlanStep(e.task, root) && e.task.completion?.commands.length) { if (root.paused) this.pausedSteps.add(e.task.id); else this.preparePlanChecks(e.task, root); }
-      else this.checks.start(e.task);
-    }));
-    // An orchestrator card's turn ended (F71, F76): a plan waiting for approval puts it in Needs input; otherwise held settle notices go
-    // to it now, and a run whose children are all Done is reported once.
-    this.status.event((e) => this.guard(() => {
-      const t = e.task;
-      if (e.to !== "review") return;
-      // "Try fixing it": the card ran `board.js finish self` after fixing what stopped the user's Finish; his Finish runs again now.
-      if (t.finishFix?.asked && !e.quiet) { this.runEvents.fire({ kind: "finishRetry", master: t, task: t }); return; }
-      if (!t.orchestrator) { this.deliverNotices(t.id); return; }
-      if (t.plan && !t.approved && !e.quiet) { this.update(t, { status: "needs-input" }); return; }
-      // `finish self` (F97 section 9): its checks first, then finishReady; the board itself merges and pushes nothing (autoFinish does).
-      if (t.finishAsked && !e.quiet && !this.approving.has(t.id)) { this.finishAtStop(t); return; }
-      this.deliverNotices(t.id);
-      this.maybeFinished(t);
-    }));
-    // The run's measured budget (13.3 item 13), after stampUsage above closed the card's usage run: told at 80 %, paused at 100 %.
-    this.status.event((e) => this.guard(() => { if (e.to === "review" || e.to === "done") { const m = orchestratorMod().masterOf(e.task, this.tasks); if (m?.orchestrator && !m.orchestrator.root) this.checkBudget(m); } }));
-    // F129: a card started from a handoff doc is Done, so the doc leaves Load handoff (docs/handoffs/archive/). Not after a Discard.
-    this.status.event((e) => this.guard(() => { if (e.to === "done" && e.from !== "done" && !e.task.discarded) this.archiveHandoff(e.task); }));
-    // F181: a card that is Done gets its line in the Done-card index.
-    this.status.event((e) => this.guard(() => { if (e.to === "done" && e.from !== "done") this.indexDone(e.task, e.prevBranch); }));
+    this.status.event((e) => this.onStatusChange(e));
     if (start) this.begin();
+  }
+
+  private onStatusChange(e: { task: Task; from: Status; to: Status; quiet?: boolean; error?: string; prevBranch?: string; usageStamped?: boolean }) {
+    const t = e.task;
+    this.guard(() => { if (!e.usageStamped && this.stampUsage(t, e.to)) this.save(this.tasks, undefined, [t.id]); });
+    // Deliver (the user, 15 November 2026): every main-session turn end puts the card in Review (a sub-agent's Stop never moves it).
+    this.guard(() => { if (e.to === "review" && e.from !== "review" && e.from !== "done") this.deliveryTrigger(t, e.quiet || e.error ? "review" : "turn"); });
+    // Any status change accounts for hook events so far so a poll does not replay them over it.
+    if (!e.quiet) {
+      this.applied.set(t.id, Math.max(this.applied.get(t.id) ?? 0, this.cardSummary(t).lastEventT));
+    } else {
+      const prev = this.applied.get(t.id) ?? 0;
+      let safeT = prev;
+      for (const ev of this.readEvents(t.id)) {
+        if (ev.t <= prev) continue;
+        if (ev.agent_id === undefined && (ev.hook_event_name === "Stop" || ev.hook_event_name === "StopFailure")) break;
+        safeT = ev.t;
+      }
+      if (safeT > prev) this.applied.set(t.id, safeT);
+    }
+    if (e.to === "done" && !this.hasProcess(t)) this.evictEventCache(this.eventsFile(t.id));
+    for (const step of [
+      () => {
+        if (!t.workflow) return;
+        if (e.to === "running") workflowMod().mark(t, this.workflow, "running");
+        else if (e.to === "review" || e.to === "done") workflowMod().mark(t, this.workflow, "ended", e.quiet ? "session gone or interrupted" : undefined);
+        else return;
+        this.save();
+      },
+      () => { if (t.role === "sub" && e.to === "review" && (e.quiet || e.error)) this.recoverPressureWatcher(t, e.error || "interrupted"); },
+      () => {
+        const interrupted = e.to === "review" ? (e.quiet || e.error ? true : undefined) : e.to === "running" || e.to === "done" ? undefined : t.interrupted;
+        if (interrupted !== t.interrupted) { t.interrupted = interrupted; this.save(); }
+      },
+      () => { if (e.to !== "review" && t.asks) { t.asks = undefined; this.save(); } },
+      () => { if (e.to === "running") { this.notified.delete(t.id); if (t.stepHold) { t.stepHold = undefined; this.save(); } } },
+      () => {
+        if (e.to !== "review" || e.from === "done" || e.quiet || e.error || this.approving.has(t.id) || orchestratorMod().checksWait(t, this.tasks)) return;
+        const root = orchestratorMod().masterOf(t, this.tasks);
+        if (root && this.isPlanStep(t, root) && t.completion?.commands.length) {
+          if (root.paused) this.pausedSteps.add(t.id); else this.preparePlanChecks(t, root);
+        } else this.checks.start(t);
+      },
+      () => {
+        if (e.to !== "review") return;
+        if (t.finishFix?.asked && !e.quiet) { this.runEvents.fire({ kind: "finishRetry", master: t, task: t }); return; }
+        if (!t.orchestrator) { this.deliverNotices(t.id); return; }
+        if (t.plan && !t.approved && !e.quiet) { this.update(t, { status: "needs-input" }); return; }
+        if (t.finishAsked && !e.quiet && !this.approving.has(t.id)) { this.finishAtStop(t); return; }
+        this.deliverNotices(t.id);
+        this.maybeFinished(t);
+      },
+      () => {
+        if (!t.finishFix || t.finishFix.settled) return;
+        if (e.to === "done") { this.endFinishFix(t); return; }
+        const inReview = e.to === "review" && !(t.finishFix.asked && !e.quiet) && !(t.finishFix.auto && t.finishAsked && !e.quiet && !this.approving.has(t.id));
+        if (e.to === "needs-input" || inReview) {
+          if (t.finishFix.manual) this.endFinishFix(t); else this.update(t, { finishFix: { ...t.finishFix, settled: true } });
+        }
+      },
+      () => { if (e.to === "review" || e.to === "done") { const m = orchestratorMod().masterOf(t, this.tasks); if (m?.orchestrator && !m.orchestrator.root) this.checkBudget(m); } },
+      () => { if (e.to === "done" && e.from !== "done" && !t.discarded) this.archiveHandoff(t); },
+      () => { if (e.to === "done" && e.from !== "done") this.indexDone(t, e.prevBranch); },
+    ]) this.guard(step);
   }
 
   /** The first tick, then one every 3 s. */
   begin() {
     if (this.poll) return;
     this.guard(() => this.tick());
-    this.poll = setInterval(() => this.guard(() => this.tick()), 3000);
+    this.poll = setInterval(() => this.guard(() => {
+      // Keep the 3 s owner heartbeat and the polling fallback for a failed watcher.
+      // A board with only settled cards can defer discovery until the fourth heartbeat.
+      const elapsed = Date.now() - this.lastTick;
+      if (elapsed >= 0 && elapsed < 12_000 && this.owned && this.watcher && this.inboxWatcher
+          && !this.external.size && !this.codexRuns.size && !this.pendingNotices.size && !this.mailSignals.size
+          && !this.inboxPending && !this.inboxBusy && !this.republish
+          && this.tasks.every(t => t.status === "done" && !t.cleanupPending && !t.retiringChecks?.length && !pendingMetaLordDelivery(t.metaLordDelivery))
+          && this.isOwner()) return;
+      this.tick();
+    }), 3000);
     this.guard(() => this.backfillCardIndex());
+    if (this.enableWorktreePool && this.owned) this.scheduleSpareWarm(3_000);
   }
 
   /**
@@ -1466,15 +1654,16 @@ export class Board implements vscode.Disposable {
     const task = this.get(before.id) ?? before;
     const record = branch ? gitMod().takeBranchRecord(this.repo, branch) : undefined;
     if (task.adopted && task.ended) return; // a found session that only closed is no finished work
+    if (task.provider === "antigravity") this.syncAgyEvents(task);
     try {
-      cardIndexMod().cardIndex().indexCard(this.dir, task, { ...record, events: this.eventsFile(task.id), last: this.lastReply(task) });
+      cardIndexMod().cardIndex().indexCard(this.dir, task, { ...record, events: this.eventsFile(task.id), last: this.lastReply(task) || this.finalReply(task) });
     } catch (e) { console.error(`Entomatical: could not index Done card ${task.id}`, e); }
   }
 
   /** F181: a board whose Done cards have no index yet gets one written from its cards, their events and git, off the first tick and a card at a time. */
   private backfillCardIndex() {
     const index = cardIndexMod().cardIndex();
-    if (fs.existsSync(index.indexFile(this.dir)) || !this.tasks.some((t) => t.status === "done") || !this.ownsNow()) return;
+    if (index.backfillReady(this.dir) || !this.tasks.some((t) => t.status === "done") || !this.ownsNow()) return;
     void index.rebuildIndex(this.repo, this.dir, { tasks: this.tasks, pause: () => new Promise<void>((next) => setImmediate(next)) })
       .catch((e) => console.error("Entomatical: could not write the Done-card index", e));
   }
@@ -1483,17 +1672,20 @@ export class Board implements vscode.Disposable {
    * Records the account's usage reading when a run starts (the card enters Running) and when it ends (Review or Done), so the card
    * can say how many percentage points the account moved while the task ran. Runs on every status change, whichever path made it.
    */
-  private stampUsage(task: Task, from: Status, to: Status) {
-    if (task.adopted) return; // a found session's account is only a name; its runs are not the board's to meter
-    const now = Date.now();
+  private stampUsage(task: Task, to: Status): boolean {
+    if (task.adopted) return false;
     const runs = task.usageRuns ?? [];
     const open = runs.find((r) => !r.endedAt);
     if (to === "running") {
-      if (open) return; // a running task that running again is not a new run
-      runs.push({ startedAt: now, start: usageHistoryMod().startReading(this.usageOf(task), now) });
-    } else if (!((to === "review" || to === "done") && this.endRun(task))) return;
-    task.usageRuns = runs;
-    this.save(this.tasks, undefined, [task.id]); // update() saves before it fires, so the stamp needs its own save; tick() saves again, harmlessly
+      if (open) return false;
+      const now = Date.now();
+      task.usageRuns = [...runs, { startedAt: now, start: usageHistoryMod().startReading(this.usageOf(task), now) }];
+      return true;
+    }
+    if (!open || (to !== "review" && to !== "done")) return false;
+    const closed = { ...open, endedAt: Date.now(), end: this.usageOf(task) };
+    task.usageRuns = runs.map(run => run === open ? closed : run);
+    return true;
   }
 
   /** Ends the task's open usage run with its account's reading now; false when none is open. Not saved here. */
@@ -1512,7 +1704,7 @@ export class Board implements vscode.Disposable {
       const dir = providerUsageMod().AGY_DIR;
       try { return sessionsMod().readUsage(dir, undefined, sessionsMod().usageKey(dir, "antigravity")); } catch { return undefined; }
     }
-    try { return sessionsMod().readUsage(task.provider === "codex" ? codexMod().CODEX_DIR : this.configDirOf(task)); } catch { return undefined; }
+    try { return sessionsMod().readUsage(task.provider === "codex" ? codexHome(task.configDir) : this.configDirOf(task)); } catch { return undefined; }
   }
 
   private loadedAt = 0;
@@ -1520,21 +1712,11 @@ export class Board implements vscode.Disposable {
   private lastTick = Date.now();
   /** When a tick last found that this window had slept (see tick); 0 before the first one. */
   private wokeAt = 0;
-  private mtime() {
-    try {
-      return fs.statSync(this.file).mtimeMs;
-    } catch {
-      return 0;
-    }
-  }
+  private mtime() { return tryOr(() => fs.statSync(this.file).mtimeMs, 0); }
 
   /** Errors from timers and watchers are reported instead of escaping into the extension host. */
   private guard(fn: () => void) {
-    try {
-      fn();
-    } catch (e) {
-      console.error("Entomatical:", e);
-    }
+    try { fn(); } catch (e) { console.error("Entomatical:", e); }
   }
 
   /**
@@ -1577,6 +1759,33 @@ export class Board implements vscode.Disposable {
     if (!this.owned) throw new Error(NOT_OWNER);
     this.mustOwn();
   }
+  private ownCard(task: Task): boolean {
+    return !this.disposed && this.owned && this.isOwner() && this.get(task.id) === task;
+  }
+  private appendHookEvent(id: string, hook_event_name: string, fields: Record<string, unknown> = {}, bestEffort = false) {
+    const line = JSON.stringify({ t: Date.now(), hook_event_name, ...fields }) + "\n";
+    if (!bestEffort) { this.appendEvent(id, line); return; }
+    try { this.appendEvent(id, line); } catch { /* no events folder yet */ }
+  }
+  private assertPlanLimit(task: Task) {
+    if (task.planStep || task.planRun || (task.openedBy && this.get(task.openedBy)?.planRun)) {
+      const limitWhy = this.limitRefusal(task.account, task.model);
+      if (limitWhy) throw new Error(limitWhy);
+    }
+  }
+  private async pasteCardTerminal(task: Task, text: string, opts: { requireTakesInput?: boolean; beforeSend?: () => void; afterSleep?: () => void } = {}): Promise<boolean> {
+    const ready = () => !!this._cardTerminals?.has(task.id) && (!opts.requireTakesInput || this._cardTerminals.takesInput(task.id));
+    if (!ready()) return false;
+    const clean = text.replace(/\u001b/g, "");
+    opts.beforeSend?.();
+    this.cardTerminals.write(task.id, clean.includes("\n") ? `\u001b[200~${clean}\u001b[201~` : clean);
+    await sleep(200);
+    opts.afterSleep?.();
+    if (!ready()) return false;
+    this.cardTerminals.write(task.id, "\r");
+    this.turnTyped(task);
+    return true;
+  }
 
   /** Whether this window held the board at its last tick. */
   private owned = false;
@@ -1592,139 +1801,95 @@ export class Board implements vscode.Disposable {
   }
 
   private tick() {
-    // After sleep every window's timers wake together: one whose own last tick is stale too waits a tick, so the owner renews first.
-    const slept = Date.now() - this.lastTick > 15_000;
-    this.lastTick = Date.now();
-    if (slept) this.wokeAt = this.lastTick; // audit of 4 December 2026, finding 14: checks.sync() below waits out the workers' late heartbeats
-    if (!this.refreshingNotInMain && Date.now() - this.notInMainAt >= 15_000) void this.refreshNotInMain().catch(() => undefined); // every window draws the line, so each reads git itself
-    if (!this.refreshingWork && Date.now() - this.workAt >= 15_000) void this.refreshWork().catch(() => undefined); // the Done when evidence's Stale, likewise
-    if (this.isOwner(!slept)) {
-      // Just took over: the old owner's last save may be newer than the list loaded at this window's last poll, and discover() saves over it.
-      const tookOver = !this.owned;
-      if (tookOver && this.reload("takeover") === undefined) {
-        // Unreadable just now: give the claim back, or a save before the next tick would write the stale list over that save.
-        this.ownerAt = 0;
-        try { sessionsMod().writeFileAtomic(path.join(this.dir, "owner.json"), JSON.stringify({ pid: 0, at: 0 })); } catch { /* the next tick tries again */ }
-        return;
-      }
-      // Read the previous owner's latest catalogs before publishing. Each step is reported by itself (guard): this runs before `owned`
-      // is set, so a status record or capabilities.json that could not be written threw here on every tick, and the window went on
-      // renewing owner.json without ever owning the board, which no other window could then take (28 November 2026). A publish that
-      // failed is owed (`republish`): the tick's own publish below is then the takeover's again, of every card.
-      if (tookOver) {
-        this.acpCatalogs = undefined;
-        this.guard(() => this.loadNotifications(true));
-        // The sessions the previous owner deleted cards of since this window opened, or the scan adds them back and the next write drops them.
-        this.guard(() => { for (const id of readArray<string>(this.dismissedFile, false) ?? []) this.dismissed.add(id); });
-        this.guard(() => this.loadStoppedSessions(true));
-        this.published.clear();
-        this.projected.clear();
-        this.capabilitiesBody = "";
-        this.capabilitiesAt = 0;
-        this.capabilitiesComputedAt = 0;
-        this.doneSettled.clear();
-        this.dirtyEventIds.clear();
-        this.republish = true;
-        this.guard(() => this.publishStatus(true));
-      }
-      this.owned = true;
-      if (this.rerooted) this.guard(() => this.save()); // F118: the paths corrected when the list was read, written once (a failed write tries again next tick)
-      if (tookOver) {
-        this.importedSpeech = false;
-        this.hooksChecked.clear(); // the previous owner's final settings rewrite may still be pending
-      }
-      if (!this.importedSpeech) this.guard(() => {
-        const remembered = speechHistoryMod().speechImportIds(this.repo);
-        const imported = speechHistoryMod().speechHistory(this.repo, this.tasks, remembered);
-        if (imported.length) {
-          if (fs.existsSync(this.file) && !fs.existsSync(this.file + ".before-speech-merge")) fs.copyFileSync(this.file, this.file + ".before-speech-merge", fs.constants.COPYFILE_EXCL);
-          this.save([...this.tasks, ...imported]);
-        }
-        // Reconcile even when the previous owner saved the cards but its marker write failed.
-        this.rememberSpeechIds(this.tasks, remembered);
-        this.importedSpeech = true;
-      });
-      // Hook events no window applied (a reload, an owner change) or with no watcher come in before discover(), so a Stop that landed
-      // meanwhile gives a normal Review, not a quiet one for a session that is gone.
-      // Card by card (perCard): one card that cannot be recovered does not stop the others. A board lost meanwhile ends the tick: the
-      // next one starts the takeover again, or leaves the board to its new owner.
-      const lost = () => { this.owned = false; this.ownerAt = 0; };
-      if (tookOver) for (const task of this.tasks) {
-        this.applied.set(task.id, Date.parse(task.updatedAt));
-        if (task.planRun?.approval && task.status !== "done") {
-          if (!this.perCard(task, () => this.restorePlanFinalChecks(task))) return lost();
-        }
-        if (task.doneReviewRun || (task.finishAsked && task.status !== "done")) {
-          if (!this.perCard(task, () => doneReviewMod().recoverReview(this, task, this.reviewIsLive?.(task.id) ?? false))) return lost();
-        }
-        // Plan first (F78): a planner that was running when its window closed wrote nothing. The card says so and offers Plan again.
-        if (task.planHelp?.state === "running" && !(this.planIsLive?.(task.id) ?? false)) {
-          if (!this.perCard(task, () => this.update(task, { planHelp: { ...task.planHelp!, state: "failed", error: planHelperMod().PLAN_INTERRUPTED } }))) return lost();
-        }
-      }
-      // Audit of 4 December 2026, finding 7: one watcher call that was lost (a busy window gets a single call with no file name, or
-      // the save failed) was never made up for, and discover() below then called the card's finished turn Interrupted. So a Running
-      // or needs-input card with no process of the board's own is read here as well. Not hasProcess: `external` is the last tick's
-      // scan and still lists a process that ended since, and this tick's discover() is the one that judges the card.
-      for (const task of this.tasks) {
-        if (task.status === "done" && !this.hasProcess(task) && !(task.sessionId && this.external.has(task.sessionId))) continue;
-        if (tookOver || task.legacySpeechId || !this.watcher || this.held.has(task.id)
-          || ((task.status === "running" || task.status === "needs-input") && !this.ownProcess(task))) {
-          if (!this.perCard(task, () => this.syncStatus(task.id, true))) return lost();
-        }
-      }
-      // Read passes (sessions.ts readPass): each of these asks the same transcripts, rollouts and folder listings about every card.
-      sessionsMod().readPass(() => this.discover(tookOver));
-      // A live Codex card's rollout carries the Codex account's latest rate limits (codex.ts saveRolloutUsage).
-      sessionsMod().readPass(() => {
-        for (const task of this.tasks) if (task.provider === "codex" && (task.status === "running" || task.status === "needs-input" || this.hasProcess(task))) {
-          try { codexMod().saveRolloutUsage(this.transcriptOf(task)); } catch (e) { console.error("Entomatical: Codex usage", e); }
-        }
-      });
-      this.guard(() => this.checks.sync(this.wokeAt));
-      void this.pollProviderPanels().catch((e) => console.error("Entomatical: provider panels", e)); // F131: cards in an extension panel follow what the panel reports
-      // F131: an Antigravity terminal's conversation, so Resume opens the same one, and live provider terminal turn status.
-      this.guard(() => { this.learnAgyConversations(); this.recoverTerminalConversations(); this.syncProviderTerminals(); this.syncLiveProviderWatchers(); });
-      this.guard(() => this.endSettledSessions()); // before the plan steps below, which wait for their session to be gone
-      for (const task of [...this.tasks]) if (task.awaitingPlanExit && !this.hasProcess(task)) {
-        if (!this.perCard(task, () => {
-          const plan = this.get(task.awaitingPlanExit);
-          this.update(task, { awaitingPlanExit: undefined });
-          if (!plan?.planRun || !this.isPlanStep(task, plan) || task.status !== "review" || task.stepHold || task.interrupted || task.cancelled) return;
-          if (!task.checks && task.completion?.commands.length) this.preparePlanChecks(task, plan);
-          this.queuePlanStep(task, plan);
-        })) return lost();
-      }
-      this.guard(() => this.watchStalls());
-      this.guard(() => this.reconcileGoverned());
-      // A deleted step card or an admit that failed partway left claims no Record result will release (a dev-host selection claim, 29 November 2026).
-      this.guard(() => workflowMod().releaseStranded(this.workflow, path.resolve(this.repo), (id) => !!this.get(id), path.resolve(this.workflow.dir, "..", "..") === path.resolve(this.repo)));
-      void this.reconcileOperations().catch((e) => console.error("Entomatical: operations", e)); // phase 4: before anything replays
-      this.guard(() => { void this.settleVault().catch((e) => console.error("Entomatical: settleVault", e)); }); // FR2: an upload whose window went has an unknown outcome, said on its card
-      // Reported by itself: the status file is what the board writes out, and nothing below reads it. A record that cannot be written
-      // must not keep the inbox, the usage resets and the waiting notices from their turn on every tick.
-      this.guard(() => sessionsMod().readPass(() => this.publishStatus(this.republish)));
-      if (Date.now() - this.cacheSweepAt >= 60_000) {
-        this.cacheSweepAt = Date.now();
-        this.guard(() => this.sweepCaches(true));
-      }
-      void this.processInbox().catch((e) => console.error("Entomatical: inbox", e));
-      this.guard(() => this.checkResets());
-      this.guard(() => this.reclaimAllPanelNotices()); // F132: before the retry below, which then carries what a gone listener left
-      for (const t of this.tasks) if (pendingMetaLordDelivery(t.metaLordDelivery)) {
-        this.guard(() => this.reconcileMetaLordDelivery(t));
-      }
-      for (const id of [...this.pendingNotices.keys()]) this.guard(() => this.deliverNotices(id)); // a watcher that was still ending at the first try
+    const now = Date.now(), slept = now - this.lastTick > 15_000;
+    this.lastTick = now;
+    if (slept) this.wokeAt = now;
+    if (!this.worktreeRefresh && now - this.lastWorktreeRefresh >= 15_000) void this.refreshWork().catch(() => undefined);
+    if (!this.isOwner(!slept)) {
+      this.owned = false; this.acpCatalogs = undefined; this.ownerAt = 0;
+      this.closeLiveProviderWatchers();
+      this._cardTerminals?.shutdown();
+      const moved = sessionsMod().readPass(() => this.scan());
+      const index = fs.statSync(this.nativeCardFile, { throwIfNoEntry: false });
+      const stamp = index && `${index.ino}:${index.mtimeMs}:${index.size}`;
+      const nativeChanged = stamp !== this.readerNativeStamp;
+      this.readerNativeStamp = stamp;
+      if (!this.reload() && (moved || nativeChanged)) this.changed.fire();
       return;
     }
-    this.owned = false;
-    this.acpCatalogs = undefined; // A reader uses the owner's latest saved choices on its next redraw.
-    this.ownerAt = 0;
-    this.closeLiveProviderWatchers();
-    this._cardTerminals?.shutdown();
-    // Another window writes the board; this one still tracks which sessions are live, for the dots and Open. One read pass, as the owner's.
-    const moved = sessionsMod().readPass(() => this.scan());
-    if (!this.reload() && moved) this.changed.fire();
+    const tookOver = !this.owned;
+    if (tookOver && this.reload("takeover") === undefined) {
+      this.ownerAt = 0;
+      try { sessionsMod().writeFileAtomic(path.join(this.dir, "owner.json"), JSON.stringify({ pid: 0, at: 0 })); } catch { /* retry next tick */ }
+      return;
+    }
+    if (tookOver) {
+      this._ops?.clearCache();
+      this.nextEmptyNoticeScan = 0; this.acpCatalogs = undefined;
+      this.guard(() => this.loadNotifications(true));
+      this.guard(() => { for (const id of readArray<string>(this.dismissedFile, false) ?? []) this.dismissed.add(id); });
+      this.guard(() => this.loadStoppedSessions(true));
+      this.published.clear(); this.projected.clear();
+      this.capabilitiesBody = ""; this.capabilitiesAt = 0; this.capabilitiesComputedAt = 0;
+      this.doneSettled.clear(); this.dirtyEventIds.clear(); this.republish = true;
+      this.guard(() => this.publishStatus(true));
+      this.importedSpeech = false; this.hooksChecked.clear();
+    }
+    this.owned = true;
+    if (this.rerooted) this.guard(() => this.save());
+    if (!this.importedSpeech) this.guard(() => {
+      const remembered = speechHistoryMod().speechImportIds(this.repo), imported = speechHistoryMod().speechHistory(this.repo, this.tasks, remembered);
+      if (imported.length) {
+        if (fs.existsSync(this.file) && !fs.existsSync(this.file + ".before-speech-merge")) fs.copyFileSync(this.file, this.file + ".before-speech-merge", fs.constants.COPYFILE_EXCL);
+        this.save([...this.tasks, ...imported]);
+      }
+      this.rememberSpeechIds(this.tasks, remembered);
+      this.importedSpeech = true;
+    });
+    const lost = () => { this.owned = false; this.ownerAt = 0; };
+    if (tookOver) for (const task of this.tasks) {
+      this.applied.set(task.id, Date.parse(task.updatedAt));
+      if (task.planRun?.approval && task.status !== "done" && !this.perCard(task, () => this.restorePlanFinalChecks(task))) return lost();
+      if ((task.doneReviewRun || (task.finishAsked && task.status !== "done")) && !this.perCard(task, () => doneReviewMod().recoverReview(this, task, this.reviewIsLive?.(task.id) ?? false))) return lost();
+      if (task.planHelp?.state === "running" && !(this.planIsLive?.(task.id) ?? false) && !this.perCard(task, () => this.update(task, { planHelp: { ...task.planHelp!, state: "failed", error: planHelperMod().PLAN_INTERRUPTED } }))) return lost();
+      if (task.finishFix && !task.finishFix.settled && !task.finishFix.asked && task.status !== "running" && !this.perCard(task, () => task.finishFix!.manual ? this.endFinishFix(task) : this.update(task, { finishFix: { ...task.finishFix!, settled: true } }))) return lost();
+    }
+    for (const task of this.tasks) {
+      if (task.status === "done" && !this.hasProcess(task) && !(task.sessionId && this.external.has(task.sessionId))) continue;
+      if ((tookOver || task.legacySpeechId || !this.watcher || this.held.has(task.id) || ((task.status === "running" || task.status === "needs-input") && !this.ownProcess(task)))
+        && !this.perCard(task, () => this.syncStatus(task.id, true))) return lost();
+    }
+    sessionsMod().readPass(() => this.discover(tookOver));
+    sessionsMod().readPass(() => {
+      for (const task of this.tasks) if (task.provider === "codex" && (task.status === "running" || task.status === "needs-input" || this.hasProcess(task))) {
+        try { codexMod().saveRolloutUsage(this.transcriptOf(task)); } catch (e) { console.error("Entomatical: Codex usage", e); }
+      }
+    });
+    this.guard(() => this.checks.sync(this.wokeAt));
+    void this.pollProviderPanels().catch((e) => console.error("Entomatical: provider panels", e));
+    this.guard(() => { this.learnAgyConversations(); this.recoverTerminalConversations(); this.syncProviderTerminals(); this.syncLiveProviderWatchers(); });
+    this.guard(() => this.endSettledSessions());
+    for (const task of [...this.tasks]) if (task.awaitingPlanExit && !this.hasProcess(task)) {
+      if (!this.perCard(task, () => {
+        const plan = this.get(task.awaitingPlanExit);
+        this.update(task, { awaitingPlanExit: undefined });
+        if (!plan?.planRun || !this.isPlanStep(task, plan) || task.status !== "review" || task.stepHold || task.interrupted || task.cancelled) return;
+        if (!task.checks && task.completion?.commands.length) this.preparePlanChecks(task, plan);
+        this.queuePlanStep(task, plan);
+      })) return lost();
+    }
+    this.guard(() => this.watchStalls());
+    this.guard(() => this.reconcileGoverned());
+    this.guard(() => workflowMod().releaseStranded(this.workflow, path.resolve(this.repo), (id) => !!this.get(id), path.resolve(this.workflow.dir, "..", "..") === path.resolve(this.repo)));
+    void this.reconcileOperations().catch((e) => console.error("Entomatical: operations", e));
+    this.guard(() => { void this.settleVault().catch((e) => console.error("Entomatical: settleVault", e)); });
+    this.guard(() => sessionsMod().readPass(() => this.publishStatus(this.republish)));
+    if (Date.now() - this.cacheSweepAt >= 60_000) { this.cacheSweepAt = Date.now(); this.guard(() => this.sweepCaches(true)); }
+    void this.processInbox().catch((e) => console.error("Entomatical: inbox", e));
+    this.guard(() => this.checkResets());
+    this.guard(() => this.reclaimAllPanelNotices());
+    for (const t of this.tasks) if (pendingMetaLordDelivery(t.metaLordDelivery)) this.guard(() => this.reconcileMetaLordDelivery(t));
+    for (const id of [...this.pendingNotices.keys()]) this.guard(() => this.deliverNotices(id));
   }
 
   /**
@@ -1767,18 +1932,26 @@ export class Board implements vscode.Disposable {
    */
   private rerooted = false;
   private adopt(tasks: Task[]): Task[] {
-    if (movedMod().rerootTasks(tasks, this.dir)) this.rerooted = true;
-    Board.unhide(tasks);
-    for (const t of tasks) {
-      // Old Reopen wrote an untyped park on the finished, removed worktree.
-      // Keep it actionable after upgrading, with the original time as the fresh-input boundary.
-      if (t.status === "review" && !t.cancelled && t.merged && !t.worktree && !t.metaLordReopenedAt
-          && t.metaLordState?.parkedKey && !t.metaLordState.parkReason) {
-        t.metaLordReopenedAt = Date.parse(t.statusAt ?? t.updatedAt) || Date.now();
-        t.metaLordState = { rounds: t.metaLordState.rounds };
-        t.metaLordRetry = undefined;
+    // Both a reload and a refused save can bring in another window's replacement launch.
+    // Drop only our local routes. A pending result is cancelled by its exact old token.
+    if (this.codexPanelStarts.size || this.codexPanelRuns.size) {
+      const incoming = new Map(tasks.map(t => [t.id, t]));
+      for (const id of new Set([...this.codexPanelStarts.keys(), ...this.codexPanelRuns.keys()])) {
+        const before = this.get(id), after = incoming.get(id);
+        if (after && before && before.sessionId === after.sessionId &&
+            before.codexEditorPolicy?.launchToken === after.codexEditorPolicy?.launchToken) continue;
+        this.codexPanelStarts.delete(id);
+        this.codexPanelRuns.delete(id);
+        if (before?.sessionId) {
+          this.panelTurns.delete(before.sessionId);
+          this.codexPanelWaiting.delete(before.sessionId);
+        }
       }
     }
+    if (tasks.length && movedMod().rerootTasks(tasks, this.dir)) this.rerooted = true;
+    Board.unhide(tasks);
+    // F179 (10 December 2026): the retired Meta Lord session card is an ordinary card now, muted so Meta Lord never answers it.
+    for (const t of tasks) if ((t as { metaLord?: true }).metaLord) { delete (t as { metaLord?: true }).metaLord; t.metaLordMuted = true; }
     if (tasks.length && (this.shipped ??= this.gitTracksCardFile())) {
       for (const t of tasks) {
         delete t.held;
@@ -1799,7 +1972,7 @@ export class Board implements vscode.Disposable {
    */
   static unhide(tasks: Task[]): Task[] {
     for (const t of tasks) {
-      if (!t.headless || t.provider === "grok" || t.provider === "antigravity") continue;
+      if (!t.headless) continue;
       delete t.headless;
       delete (t as { refusalStop?: unknown }).refusalStop;
       t.cardTerminal = true;
@@ -1954,32 +2127,28 @@ export class Board implements vscode.Disposable {
       && this.readEvents(t.id).some((e) => e.hook_event_name === "SessionStart" && e.session_id === sessionId));
   }
   private discoverNow(tookOver = false) {
-    const moved = this.scan();
-    const live = [...this.external.values()];
-    const now = new Date().toISOString();
+    const moved = this.scan(), live = [...this.external.values()], now = new Date().toISOString();
     let dirty = false;
     const touched = new Set<string>();
     const markDirty = (id?: string) => { dirty = true; if (id) touched.add(id); };
-    // Found cards from outside this repo (e.g. a test repo inside .entomatical) were added by an older version. So was a found card for
-    // a board card's own session, during its panel start (below); dropped from the list only, as its session goes on as that card's.
+    const setStatus = (task: Task, to: Status, extra?: Partial<Task>, quiet?: boolean) => {
+      const from = task.status;
+      Object.assign(task, { status: to, updatedAt: now, statusAt: now, ...extra });
+      this.status.fire({ task, from, to, ...(quiet ? { quiet } : {}) });
+      markDirty(task.id);
+    };
     const liveBySession = new Map(live.map((s) => [s.sessionId, s]));
     for (const t of this.tasks) {
       if (t.adopted && t.worktree && !sessionsMod().inRepo(this.repo, t.worktree)) {
         const s = t.sessionId ? liveBySession.get(t.sessionId) : undefined;
-        if (s && sessionsMod().inRepo(this.repo, s.cwd)) {
-          t.worktree = s.cwd;
-          markDirty(t.id);
-        }
+        if (s && sessionsMod().inRepo(this.repo, s.cwd)) { t.worktree = s.cwd; markDirty(t.id); }
       }
     }
     const own = new Set(this.tasks.filter((t) => !t.adopted && t.sessionId).map((t) => t.sessionId));
     const parents = new Set(this.tasks.map((t) => t.parentId));
     const kept = this.tasks.filter((t) => !(t.adopted && t.worktree && !sessionsMod().inRepo(this.repo, t.worktree))
       && !(t.adopted && own.has(t.sessionId) && !parents.has(t.id)));
-    if (kept.length !== this.tasks.length) {
-      this.tasks = kept;
-      dirty = true;
-    }
+    if (kept.length !== this.tasks.length) { this.tasks = kept; dirty = true; }
     const bySession = new Map<string, Task>(), indexed = this.tasks;
     for (const t of this.tasks) if (t.sessionId && !bySession.has(t.sessionId)) bySession.set(t.sessionId, t);
     for (const s of live) {
@@ -1987,171 +2156,95 @@ export class Board implements vscode.Disposable {
       if (this.dismissed.has(s.sessionId)) continue;
       // A listener below may reload the list (a save refused): then it is searched as it is now.
       const task = this.tasks === indexed ? bySession.get(s.sessionId) : this.tasks.find((t) => t.sessionId === s.sessionId);
+      const transcript = s.provider ? s.transcript : sessionsMod().transcriptPath(s.configDir, s.cwd, s.sessionId);
       if (task) {
-        // A found card mirrors its session; hooks are more precise, so one resumed from the board follows those.
-        const mirrored = task.adopted && !this.terminal(task) && (task.status !== "done" || task.ended);
-        const mirroredStatus = sessionsMod().statusOf(s) === "review" && this.busySubagents(task) ? "running" : sessionsMod().statusOf(s);
-        if (mirrored && (task.status !== mirroredStatus || task.ended)) {
-          const from = task.status;
-          Object.assign(task, { status: mirroredStatus, interrupted: undefined, ended: undefined, updatedAt: now, statusAt: now });
-          this.status.fire({ task, from, to: task.status });
-          markDirty(task.id);
+        const rawStatus = sessionsMod().statusOf(s);
+        const mirroredStatus = rawStatus === "review" && this.busySubagents(task) ? "running" : rawStatus;
+        if (task.adopted && !this.terminal(task) && (task.status !== "done" || task.ended) && (task.status !== mirroredStatus || task.ended)) {
+          setStatus(task, mirroredStatus, { interrupted: undefined, ended: undefined });
         }
-        if (task.adopted && s.account && task.account !== s.account) {
-          task.account = s.account; // accounts are discovered after the first scan, and a folder can be re-logged-in
-          markDirty(task.id);
-        }
-        const transcript = s.provider ? s.transcript : sessionsMod().transcriptPath(s.configDir, s.cwd, s.sessionId);
-        if (task.adopted && task.transcript !== transcript) {
-          task.transcript = transcript; // the account folder may have been renamed
-          markDirty(task.id);
-        }
+        if (task.adopted && s.account && task.account !== s.account) { task.account = s.account; markDirty(task.id); }
+        if (task.adopted && task.transcript !== transcript) { task.transcript = transcript; markDirty(task.id); }
         const first = task.adopted && task.transcript ? firstPrompt(task.provider, task.transcript) : undefined;
-        if (first && first !== task.prompt) {
-          Object.assign(task, { prompt: first });
-          markDirty(task.id);
-        }
+        if (first && first !== task.prompt) { task.prompt = first; markDirty(task.id); }
         continue;
       }
-      // A panel start records its session id only once its wait sees the SessionStart (startInPanelNow polls every 500 ms; seconds on a
-      // busy window), but its hooks already write to that card's events: the session is the card's, not a found one (4 December 2026:
-      // a card's panel session was found as a second card, same title, worktree and session, 2 s after it started).
       if (this.inPanelStart(s.sessionId)) continue;
-      const transcript = s.provider ? s.transcript : sessionsMod().transcriptPath(s.configDir, s.cwd, s.sessionId);
       const first = transcript && firstPrompt(s.provider, transcript);
       if (!first) continue; // an empty Claude tab; wait for its first prompt
       const createdId = crypto.randomBytes(3).toString("hex");
       this.tasks.push({
-        id: createdId,
-        title: (!s.provider && sessionsMod().sessionTitle(transcript)) || s.name || first.trim().split("\n")[0].slice(0, 60),
-        prompt: first,
-        account: s.account,
-        provider: s.provider,
-        worktree: s.cwd,
-        sessionId: s.sessionId,
-        status: sessionsMod().statusOf(s),
-        adopted: true,
-        transcript,
-        createdAt: now,
-        updatedAt: now,
+        id: createdId, title: (!s.provider && sessionsMod().sessionTitle(transcript)) || s.name || first.trim().split("\n")[0].slice(0, 60),
+        prompt: first, account: s.account, provider: s.provider, worktree: s.cwd, sessionId: s.sessionId,
+        status: sessionsMod().statusOf(s), adopted: true, transcript, createdAt: now, updatedAt: now,
       });
       markDirty(createdId);
     }
     for (const t of this.tasks) {
       if (!this.owned) return;
-      const live = t.sessionId ? this.external.get(t.sessionId) : undefined;
-      if (t.status === "done" && !live && !this.hasProcess(t)) {
-        if (tookOver || this.doneSettled.has(t.id)) {
-          this.doneSettled.add(t.id);
-          continue;
-        }
-      } else {
-        this.doneSettled.delete(t.id);
-      }
+      const liveSess = t.sessionId ? this.external.get(t.sessionId) : undefined;
+      if (t.status === "done" && !liveSess && !this.hasProcess(t)) {
+        if (tookOver || this.doneSettled.has(t.id)) { this.doneSettled.add(t.id); continue; }
+      } else this.doneSettled.delete(t.id);
       if (!t.adopted && t.sessionId && !t.provider) this.keepHistory(t);
       const transcript = this.transcriptOf(t);
-      // A queued Claude card whose session never came up and has nothing running (its terminal was closed after the 10-minute ready wait ran
-      // out, or after a window reload) shows Start again. start() resets one closed during its wait; this catches the rest. A saved
-      // transcript means a conversation exists, so resetUnstarted (through everReady) leaves such a card alone.
       if (!t.provider && t.status === "queued" && this.resetUnstarted(t)) markDirty(t.id);
-      // F41: a background session the board stopped for an account move runs again (Resume, or `claude attach`): an ordinary card again.
       if (t.stoppedForMove && this.hasProcess(t) && !this.movingBackground.has(t.sessionId ?? "")) {
         t.stoppedForMove = undefined;
-        if (!this.terminal(t)) t.interrupted = undefined; // a found card mirrors its session; one in a board terminal follows its hooks
+        if (!this.terminal(t)) t.interrupted = undefined;
         markDirty(t.id);
       }
-      // F53: a card with no typed or generated title (named unset: the tickbox unticked, Auto-start off, or naming failed) and not
-      // adopted keeps its prompt's first line: only a
-      // rename made in Claude Code (custom-title, or a live name with nameSource "user") replaces it, never Claude's generated name.
-      // A claudeTitle card (Title on, card ca0778) takes Claude's generated name too.
-      const own = !t.named && !t.adopted && !t.claudeTitle;
-      const title = (transcript && !t.provider && sessionsMod().sessionTitle(transcript, { customOnly: own })) || ((!own || live?.nameSource === "user") && live?.name);
-      if (title && title !== t.title) {
-        t.title = title;
-        markDirty(t.id);
-      }
-      // A Codex task in Codex's editor follows its rollout: a turn started there moves the card, and notifies, like a hook would.
+      const ownTitle = !t.named && !t.adopted && !t.claudeTitle;
+      const title = (transcript && !t.provider && sessionsMod().sessionTitle(transcript, { customOnly: ownTitle })) || ((!ownTitle || liveSess?.nameSource === "user") && liveSess?.name);
+      if (title && title !== t.title) { t.title = title; markDirty(t.id); }
       const rolled = t.status === "done" ? undefined : this.codexEditorStatus(t);
       if (rolled === "review") {
-        // Reconcile stale Codex panel run/turn tracking when the rollout confirms the turn ended.
         this.codexPanelRuns.delete(t.id);
         if (t.sessionId && this.panelTurns.has(t.sessionId)) {
           const r = transcript ? codexMod().readRollout(transcript) : undefined;
           if (!r?.turnId || this.panelTurns.get(t.sessionId) === r.turnId) this.panelTurns.delete(t.sessionId);
         }
       }
-      if (rolled && (rolled !== t.status || t.interrupted && (rolled === "running" || codexMod().readRollout(this.transcriptOf(t)!)?.done))) {
-        const from = t.status;
-        Object.assign(t, { status: rolled, interrupted: undefined, updatedAt: now, statusAt: now });
-        // A turn aborted in Codex's editor (Esc) is unfinished work, as for Claude's Esc: quiet.
-        const quiet = rolled === "review" && !codexMod().readRollout(this.transcriptOf(t)!)?.done;
-        this.status.fire({ task: t, from, to: rolled, ...(quiet ? { quiet } : {}) });
-        markDirty(t.id);
+      if (rolled && (rolled !== t.status || (t.interrupted && (rolled === "running" || codexMod().readRollout(transcript!)?.done)))) {
+        const quiet = rolled === "review" && !codexMod().readRollout(transcript!)?.done;
+        setStatus(t, rolled, { interrupted: undefined }, quiet);
       }
-      // A stale Interrupted or Review card can have live workers, or a turn restarted outside the board. Restore it from current evidence.
-      // Also surface a live Claude session that transitioned to "waiting" (e.g. a dialog hook did not fire) even while the card is Running.
-      const session = live;
       const statusMark = Math.max(Date.parse(t.statusAt ?? t.updatedAt), this.applied.get(t.id) ?? 0);
-      const liveWaiting = !t.provider && session?.status === "waiting" && (session.statusUpdatedAt ?? 0) > statusMark;
+      const liveWaiting = !t.provider && liveSess?.status === "waiting" && (liveSess.statusUpdatedAt ?? 0) > statusMark;
       if ((t.status === "running" || t.status === "review") && !t.cancelled && liveWaiting) {
-        const from = t.status;
-        Object.assign(t, { status: "needs-input", interrupted: undefined, updatedAt: now, statusAt: now });
-        this.status.fire({ task: t, from, to: "needs-input" });
-        markDirty(t.id);
+        setStatus(t, "needs-input", { interrupted: undefined });
       } else {
-        const liveClaude = !t.provider && (session?.status === "busy" || session?.status === "waiting")
-          && (session.statusUpdatedAt ?? 0) > Date.parse(t.statusAt ?? t.updatedAt) + (t.interrupted ? 0 : 5_000);
-        const subagents = (!t.provider || t.provider === "codex") && this.busySubagents(t);
+        const liveClaude = !t.provider && (liveSess?.status === "busy" || liveSess?.status === "waiting")
+          && (liveSess.statusUpdatedAt ?? 0) > Date.parse(t.statusAt ?? t.updatedAt) + (t.interrupted ? 0 : 5_000);
+        const subagents = this.busySubagents(t);
         if (t.status === "review" && !t.cancelled && (subagents || liveClaude)) {
-          const from = t.status;
-          const to: Status = liveClaude && session?.status === "waiting" ? "needs-input" : "running";
-          Object.assign(t, { status: to, interrupted: undefined, updatedAt: now, statusAt: now });
-          this.status.fire({ task: t, from, to });
-          if (to === "running" && subagents) { this.held.add(t.id); this.applied.delete(t.id); } // reconsider the parent's end after its workers settle
-          markDirty(t.id);
+          const to: Status = liveClaude && liveSess?.status === "waiting" ? "needs-input" : "running";
+          setStatus(t, to, { interrupted: undefined });
+          if (to === "running" && subagents) { this.held.add(t.id); this.applied.delete(t.id); }
         }
       }
       if (this.interrupted(t)) {
-        // Quiet: the user pressed Esc or declined at the terminal, so "finished" would be false. Interrupted now, not in a listener:
-        // the first status line written must already carry the chip (a watcher is told once, F71).
-        const from = t.status;
-        Object.assign(t, { status: "review", updatedAt: now, statusAt: now, interrupted: true });
-        this.status.fire({ task: t, from, to: "review", quiet: true });
-        markDirty(t.id);
+        setStatus(t, "review", { interrupted: true }, true);
         continue;
       }
-      if (t.status === "done" && !live && !this.hasProcess(t)) this.doneSettled.add(t.id);
+      if (t.status === "done" && !liveSess && !this.hasProcess(t)) this.doneSettled.add(t.id);
       const canGo = t.adopted ? t.status !== "done" : t.status === "running" || t.status === "needs-input";
       if (!canGo) continue;
-      // Nor one whose Stop left a background command running (busyCommands: for 10 s after its session was last seen): its turn did
-      // end with a Stop, so the next tick's syncStatus gives it a normal Review, not this quiet, Interrupted one.
       const gone = (!!t.sessionId || !!t.cardTerminalStarted) && !this.hasProcess(t) && !rolled && !this.busySubagents(t) && !this.busyCommands(t);
       const stale = Date.now() - Date.parse(t.updatedAt) > 10_000; // rides out a resume restarting the process
       if (!gone || !stale) continue;
       if (t.provider === "codex" && t.worktree && this.unresolvedCodex.has(t.worktree)) continue;
-      if (this.interruptedNeedsInputHold(t)) continue; // waits for Approve, self-finish, or loop-breaker resume; its run ended with a Stop
-      // F41: a background session the board is ending, or has ended, for an account move was not closed by its user: its card stays for Resume.
+      if (this.interruptedNeedsInputHold(t)) continue;
       if (t.adopted && (t.stoppedForMove || this.movingBackground.has(t.sessionId ?? ""))) continue;
       if (t.adopted && t.status !== "done") {
-        // A found session that was closed goes to Done (marked ended, so it comes back if reopened).
-        const from = t.status;
-        Object.assign(t, { status: "done", ended: true, updatedAt: now, statusAt: now });
-        this.status.fire({ task: t, from, to: t.status });
-        markDirty(t.id);
+        setStatus(t, "done", { ended: true });
       } else if (!t.adopted && (t.status === "running" || t.status === "needs-input")) {
         if (!tookOver) this.guard(() => this.syncStatus(t.id, true));
         if (t.status !== "running" && t.status !== "needs-input") continue;
-        // A board task that ended without a Stop hook (stopped, killed, VS Code closed) waits for review. Quiet: "finished" would be false.
-        const from = t.status;
         const appliedBefore = this.applied.get(t.id) ?? 0;
-        Object.assign(t, { status: "review", updatedAt: now, statusAt: now, interrupted: true });
-        this.status.fire({ task: t, from, to: "review", quiet: true });
-        // Audit of 4 December 2026, finding 7: the tick reads such a card's events before this. A Stop still not applied here was
-        // read and did not move the card (the reading threw, the board was not this window's), so no watcher call was missed: the
-        // log line says which of the two it was the next time a finished card reads Interrupted.
+        setStatus(t, "review", { interrupted: true }, true);
         const last = this.readEvents(t.id).findLast((e) => e.agent_id === undefined && !!eventStatus(e));
         console.log(`Entomatical: card ${t.id} has no process and goes to Review as interrupted. Its last event is ${last?.hook_event_name === "Stop" && last.t > appliedBefore ? "a Stop that was not applied" : last?.hook_event_name ?? "none"}.`);
-        markDirty(t.id);
       }
     }
     if (!this.owned) return;
@@ -2180,6 +2273,14 @@ export class Board implements vscode.Disposable {
   panelHistoryDir: () => string | undefined = () => undefined;
   // While the board is open as an editor tab, task terminals open as editor tabs beside it.
   sessionsInEditor: () => boolean = () => false;
+  /** F196: the editor column a provider's conversation tab opens in; undefined leaves it to the provider. Set by the extension. */
+  tabColumn: (provider: import("./session-tabs").TabProvider, automatic?: boolean) => number | undefined = () => undefined;
+  /** True while automatic focus grabs must be avoided (New Task open, typing, or dictating). Set by the extension. */
+  shouldPreserveFocus: () => boolean = () => false;
+  /** Runs an automatic focus-sensitive callback now or defers it until focus protection clears. Set by the extension. */
+  runWhenUnprotected: (key: string, fn: () => unknown) => boolean = (_key, fn) => { void Promise.resolve().then(fn); return true; };
+  /** Waits until focus protection clears before running an automatic UI action. Set by the extension. */
+  waitUntilUnprotected: () => Promise<void> = () => Promise.resolve();
 
   /**
    * Keeps a board session in the Claude Code panel's history (see linkIntoHistory), for its own account and the
@@ -2250,6 +2351,23 @@ export class Board implements vscode.Disposable {
   }
   private tasksById = new Map<string, Task>();
   private childrenByParent = new Map<string, Task[]>();
+  private readonly sessionsByPass = new WeakMap<object, Map<string, Task[]>>();
+  private sessionCards(id: string): readonly Task[] {
+    const pass = sessionsMod().passToken();
+    // Action and ownership checks outside a drawing pass must see current session assignments.
+    if (!pass) return this.tasks.filter(t => t.sessionId === id);
+    let bySession = this.sessionsByPass.get(pass);
+    if (!bySession) {
+      bySession = new Map();
+      for (const t of this.tasks) if (t.sessionId) {
+        const cards = bySession.get(t.sessionId);
+        if (cards) cards.push(t);
+        else bySession.set(t.sessionId, [t]);
+      }
+      this.sessionsByPass.set(pass, bySession);
+    }
+    return bySession.get(id) ?? Board.EMPTY_TASKS;
+  }
   private indexed?: Task[];
   private indexedLength = -1;
   private static readonly EMPTY_TASKS: readonly Task[] = [];
@@ -2277,6 +2395,39 @@ export class Board implements vscode.Disposable {
   childrenOf(id: string): readonly Task[] {
     this.ensureTaskIndex();
     return this.childrenByParent.get(id) ?? Board.EMPTY_TASKS;
+  }
+
+  /** All cards below `rootId` (via `parentId` or `openedBy`, recursively), ordered deepest-first so every child precedes its parent/opener. */
+  descendantsOf(rootId: string): Task[] {
+    const byLink = new Map<string, Task[]>();
+    const addLink = (key: string | undefined, t: Task) => {
+      if (!key) return;
+      let list = byLink.get(key);
+      if (!list) { list = []; byLink.set(key, list); }
+      list.push(t);
+    };
+    for (const t of this.tasks) {
+      addLink(t.parentId, t);
+      if (t.openedBy && t.openedBy !== t.parentId) addLink(t.openedBy, t);
+    }
+    const subIds = new Set<string>(), stack = [rootId];
+    while (stack.length) {
+      for (const c of byLink.get(stack.pop()!) ?? []) {
+        if (c.id !== rootId && !subIds.has(c.id)) { subIds.add(c.id); stack.push(c.id); }
+      }
+    }
+    if (!subIds.size) return [];
+    const out: Task[] = [], done = new Set<string>(), active = new Set<string>();
+    const visit = (t: Task) => {
+      if (done.has(t.id) || active.has(t.id)) return;
+      active.add(t.id);
+      for (const c of byLink.get(t.id) ?? []) if (subIds.has(c.id)) visit(c);
+      active.delete(t.id);
+      done.add(t.id);
+      out.push(t);
+    };
+    for (const t of this.tasks) if (subIds.has(t.id)) visit(t);
+    return out;
   }
 
   private batchSaveDepth = 0;
@@ -2402,6 +2553,11 @@ export class Board implements vscode.Disposable {
   private readonly published = new Map<string, string>();
   /** Compact projection key of each card's statusInputs when its change key was last worked out: skips unchanged cards in O(1) without JSON.stringify or SHA-256. */
   private readonly projected = new Map<string, string>();
+  /** Read-only cards for board.js list/show. They never enter tasks.json or the run scheduler. */
+  private readonly nativeCardIndex = new Map<string, ReturnType<Board["nativeSubagentCardsOf"]>>();
+  private nativeCardIndexDirty = false;
+  private readerNativeStamp?: string;
+  private get nativeCardFile() { return path.join(this.dir, "subagent-cards.json"); }
   /** Settled Done cards that have already had their one-time discover() work done since entering Done or takeover. */
   private readonly doneSettled = new Set<string>();
   /** Card ids whose events file recently triggered fs.watch and should not be skipped as settled Done in publishStatus(). */
@@ -2418,6 +2574,55 @@ export class Board implements vscode.Disposable {
     const notices = this.pendingNotices?.get(t.id)?.size ?? 0;
     const wait = t.completion?.commands.length ? orchestratorMod().checksWait(t, this.tasks) ?? "" : "";
     return `${this.cardRev(t.id)}|${t.status}|${t.statusAt ?? ""}|${t.updatedAt}|${notices}|${wait}`;
+  }
+  private statusSeedCache?: { mtimeMs: number; size: number; records: Map<string, StatusRecord> };
+  private nativeSeedCache?: { mtimeMs: number; size: number; byOwner: Map<string, ReturnType<Board["nativeSubagentCardsOf"]>> };
+  private statusSeed(): { mtimeMs: number; size: number; records: Map<string, StatusRecord> } {
+    const st = tryOr(() => fs.statSync(this.statusFile), undefined);
+    if (!st) { this.statusSeedCache = undefined; return { mtimeMs: 0, size: 0, records: new Map() }; }
+    if (this.statusSeedCache && this.statusSeedCache.mtimeMs === st.mtimeMs && this.statusSeedCache.size === st.size) {
+      return this.statusSeedCache;
+    }
+    const records = new Map<string, StatusRecord>();
+    const raw = tryOr(() => fs.readFileSync(this.statusFile, "utf8"), "");
+    for (const line of raw.split("\n")) {
+      if (!line.trim()) continue;
+      const r = tryOr<StatusRecord | undefined>(() => JSON.parse(line), undefined);
+      if (r && typeof r.id === "string" && typeof r.status === "string") records.set(r.id, r);
+    }
+    return (this.statusSeedCache = { mtimeMs: st.mtimeMs, size: st.size, records });
+  }
+  private nativeSeed(): { mtimeMs: number; size: number; byOwner: Map<string, ReturnType<Board["nativeSubagentCardsOf"]>> } {
+    const st = tryOr(() => fs.statSync(this.nativeCardFile), undefined);
+    if (!st) { this.nativeSeedCache = undefined; return { mtimeMs: 0, size: 0, byOwner: new Map() }; }
+    if (this.nativeSeedCache && this.nativeSeedCache.mtimeMs === st.mtimeMs && this.nativeSeedCache.size === st.size) {
+      return this.nativeSeedCache;
+    }
+    const byOwner = new Map<string, ReturnType<Board["nativeSubagentCardsOf"]>>();
+    const rows = readArray<ReturnType<Board["nativeSubagentCardsOf"]>[number]>(this.nativeCardFile, false) ?? [];
+    for (const row of rows) {
+      if (!row || typeof row.ownerCardId !== "string") continue;
+      const list = byOwner.get(row.ownerCardId);
+      if (list) list.push(row); else byOwner.set(row.ownerCardId, [row]);
+    }
+    return (this.nativeSeedCache = { mtimeMs: st.mtimeMs, size: st.size, byOwner });
+  }
+  /** Zero-I/O per-card 1-line reply preview from status.jsonl for closed Done summary cards. */
+  cachedLastReply(task: Task): string | undefined {
+    const rec = this.statusSeed().records.get(task.id);
+    return rec && rec.status === task.status && typeof rec.last === "string" && rec.last ? rec.last : undefined;
+  }
+  private reusableDoneStatus(t: Task, seed: StatusRecord | undefined): StatusRecord | undefined {
+    if (!seed || this.events !== Board.prototype.events) return undefined;
+    if (t.status !== "done" || seed.status !== "done" || this.hasProcess(t) || this.dirtyEventIds.has(t.id)) return undefined;
+    if (t.cleanupPending || t.retiringChecks?.length || t.orchestrator) return undefined;
+    const since = Date.parse(t.statusAt ?? t.updatedAt);
+    const updatedAt = Date.parse(t.updatedAt);
+    if (!Number.isFinite(since) || !Number.isFinite(updatedAt) || seed.since !== since || seed.at < updatedAt) return undefined;
+    if (seed.title !== t.title || seed.watchedBy !== (t.watchedBy ?? null) || seed.openedBy !== (t.openedBy ?? null) || seed.role !== (t.role ?? null)) return undefined;
+    const evStat = tryOr(() => fs.statSync(this.eventsFile(t.id)), undefined);
+    if (evStat && evStat.mtimeMs > seed.at + 1000) return undefined;
+    return seed;
   }
   get statusFile() { return path.join(this.dir, "status.jsonl"); }
   /** The status record of a card now (spec 5.4): what status.jsonl and the settle notices carry. */
@@ -2445,20 +2650,42 @@ export class Board implements vscode.Disposable {
       if (size > 1_000_000) return this.publishStatus(true);
     }
     const targeted = !!onlyId && !all;
-    if (!targeted) this.publishCapabilities(all, changed);
+    if (!targeted) this.publishCapabilities(all, false);
     this.loadNotifications();
     const now = Date.now();
     let out = "";
     const pending: { id: string; inputs: string | undefined; key: string; t: Task; r: StatusRecord }[] = [];
     const list = targeted ? (this.get(onlyId!) ? [this.get(onlyId!)!] : []) : this.tasks;
+    if (!targeted && this.nativeCardIndex.size) {
+      const ids = new Set(list.map(t => t.id));
+      for (const id of this.nativeCardIndex.keys()) {
+        if (!ids.has(id)) { this.nativeCardIndex.delete(id); this.nativeCardIndexDirty = true; }
+      }
+    }
+    const statusSeeds = all ? this.statusSeed().records : undefined;
+    const nativeSeeds = all ? this.nativeSeed() : undefined;
     for (const t of list) {
       const inputs = this.statusInputs(t);
       const sameInputs = inputs !== undefined && this.projected.get(t.id) === inputs && this.published.has(t.id);
       if (changed && !all && sameInputs) continue;
       if (!all && t.status === "done" && sameInputs && !this.dirtyEventIds.has(t.id) && !this.hasProcess(t)) continue;
+      const reused = all ? this.reusableDoneStatus(t, statusSeeds?.get(t.id)) : undefined;
+      const previous = this.nativeCardIndex.get(t.id);
+      if (reused && nativeSeeds && nativeSeeds.mtimeMs >= reused.at - 5000) {
+        const seededCards = nativeSeeds.byOwner.get(t.id) ?? [];
+        if (seededCards.length) this.nativeCardIndex.set(t.id, seededCards);
+        else this.nativeCardIndex.delete(t.id);
+      } else if (all || !sameInputs || this.dirtyEventIds.has(t.id) || t.status === "running" || t.status === "needs-input" || previous?.some(a => a.status === "running")) {
+        const cards = this.nativeSubagentCardsOf(t);
+        if (!isDeepStrictEqual(previous ?? [], cards)) {
+          if (cards.length) this.nativeCardIndex.set(t.id, cards);
+          else this.nativeCardIndex.delete(t.id);
+          this.nativeCardIndexDirty = true;
+        }
+      }
       // The change key leaves out quiet, the only use of lastActivityAt (its transcript and subagent lookups were 70 % of a save at
       // 1,000 cards): an unchanged card is judged without them, and a changed card's record is built again in full, as before.
-      let r = all ? this.statusOf(t, now) : this.statusOf(t, now, 0);
+      let r = reused ?? (all ? this.statusOf(t, now) : this.statusOf(t, now, 0));
       const key = statusLineMod().CHANGE_KEY(r);
       if (!all && this.published.get(t.id) === key) {
         this.dirtyEventIds.delete(t.id);
@@ -2469,7 +2696,16 @@ export class Board implements vscode.Disposable {
       pending.push({ id: t.id, inputs, key, t, r });
       out += JSON.stringify(r) + "\n";
     }
-    if (targeted && !out) return false;
+    const nativeChanged = this.nativeCardIndexDirty;
+    if (nativeChanged || (all && this.republish)) {
+      this.nativeCardIndexDirty = true;
+      try {
+        sessionsMod().writeFileAtomic(this.nativeCardFile, JSON.stringify([...this.nativeCardIndex.values()].flat()));
+        this.nativeCardIndexDirty = false;
+      } catch (error) { console.error("Entomatical: subagent-cards.json", error); }
+      if (nativeChanged && !targeted && !changed) this.changed.fire();
+    }
+    if (targeted && !out) return nativeChanged;
     // Persist status.jsonl before committing projection keys or firing downstream settle/scheduler calls.
     try {
       if (all) sessionsMod().writeFileAtomic(this.statusFile, out);
@@ -2510,13 +2746,13 @@ export class Board implements vscode.Disposable {
     if (governed) try { this.writeTasks(); } catch { /* not the owner any more */ }
     if (!targeted || governed) this.publishGoverned();
     if (!targeted) for (const t of this.tasks) if (t.orchestrator && !t.orchestrator.root) { this.recoverRoleNotices(t); this.schedulePressureWatcher(t); this.scheduleJudgments(t); }
-    return !!out;
+    return !!out || nativeChanged;
   }
   private capabilitiesBody = "";
   private capabilitiesAt = 0;
   private capabilitiesComputedAt = 0;
   /** The CLI reads the host's actual account/model choices and clock zone, rather than guessing in another runtime. */
-  private publishCapabilities(force = false, changed = false) {
+  private publishCapabilities(force = true, changed = false) {
     const now = Date.now();
     // Throttle recomputation on rapid non-forced calls; always refresh within 20 s so board.js freshCapabilities (30 s limit) never goes stale.
     if (!force && !changed && this.capabilitiesBody && now - this.capabilitiesComputedAt < 5_000) return;
@@ -2537,7 +2773,7 @@ export class Board implements vscode.Disposable {
         // Codex's hidden models last, marked (28 November 2026): each runs only when named by its exact id.
         ...this.codexHiddenIds().map((id) => ({ runtime: "codex", id, hidden: true, efforts: codexMod().codexModels().find((m) => m.model === id)?.efforts })),
         // Grok and Antigravity: only what each account's agent last advertised (no fixed list exists).
-        ...this.accountList().filter((a) => a.provider === "grok" || a.provider === "antigravity").flatMap((a) => {
+        ...this.accountList().filter((a) => isAcp(a.provider)).flatMap((a) => {
           const seen = this.acpCatalog(a), efforts = seen?.options.find((o) => o.category === "thought_level")?.values.map((v) => v.value);
           const values = seen?.options.find((o) => o.category === "model")?.values ?? [], ids = values.map((v) => v.value);
           const short = modelsMod().shortNames(a.provider!, ids).filter((n) => !ids.includes(n.name)).map((n) => ({ value: n.name, name: modelsMod().familyLabel(n.name), newest: n.id }));
@@ -2548,7 +2784,19 @@ export class Board implements vscode.Disposable {
             return { runtime: a.provider, id: v.value, name: v.name, ...("newest" in v ? { newest: v.newest } : {}), account: a.name, lastSeen: seen!.at, ...(modelEfforts ? { efforts: modelEfforts } : {}) };
           });
         })],
-      accounts: this.accountList().map((a) => ({ name: a.name, runtime: a.provider ?? "claude", ...(a.provider === "codex" ? { aliases: ["Codex"] } : {}), ...(a.provider === "grok" && a.weeklyQuota && { weeklyQuota: a.weeklyQuota }) })),
+      accounts: this.accountList().map((a) => {
+        const u = a.provider === "antigravity"
+          ? tryOr(() => { const d = a.configDir || path.join(os.homedir(), ".gemini", "antigravity-cli"); return sessionsMod().readUsage(d, undefined, sessionsMod().usageKey(d, "antigravity")); }, undefined)
+          : a.provider === "grok" ? undefined
+          : tryOr(() => sessionsMod().readUsage(a.provider === "codex" ? codexHome(a.configDir) : (a.configDir ?? "")), undefined);
+        const w300 = u?.windows?.find((w) => w.minutes === 300 && typeof w.pct === "number");
+        const pct = typeof u?.fiveHour === "number" ? u.fiveHour : w300?.pct;
+        const resetsSec = typeof u?.fiveHourResets === "number" ? u.fiveHourResets : w300?.resets;
+        const fiveHourQuota = u && typeof pct === "number" && Number.isFinite(pct) && typeof u.at === "number" && Number.isFinite(u.at)
+          ? { percentUsed: Math.max(0, Math.min(100, pct)), readAt: new Date(u.at).toISOString(), ...(typeof resetsSec === "number" && Number.isFinite(resetsSec) ? { resetsAt: new Date(resetsSec * 1000).toISOString() } : {}) }
+          : undefined;
+        return { name: a.name, runtime: a.provider ?? "claude", ...(a.provider === "codex" ? { aliases: ["Codex"] } : {}), ...(a.provider === "grok" && a.weeklyQuota && { weeklyQuota: a.weeklyQuota }), ...(fiveHourQuota ? { fiveHourQuota } : {}) };
+      }),
     };
     const body = JSON.stringify(payload);
     if (force || body !== this.capabilitiesBody || now - this.capabilitiesAt >= 20_000) {
@@ -2565,13 +2813,39 @@ export class Board implements vscode.Disposable {
     if (task.status !== "running" && task.status !== "needs-input") return undefined;
     return statusLineMod().liveLine(this.readEvents(task.id));
   }
-  /** The card's last twenty events as timeline lines (F70). */
+  /** Live command duration/output freshness and native subagent completion progress for an active card (F208). */
+  liveHeartbeatOf(task: Task, observed?: readonly Subagent[], lastEventAt?: number): LiveHeartbeat | undefined {
+    if (task.status !== "running" && task.status !== "needs-input") return undefined;
+    let cmdStartedAt: number | undefined, lastOutputAt: number | undefined;
+    const agents = observed ?? this.subagentsOf(task);
+    const left = this.activeCommands(task, agents), thb = left ? undefined : this._cardTerminals?.heartbeatOf(task.id);
+    if (left) {
+      cmdStartedAt = left.since; lastOutputAt = left.heard;
+    } else if (thb) {
+      cmdStartedAt = thb.startedAt; lastOutputAt = thb.outputAt;
+    } else {
+      const events = this.readEvents(task.id);
+      for (let i = events.length - 1; i >= 0; i--) {
+        const e = events[i];
+        if (e.hook_event_name === "Stop" || e.hook_event_name === "StopFailure" || e.hook_event_name === "Interrupt") break;
+        if (e.agent_id !== undefined || !e.tool_name) continue;
+        const cat = activitySummaryMod().classifyTool(typeof e.tool_name === "string" ? e.tool_name : undefined, typeof e.desc === "string" ? e.desc : undefined, typeof e.kind === "string" ? e.kind : undefined);
+        if (cat === "shell" || cat === "test") { cmdStartedAt = e.t; lastOutputAt = lastEventAt ?? this.lastActivityAt(task, agents) ?? e.t; }
+        break;
+      }
+    }
+    const subagentsTotal = agents.length > 0 ? agents.length : undefined;
+    const subagentsDone = subagentsTotal !== undefined ? agents.filter((a) => a.done).length : undefined;
+    if (cmdStartedAt === undefined && subagentsTotal === undefined) return undefined;
+    return { ...(cmdStartedAt !== undefined ? { cmdStartedAt } : {}), ...(lastOutputAt !== undefined ? { lastOutputAt } : {}), ...(subagentsTotal !== undefined ? { subagentsDone, subagentsTotal } : {}) };
+  }
+  /** The card's last twenty folded plain-word events as timeline lines (F70, F207). */
   timelineOf(task: Task) {
     // Prompts a session resumed outside the card sent (outsidePrompts) join the card's own events, by when they were written.
     const summary = this.cardSummary(task);
     const outside = task.provider || !task.sessionId ? [] : this.outsidePrompts(task, this.hookPrompts(task, sessionsMod().REPLY_CAP)).outside;
     if (!outside.length) {
-      summary.timelinePlain ??= statusLineMod().timeline(summary.tailMainEvents);
+      summary.timelinePlain ??= statusLineMod().plainTimeline(summary.tailMainEvents);
       return summary.timelinePlain.slice();
     }
     const valid = outside.filter((p) => Number.isFinite(p.at));
@@ -2579,7 +2853,7 @@ export class Board implements vscode.Disposable {
     if (summary.timelineOutside?.key === key) return summary.timelineOutside.lines.slice();
     const added: HookEvent[] = valid.map((p) => ({ t: p.at, hook_event_name: "UserPromptSubmit", prompt: p.text, source: "transcript" }));
     const base = summary.tailMainSorted ?? summary.tailMainEvents;
-    const lines = statusLineMod().timeline([...base, ...added].sort((a, b) => a.t - b.t));
+    const lines = statusLineMod().plainTimeline([...base, ...added].sort((a, b) => a.t - b.t));
     summary.timelineOutside = { key, lines };
     return lines.slice();
   }
@@ -2598,56 +2872,28 @@ export class Board implements vscode.Disposable {
   /** FR-15..FR-17: pure activity summary from real observed events, transcript context/todos, and child cards. */
   activitySummaryOf(task: Task): ActivitySummary {
     const customEvents = this.events !== Board.prototype.events;
-    const childTasks = this.childrenOf(task.id)
-      .filter((c) => !c.cancelled && !c.discarded)
-      .slice(0, 12);
-    const childDoings = childTasks.map((c) => this.doingOf(c)?.text);
-    const transcriptPath = this.transcriptOf(task);
-    const uninstrumented = (task.provider === "grok" || task.provider === "antigravity") && !!task.cardTerminalStarted;
+    const childTasks = this.childrenOf(task.id).filter((c) => !c.cancelled && !c.discarded).slice(0, 12);
+    const childDoings = childTasks.map((c) => this.doingOf(c)?.text), transcriptPath = this.transcriptOf(task);
+    const hasAgyEvents = task.provider === "antigravity" && this.cardSummary(task).lastEventT > 0;
+    const uninstrumented = (task.provider === "grok" && !!task.cardTerminalStarted) || (task.provider === "antigravity" && !!task.cardTerminalStarted && !hasAgyEvents);
     let sig: string | undefined;
     if (!customEvents) {
-      const evSig = this.summarySig(task, this.eventsFile(task.id));
-      const trSig = transcriptPath ? this.passSig(transcriptPath) : "-";
-      const childrenSig = childTasks.length
-        ? childTasks.map((c, i) => `${c.id}\0${c.title}\0${c.status}\0${childDoings[i] ?? ""}\0${this.summarySig(c, this.eventsFile(c.id))}`).join("\x1f")
-        : "";
+      const evSig = this.summarySig(task, this.eventsFile(task.id)), trSig = transcriptPath ? this.passSig(transcriptPath) : "-";
+      const childrenSig = childTasks.map((c, i) => `${c.id}\0${c.title}\0${c.status}\0${childDoings[i] ?? ""}\0${this.summarySig(c, this.eventsFile(c.id))}`).join("\x1f");
       sig = `${evSig}\x1e${transcriptPath ?? ""}\x1e${trSig}\x1e${uninstrumented ? 1 : 0}\x1e${childrenSig}`;
       const hit = this.activitySummaryCache.get(task.id);
-      if (hit && hit.sig === sig) {
-        this.activitySummaryCache.delete(task.id);
-        this.activitySummaryCache.set(task.id, hit);
-        return hit.summary;
-      }
+      if (hit && hit.sig === sig) { lruPut(this.activitySummaryCache, task.id, hit, Board.SUMMARY_CACHE_MAX); return hit.summary; }
     }
     const eventsFor = (t: Task) => {
       if (customEvents) return this.events(t.id);
-      const doneIdle = t.status === "done" && !this.hasProcess(t);
-      const file = this.eventsFile(t.id);
+      const doneIdle = t.status === "done" && !this.hasProcess(t), file = this.eventsFile(t.id);
       const ev = this.eventsCached(t.id, false, !doneIdle);
       if (doneIdle && this.eventCache.has(file)) this.evictEventCache(file);
       return ev;
     };
-    const kids: ChildActivityInput[] = childTasks.map((c, i) => ({
-      id: c.id,
-      title: c.title,
-      status: c.status,
-      doing: childDoings[i],
-      active: c.status === "running",
-      events: eventsFor(c),
-    }));
-    const summary = activitySummaryMod().summarizeActivity(eventsFor(task), {
-      transcriptPath,
-      children: kids,
-      uninstrumented,
-    });
-    if (sig !== undefined) {
-      this.activitySummaryCache.delete(task.id);
-      this.activitySummaryCache.set(task.id, { sig, summary });
-      if (this.activitySummaryCache.size > Board.SUMMARY_CACHE_MAX) {
-        const oldest = this.activitySummaryCache.keys().next().value;
-        if (oldest !== undefined) this.activitySummaryCache.delete(oldest);
-      }
-    }
+    const kids: ChildActivityInput[] = childTasks.map((c, i) => ({ id: c.id, title: c.title, status: c.status, doing: childDoings[i], active: c.status === "running", events: eventsFor(c) }));
+    const summary = activitySummaryMod().summarizeActivity(eventsFor(task), { transcriptPath, children: kids, uninstrumented });
+    if (sig !== undefined) lruPut(this.activitySummaryCache, task.id, { sig, summary }, Board.SUMMARY_CACHE_MAX);
     return summary;
   }
 
@@ -2664,12 +2910,12 @@ export class Board implements vscode.Disposable {
   }
 
   /** Latest observed activity: hooks, editor turns, worker transcripts, and the card terminal's own output (Grok and Antigravity fire no hooks). */
-  private lastActivityAt(task: Task): number | undefined {
+  private lastActivityAt(task: Task, agents: readonly Subagent[] = this.subagentsOf(task)): number | undefined {
     let at = Math.max(this.cardSummary(task).lastEventT, this._cardTerminals?.lastOutputAt(task.id) ?? 0);
     const transcript = this.transcriptOf(task);
     try { if (transcript) at = Math.max(at, fs.statSync(transcript).mtimeMs); } catch { /* no readable transcript yet */ }
-    for (const agent of this.subagentsOf(task)) at = Math.max(at, agent.updated);
-    at = Math.max(at, this.commandsHeard(task) ?? 0); // what a background command writes while it holds the card is activity too
+    for (const agent of agents) at = Math.max(at, agent.updated);
+    at = Math.max(at, this.activeCommands(task, agents)?.heard ?? 0); // what a background command writes while it holds the card is activity too
     at = Math.max(at, this.heardAt.get(task.id) ?? 0); // an ACP update or Codex notification that wrote no event (a thought, command output)
     return at || undefined;
   }
@@ -2684,7 +2930,7 @@ export class Board implements vscode.Disposable {
     this.loadNotifications();
     for (const task of this.tasks) {
       // the user, 8 December 2026: a Claude or Codex card the board runs in its card terminal is watched as its hidden run was.
-      const managed = task.provider !== "grok" && task.provider !== "antigravity" && this.unattended(task) && !!task.cardTerminal;
+      const managed = this.unattended(task) && !!task.cardTerminal;
       if (!(task.headless || managed) || task.status !== "running" || !task.sessionId) continue;
       const since = task.usageRuns?.findLast(r => !r.endedAt)?.startedAt ?? Date.parse(task.statusAt ?? task.createdAt);
       const key = `quiet:${task.id}`, turn = `${task.sessionId}:${since}`;
@@ -2706,11 +2952,11 @@ export class Board implements vscode.Disposable {
   private stallAt = 0;
 
   /** When a running board card last heard from its session or workers; not for found sessions. */
-  lastEventAt(task: Task): number | undefined {
-    return task.status === "running" && !task.adopted ? this.lastActivityAt(task) : undefined;
+  lastEventAt(task: Task, agents?: readonly Subagent[]): number | undefined {
+    return task.status === "running" && !task.adopted ? this.lastActivityAt(task, agents) : undefined;
   }
 
-  add(title: string, prompt: string, account?: string, parentId?: string, model?: string, effort?: string, completion?: Task["completion"], step?: Pick<Task, "dependsOn" | "workflow" | "permission" | "headless" | "unattended" | "openedBy" | "watchedBy" | "orchestrator" | "held" | "planFirst" | "autoReview" | "role" | "judge" | "planRun" | "approved" | "plan" | "cardTerminal" | "runPolicy" | "profile" | "governedBy" | "assignment" | "delegation" | "council" | "reviewPromptText" | "github" | "baseBranch" | "metaLord" | "agyOrchestrator">, batch?: Task[]): Task {
+  add(title: string, prompt: string, account?: string | Account, parentId?: string, model?: string, effort?: string, completion?: Task["completion"], step?: Pick<Task, "dependsOn" | "workflow" | "permission" | "headless" | "unattended" | "openedBy" | "watchedBy" | "orchestrator" | "held" | "planFirst" | "goalMode" | "autoReview" | "role" | "judge" | "planRun" | "approved" | "plan" | "cardTerminal" | "runPolicy" | "profile" | "governedBy" | "assignment" | "delegation" | "council" | "reviewPromptText" | "github" | "baseBranch" | "agyOrchestrator" | "madeBy" | "claudeTitle" | "pullRequest" | "pullRequestNumber" | "pullRequestHost" | "pullRequestTitle" | "pullRequestMode" | "pullRequestBranch" | "pullRequestRemote" | "pullRequestBase" | "longHorizon">, batch?: Task[]): Task {
     // Phase 3: a card added under a governed run (a child request, or the user's own subtask) gets an authorized profile and the run's marker.
     // A saved plan builds all of its cards synchronously in a private copy before publishing the complete graph.
     const rows = batch ?? this.tasks, up = rows.find((t) => t.id === (step?.openedBy ?? parentId)), gov = up ? orchestratorMod().governedRootOf(up, rows) : undefined;
@@ -2729,15 +2975,21 @@ export class Board implements vscode.Disposable {
       if (orchestratorMod().governedDepth(up!, gov.root.id, rows) + 1 > g.limits.depth) throw new Error(`Governed run ${gov.root.id}: depth limit (${g.limits.depth}).`);
       step = { ...step, profile: JSON.parse(JSON.stringify(p.selection)), governedBy: gov.root.id };
     }
-    const name = account || this.accountList()[0]?.name;
+    const resolved = typeof account === "object" ? account : undefined;
+    const name = (typeof account === "string" ? account : resolved?.name) || this.accountList()[0]?.name;
     // An Antigravity model id (claude-opus-5-5, gemini-4-neon) is not Claude's "opus": it stays as it is (resolveAccount keeps the named account).
     const trimmedName = name?.trim();
-    const named = trimmedName ? this.accountList().find((a) => a.name === trimmedName) ?? (/^antigravity(?:\s*[·:]|$)/i.test(trimmedName) ? this.accountList().find((a) => a.provider === "antigravity") : undefined) : undefined;
+    const named = resolved ?? (trimmedName ? this.accountList().find((a) => a.name === trimmedName) ?? (/^antigravity(?:\s*[·:]|$)/i.test(trimmedName) ? this.accountList().find((a) => a.provider === "antigravity") : undefined) : undefined);
     model = model ? (named?.provider === "antigravity" ? model : orchestratorMod().normalizeModel(model)) : undefined;
     // Codex offers its own models, and each model its own effort levels (codex.ts).
-    const found = this.resolveAccount(name, model); // same list as configDirOf
+    const found = resolved ?? this.resolveAccount(name, model);
     const codex = found?.provider === "codex";
-    const acp = found?.provider === "grok" || found?.provider === "antigravity";
+    if (step?.goalMode) {
+      if (!codex || !account || step.planFirst || step.cardTerminal || step.headless || step.orchestrator || step.openedBy || step.planRun || step.workflow)
+        throw new Error("Goal mode requires a Codex task or subtask in the IDE panel.");
+      if (found.configDir) throw new Error("Goal mode uses the Codex IDE account. Select that account or turn off Goal mode to use this separate login.");
+    }
+    const acp = isAcp(found?.provider);
     // A card keeps the model as picked (the user, 23 November 2026): an exact id runs that id while its provider lists it; a short name
     // (typed, or on an older card) still runs the newest id of its family.
     if (name && !found && /^(grok|antigravity)(?:\s*[·:]|$)/i.test(name)) throw new Error(`Unknown provider account ${name}. Refresh Accounts and try again.`);
@@ -2746,7 +2998,7 @@ export class Board implements vscode.Disposable {
     // Grok's permission (F88; antigravityArgs and grokArgs throw otherwise).
     // F132: the panel is Claude's, and only for an orchestrator the user adds himself.
     const inPanel = !!step?.orchestrator?.panel && !found?.provider && !step.headless && !step.openedBy;
-    const unattended = !step?.metaLord && !!(step?.headless || step?.orchestrator || step?.openedBy);
+    const unattended = !!(step?.headless || step?.orchestrator || step?.openedBy);
     const agyOrchestrator = acpMod().normalizeAgyOrchestrator(step?.agyOrchestrator);
     if (agyOrchestrator) {
       if (found?.provider !== "antigravity") throw new Error("Orchestrator planner/executor settings apply only to Antigravity cards.");
@@ -2793,7 +3045,7 @@ export class Board implements vscode.Disposable {
       named: !!title.trim() || undefined,
       prompt,
       account: found?.name ?? name,
-      configDir: found && !codex ? found.configDir ?? "" : undefined,
+      configDir: found && (!codex || found.configDir) ? found.configDir ?? "" : undefined, // a Codex card keeps an extra home (F194); the default stays unset
       provider: found?.provider,
       model: model || undefined,
       effort: effort || undefined,
@@ -2801,25 +3053,24 @@ export class Board implements vscode.Disposable {
       // Step 3: the checks named on the applied Done when's conditions run with the card's acceptance checks.
       completion: checksMod().withConditionChecks(completion, completion?.conditions?.length ? checksMod().catalogueOrNone(this.repo) : undefined),
       ...step,
+      ...(step?.goalMode ? { launchIn: "panel" as const } : {}),
       ...(agyOrchestrator ? { agyOrchestrator } : { agyOrchestrator: undefined }),
       // the user, 18 November 2026: a Claude or Codex orchestrator he adds runs in its card terminal, where he sees it, the board types
       // its notices (canDeliver) and the start-up watch reads its screen (cardTerminal.ts autoAnswer). the user, 8 December 2026: so does
       // every Claude or Codex card a run opens (managedRoute); a Grok or Antigravity one stays headless for now.
-      headless: !step?.metaLord && (step?.headless || (step?.orchestrator && !step.openedBy && acp)) ? managedRoute(found?.provider).headless : undefined,
-      unattended: !acp && (step?.headless || step?.unattended || step?.openedBy) ? managedRoute(found?.provider).unattended : undefined,
+      headless: undefined,
+      unattended: (step?.headless || step?.unattended || step?.openedBy || (step?.orchestrator && !inPanel)) ? managedRoute(found?.provider).unattended : undefined,
       permission: step?.permission || undefined,
       // Plan first (F78) is for a card the user adds himself, on any provider: an orchestrator plans by its brief, and a card a run or a
       // plan file opens already has its plan.
       planFirst: step?.planFirst && !step.headless && !step.orchestrator && !step.openedBy && !step.planRun && !step.workflow ? true : undefined,
       // GAP-01: per-card automatic Review on entering Review (off by default; ordinary cards only).
       autoReview: step?.autoReview && !step.orchestrator && !step.planRun && !step.headless ? true : undefined,
-      // Card terminal (F89) is for an attended Claude or Codex card: Grok and Antigravity always use one, a headless card has no screen.
-      // An orchestrator the user adds gets a card terminal (18 November 2026) unless he chose the Claude Code panel for it (F132, a Claude
-      // card only), and one a run opens (--may-open) none. F131: an ordinary Grok or Antigravity card keeps the tick, which holds it in
-      // its terminal where its provider's extension panel is the default (startsInProviderPanel).
-      // the user, 8 December 2026: a Claude or Codex card the board runs by itself (headless asked for, or opened by a run) gets one too.
-      cardTerminal: step?.metaLord ? true : acp ? (step?.cardTerminal && !unattended ? true : undefined)
-        : (step?.headless || step?.openedBy) ? managedRoute(found?.provider).cardTerminal
+      // An orchestrator the user adds gets a card terminal (18 November 2026) unless chosen for the panel (F132).
+      // the user, 8 December 2026: every card the board runs by itself (F212: all providers) gets a visible card terminal.
+      cardTerminal: (step?.headless || step?.openedBy || (step?.orchestrator && !inPanel))
+        ? managedRoute(found?.provider).cardTerminal
+        : acp ? (step?.cardTerminal && !unattended ? true : undefined)
         : (step?.cardTerminal || step?.orchestrator) && !inPanel ? true : undefined,
       ...(step?.orchestrator?.panel && !inPanel ? { orchestrator: { ...step.orchestrator, panel: undefined } } : {}), // asked for where there is no panel
       status: "queued",
@@ -2830,6 +3081,24 @@ export class Board implements vscode.Disposable {
     rows.push(task);
     if (!batch) this.save(this.tasks, undefined, [task.id]);
     return task;
+  }
+
+  /** Creates a standalone visible read-only card scoped to a Review card's branch diff, disconnected from Finish/Done gates. */
+  createDiffReviewCard(
+    task: Task,
+    opts: { account?: string; model?: string; effort?: string; diff: string; untracked?: readonly string[]; base?: string },
+  ): Task {
+    this.mustOwn();
+    if (!task.branch) throw new Error("This card has no branch diff to review.");
+    const prompt = diffReviewPrompt({
+      title: task.title,
+      id: task.id,
+      branch: task.branch,
+      base: opts.base,
+      diff: opts.diff,
+      untracked: opts.untracked,
+    });
+    return this.add(`Review diff: ${task.title}`, prompt, opts.account, undefined, opts.model, opts.effort, undefined, { cardTerminal: true });
   }
 
   /** Accept the exact labels show prints, Codex's short label, or an email disambiguated by runtime/model. */
@@ -2852,7 +3121,7 @@ export class Board implements vscode.Disposable {
   private acpKey(a: { provider?: string; configDir?: string; name?: string; account?: string }) { return `${a.provider}:${a.configDir || a.name || a.account || ""}`; }
   private acpCatalogAll() {
     if (!this.acpCatalogs) {
-      try { this.acpCatalogs = JSON.parse(fs.readFileSync(this.acpCatalogFile, "utf8")); } catch { this.acpCatalogs = {}; }
+      this.acpCatalogs = readJson(this.acpCatalogFile, {});
       this.acpCatalogUnsaved = false;
     }
     return this.acpCatalogs!;
@@ -2872,7 +3141,7 @@ export class Board implements vscode.Disposable {
     const previous = this.acpCatalog({ name: task.account ?? "", provider: task.provider, configDir: task.configDir });
     // Only session/new reports the Antigravity default before the card applies its own model.
     let defaultModel = previous?.defaultModel;
-    if (source === "session/new" && (task.provider === "antigravity" || task.provider === "grok")) {
+    if (source === "session/new" && isAcp(task.provider)) {
       const model = options.find((o) => o.category === "model");
       const id = model?.currentValue;
       defaultModel = (task.provider === "grok" || modelsMod().isExactModel("antigravity", id)) && model?.values.some((v) => v.value === id) ? id : undefined;
@@ -2981,7 +3250,22 @@ export class Board implements vscode.Disposable {
    * account's settings.json; Codex: the id its model/list marks; Antigravity: the model a fresh ACP session opened on; Grok: its
    * reported model, else what `grok models` names (asked once per profile, grokSeen). An account whose default is not known is left out.
    */
+  private defaultModelsPass?: object;
+  private defaultModelsPassSnap?: Record<string, string>;
+  private claudeSettingsModelCache = new Map<string, { mtimeMs: number; size: number; model: string }>();
+  private readClaudeSettingsModel(file: string): string {
+    try {
+      const st = fs.statSync(file), hit = this.claudeSettingsModelCache.get(file);
+      if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) return hit.model;
+      const set: unknown = JSON.parse(fs.readFileSync(file, "utf8"))?.model;
+      const model = typeof set === "string" ? set.replace(/\[.*\]$/, "").trim() : "";
+      this.claudeSettingsModelCache.set(file, { mtimeMs: st.mtimeMs, size: st.size, model });
+      return model;
+    } catch { this.claudeSettingsModelCache.delete(file); return ""; }
+  }
   defaultModels(): Record<string, string> {
+    const token = sessionsMod().passToken();
+    if (token && token === this.defaultModelsPass && this.defaultModelsPassSnap) return this.defaultModelsPassSnap;
     const out: Record<string, string> = {};
     for (const a of this.accountList()) {
       let name: string | undefined;
@@ -2992,13 +3276,12 @@ export class Board implements vscode.Disposable {
         name = option?.values.find((v) => v.value === id)?.name;
         if (!name && a.provider === "grok") name = this.grokSeen(a.configDir ?? "").default;
       } else {
-        let set: unknown;
-        try { set = JSON.parse(fs.readFileSync(path.join(a.configDir || path.join(os.homedir(), ".claude"), "settings.json"), "utf8")).model; } catch { /* no settings file */ }
-        const id = typeof set === "string" ? set.replace(/\[.*\]$/, "").trim() : "";
+        const id = this.readClaudeSettingsModel(path.join(a.configDir || path.join(os.homedir(), ".claude"), "settings.json"));
         name = id && modelsMod().modelLabel("claude", modelsMod().claudeModelId(orchestratorMod().normalizeModel(id)));
       }
       if (name) out[a.name] = name;
     }
+    if (token) { this.defaultModelsPass = token; this.defaultModelsPassSnap = out; }
     return out;
   }
   /** D6: optional hook wired by the extension to run one token-free usage query when a refusal reports no reset time. */
@@ -3009,7 +3292,7 @@ export class Board implements vscode.Disposable {
     return accounts.map((a) => ({
       name: a.name,
       provider: a.provider ?? "claude",
-      configDir: a.provider === "codex" ? codexMod().CODEX_DIR : a.configDir ?? "",
+      configDir: a.provider === "codex" ? codexHome(a.configDir) : a.configDir ?? "",
       weeklyQuota: a.weeklyQuota,
     }));
   }
@@ -3042,7 +3325,7 @@ export class Board implements vscode.Disposable {
       : all.find((a) => a.name === account.name && a.provider === (account.provider ?? "claude")) ?? {
         name: account.name,
         provider: account.provider ?? "claude",
-        configDir: account.provider === "codex" ? codexMod().CODEX_DIR : account.configDir ?? "",
+        configDir: account.provider === "codex" ? codexHome(account.configDir) : account.configDir ?? "",
         weeklyQuota: account.weeklyQuota,
       };
     if (!acct) return undefined;
@@ -3112,7 +3395,7 @@ export class Board implements vscode.Disposable {
     }
     const defLabel = task.account ? this.defaultModels()[task.account] : undefined;
     const defFamily = defLabel ? modelsMod().parseModel("claude", defLabel.split(/\s+/)[0])?.family : undefined;
-    const sessionModel = this.events(task.id).findLast((e) => e.hook_event_name === "SessionStart" && typeof e.model === "string")?.model as string | undefined;
+    const sessionModel = this.cardSummary(task).lastSessionModel;
     const sessionFamily = sessionModel ? modelsMod().parseModel("claude", sessionModel)?.family : undefined;
     const targetFamily = defFamily ?? sessionFamily;
     return targetFamily ? limitsMod().nextClaudeFamily(acct, targetFamily, ctx) : undefined;
@@ -3148,7 +3431,7 @@ export class Board implements vscode.Disposable {
     }
     if (task.provider === "codex" && !task.model) return this.codexConfigured.get(task.id) ?? this.codexDefaultId();
     if (!task.model) return undefined;
-    const unattended = !!(task.openedBy || task.orchestrator), acp = task.provider === "grok" || task.provider === "antigravity";
+    const unattended = !!(task.openedBy || task.orchestrator), acp = isAcp(task.provider);
     const account = acp && unattended ? this.accountList().find((a) => a.name === task.account && a.provider === task.provider) : undefined;
     const offered = task.provider === "codex" ? this.codexModelIds() : task.provider === "antigravity" && !unattended ? this.agyModelIds()
       : account ? this.acpCatalog(account)?.options.find((o) => o.category === "model")?.values.map((v) => v.value) ?? [] : [];
@@ -3207,8 +3490,9 @@ export class Board implements vscode.Disposable {
   /** Profiles whose first `grok models` read is under way, so a redraw meanwhile does not start another. */
   private readonly grokAsking = new Set<string>();
   /** grokModels, with the answer kept for the form's menu and its "Default: …" entry (acp.ts grokListed). */
-  private async grokList(grokHome: string) {
+  private async grokList(grokHome: string, check?: () => void) {
     const listed = await this.grokModels(grokHome);
+    check?.();
     acpMod().rememberGrokModels(grokHome, listed);
     return listed;
   }
@@ -3265,8 +3549,9 @@ export class Board implements vscode.Disposable {
     this.catalogProbes.add(close);
     const timer = setTimeout(close, 60_000);
     timer.unref?.();
+    let sessionId: string | undefined;
     try {
-      await session.open(cwd);
+      sessionId = await session.open(cwd);
       const first = session.options(), model = first.find((o) => o.category === "model");
       const efforts = () => session.options().find((o) => o.category === "thought_level")?.values.map((v) => ({ value: v.value, name: v.name })) ?? [];
       const modelEfforts: Record<string, { value: string; name: string }[]> = { "": efforts() };
@@ -3276,17 +3561,46 @@ export class Board implements vscode.Disposable {
       }
       if (this.disposed) return;
       this.rememberAcpOptions({ provider: "grok", account: account.name, configDir: account.configDir } as Task, first, "session/new", undefined, modelEfforts);
-    } finally { clearTimeout(timer); close(); }
+    } finally {
+      clearTimeout(timer);
+      close();
+      if (sessionId) {
+        const grokHome = account.configDir || path.join(os.homedir(), ".grok");
+        for (const dir of acpSessionsMod().grokSessionDirs(grokHome, cwd)) {
+          const target = path.join(dir, sessionId);
+          if (fs.existsSync(target)) tryOr(() => fs.rmSync(target, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }), undefined);
+          tryOr(() => {
+            if (!fs.readdirSync(dir).filter((f) => f !== "prompt_history.jsonl").length) {
+              fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 30 });
+            }
+          }, undefined);
+        }
+      }
+    }
   }
   /**
    * The exact id a Grok terminal runs (the user, 17 November 2026: exact ids only): the default `grok models` names for the card's
    * profile, or the card's own model resolved against that list (the newest id of its family). Read at every start, so a new default
    * is used as soon as Grok has one; a profile whose `grok models` names none refuses the start.
    */
-  private async grokLaunchModel(task: Task): Promise<string> {
-    const listed = await this.grokList(task.configDir ?? "");
+  private async grokLaunchModel(task: Task, check: () => void): Promise<string> {
+    const dir = task.configDir ?? "";
+    // grokSeen also starts a menu refresh. A cold Start already awaits its own lookup.
+    const cached = acpMod().grokListed(dir);
+    let listed: { default?: string; ids: string[] };
+    if (task.model ? cached.ids.length > 0 : !!cached.default) {
+      listed = cached;
+      // Refresh in background so new Grok defaults are picked up without stalling this Start.
+      void this.grokList(dir).catch(() => undefined);
+    } else {
+      listed = await this.grokList(dir, check);
+    }
     if (task.model) {
-      const id = modelsMod().tryResolve("grok", task.model, listed.ids);
+      let id = modelsMod().tryResolve("grok", task.model, listed.ids);
+      if (!id && listed === cached) {
+        listed = await this.grokList(dir, check);
+        id = modelsMod().tryResolve("grok", task.model, listed.ids);
+      }
       if (!id) throw new Error(`This Grok profile does not list ${task.model}${listed.ids.length ? `. It lists: ${listed.ids.join(", ")}` : " (grok models listed nothing; check its sign-in)"}.`);
       return modelsMod().exactModel("grok", id);
     }
@@ -3364,9 +3678,9 @@ export class Board implements vscode.Disposable {
     else this.save();
   }
 
-  /** Only Codex's own panel, reached through the Codex relay (F37), answers approval requests; without it an on-request card takes a terminal. */
+  /** Only Codex's own panel, reached through the Codex relay (F37), answers approval requests; without it (or on an extra Codex home, F194) a card takes a terminal. */
   private startsInCodexEditor(task: Task): boolean {
-    return task.provider === "codex" && this.codexEditor() && !workflowMod().interactive(task.workflow) && !task.cardTerminal && task.launchIn !== "terminal"
+    return task.provider === "codex" && !task.configDir && this.codexEditor() && !workflowMod().interactive(task.workflow) && !task.cardTerminal && task.launchIn !== "terminal"
       && (codexMod().CODEX_PERMISSIONS[task.permission ?? ""]?.approvalPolicy !== "on-request" || this.codexRelay());
   }
 
@@ -3389,9 +3703,8 @@ export class Board implements vscode.Disposable {
     const unattended = !!(task.headless || task.orchestrator || task.openedBy);
     // F131: one that runs, or is about to start, in its provider's extension panel is on the panel route.
     // A start in the card's terminal names its own route (startCardTerminal).
-    if (provider === "grok" || provider === "antigravity") {
-      if (task.metaLord) return { provider, mode: "in-card" };
-      if (unattended) return { provider, mode: "headless" };
+    if (isAcp(provider)) {
+      if (unattended) return { provider, mode: "in-card" };
       if (mode === "panel" || (!mode && !task.cardTerminalStarted && (task.providerPanel || task.launchIn === "panel"))) return { provider, mode: "panel" };
       return { provider, mode: mode ?? (agyInVsCodeTerminal(task) || grokInTerminalPanel(task) ? "terminal" : "in-card") };
     }
@@ -3410,7 +3723,7 @@ export class Board implements vscode.Disposable {
       try {
         codexMod().codexThreadPermissions(task);
         if (task.pendingPermission !== undefined) codexMod().codexThreadPermissions({ permission: task.pendingPermission });
-      } catch (e) { return { text: e instanceof Error ? e.message : String(e) }; }
+      } catch (e) { return { text: errMsg(e) }; }
       if (task.codexEditorPolicy && task.codexEditorPolicy.threadId !== task.sessionId) {
         return { text: "The saved session ID differs from the provider-confirmed Codex thread. Check the card's session history before resuming." };
       }
@@ -3438,7 +3751,7 @@ export class Board implements vscode.Disposable {
       // The probe waives only what its recipe answers (the unverified route, inherited extras, unknown sources).
       if (this.strictProbe && recipe && typeof recipe !== "string" && r.reasons.every((x) => PROBE_WAIVES.includes(x.code))) return undefined;
       return { text: profilesMod().blockedText(strict.snapshot, r) + (typeof recipe === "string" ? ` Strict probe: ${recipe}.` : ""), route: r.route, reasons: r.reasons, notes: r.notes };
-    } catch (e) { return { text: `Capability profile ${strict.snapshot.name} r${strict.snapshot.revision} could not be resolved (${e instanceof Error ? e.message : String(e)}); nothing was started.` }; }
+    } catch (e) { return { text: `Capability profile ${strict.snapshot.name} r${strict.snapshot.revision} could not be resolved (${errMsg(e)}); nothing was started.` }; }
   }
 
   /** The Claude CLI's version, asked once per window and only when a proven strict route needs it (no route is proven yet). */
@@ -3450,8 +3763,8 @@ export class Board implements vscode.Disposable {
 
   private profileInventory(task: Task) {
     const provider = task.provider ?? "claude", cwd = task.worktree ?? this.repo;
-    const configDir = task.provider === "grok" ? task.configDir ?? "" : this.configDirOf(task);
-    const home = provider === "codex" ? codexMod().CODEX_DIR : configDir || path.join(os.homedir(), provider === "antigravity" ? ".gemini" : `.${provider}`);
+    const configDir = task.provider === "grok" || task.provider === "codex" ? task.configDir ?? "" : this.configDirOf(task);
+    const home = provider === "codex" ? codexHome(task.configDir) : configDir || path.join(os.homedir(), provider === "antigravity" ? ".gemini" : `.${provider}`);
     return { provider, home, cwd, ...profilesMod().inventory(provider, configDir, cwd) };
   }
 
@@ -3503,40 +3816,31 @@ export class Board implements vscode.Disposable {
    * Step 7 / O7 / GAP-08: applies an approved configuration change to an already-governed root by stopping any live
    * session on it, saving configuration revision n+1, and invalidating dependent checks, reviews and council judgments.
    */
+  private applyCouncilConfig(g: Governance, raw: unknown, pinCouncil?: (ref: string) => CouncilSnapshot, fallback?: CouncilSnapshot extends never ? never : Governance["council"]) {
+    const ref = (raw as Record<string, unknown>).council;
+    if (ref !== undefined && ref !== null && ref !== "") {
+      if (typeof ref !== "string" || !pinCouncil) throw new Error("Governed run: the council must be a saved council ref (workspace:<id>)");
+      g.council = { snapshot: pinCouncil(ref), rounds: fallback?.rounds ?? [] };
+    } else if (ref === undefined && fallback) {
+      g.council = fallback;
+    }
+    if (g.council) for (const m of g.council.snapshot.members) if (!authorizedBy(g, g.council.snapshot.profiles[m.judgeProfile]))
+      throw new Error(`Governed run: council member ${m.key}'s judge profile ${m.judgeProfile} is not one this run allows (${g.delegation.allowed.join(", ")}); allow it, or choose a council whose judges use an allowed profile.`);
+  }
+
   updateGovernance(master: Task, raw: unknown, pin: (id: string) => ProfileSelection, pinCouncil?: (ref: string) => CouncilSnapshot): Governance {
     this.mustOwn();
     const prev = master.governed;
     if (!prev) throw new Error("This card is not a governed root.");
-    const nextRevision = prev.revision + 1;
-    const v = orchestratorMod().validateGovernance(raw, pin, new Date(), nextRevision);
+    const v = orchestratorMod().validateGovernance(raw, pin, new Date(), prev.revision + 1);
     if ("error" in v) throw new Error(v.error);
     const g = v.governance;
-    const ref = (raw as Record<string, unknown>).council;
-    if (ref !== undefined && ref !== null && ref !== "") {
-      if (typeof ref !== "string" || !pinCouncil) throw new Error("Governed run: the council must be a saved council ref (workspace:<id>)");
-      const snap = pinCouncil(ref);
-      g.council = { snapshot: snap, rounds: prev.council?.rounds ?? [] };
-    } else if (ref === undefined && prev.council) {
-      g.council = prev.council;
-    }
-    if (g.council) {
-      for (const m of g.council.snapshot.members) if (!authorizedBy(g, g.council.snapshot.profiles[m.judgeProfile]))
-        throw new Error(`Governed run: council member ${m.key}'s judge profile ${m.judgeProfile} is not one this run allows (${g.delegation.allowed.join(", ")}); allow it, or choose a council whose judges use an allowed profile.`);
-    }
+    this.applyCouncilConfig(g, raw, pinCouncil, prev.council);
     this.checkRequiredProfiles(g, master.account);
     this.requireFinalChecks(master);
     if (this.live().includes(master.id)) this.stop(master);
-    g.leases = prev.leases;
-    g.seq = prev.seq;
-    g.keys = prev.keys;
-    g.target = prev.target;
-    master.governed = g;
-    master.configRevision = g.revision;
-    master.checks = undefined;
-    master.deliveryReady = undefined;
-    master.judgedRevision = undefined;
-    master.doneReview = undefined;
-    master.profileAttested = undefined;
+    Object.assign(g, { leases: prev.leases, seq: prev.seq, keys: prev.keys, target: prev.target });
+    Object.assign(master, { governed: g, configRevision: g.revision, checks: undefined, deliveryReady: undefined, judgedRevision: undefined, doneReview: undefined, profileAttested: undefined });
     this.governedEvent(master, master.id, "governance-revision", `configuration revision ${g.revision}: ${g.limits.active} active, ${g.limits.directChildren} direct, depth ${g.limits.depth}; allowed ${g.delegation.allowed.join(", ")}${g.council ? `; council ${g.council.snapshot.name} (${g.council.snapshot.id}@${g.council.snapshot.revision})` : "; no council"}`);
     this.save();
     return g;
@@ -3586,7 +3890,11 @@ export class Board implements vscode.Disposable {
   /** The selected MCP servers' definitions for one launch. They can hold a server's tokens (env, headers): mode 0600, deleted when the session ends. */
   private strictMcpFile(id: string) { return path.join(this.dir, "launch", `${id}.mcp.json`); }
   /** The extra args the panel wrapper adds for a strict card (no secrets; it names the MCP file). */
-  private strictArgsFile(id: string) { return path.join(this.dir, "launch", `${id}.strict.json`); }
+  private strictArgsFile(task: Pick<Task, "id" | "legacySpeechId">) {
+    // The wrapper looks beside the hooks file (<hooks dir>/../launch/<hooks name>.strict.json), so a legacy speech card's lives under .entomatical-speech.
+    const legacy = task.legacySpeechId && /^[a-zA-Z0-9-]{1,80}$/.test(task.legacySpeechId) ? task.legacySpeechId : undefined;
+    return legacy ? path.join(this.repo, ".entomatical-speech", "launch", `${legacy}.strict.json`) : path.join(this.dir, "launch", `${task.id}.strict.json`);
+  }
 
   /**
    * Before a strict card's launch: writes its MCP file (0600) and, for the panel wrapper, its args file (0600); for any other card removes both,
@@ -3595,7 +3903,7 @@ export class Board implements vscode.Disposable {
   private writeStrict(task: Task, mode?: LaunchMode): StrictClaude | undefined {
     const r = this.strictRecipe(task, mode);
     if (typeof r === "string") throw new Error(`Strict profile: ${r}.`);
-    const mcp = this.strictMcpFile(task.id), argsFile = this.strictArgsFile(task.id);
+    const mcp = this.strictMcpFile(task.id), argsFile = this.strictArgsFile(task);
     this.dropStrictLaunchKey(argsFile);
     if (!r) { fs.rmSync(mcp, { force: true }); fs.rmSync(argsFile, { force: true }); return undefined; }
     // Re-attest after every strict launch/resume rather than carrying an earlier session's certificate forward.
@@ -3607,6 +3915,7 @@ export class Board implements vscode.Disposable {
     fs.writeFileSync(mcp, JSON.stringify(r.mcpConfig, null, 2), { mode: 0o600 });
     fs.chmodSync(mcp, 0o600); // the mode above applies only to a new file
     const key = this.newBoundLaunchKey("strict", JSON.stringify(r.args));
+    fs.mkdirSync(path.dirname(argsFile), { recursive: true });
     fs.writeFileSync(argsFile, JSON.stringify({ args: r.args, key }, null, 2), { mode: 0o600 });
     fs.chmodSync(argsFile, 0o600);
     return r;
@@ -3718,15 +4027,7 @@ export class Board implements vscode.Disposable {
     const v = orchestratorMod().validateGovernance(raw, pin);
     if ("error" in v) throw new Error(v.error);
     const g = v.governance, at = new Date().toISOString();
-    // Phase 5: a council only when the user chose one here; it is pinned now, with its members' judge profiles (no defaults: O3/O6).
-    const ref = (raw as Record<string, unknown>).council;
-    if (ref !== undefined && ref !== null && ref !== "") {
-      if (typeof ref !== "string" || !pinCouncil) throw new Error("Governed run: the council must be a saved council ref (workspace:<id>)");
-      g.council = { snapshot: pinCouncil(ref), rounds: [] };
-      // CORE-GOV-05: a member's card must pass governedProblem at launch, so a judge profile the run does not allow is refused here, unsaved.
-      for (const m of g.council.snapshot.members) if (!authorizedBy(g, g.council.snapshot.profiles[m.judgeProfile]))
-        throw new Error(`Governed run: council member ${m.key}'s judge profile ${m.judgeProfile} is not one this run allows (${g.delegation.allowed.join(", ")}); allow it, or choose a council whose judges use an allowed profile.`);
-    }
+    this.applyCouncilConfig(g, raw, pinCouncil);
     this.checkRequiredProfiles(g, master.account);
     this.requireFinalChecks(master);
     if (this.live().includes(master.id) || master.status === "running") g.leases.push({ card: master.id, op: `launch:${master.id}:govern`, at, state: "active" });
@@ -3901,9 +4202,8 @@ export class Board implements vscode.Disposable {
         const limitWhy = this.limitRefusal(m.account, m.model);
         if (limitWhy) throw new Error(`Council member "${m.key}": ${limitWhy} No other account or model is substituted.`);
       }
-      const dir = path.join(this.dir, "council", root.id), file = path.join(dir, `${pkg.id}.json`);
-      fs.mkdirSync(dir, { recursive: true });
-      if (!fs.existsSync(file)) sessionsMod().writeFileAtomic(file, JSON.stringify(pkg, null, 2) + "\n");
+      const file = path.join(this.dir, "council", root.id, `${pkg.id}.json`);
+      if (!fs.existsSync(file)) writeAtomic(file, JSON.stringify(pkg, null, 2) + "\n");
       const at = new Date(), n = run.rounds.filter((r) => r.checkpoint === cp).length + 1;
       const round: Round = { n, checkpoint: cp, package: pkg.id, subject, file, at: at.toISOString(), members: [], dispositions: [] };
       for (const m of run.snapshot.members) {
@@ -3953,7 +4253,7 @@ export class Board implements vscode.Disposable {
           await this.startManaged(card);
           Object.assign(mr, { state: "reviewing", reason: undefined, attempts: 1, at: new Date(this.dispatchTime(card) ?? started).toISOString() });
         }
-      } catch (e) { Object.assign(mr, { state: "unavailable", reason: `could not start: ${e instanceof Error ? e.message : String(e)}` }); }
+      } catch (e) { Object.assign(mr, { state: "unavailable", reason: `could not start: ${errMsg(e)}` }); }
       this.save();
     }
   }
@@ -4015,7 +4315,7 @@ export class Board implements vscode.Disposable {
     else {
       let pkg: ReviewPackage | undefined;
       try { pkg = this.readPackage(round); } catch (e) {
-        why = `its package file ${round.file} could not be read (${e instanceof Error ? e.message : String(e)})`;
+        why = `its package file ${round.file} could not be read (${errMsg(e)})`;
         nextState = "unavailable";
       }
       if (pkg) {
@@ -4186,79 +4486,47 @@ export class Board implements vscode.Disposable {
     const hit = this.packageCache.get(round.file);
     if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) return hit.pkg;
     const pkg = this.readPackage(round);
-    this.packageCache.delete(round.file);
-    this.packageCache.set(round.file, { mtimeMs: st.mtimeMs, size: st.size, pkg });
-    while (this.packageCache.size > 64) {
-      const oldest = this.packageCache.keys().next().value;
-      if (oldest !== undefined) this.packageCache.delete(oldest); else break;
-    }
+    lruPut(this.packageCache, round.file, { mtimeMs: st.mtimeMs, size: st.size, pkg }, 64);
     return pkg;
   }
   /** Resolves HEAD commit SHA directly from .git metadata (~0.05 ms, no subprocess), falling back to git rev-parse only for non-standard layouts. */
   private fastGitHead(cwd: string): string {
     try {
-      const dotGit = path.join(cwd, ".git");
-      const st = fs.statSync(dotGit);
-      let gitDir: string, commonDir: string;
-      if (st.isDirectory()) {
-        gitDir = commonDir = dotGit;
-      } else {
-        const m = /^gitdir:\s*(.+)$/m.exec(fs.readFileSync(dotGit, "utf8"));
-        if (!m) throw new Error("no gitdir");
-        gitDir = path.resolve(cwd, m[1].trim());
-        let common = gitDir;
-        try {
-          const rel = fs.readFileSync(path.join(gitDir, "commondir"), "utf8").trim();
-          if (rel) common = path.resolve(gitDir, rel);
-        } catch { /* same as gitDir */ }
-        commonDir = common;
-      }
-      const head = fs.readFileSync(path.join(gitDir, "HEAD"), "utf8").trim();
-      if (/^[0-9a-f]{40}$/i.test(head)) return head.toLowerCase();
-      if (head.startsWith("ref: ")) {
-        const ref = head.slice(5).trim();
-        for (const base of gitDir === commonDir ? [gitDir] : [gitDir, commonDir]) {
-          try {
-            const val = fs.readFileSync(path.join(base, ref), "utf8").trim();
+      const dirs = resolveGitDirs(cwd);
+      if (dirs) {
+        const { gitDir, commonDir } = dirs;
+        const head = fs.readFileSync(path.join(gitDir, "HEAD"), "utf8").trim();
+        if (/^[0-9a-f]{40}$/i.test(head)) return head.toLowerCase();
+        if (head.startsWith("ref: ")) {
+          const ref = head.slice(5).trim();
+          for (const base of gitDir === commonDir ? [gitDir] : [gitDir, commonDir]) {
+            const val = tryOr(() => fs.readFileSync(path.join(base, ref), "utf8").trim(), "");
             if (/^[0-9a-f]{40}$/i.test(val)) return val.toLowerCase();
-          } catch { /* try next */ }
-        }
-        try {
-          const packed = fs.readFileSync(path.join(commonDir, "packed-refs"), "utf8");
+          }
+          const packed = tryOr(() => fs.readFileSync(path.join(commonDir, "packed-refs"), "utf8"), "");
           const suffix = ` ${ref}`;
           for (const line of packed.split(/\r?\n/)) {
-            if (!line || line[0] === "#" || line[0] === "^") continue;
-            if (line.endsWith(suffix) && /^[0-9a-f]{40} /i.test(line)) return line.slice(0, 40).toLowerCase();
+            if (line && line[0] !== "#" && line[0] !== "^" && line.endsWith(suffix) && /^[0-9a-f]{40} /i.test(line)) return line.slice(0, 40).toLowerCase();
           }
-        } catch { /* no packed-refs */ }
+        }
       }
     } catch { /* fall back to git CLI */ }
     return execFileSync(programMod().programPath("git"), ["rev-parse", "HEAD"], { cwd, encoding: "utf8", windowsHide: true }).trim();
   }
   private cachedCommitTree(cwd: string, commit: string): string {
-    const key = `${cwd}\n${commit}`;
-    const hit = this.commitTreeCache.get(key);
+    const key = `${cwd}\n${commit}`, hit = this.commitTreeCache.get(key);
     if (hit !== undefined) return hit;
     const tree = execFileSync(programMod().programPath("git"), ["rev-parse", `${commit}^{tree}`], { cwd, encoding: "utf8", windowsHide: true }).trim();
-    this.commitTreeCache.set(key, tree);
-    while (this.commitTreeCache.size > 256) {
-      const oldest = this.commitTreeCache.keys().next().value;
-      if (oldest !== undefined) this.commitTreeCache.delete(oldest); else break;
-    }
+    lruPut(this.commitTreeCache, key, tree, 256);
     return tree;
   }
   private cachedIsAncestor(cwd: string, base: string, head: string): boolean {
     if (base === head) return true;
-    const key = `${cwd}\n${base}\n${head}`;
-    const hit = this.ancestorCache.get(key);
+    const key = `${cwd}\n${base}\n${head}`, hit = this.ancestorCache.get(key);
     if (hit !== undefined) return hit;
     let ok = false;
     try { execFileSync(programMod().programPath("git"), ["merge-base", "--is-ancestor", base, head], { cwd, windowsHide: true }); ok = true; } catch { ok = false; }
-    this.ancestorCache.set(key, ok);
-    while (this.ancestorCache.size > 256) {
-      const oldest = this.ancestorCache.keys().next().value;
-      if (oldest !== undefined) this.ancestorCache.delete(oldest); else break;
-    }
+    lruPut(this.ancestorCache, key, ok, 256);
     return ok;
   }
   /** Phase 5: a cheap synchronous look (for the card): has the candidate or the target moved since this round's package? */
@@ -4294,7 +4562,7 @@ export class Board implements vscode.Disposable {
         case "retry": return await this.councilRetry(by, req.checkpoint!, req.member!, by.id);
         default: return { ok: true, council: this.councilView(by, true) };
       }
-    } catch (e) { return { error: e instanceof Error ? e.message : String(e) }; }
+    } catch (e) { return { error: errMsg(e) }; }
   }
 
   // ---- Phase 4 (master plan sections 10 and 11): revision-bound readiness, integration and authorized target effects ----
@@ -4402,12 +4670,17 @@ export class Board implements vscode.Disposable {
     if (!task.governed) { no("not-root", `${task.id} belongs to governed run ${root.id}: its work reaches the target only through the run. Merge (or its opener's board.js integrate) puts it on ${this.destinationOf(task)?.branch ?? "its opener's branch"}; the user's Finish on ${root.id} takes the run to the target.`); return; }
     if (auth?.by !== "user" || auth.merge !== true) no("authorization", `Not an explicit authorization: governed run ${root.id} reaches the target only through the user's own Finish on its root.`);
     if (!task.worktree || !task.branch || !fs.existsSync(task.worktree) || !finishMod().checkedOut(task.worktree)) { no("worktree", `${task.id} has no worktree; there is no candidate.`); return; }
-    const wt = task.worktree, candidate = await gitMod().git(wt, ["rev-parse", "HEAD"]).catch(() => "");
+    const wt = task.worktree;
+    const [candidate, wtStatus, unpushedSubs, wtMerging] = await Promise.all([
+      gitMod().readHeadSha(wt).catch(() => ""),
+      gitMod().git(wt, ["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"]).catch(() => "unreadable"),
+      finishMod().unpushedSubmodules(wt, this.repo),
+      finishMod().mergeInProgress(wt),
+    ]);
     r.candidate = candidate;
-    if (await gitMod().git(wt, ["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"]).catch(() => "unreadable")) no("dirty", `${task.id}'s worktree has uncommitted or untracked files; commit them (and run the checks again): a dirty tree is never a candidate.`);
-    const unpushedSubs = await finishMod().unpushedSubmodules(wt, this.repo);
+    if (wtStatus) no("dirty", `${task.id}'s worktree has uncommitted or untracked files; commit them (and run the checks again): a dirty tree is never a candidate.`);
     if (unpushedSubs.length) no("submodule", finishMod().submoduleCommitError(unpushedSubs, "Finish"));
-    if (await finishMod().mergeInProgress(wt)) no("merge-in-progress", `A merge is in progress in ${wt}.`);
+    if (wtMerging) no("merge-in-progress", `A merge is in progress in ${wt}.`);
     if (this.live().includes(task.id) || this.isLaunching(task)) no("live", `The root's session is still open; stop it (or close its tab) first. A governed Finish does not close sessions for you.`);
     // M-02: stopped, but its process has not gone yet. Nothing is pushed or merged beside it.
     else { const ending = await this.closingLeft(task); if (ending.length) no("live", `The root's session was stopped and has not ended yet (${ending.map((p) => p.what).join(", ")}); the run reaches the target once it has.`); }
@@ -4442,19 +4715,25 @@ export class Board implements vscode.Disposable {
       else r.notes.push(`an earlier Done review (${dr.verdict}) read another state; it does not cover this candidate`);
     }
     // The target, read now: on a branch, clean, no merge under way, and already contained in the candidate (so the effect is a fast-forward).
-    const ref = await gitMod().git(this.repo, ["rev-parse", "--abbrev-ref", "HEAD"]).catch(() => "HEAD");
+    const ref = await gitMod().readHeadBranch(this.repo).catch(() => "HEAD");
     if (ref === "HEAD") { no("target", "The main checkout is not on a branch, so there is no target."); return; }
-    const sha = await gitMod().git(this.repo, ["rev-parse", "HEAD"]);
+    let vault: VaultDestination | undefined;
+    try { vault = this.vaultDestination(); } catch (e) { no("vault", errMsg(e)); }
+    if (!vault && auth?.upload) no("upload-no-vault", "This repo has no vault set (entomatical.finish.vaults), so there is nothing to upload to.");
+    const [sha, targetDirty, targetMerging, upstreamFast] = await Promise.all([
+      gitMod().readHeadSha(this.repo),
+      gitMod().git(this.repo, ["status", "--porcelain", "--untracked-files=no"]).catch(() => "unreadable"),
+      finishMod().mergeInProgress(this.repo),
+      vault ? Promise.resolve({ remote: "", merge: "" }) : gitMod().readBranchUpstreamFast(this.repo, ref),
+    ]);
     r.target = { ref, sha };
-    if (await gitMod().git(this.repo, ["status", "--porcelain", "--untracked-files=no"]).catch(() => "unreadable")) no("target-dirty", `${ref} in the main checkout has uncommitted changes to tracked files; commit or stash them first.`);
-    if (await finishMod().mergeInProgress(this.repo)) no("target-merge", `A merge is in progress in the main checkout.`);
+    if (targetDirty) no("target-dirty", `${ref} in the main checkout has uncommitted changes to tracked files; commit or stash them first.`);
+    if (targetMerging) no("target-merge", `A merge is in progress in the main checkout.`);
     if (candidate && !(await finishMod().isAncestor(this.repo, sha, candidate))) no("target-moved", `${ref} is at ${sha.slice(0, 12)}, which the candidate does not contain: merge ${ref} into ${task.branch}, run the checks again, then Finish (a resolved conflict is a new candidate too).`);
     // FR2: with a vault set for the repo, the vault is the destination. The branch's upstream is not read, fetched or pushed; the
     // upload is its own choice in the user's Finish, as push is.
-    let vault: VaultDestination | undefined;
-    try { vault = this.vaultDestination(); } catch (e) { no("vault", e instanceof Error ? e.message : String(e)); }
-    if (!vault && auth?.upload) no("upload-no-vault", "This repo has no vault set (entomatical.finish.vaults), so there is nothing to upload to.");
-    const remote = vault ? "" : await gitMod().git(this.repo, ["config", "--get", `branch.${ref}.remote`]).catch(() => ""), merge = vault ? "" : await gitMod().git(this.repo, ["config", "--get", `branch.${ref}.merge`]).catch(() => "");
+    const [remote, merge] = vault ? ["", ""] : upstreamFast ? [upstreamFast.remote, upstreamFast.merge]
+      : await Promise.all([gitMod().git(this.repo, ["config", "--get", `branch.${ref}.remote`]).catch(() => ""), gitMod().git(this.repo, ["config", "--get", `branch.${ref}.merge`]).catch(() => "")]);
     if (vault) {
       r.target.vault = { id: vault.id, name: vault.name, display: vault.display };
       if (auth?.push) no("push-vault", `${ref} is not pushed: this repo's Finish destination is ${vault.name}. Choose the merge, or the merge and the upload.`);
@@ -4556,7 +4835,7 @@ export class Board implements vscode.Disposable {
       this.update(task, { integrated: { into: String(op.pre.into), branch: String(op.pre.branch), before: String(op.pre.before), after, head: String(op.pre.head), base: String(op.pre.base), op: op.id, by: op.actor, at: new Date().toISOString() },
         conflict: undefined, merged: true, status: "done" });
       if (root?.governed) this.governedEvent(root, task.id, "integrated", `${task.id} ${String(op.pre.head).slice(0, 12)} into ${op.pre.branch} (now ${after.slice(0, 12)}) by ${op.actor}${notes.length ? `; ${notes.join("; ")}` : ""}`);
-      try { this.appendEvent(task.id, JSON.stringify({ t: Date.now(), hook_event_name: "Integration", op: op.id, head: op.pre.head, into: op.pre.branch, after }) + "\n"); } catch { /* no events folder yet */ }
+      this.appendHookEvent(task.id, "Integration", { op: op.id, head: op.pre.head, into: op.pre.branch, after }, true);
       this.save();
       if (dest && op.actor !== dest.id) { this.queueNotice(dest.id, `integrated:${task.id}`, `the user integrated ${task.id} (${task.title}) into your branch ${op.pre.branch}: HEAD is now ${after.slice(0, 12)}. Checks and any submission of yours from before are stale; run them again.`); this.deliverNotices(dest.id); }
     }
@@ -4577,7 +4856,7 @@ export class Board implements vscode.Disposable {
       this.update(task, { transcript: this.transcriptOf(task), ...ranIn(task), worktree: undefined, branch: undefined, cleanupPending: undefined, cleanup: undefined, closingProcesses: undefined });
       return undefined;
     } catch (e) {
-      const why = e instanceof Error ? e.message : String(e);
+      const why = errMsg(e);
       const record: CleanupRecord = task.cleanup ?? { sha: head, into: "its parent branch", at: new Date().toISOString(), why, holders: [] };
       this.update(task, { cleanupPending: true, cleanup: record, transcript: this.transcriptOf(task) });
       return `its worktree ${task.worktree} was not removed (${why}); Discard removes it.`;
@@ -4651,7 +4930,7 @@ export class Board implements vscode.Disposable {
           });
         } catch (e) {
           if (op.state !== "prepared") throw e; // the push recorded its own refusal or uncertain outcome
-          const reason = (e as Error).message;
+          const reason = errMsg(e);
           if (op.pre.localStarted || op.result?.remote === cand) {
             this.operations.set(op, { state: "uncertain", result: { ...op.result, reason } });
             throw new Error(`${op.result?.remote === cand ? `Pushed ${cand} to ${t.remote}. ` : ""}Local checkout needs inspection (operation ${op.id}). ${reason}`);
@@ -4682,9 +4961,9 @@ export class Board implements vscode.Disposable {
         throw e;
       }
       const now = await this.recordedRemoteSha(op).catch(() => undefined);
-      if (now !== undefined && (now !== cand || /^!\t/m.test((e as Error).message))) {
+      if (now !== undefined && (now !== cand || /^!\t/m.test(errMsg(e)))) {
         const reason = now !== before ? `The push confirmation has expired. ${op.pre.remote} is now at ${now ?? "no branch"}. Review it in Finish again.` :
-          `${op.pre.remote} refused the push: ${(e as Error).message.split("\n")[0]}. Nothing was changed.`;
+          `${op.pre.remote} refused the push: ${errMsg(e).split("\n")[0]}. Nothing was changed.`;
         this.operations.set(op, { state: "abandoned", result: { reason } });
         throw new Error(reason);
       } else {
@@ -4699,7 +4978,7 @@ export class Board implements vscode.Disposable {
   private async pushEndpoint(remote: string) {
     const url = remote === "." ? "." : await gitMod().git(this.repo, ["remote", "get-url", "--push", "--all", remote]);
     if (!url || /[\r\n]/.test(url)) throw new Error("A single push destination is required.");
-    return { url, identity: crypto.createHash("sha256").update(url).digest("hex") };
+    return { url, identity: sha256(url) };
   }
   private async recordedRemoteSha(op: Operation) {
     const [legacyRemote, ...branch] = String(op.pre.remote ?? "").split("/");
@@ -4719,7 +4998,7 @@ export class Board implements vscode.Disposable {
         op.result?.localUpdated === false && op.pre.push ? `pushed to ${op.pre.remote}; local ${op.pre.ref} was not updated` :
         `on ${op.pre.ref}${op.pre.push ? ` and pushed to ${op.pre.remote}` : " (not pushed)"}`;
       if (task.governed) this.governedEvent(task, task.id, "target", `${String(op.pre.candidate).slice(0, 12)} ${landed} by the user's Finish (${op.id})`);
-      try { this.appendEvent(task.id, JSON.stringify({ t: Date.now(), hook_event_name: "TargetMerge", op: op.id, candidate: op.pre.candidate, ref: op.pre.ref, localUpdated: op.result?.localUpdated, pushed: !!op.pre.push }) + "\n"); } catch { /* no events folder yet */ }
+      this.appendHookEvent(task.id, "TargetMerge", { op: op.id, candidate: op.pre.candidate, ref: op.pre.ref, localUpdated: op.result?.localUpdated, pushed: !!op.pre.push }, true);
       this.save();
     }
     this.operations.set(op, { state: "committed" });
@@ -4737,7 +5016,7 @@ export class Board implements vscode.Disposable {
       this.operations.set(op, { cleanup: "done" });
       return undefined;
     } catch (e) {
-      const why = e instanceof Error ? e.message : String(e);
+      const why = errMsg(e);
       const record: CleanupRecord = task.cleanup ?? { sha: String(op.pre.candidate ?? ""), into: String(op.pre.ref ?? "the target"), at: new Date().toISOString(), why, holders: [] };
       this.update(task, { cleanupPending: true, cleanup: record, transcript: this.transcriptOf(task) });
       this.operations.set(op, { cleanup: "pending", result: { ...op.result, cleanup: why } });
@@ -4838,7 +5117,7 @@ export class Board implements vscode.Disposable {
     for (const root of roots) {
       const text = JSON.stringify(this.governedSnapshot(root));
       if (this.governedText.get(root.id) === text) continue;
-      try { fs.mkdirSync(path.join(this.dir, "governed"), { recursive: true }); sessionsMod().writeFileAtomic(path.join(this.dir, "governed", `${root.id}.json`), text); this.governedText.set(root.id, text); } catch (e) { console.error("Entomatical: governed snapshot", e); }
+      try { writeAtomic(path.join(this.dir, "governed", `${root.id}.json`), text); this.governedText.set(root.id, text); } catch (e) { console.error("Entomatical: governed snapshot", e); }
     }
   }
 
@@ -4936,6 +5215,9 @@ export class Board implements vscode.Disposable {
   }
 
   update(task: Task, patch: Partial<Task>, error?: string, quiet?: boolean) {
+    if (task.goalMode && "provider" in patch && patch.provider !== "codex") patch = { ...patch, goalMode: undefined };
+    if (task.codexGoal && ("sessionId" in patch && patch.sessionId !== task.sessionId || "provider" in patch && patch.provider !== "codex"))
+      patch = { ...patch, codexGoal: undefined };
     const from = task.status;
     const wasInterrupted = task.interrupted;
     const now = new Date().toISOString();
@@ -4948,7 +5230,6 @@ export class Board implements vscode.Disposable {
       }
       next.checks = undefined; next.deliveryReady = undefined; next.launchError = undefined; next.startRetryAt = undefined;
       if (next.metaLordUserStopped) next.metaLordUserStopped = undefined;
-      if (next.metaLordState?.parkedKey && !("metaLordState" in patch)) next.metaLordState = { ...next.metaLordState, parkedKey: undefined };
     }
     Object.assign(next, patch, { updatedAt: now }, patch.status === "running" || patch.status === "done" ? { interrupted: undefined }
       : patch.status === "review" ? { interrupted: error || quiet || patch.interrupted ? true : undefined } : {},
@@ -4962,16 +5243,11 @@ export class Board implements vscode.Disposable {
     // the user, 8 December 2026: a card the board runs has a live session in its card terminal, so Done, a cancel or a discard ends it
     // (endManagedSession), whoever started it; one that settles in Review ends a few seconds later (endSettledSessions).
     const prevBranch = task.branch;
-    const providerRecovered = task.metaLordState?.parkReason === "provider-blocked" && !!task.metaLordState.parkedKey
-      && (("waitsForReset" in patch && patch.waitsForReset !== task.waitsForReset)
-        || ("launchError" in patch && patch.launchError !== task.launchError)
-        || ("account" in patch && patch.account !== task.account)
-        || ("sessionId" in patch && patch.sessionId !== task.sessionId));
     const ends =(patch.status === "done" && from !== "done") || (!!patch.cancelled && !task.cancelled) || (!!patch.discarded && !task.discarded);
+    // Persist the meter and the transition together. Discovery also emits status events directly,
+    // so its listener still stamps an unstaged transition.
+    if (patch.status && patch.status !== from) this.guard(() => this.stampUsage(next, next.status));
     this.save(this.tasks, { task, next });
-    if (providerRecovered && task.status === "review") {
-      this.scheduleMetaLord(task, this.statusOf(task));
-    }
     // A Grok card's CLI editor tab carries the title, which the Title helper sends after the start (8 December 2026).
     if (retitled) cardTerminalTabMod().renameCardTab(retitled, cardTerminalTabMod().cardTabName(next.provider, next.title));
     if (prevChecks) this.checks.stop({ ...task, checks: prevChecks });
@@ -4980,7 +5256,7 @@ export class Board implements vscode.Disposable {
     }
     // An API error or clearing a quiet/interrupted Stop is news even in the same column: fire listeners so Finish/Plan/Checks still act.
     const clearedInterrupted = patch.status === "review" && from === "review" && !!wasInterrupted && !next.interrupted;
-    if (patch.status && (patch.status !== from || error || clearedInterrupted)) this.runBatchedSaves(() => this.status.fire({ task, from, to: patch.status!, ...(prevBranch && prevBranch !== next.branch ? { prevBranch } : {}), ...(error ? { error } : {}), ...(quiet ? { quiet } : {}) }));
+    if (patch.status && (patch.status !== from || error || clearedInterrupted)) this.runBatchedSaves(() => this.status.fire({ task, from, to: patch.status!, usageStamped: patch.status !== from, ...(prevBranch && prevBranch !== next.branch ? { prevBranch } : {}), ...(error ? { error } : {}), ...(quiet ? { quiet } : {}) }));
     if (ends) this.endManagedSession(task);
   }
 
@@ -4995,14 +5271,12 @@ export class Board implements vscode.Disposable {
       deliveryReady: undefined,
       asks: undefined,
     };
-    if (!task.metaLord) {
-      reset.metaLordReopenedAt = Date.now();
-      const grokPrompt = task.provider === "grok" ? this.metaLordNativePrompt(task, true) : undefined;
-      reset.metaLordReopenedGrokPrompt = grokPrompt ? councilMod().sha(grokPrompt) : undefined;
-      reset.metaLordState = task.metaLordState ? { rounds: task.metaLordState.rounds } : undefined;
-      reset.metaLordRetry = undefined;
-      reset.metaLordDelivery = undefined;
-    }
+    reset.metaLordReopenedAt = Date.now();
+    const grokPrompt = task.provider === "grok" ? this.metaLordNativePrompt(task, true) : undefined;
+    reset.metaLordReopenedGrokPrompt = grokPrompt ? councilMod().sha(grokPrompt) : undefined;
+    reset.metaLordState = task.metaLordState ? { rounds: task.metaLordState.rounds } : undefined;
+    reset.metaLordRetry = undefined;
+    reset.metaLordDelivery = undefined;
     this.update(task, reset);
   }
 
@@ -5011,15 +5285,23 @@ export class Board implements vscode.Disposable {
    * discard (update), and, awaited, before its worktree is removed (removeWorktree; on Windows a live process in the folder blocks it).
    */
   private endManagedSession(task: Task): void {
-    if (task.provider === "grok" || task.provider === "antigravity" || !task.cardTerminal || !this.unattended(task)) return;
+    if (isAcp(task.provider) && this.unattended(task) && this._cardTerminals?.has(task.id)) {
+      this.managedProviderTerminals.delete(task.id);
+      this._cardTerminals.stop(task.id);
+      return;
+    }
+    if (isAcp(task.provider) || !task.cardTerminal || !this.unattended(task)) return;
     const term = this.terminals.get(task.id);
     if (!(term instanceof cardTerminalMod().CardSessionTerminal) || term.exitStatus) return;
     if (task.sessionId) this.ending.set(task.sessionId, Date.now());
     try { term.dispose(); } catch (e) { console.error("Entomatical: ending a card's session", e); } // the card's change is already saved
   }
 
-  /** The terminals the board itself started for a card it runs (launchManaged), by card: only these end with their turn. */
+  /** The terminals the board itself started for a card it runs (launchManaged or managed ACP card terminals), by card: only these end with their turn. */
   private readonly managedTerms = new Map<string, vscode.Terminal>();
+  private readonly managedProviderTerminals = new Set<string>();
+  private readonly agyEventKeys = new Map<string, Set<string>>();
+  private readonly agySyncStamps = new Map<string, string>();
   /** How long a session the board started stays after its turn settled, after the board typed in it, and after the user did. Tests shorten them. */
   settleEndMs = 3_000;
   typedHoldMs = 10_000;
@@ -5034,27 +5316,34 @@ export class Board implements vscode.Disposable {
    * way to a turn), and one he typed into in the last ten minutes.
    */
   private endSettledSessions(now = Date.now()) {
+    const settledAt = (t: Task, baseTs: number) => {
+      const settled = t.status === "review" || (t.status === "needs-input" && ((!!t.plan && !t.approved) || !!t.finishAsked));
+      if (!settled || !this._cardTerminals?.takesInput(t.id) || this.isStarting(t.id) || this.held.has(t.id) || this.busySubagents(t) || this.busyCommands(t)) return Infinity;
+      return Math.max(baseTs + this.settleEndMs, (this._cardTerminals.lastWriteAt(t.id) ?? 0) + this.typedHoldMs, (this.terminalUser.get(t.id) ?? 0) + this.userHoldMs);
+    };
     for (const [id, term] of [...this.managedTerms]) {
       const t = this.get(id);
       if (!t || this.terminals.get(id) !== term || term.exitStatus) { this.managedTerms.delete(id); continue; }
-      // A master that waits for Approve, or on its self-finish, ended its turn too (its card reads Needs input).
-      const settled = t.status === "review" || (t.status === "needs-input" && ((!!t.plan && !t.approved) || !!t.finishAsked));
-      if (!settled || !t.sessionId || !this._cardTerminals?.takesInput(id)) continue;
-      if (this.isStarting(id) || this.managedComing.has(id) || this.held.has(id) || this.busySubagents(t) || this.busyCommands(t)) continue;
+      if (!t.sessionId || this.managedComing.has(id)) continue;
       const last = this.events(id).findLast((e) => e.agent_id === undefined && !!eventStatus(e));
-      if (last?.hook_event_name !== "Stop" && last?.hook_event_name !== "StopFailure") continue; // Esc, or a question: the session waits for him
-      const until = Math.max(Math.max(Date.parse(t.statusAt ?? t.updatedAt), last.t) + this.settleEndMs,
-        (this._cardTerminals.lastWriteAt(id) ?? 0) + this.typedHoldMs, (this.terminalUser.get(id) ?? 0) + this.userHoldMs);
-      if (now < until) continue;
+      if (last?.hook_event_name !== "Stop" && last?.hook_event_name !== "StopFailure") continue;
+      if (now < settledAt(t, Math.max(Date.parse(t.statusAt ?? t.updatedAt), last.t))) continue;
       this.managedTerms.delete(id);
       this.ending.set(t.sessionId, now);
       try { term.dispose(); } catch (e) { console.error("Entomatical: ending a settled session", e); }
     }
+    for (const id of [...this.managedProviderTerminals]) {
+      const t = this.get(id);
+      if (!t || !this._cardTerminals?.has(id)) { this.managedProviderTerminals.delete(id); continue; }
+      if (now < settledAt(t, Date.parse(t.statusAt ?? t.updatedAt))) continue;
+      this.managedProviderTerminals.delete(id);
+      this._cardTerminals.stop(id);
+    }
   }
 
   /** Throws why the card cannot be deleted now. Delete card and worktree calls it before its discard, so a refusal deletes nothing. */
-  assertRemovable(task: Task) {
-    if (this.childrenOf(task.id).length) throw new Error("Delete its subtasks first.");
+  assertRemovable(task: Task, opts: { allowChildren?: boolean } = {}) {
+    if (!opts.allowChildren && this.childrenOf(task.id).length) throw new Error("Delete its subtasks first.");
     const completing = this.completing.get(task.id) ?? this.lifecycleLocks.get(task.id);
     if (completing) throw new Error(`${completing} is active on "${task.title}". Try again when it finishes.`);
     if (this.worktreeRuns.has(task.id)) throw new Error("Its worktree is being prepared. Try again in a moment.");
@@ -5068,21 +5357,82 @@ export class Board implements vscode.Disposable {
     }
   }
 
-  /** M-02: awaited eligible Delete that releases card-owned helpers (or discards worktree) before removing the card. */
-  async removeAsync(task: Task, opts: { discardWorktree?: boolean; limits?: { closeMs: number; pollMs: number }; closeTab?: (task: Task) => Promise<void> } = {}): Promise<HelperReleaseResult> {
-    this.assertRemovable(task);
-    if (opts.discardWorktree) {
-      await this.finish(task, "discard");
-      if (this.get(task.id) === task) this.remove(task);
-      return { released: true, ended: [] };
+  /** Stop any running acceptance check worker on `task`, wait briefly for exit, and clear stale `running` state so discard can proceed. */
+  private async stopChecksForDelete(task: Task, limits: { closeMs: number; pollMs: number }) {
+    if (task.checks?.status !== "running") return;
+    this.checks.stop(task);
+    for (const start = Date.now(); this.checks.runningWorker(task) && Date.now() - start < limits.closeMs && !this.disposed; ) {
+      await sleep(limits.pollMs);
     }
-    this.lifecycleLocks.set(task.id, "Delete");
+    if (!this.checks.runningWorker(task) && this.get(task.id) === task && task.checks?.status === "running") {
+      this.update(task, { checks: undefined, deliveryReady: undefined }, undefined, true);
+    }
+  }
+
+  /** M-02: awaited eligible Delete that releases card-owned helpers (and optionally kills and deletes subtasks and worktrees/branches) before removing cards. */
+  async removeAsync(task: Task, opts: {
+    discardWorktree?: boolean;
+    includeSubtasks?: boolean;
+    limits?: { closeMs: number; pollMs: number };
+    closeTab?: (task: Task) => Promise<void>;
+    onBeforeKill?: (cards: Task[]) => void;
+  } = {}): Promise<HelperReleaseResult> {
+    const descendants = opts.includeSubtasks ? this.descendantsOf(task.id) : [];
+    const tree = [...descendants, task];
+    if (opts.includeSubtasks) {
+      for (const t of tree) this.assertRemovable(t, { allowChildren: true });
+    } else {
+      this.assertRemovable(task);
+    }
+    const limits = opts.limits ?? this.helperReleaseLimits;
+    for (const t of tree) this.lifecycleLocks.set(t.id, "Delete");
     try {
-      const rel = await this.releaseCardHelpers(task, { reason: "delete", stopChecks: true, force: true, releaseHolders: true, limits: opts.limits, closeTab: opts.closeTab });
-      this.lifecycleLocks.delete(task.id);
-      if (this.get(task.id) === task) this.remove(task);
-      return rel;
-    } finally { this.lifecycleLocks.delete(task.id); }
+      // Pause any orchestrators/plans in the tree first so killing a child never dispatches a sibling or standing role.
+      for (const t of tree) {
+        if ((t.orchestrator || t.planRun) && !t.paused && this.ownCard(t)) this.update(t, { paused: true });
+      }
+      opts.onBeforeKill?.(tree);
+      // Immediately stop checks and kill/release all card processes across the tree in parallel.
+      for (const t of tree) this.checks.stop(t);
+      const releaseResults = await Promise.all(tree.map(async (t) => {
+        const [rel] = await Promise.all([
+          this.releaseCardHelpers(t, { reason: "delete", stopChecks: true, force: true, releaseHolders: true, limits, closeTab: opts.closeTab }),
+          this.stopChecksForDelete(t, limits),
+        ]);
+        return { card: t, rel };
+      }));
+      const failures: string[] = [], failedIds = new Set<string>();
+      const rootResult: HelperReleaseResult = releaseResults[releaseResults.length - 1]?.rel ?? { released: true, ended: [] };
+      // Delete deepest-first: each subtask's worktree/branch and card before its parent.
+      for (const t of tree) {
+        this.lifecycleLocks.delete(t.id);
+        if (this.get(t.id) !== t) continue;
+        if (this.tasks.some((c) => failedIds.has(c.id) && (c.parentId === t.id || c.openedBy === t.id))) {
+          failedIds.add(t.id);
+          continue;
+        }
+        try {
+          if (opts.discardWorktree && t.worktree && t.branch && !t.adopted) {
+            if (!this.hasProcess(t) && !this.panelLive(t) && this.live().includes(t.id) && !t.cancelled && this.ownCard(t)) {
+              this.update(t, { cancelled: true }, undefined, true);
+            }
+            await this.finish(t, "discard");
+          }
+          if (this.get(t.id) === t) this.remove(t);
+        } catch (e) {
+          if (!opts.includeSubtasks) throw e;
+          failedIds.add(t.id);
+          failures.push(`"${t.title}": ${errMsg(e)}`);
+        }
+      }
+      if (failures.length) {
+        throw new Error(`Could not delete all cards (${failures.join("; ")}).`);
+      }
+      if (opts.discardWorktree && !opts.includeSubtasks) return { released: true, ended: rootResult.ended };
+      return rootResult;
+    } finally {
+      for (const t of tree) this.lifecycleLocks.delete(t.id);
+    }
   }
 
   remove(task: Task) {
@@ -5093,7 +5443,7 @@ export class Board implements vscode.Disposable {
     this.forgetCardTerminal(task.id);
     this.codexPanelRuns.delete(task.id);
     if (task.sessionId) this.panelTurns.delete(task.sessionId);
-    if (task.codexPanelBridge && task.sessionId) this.forgetPanelHook(task.sessionId);
+    if (task.codexPanelBridge && task.sessionId) this.forgetPanelHook(task.sessionId, task);
     if (task.sessionId) {
       // Remember it, or the next scan would add the still-running session (found, or resumed in a panel) straight back.
       this.rememberDismissed(task.sessionId);
@@ -5133,7 +5483,7 @@ export class Board implements vscode.Disposable {
       path.join(this.dir, "codex", `${task.id}.log`),
       this.promptFile(task.id),
       this.strictMcpFile(task.id),
-      this.strictArgsFile(task.id),
+      this.strictArgsFile(task),
       hf.promptFile, hf.followUpFile, hf.script, hf.stream, hf.stderr,
       ...(task.sessionId && !this.tasks.some((t) => t.sessionId === task.sessionId) ? [this.launchFile(task.sessionId)] : []),
     ];
@@ -5150,13 +5500,10 @@ export class Board implements vscode.Disposable {
   /** True when a legacy (pre-phase-6, manifest-free) archive still lists `id`, so its events/measurements files stay on disk. */
   private inLegacyArchive(id: string): boolean {
     for (const dir of [this.archiveDir, path.join(this.archiveDir, "restored")]) {
-      let files: string[];
-      try { files = fs.readdirSync(dir).filter((f) => f.endsWith(".json")); } catch { continue; }
+      const files = tryOr(() => fs.readdirSync(dir).filter((f) => f.endsWith(".json")), [] as string[]);
       for (const f of files) {
-        try {
-          const rec = JSON.parse(fs.readFileSync(path.join(dir, f), "utf8")) as { manifest?: unknown; tasks?: { id?: string }[] };
-          if (!rec?.manifest && Array.isArray(rec?.tasks) && rec.tasks.some((t) => t?.id === id)) return true;
-        } catch { /* ignore unreadable file */ }
+        const rec = readJson<{ manifest?: unknown; tasks?: { id?: string }[] } | undefined>(path.join(dir, f), undefined);
+        if (rec && !rec.manifest && Array.isArray(rec.tasks) && rec.tasks.some((t) => t?.id === id)) return true;
       }
     }
     return false;
@@ -5184,58 +5531,28 @@ export class Board implements vscode.Disposable {
     return dropped;
   }
 
+  private get cardKeyedCaches(): Array<{ keys(): IterableIterator<string>; delete(key: string): unknown; clear(): void }> {
+    return [this.terminalUser, this.linkFailed, this.hooksChecked, this.published, this.projected, this.cardRevs,
+      this.activitySummaryCache, this.heardAt, this.codexConfigured, this.governedText, this.submissionCurrent, this.freedAt,
+      this.located, this.applied, this.held, this.commandsSeen, this.continuations, this.promptMessages, this.startContext,
+      this.noteStartContext, this.unconfirmed, this.launched, this.lastRequestAt, this.muted, this.headlessStartedAt,
+      this.unconfirmedHeadless, this.noticeRetry, this.pausedSteps, this.stepRuns, this.workCache, this.notInMainCount,
+      this.codexPanelRuns, this.failedPanelStops, this.stopped, this.mailSignals, this.closing, this.doneSettled,
+      this.settledAgents, this.settledRollouts, this.dirtyEventIds, this.agyEventKeys, this.agySyncStamps,
+      this.managedProviderTerminals];
+  }
+
   private forgetCard(task: Pick<Task, "id" | "sessionId" | "legacySpeechId">) {
-    const { id, sessionId, legacySpeechId } = task;
-    const file = this.eventsFileFor(id, legacySpeechId);
+    const { id, sessionId, legacySpeechId } = task, file = this.eventsFileFor(id, legacySpeechId);
     this.evictEventCache(file);
     this.cardSummaryCache.delete(file);
-    this.activitySummaryCache.delete(id);
-    this.cardRevs.delete(id);
     const typing = this.typingTimers.get(id);
     if (typing) { clearTimeout(typing); this.typingTimers.delete(id); }
-    this.terminalUser.delete(id);
+    for (const c of this.cardKeyedCaches) c.delete(id);
     for (const k of [...this.terminalSeen.keys()]) if (k.startsWith(`${id}:`) || k.endsWith(`:${id}`)) this.terminalSeen.delete(k);
-    this.linkFailed.delete(id);
-    this.hooksChecked.delete(id);
-    this.published.delete(id);
-    this.projected.delete(id);
-    this.heardAt.delete(id);
-    this.codexConfigured.delete(id);
-    this.governedText.delete(id);
-    this.submissionCurrent.delete(id);
-    this.freedAt.delete(id);
-    this.located.delete(id);
-    this.applied.delete(id);
-    this.held.delete(id);
-    this.commandsSeen.delete(id);
     for (const k of [...this.fableSeen]) if (k.startsWith(`${id}:`)) this.fableSeen.delete(k);
-    this.continuations.delete(id);
-    this.promptMessages.delete(id);
-    this.startContext.delete(id);
-    this.noteStartContext.delete(id);
-    this.unconfirmed.delete(id);
-    this.launched.delete(id);
-    this.lastRequestAt.delete(id);
-    this.muted.delete(id);
-    this.headlessStartedAt.delete(id);
-    this.unconfirmedHeadless.delete(id);
-    this.noticeRetry.delete(id);
-    this.pausedSteps.delete(id);
-    this.stepRuns.delete(id);
-    this.workCache.delete(id);
-    this.notInMainCount.delete(id);
-    this.codexPanelRuns.delete(id);
-    this.stopped.delete(id);
-    this.mailSignals.delete(id);
-    this.closing.delete(id);
-    this.doneSettled.delete(id);
-    this.settledAgents.delete(id);
-    this.settledRollouts.delete(id);
-    this.dirtyEventIds.delete(id);
     if (sessionId && !this.tasks.some((t) => t.id !== id && t.sessionId === sessionId)) {
-      this.ending.delete(sessionId);
-      this.namedThreads.delete(sessionId);
-      this.panelTurns.delete(sessionId);
+      this.ending.delete(sessionId); this.namedThreads.delete(sessionId); this.panelTurns.delete(sessionId);
       let dropped = false;
       for (const k of [...this.stoppedSessions.keys()]) if (k.endsWith(`:${sessionId}`)) { this.stoppedSessions.delete(k); dropped = true; }
       if (dropped) this.saveStoppedSessions();
@@ -5243,82 +5560,34 @@ export class Board implements vscode.Disposable {
   }
 
   private sweepCaches(evictDoneEvents: boolean) {
-    const now = Date.now();
-    const activeIds = new Set(this.tasks.map((t) => t.id));
+    const now = Date.now(), activeIds = new Set(this.tasks.map((t) => t.id));
     const activeSessions = new Set(this.tasks.map((t) => t.sessionId).filter((s): s is string => !!s));
-    const keepEventFiles = new Set<string>();
-    for (const t of this.tasks) {
-      if (!evictDoneEvents || t.status !== "done" || this.hasProcess(t)) keepEventFiles.add(this.eventsFileFor(t.id, t.legacySpeechId));
-    }
+    const keepEventFiles = new Set(this.tasks.filter((t) => !evictDoneEvents || t.status !== "done" || this.hasProcess(t)).map((t) => this.eventsFileFor(t.id, t.legacySpeechId)));
     for (const file of [...this.eventCache.keys()]) if (!keepEventFiles.has(file)) this.evictEventCache(file);
     const cardFiles = new Set(this.tasks.map((t) => this.eventsFileFor(t.id, t.legacySpeechId)));
     for (const file of [...this.cardSummaryCache.keys()]) if (!cardFiles.has(file)) this.cardSummaryCache.delete(file);
-    const pruneByCard = (c: { keys(): IterableIterator<string>; delete(k: string): boolean }) => {
-      for (const k of [...c.keys()]) if (!activeIds.has(k)) c.delete(k);
-    };
-    pruneByCard(this.terminalUser);
-    pruneByCard(this.linkFailed);
-    pruneByCard(this.hooksChecked);
-    pruneByCard(this.published);
-    pruneByCard(this.projected);
-    pruneByCard(this.cardRevs);
-    pruneByCard(this.activitySummaryCache);
-    pruneByCard(this.heardAt);
-    pruneByCard(this.codexConfigured);
-    pruneByCard(this.governedText);
-    pruneByCard(this.submissionCurrent);
-    pruneByCard(this.freedAt);
-    pruneByCard(this.located);
-    pruneByCard(this.applied);
-    pruneByCard(this.held);
-    pruneByCard(this.commandsSeen);
-    pruneByCard(this.continuations);
-    pruneByCard(this.promptMessages);
-    pruneByCard(this.startContext);
-    pruneByCard(this.noteStartContext);
-    pruneByCard(this.unconfirmed);
-    pruneByCard(this.launched);
-    pruneByCard(this.lastRequestAt);
-    pruneByCard(this.muted);
-    pruneByCard(this.headlessStartedAt);
-    pruneByCard(this.unconfirmedHeadless);
-    pruneByCard(this.noticeRetry);
-    pruneByCard(this.pausedSteps);
-    pruneByCard(this.stepRuns);
-    pruneByCard(this.workCache);
-    pruneByCard(this.notInMainCount);
-    pruneByCard(this.codexPanelRuns);
-    pruneByCard(this.stopped);
-    pruneByCard(this.mailSignals);
-    pruneByCard(this.closing);
-    pruneByCard(this.doneSettled);
-    pruneByCard(this.settledAgents);
-    pruneByCard(this.settledRollouts);
-    pruneByCard(this.dirtyEventIds);
+    for (const c of this.cardKeyedCaches) for (const k of [...c.keys()]) if (!activeIds.has(k)) c.delete(k);
     for (const [id, timer] of [...this.typingTimers]) if (!activeIds.has(id)) { clearTimeout(timer); this.typingTimers.delete(id); }
-    for (const k of [...this.terminalSeen.keys()]) {
-      const [a, b] = k.split(":");
-      if (!activeIds.has(a) || !activeIds.has(b)) this.terminalSeen.delete(k);
-    }
+    for (const k of [...this.terminalSeen.keys()]) { const [a, b] = k.split(":"); if (!activeIds.has(a) || !activeIds.has(b)) this.terminalSeen.delete(k); }
     for (const sid of [...this.namedThreads.keys()]) if (!activeSessions.has(sid)) this.namedThreads.delete(sid);
     for (const sid of [...this.panelTurns.keys()]) if (!activeSessions.has(sid)) this.panelTurns.delete(sid);
     for (const [sid, at] of [...this.ending]) if (now - at > 15_000 || !activeSessions.has(sid)) this.ending.delete(sid);
     let prunedStopped = false;
     for (const [k, at] of [...this.stoppedSessions]) if (now - at > 3_600_000) { this.stoppedSessions.delete(k); prunedStopped = true; }
     if (prunedStopped) this.saveStoppedSessions();
-    for (const k of [...this.fableSeen]) {
-      const sep = k.lastIndexOf(":");
-      const cardId = sep > 0 ? k.slice(0, sep) : k;
-      const ts = sep > 0 ? Number(k.slice(sep + 1)) : 0;
-      if (!activeIds.has(cardId) || !Number.isFinite(ts) || now - ts > 120_000) this.fableSeen.delete(k);
+    for (const [set, ttl] of [[this.fableSeen, 120_000], [this.recordedLimitEvents, 600_000]] as const) {
+      for (const k of [...set]) {
+        const sep = k.lastIndexOf(":"), cardId = sep > 0 ? k.slice(0, sep) : k, ts = sep > 0 ? Number(k.slice(sep + 1)) : 0;
+        if (!activeIds.has(cardId) || !Number.isFinite(ts) || now - ts > ttl) set.delete(k);
+      }
     }
-    for (const k of [...this.recordedLimitEvents]) {
-      const sep = k.lastIndexOf(":");
-      const cardId = sep > 0 ? k.slice(0, sep) : k;
-      const ts = sep > 0 ? Number(k.slice(sep + 1)) : 0;
-      if (!activeIds.has(cardId) || !Number.isFinite(ts) || now - ts > 600_000) this.recordedLimitEvents.delete(k);
+    if (this.owned && now - this.lastArtifactPruneAt >= 6 * 3_600_000) {
+      this.lastArtifactPruneAt = now;
+      try { pruneBoardArtifacts(this.dir, this.tasks, this.retentionDoneDays(), now); } catch { /* best-effort retention pruning */ }
     }
   }
+
+  private lastArtifactPruneAt = 0;
 
   /**
    * Parsed events files, kept as a bounded LRU until the file's identity, size or modification time changes. Finding 13 (5 December
@@ -5362,28 +5631,28 @@ export class Board implements vscode.Disposable {
     let sig = this.passSig(file);
     if (task.provider === "codex") {
       sig += `|${confirmedCodexThread(task) ?? ""}|${task.codexEditor ? 1 : 0}|${this.codexPanelStarts.has(task.id) ? 1 : 0}|${task.sessionId ?? ""}`;
+    } else if (!task.provider && task.sessionId) {
+      sig += `|claude:${task.sessionId}`;
     }
     return sig;
   }
   /** Returns the cached CardEventSummary for `task`, building it in one single pass over events on miss and evicting Done cards' raw HookEvent[]. */
   private cardSummary(task: Task): CardEventSummary {
-    if (this.events !== Board.prototype.events) return buildCardSummary(this.events(task.id), "override");
+    const ownSessionId = !task.provider ? task.sessionId : undefined;
+    if (this.events !== Board.prototype.events) return buildCardSummary(this.events(task.id), "override", ownSessionId);
     const file = this.eventsFile(task.id);
     const sig = this.summarySig(task, file);
     const doneIdle = task.status === "done" && !this.hasProcess(task);
     const hit = this.cardSummaryCache.get(file);
     if (hit?.sig === sig) {
-      this.cardSummaryCache.delete(file); // touch LRU
-      this.cardSummaryCache.set(file, hit);
+      lruPut(this.cardSummaryCache, file, hit, Board.SUMMARY_CACHE_MAX);
       if (doneIdle && this.eventCache.has(file)) this.evictEventCache(file);
       return hit;
     }
     const events = this.eventsCached(task.id, false, !doneIdle);
-    const summary = buildCardSummary(events, sig);
+    const summary = buildCardSummary(events, sig, ownSessionId);
     if (doneIdle) this.evictEventCache(file); // immediately release raw HookEvent[] for Done cards once summary is captured
-    this.cardSummaryCache.delete(file);
-    this.cardSummaryCache.set(file, summary);
-    if (this.cardSummaryCache.size > Board.SUMMARY_CACHE_MAX) this.cardSummaryCache.delete(this.cardSummaryCache.keys().next().value!);
+    lruPut(this.cardSummaryCache, file, summary, Board.SUMMARY_CACHE_MAX);
     return summary;
   }
   /** Extra per-card derived memoization on CardEventSummary for rare variants (e.g. replyCap=Infinity or finishAsked.resume filtering). */
@@ -5521,7 +5790,7 @@ export class Board implements vscode.Disposable {
     const same = JSON.stringify(task.closingProcesses ?? []) === JSON.stringify(next ?? []);
     if (same) return;
     task.closingProcesses = next;
-    if (!this.disposed && this.owned && this.isOwner() && this.get(task.id) === task) {
+    if (this.ownCard(task)) {
       try { this.save(); } catch { /* ownership changed */ }
     }
   }
@@ -5716,7 +5985,9 @@ export class Board implements vscode.Disposable {
     }
     if (!task.worktree) return out;
     const here = (dir?: string) => !!dir && sessionsMod().inside(task.worktree!, dir);
-    const sharing = this.tasks.filter((t) => t.id !== task.id && t.status !== "done" && here(t.worktree) && this.live().includes(t.id));
+    const candidates = this.tasks.filter((t) => t.id !== task.id && t.status !== "done" && here(t.worktree));
+    const liveIds = candidates.length ? new Set(this.live()) : undefined;
+    const sharing = candidates.filter((t) => liveIds?.has(t.id));
     for (const t of sharing) out.push({ what: `the session of "${t.title}"`, owner: t.id, state: "open" });
     for (const s of this.external.values()) {
       if (s.sessionId === task.sessionId || !here(s.cwd) || sharing.some((t) => t.sessionId === s.sessionId)) continue;
@@ -5766,8 +6037,11 @@ export class Board implements vscode.Disposable {
         const why = whySpared(holder);
         return { holder, why: why ? `${why}, which Finish does not end` : refused.has(holder.pid) ? `it would not end: ${refused.get(holder.pid)}` : "it started while the others were being ended" };
       });
-      out.watched = scan.unreadable === 0 && !(scan.skipped && scan.skipped > 0) && scan.holders.length > 0 && scan.holders.every((h) => !!h.watching && !!whySpared(h));
-    } catch (e) { out.error = e instanceof Error ? e.message : String(e); }
+      // Not scan.unreadable: Windows never lets a user's process read the system's and protected processes (about 120 of them on
+      // 10 December 2026), so requiring none made this never true and brought back card 6b0ece's kept folder (card aa93c2). One
+      // of those holding the folder only makes the delete fail with an error, after lateWork has confirmed the work landed.
+      out.watched = !(scan.skipped && scan.skipped > 0) && scan.holders.length > 0 && scan.holders.every((h) => !!h.watching && !!whySpared(h));
+    } catch (e) { out.error = errMsg(e); }
     if (out.ended.length) {
       this.freedAt.set(task.id, Date.now());
       try { this.noteEvent(task.id, "FolderFreed", holdersMod().endedText(out.ended)); } catch { /* the event is a record, never a blocker */ }
@@ -5837,7 +6111,7 @@ export class Board implements vscode.Disposable {
     let pruned = false;
     if (left.length && task.provider === "codex" && task.worktree === folder && fs.realpathSync(folder) === expected) {
       try { pruned = await this.pruneCodexThread(task); if (pruned) left = await linuxHoldersMod().linuxCwdHolders(folder); }
-      catch (e) { throw new Error(`Process ${left[0].pid} held the worktree. ${(e as Error).message}`); }
+      catch (e) { throw new Error(`Process ${left[0].pid} held the worktree. ${errMsg(e)}`); }
     }
     if (left.length) throw new Error(`Process ${left[0].pid} still has its working directory in the task worktree. Wait for it to leave or exit, then press Finish again.`);
     return pruned;
@@ -5884,7 +6158,7 @@ export class Board implements vscode.Disposable {
     // Every route to a removal passes here: what still has the folder open is ended, and confirmed gone, before the folder is touched.
     let freed = await this.endHolders(task);
     try { if (!await gate.releaseCwd?.()) await this.pruneCodexThread(task); }
-    catch (e) { await keep(e instanceof Error ? e.message : String(e)); }
+    catch (e) { await keep(errMsg(e)); }
     // Something still has the folder open (Windows). A folder just written to can be held for a moment by a scanner or a git of
     // this Finish's own, which the delete below has always outwaited (about 4 s, git.ts), so this waits as long, and reads the
     // processes once more on the way: one may have opened the folder since. A folder that only programs Finish never ends still
@@ -5899,10 +6173,7 @@ export class Board implements vscode.Disposable {
     }
     if (freed.watched) try { this.noteEvent(task.id, "FolderFreed", holdersMod().watchedText(freed.left.map((l) => l.holder))); } catch { /* the event is a record, never a blocker */ }
     // The folder again, after the waits and right before it goes: what a writer left there since the last look must not go with it.
-    if (fs.existsSync(worktree) && !finishMod().checkedOut(worktree)) {
-      const files = leftoverFiles(worktree);
-      if (files.length) throw new Error(`Its leftover folder ${worktree} still holds files: ${files.join(", ")}${files.length >= 10 ? " …" : ""}. Move what you want to keep, then Finish again, or Discard.`);
-    }
+    this.checkLeftoverFolder(worktree);
     const late = await finishMod().lateWork(this.repo, worktree, task.branch, gate.landed, gate.result?.sha ?? task.cleanup?.sha);
     if (late) await keep(late);
     // Final hold check after lateWork's git calls: if something opened the folder meanwhile, keep the worktree whole before discardWorktree strips .git.
@@ -5936,52 +6207,31 @@ export class Board implements vscode.Disposable {
     return run;
   }
   private async releaseCardHelpersNow(task: Task, opts: HelperReleaseOptions): Promise<HelperReleaseResult> {
-    const limits = opts.limits ?? this.helperReleaseLimits;
-    const ended: string[] = [];
-    // Waiting-for-approval is active work: an idle/non-forced release never reaps it.
+    const limits = opts.limits ?? this.helperReleaseLimits, ended: string[] = [];
     if (!opts.force && this.isWaitingForApproval(task)) return { released: false, ended };
-
-    // Capture PID + creation time before closing so exit verification never depends on a bare PID.
     await this.noteClosingNow(task);
     this.rememberLinuxChildren(task);
-    const otherPids = this.otherCardPids(task.id);
-    const errors: string[] = [];
+    const otherPids = this.otherCardPids(task.id), errors: string[] = [];
+    const panel = this.panelOf(task), record = task.providerPanel;
 
-    // 1. Stop card-owned sessions via supported per-card close/stop APIs and await acknowledgements where supported.
     if (this.panelLive(task)) {
-      const panel = this.panelOf(task), record = task.providerPanel!;
-      let stoppedOk = false;
-      if (panel?.stop && record.conversation) {
-        try { await panel.stop(record.conversation); ended.push(`stopped ${record.name} conversation`); stoppedOk = true; }
-        catch (e) { errors.push(`could not stop ${record.name} conversation: ${e instanceof Error ? e.message : String(e)}`); }
-      } else {
-        stoppedOk = true;
+      let stoppedOk = true;
+      if (panel?.stop && record?.conversation) {
+        try { await panel.stop(record.conversation); ended.push(`stopped ${record.name} conversation`); }
+        catch (e) { stoppedOk = false; errors.push(`could not stop ${record.name} conversation: ${errMsg(e)}`); }
       }
-      if (stoppedOk && !this.disposed && this.owned && this.isOwner() && this.get(task.id) === task) {
-        if (record.drives) this.update(task, { status: "review", interrupted: true }, undefined, true);
-        else this.update(task, { status: "review" });
-      }
+      if (stoppedOk && record && this.ownCard(task)) this.update(task, record.drives ? { status: "review", interrupted: true } : { status: "review" }, undefined, !!record.drives);
     } else if (this.codexPanelStarts.has(task.id) || this.panelControlsCard(task) || this.codexPanelRuns.has(task.id)) {
-      try {
-        const ack = this.stop(task, true);
-        if (ack) await ack;
-        ended.push("stopped Codex panel turn");
-      } catch (e) {
-        const msg = e instanceof Error ? e.message : String(e);
-        if (!/no active turn/i.test(msg)) errors.push(msg);
-      }
+      try { const ack = this.stop(task, true); if (ack) await ack; ended.push("stopped Codex panel turn"); }
+      catch (e) { const msg = errMsg(e); if (!/no active turn/i.test(msg)) errors.push(msg); }
     } else if (this._cardTerminals?.has(task.id)) {
-      const exited = await this._cardTerminals.stopAndWait(task.id, limits.closeMs);
-      if (exited) ended.push("stopped card terminal");
+      if (await this._cardTerminals.stopAndWait(task.id, limits.closeMs)) ended.push("stopped card terminal");
       else errors.push("its card terminal did not exit in time");
     } else if (this.terminal(task) || this.codexRuns.has(task.id)) {
       this.stop(task);
       ended.push("stopped card session");
     } else if (opts.reason !== "shutdown" && task.sessionId && this.external.has(task.sessionId)) {
-      // Never kill an external session owned by another window on shutdown; for Stop/Cancel/Delete, verify PID + start first.
-      if (opts.closeTab) {
-        try { await opts.closeTab(task); } catch (e) { errors.push(e instanceof Error ? e.message : String(e)); }
-      }
+      if (opts.closeTab) try { await opts.closeTab(task); } catch (e) { errors.push(errMsg(e)); }
       this.rescan();
       if (this.external.has(task.sessionId)) {
         const outcome = await this.endIdleSession(task, { allowWaiting: !!opts.force });
@@ -5990,29 +6240,18 @@ export class Board implements vscode.Disposable {
         else if (outcome === "waiting") return { released: false, ended };
       }
     }
-    if ((opts.reason === "delete" || opts.reason === "cancel") && task.providerPanel?.conversation && !task.cardTerminalStarted && task.worktree) {
-      const panel = this.panelOf(task), record = task.providerPanel;
-      if (panel?.close) {
-        try { await panel.close(record.conversation!, task.worktree, limits.closeMs); ended.push(`closed ${record.name} conversation`); }
-        catch (e) { errors.push(`could not close ${record.name} conversation: ${e instanceof Error ? e.message : String(e)}`); }
-      }
+    if ((opts.reason === "delete" || opts.reason === "cancel") && record?.conversation && !task.cardTerminalStarted && task.worktree && panel?.close) {
+      try { await panel.close(record.conversation, task.worktree, limits.closeMs); ended.push(`closed ${record.name} conversation`); }
+      catch (e) { errors.push(`could not close ${record.name} conversation: ${errMsg(e)}`); }
     }
+    if (opts.stopChecks) this.checks.stop(task);
 
-    if (opts.stopChecks) {
-      this.checks.stop(task);
-    }
-
-    // 2. Await exit of this card's own writers (never waiting on another card's session).
     const ownWriters = async () => (await this.writersOf(task)).filter((w) => w.owner === task.id && w.state !== "closed");
     let left = await ownWriters();
-    for (const start = Date.now(); left.length && Date.now() - start < limits.closeMs; ) {
-      if (this.disposed) break;
+    for (const start = Date.now(); left.length && Date.now() - start < limits.closeMs && !this.disposed; left = await ownWriters()) {
       await sleep(limits.pollMs);
       this.rescan();
-      left = await ownWriters();
     }
-
-    // 3. Release card-owned worktree helpers when requested and no other card shares the worktree.
     const allWriters = await this.writersOf(task);
     const sharedByOther = allWriters.some((w) => w.owner !== task.id && w.owner !== "unknown" && w.state !== "closed");
     if (opts.releaseHolders && !sharedByOther && task.worktree && fs.existsSync(task.worktree) && !task.adopted
@@ -6021,48 +6260,35 @@ export class Board implements vscode.Disposable {
         const freed = await this.endHolders(task, false, otherPids);
         if (freed.ended.length) ended.push(holdersMod().endedText(freed.ended));
         if (freed.error) errors.push(freed.error);
-        for (const l of freed.left) {
-          if (!l.why.endsWith("which Finish does not end")) errors.push(`${l.holder.name || `process ${l.holder.pid}`}: ${l.why}`);
-        }
+        for (const l of freed.left) if (!l.why.endsWith("which Finish does not end")) errors.push(`${l.holder.name || `process ${l.holder.pid}`}: ${l.why}`);
       } else if (process.platform === "linux") {
         try {
-          const cwdLeft = await linuxHoldersMod().linuxCwdHolders(task.worktree);
-          const ownOnly = cwdLeft.filter((h) => !otherPids.has(h.pid));
+          const ownOnly = (await linuxHoldersMod().linuxCwdHolders(task.worktree)).filter((h) => !otherPids.has(h.pid));
           if (ownOnly.length) {
             const thread = task.provider === "codex" ? confirmedCodexThread(task) ?? task.sessionId : undefined;
             const killed = await linuxHoldersMod().endLinuxHelpers(this.repo, task.worktree, task.id, thread, ownOnly, this.linuxChildren.get(task));
             if (killed.length) ended.push(holdersMod().endedText(killed));
           }
-        } catch (e) { errors.push(e instanceof Error ? e.message : String(e)); }
+        } catch (e) { errors.push(errMsg(e)); }
       }
       if (!left.length && task.provider === "codex" && task.sessionId) {
-        try { if (await this.pruneCodexThread(task)) ended.push("pruned Codex thread helpers"); }
-        catch (e) { errors.push(e instanceof Error ? e.message : String(e)); }
+        try { if (await this.pruneCodexThread(task)) ended.push("pruned Codex thread helpers"); } catch (e) { errors.push(errMsg(e)); }
       }
       left = await ownWriters();
     }
-
     if (!left.length && !errors.length) {
-      if (task.cleanup?.into === "helper-cleanup" && !this.disposed && this.owned && this.isOwner() && this.get(task.id) === task) {
-        this.update(task, { cleanupPending: undefined, cleanup: undefined, closingProcesses: undefined });
-      }
+      if (task.cleanup?.into === "helper-cleanup" && this.ownCard(task)) this.update(task, { cleanupPending: undefined, cleanup: undefined, closingProcesses: undefined });
       return { released: true, ended };
     }
-
-    const whyParts: string[] = [];
-    if (left.length) {
-      const verdict = finishMod().releaseVerdict(left, task.id, limits.closeMs);
-      whyParts.push("refuse" in verdict ? verdict.refuse : `${left.map((w) => w.what).join(", ")} had not ended.`);
-    }
-    if (errors.length) whyParts.push(errors.join("; "));
+    const verdict = left.length ? finishMod().releaseVerdict(left, task.id, limits.closeMs) : undefined;
+    const whyParts = [
+      ...(verdict ? ["refuse" in verdict ? verdict.refuse : `${left.map((w) => w.what).join(", ")} had not ended.`] : []),
+      ...(errors.length ? [errors.join("; ")] : []),
+    ];
     const why = whyParts.join(" ").trim() || "helper release could not be confirmed.";
-    const record: CleanupRecord = task.cleanup?.sha
-      ? { ...task.cleanup, at: new Date().toISOString(), why, holders: left }
-      : { sha: "", into: "helper-cleanup", at: new Date().toISOString(), why, holders: left };
-    if (!this.disposed && this.owned && this.isOwner() && this.get(task.id) === task) {
-      this.update(task, { cleanupPending: true, cleanup: record, transcript: this.transcriptOf(task) });
-    }
-    return { released: false, ended, pending: record };
+    const recordOut: CleanupRecord = { ...(task.cleanup?.sha ? task.cleanup : { sha: "", into: "helper-cleanup" as const }), at: new Date().toISOString(), why, holders: left };
+    if (this.ownCard(task)) this.update(task, { cleanupPending: true, cleanup: recordOut, transcript: this.transcriptOf(task) });
+    return { released: false, ended, pending: recordOut };
   }
 
   /** M-02: Cancel a card cleanly: stop checks, await card-owned helper release, preserve transcript/ownership, mark cancelled. */
@@ -6094,7 +6320,8 @@ export class Board implements vscode.Disposable {
   /** Finish removes the card's worktree, once its writers have closed (releaseWriters); a folder something still holds says how to retry. */
   private async removeWorktree(task: Task, gate: WorktreeGate = {}, assertOwner?: () => void): Promise<void> {
     // A card the board runs keeps its session live in its card terminal (the user, 8 December 2026): it is ended, and its process gone, first.
-    if (task.provider !== "grok" && task.provider !== "antigravity" && task.cardTerminal && this.unattended(task) && this._cardTerminals?.has(task.id)) {
+    if (task.cardTerminal && this.unattended(task) && this._cardTerminals?.has(task.id)) {
+      this.managedProviderTerminals.delete(task.id);
       if (task.sessionId) this.ending.set(task.sessionId, Date.now());
       await this._cardTerminals.stopAndWait(task.id, (gate.limits ?? this.releaseLimits).closeMs);
     }
@@ -6106,9 +6333,10 @@ export class Board implements vscode.Disposable {
       // A merged card's folder in use is only cleanup left: Finish again deletes it (CleanupBlocked); persist a CleanupRecord too so reload surfaces it (M-02).
       if (task.merged && (BUSY.has(e.code ?? "") || /used by worktree/i.test(e.message ?? ""))) {
         const partial = !finishMod().checkedOut(task.worktree!) && leftoverFiles(task.worktree!).length > 0;
+        const detail = e.code ?? (e.message || "git worktree");
         const why = partial
-          ? `only its temporary folder ${task.worktree} could not be deleted because something still uses it; git already detached the checkout while files remained inside (${e.code}).`
-          : `only its temporary folder ${task.worktree} could not be deleted because something still uses it (${e.code}).`;
+          ? `only its temporary folder ${task.worktree} could not be deleted because something still uses it; git already detached the checkout while files remained inside (${detail}).`
+          : `only its temporary folder ${task.worktree} could not be deleted because something still uses it (${detail}).`;
         const known = gate.result ?? (task.cleanup?.sha ? { sha: task.cleanup.sha, into: task.cleanup.into } : undefined);
         const record: CleanupRecord = {
           sha: known?.sha ?? "", into: known?.into ?? "the target", at: new Date().toISOString(), why,
@@ -6116,8 +6344,8 @@ export class Board implements vscode.Disposable {
         };
         this.update(task, { cleanupPending: true, cleanup: record, transcript: this.transcriptOf(task) });
         throw new CleanupBlocked(partial
-          ? `only its temporary folder ${task.worktree} could not be deleted because something still uses it; git already detached the checkout while files remained inside. Close what uses it, then use Discard (or delete the folder and press Finish again). (${e.code})`
-          : `only its temporary folder ${task.worktree} could not be deleted because something still uses it, often a tool the session started (for a Codex editor session, that window's Codex helpers). Close it, then press Finish again: that only deletes the folder. (${e.code})`);
+          ? `only its temporary folder ${task.worktree} could not be deleted because something still uses it; git already detached the checkout while files remained inside. Close what uses it, then use Discard (or delete the folder and press Finish again). (${detail})`
+          : `only its temporary folder ${task.worktree} could not be deleted because something still uses it, often a tool the session started (for a Codex editor session, that window's Codex helpers). Close it, then press Finish again: that only deletes the folder. (${detail})`);
       }
       throw Object.assign(new Error(`${e.message}${e.code === "EPERM" || e.code === "EBUSY" ? ". Close whatever is using the folder, then use Discard" : ""}`), { code: e.code });
     });
@@ -6137,7 +6365,7 @@ export class Board implements vscode.Disposable {
   /** Deleted with the card's worktree or the card; a folder something still holds is left for the next Finish or Delete. */
   private dropCardTemp(task: Task) {
     try { fs.rmSync(path.join(this.dir, "tmp", task.id), { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }); } catch { /* in use on Windows */ }
-    this.dropStrictLaunchKey(this.strictArgsFile(task.id));
+    this.dropStrictLaunchKey(this.strictArgsFile(task));
     if (task.sessionId && !this.tasks.some((t) => t !== task && t.id !== task.id && t.sessionId === task.sessionId)) {
       const file = this.launchFile(task.sessionId);
       if (path.dirname(path.resolve(file)) === path.resolve(path.join(this.dir, "launch"))) {
@@ -6150,7 +6378,7 @@ export class Board implements vscode.Disposable {
   transcriptOf(task: Task): string | undefined {
     // Codex's hooks name its rollout file (transcript_path); a found Codex session stored it when adopted.
     // A session whose hooks did not name it is found by its thread id, once Codex's SessionStart gave the card that id.
-    if (task.provider === "grok" || task.provider === "antigravity") return undefined;
+    if (isAcp(task.provider)) return undefined;
     if (task.provider === "codex") {
       if (task.transcript != null) return task.transcript;
       const summary = this.cardSummary(task);
@@ -6159,6 +6387,45 @@ export class Board implements vscode.Disposable {
     }
     if (!task.sessionId) return task.transcript;
     return this.claudePlaces(task).file;
+  }
+
+  /** Read-only conversation view from saved `.jsonl` transcripts or `.entomatical/events/<id>.jsonl` without spawning sessions. */
+  transcriptViewOf(task: Task): import("./sessions").TranscriptView {
+    let transcriptFile = this.transcriptOf(task) ?? task.transcript;
+    if (task.provider === "codex" && task.sessionId && (!transcriptFile || !fs.existsSync(transcriptFile))) {
+      transcriptFile = codexMod().archivedRolloutFor(task.sessionId) ?? transcriptFile;
+    }
+    const eventsFile = this.eventsFileFor(task.id, task.legacySpeechId);
+    let exchanges: Exchange[] | undefined;
+    if (task.provider === "codex" && transcriptFile && fs.existsSync(transcriptFile)) {
+      try { exchanges = codexMod().readRollout(transcriptFile)?.exchanges; } catch { exchanges = undefined; }
+    } else if (task.provider === "antigravity" && !fs.existsSync(eventsFile)) {
+      const ref = this.agyConversationOf(task);
+      if (ref) {
+        try {
+          const evs = agyStoreMod().agyConversationEvents(ref.store, ref.conv, this.agyHome);
+          const built: Exchange[] = [];
+          for (const ev of evs) {
+            if (ev.hook_event_name === "UserPromptSubmit" && ev.prompt?.trim()) built.push({ text: ev.prompt.trim() });
+            else if (ev.hook_event_name === "Stop" && ev.last_assistant_message?.trim()) {
+              const last = built[built.length - 1];
+              if (last && !last.reply) last.reply = ev.last_assistant_message.trim();
+              else if (!last) built.push({ text: "(turn)", reply: ev.last_assistant_message.trim() });
+            }
+          }
+          if (built.length) exchanges = built;
+        } catch { /* fallback below */ }
+      }
+    }
+    return sessionsMod().formatReadOnlyTranscript({
+      title: task.title,
+      id: task.id,
+      provider: task.provider,
+      status: task.status,
+      transcriptFile,
+      eventsFile,
+      exchanges,
+    });
   }
 
   /** claudePlaces' last answer per card: `at` when it was last confirmed, `generation` the sessionPlaces listing it used, `pass` the readPass token for misses. */
@@ -6224,11 +6491,68 @@ export class Board implements vscode.Disposable {
   }
   private readonly settledAgents = new Map<string, { key: string; at: number; agents: Subagent[] }>();
   private static readonly SETTLED_AGENTS_MS = 30_000;
+
+  /** Native subagents observed for Claude, Codex, Grok, and Antigravity appear as folded read-only child cards (F13, F211). */
+  nativeSubagentCardsOf(task: Task, agents?: readonly Subagent[]) {
+    const observed = agents ?? this.subagentsOf(task);
+    if (!observed.length) return [];
+    const cardProvider = task.provider ?? ("claude" as const);
+    const lifetime = typeof this.summarize === "function" ? this.summarize(task, "nativeAgentLifetimes", events => {
+      const first = new Map<string, number>();
+      const ended = new Map<string, "review" | "done">();
+      const parent = new Map<string, string>();
+      let sessionBoundary = 0;
+      for (const e of events) {
+        const id = e.agent_id;
+        if (typeof id === "string" && e.hook_event_name === "PostToolUse" && e.tool_name === "Agent") {
+          const child = e.agent as { id?: string } | undefined;
+          if (typeof child?.id === "string") parent.set(child.id, id);
+        }
+        if (typeof id !== "string") {
+          if (e.hook_event_name === "SessionEnd" || (e.hook_event_name === "SessionStart" && e.source !== "compact")) sessionBoundary = e.t;
+          continue;
+        }
+        if (!first.has(id)) first.set(id, e.t);
+        if (e.hook_event_name === "SubagentStart" || e.subagent_continues === true) ended.delete(id);
+        if (e.hook_event_name === "StopFailure") ended.set(id, "review");
+        if (e.hook_event_name === "Stop" && !ended.has(id)) ended.set(id, "done");
+      }
+      return { first, ended, parent, sessionBoundary };
+    }) : { first: new Map<string, number>(), ended: new Map<string, "review" | "done">(), parent: new Map<string, string>(), sessionBoundary: 0 };
+    const ids = new Set(observed.map(a => a.id));
+    const cardId = (id: string) => `native-${task.id}-${id}`;
+    return observed.map(agent => {
+      const ending = lifetime.ended.get(agent.id);
+      const parent = agent.parentId ?? lifetime.parent.get(agent.id);
+      const stopped = task.ended || task.interrupted || task.cancelled
+        || agent.updated < lifetime.sessionBoundary || (task.status === "review" && Date.now() - agent.updated >= 15 * 60_000);
+      // A subagent card has no buttons: under a Done parent, Review would hold it there for good.
+      const status = task.status === "done" ? "done" : ending === "review" ? "review" : agent.done || ending === "done" ? "done" : stopped ? "review" : "running";
+      return {
+        id: cardId(agent.id), ownerCardId: task.id,
+        parentId: parent && parent !== agent.id && ids.has(parent) ? cardId(parent) : task.id,
+        title: agent.description || agent.type, status, account: task.account, provider: cardProvider,
+        model: agent.model, effort: agent.effort,
+        createdAt: new Date(lifetime.first.get(agent.id) ?? agent.updated).toISOString(),
+        updatedAt: new Date(agent.updated).toISOString(),
+        nativeSubagent: { ...agent, done: status === "done" },
+      };
+    });
+  }
+
   private subagentsNow(task: Task): Subagent[] {
     const transcript = this.transcriptOf(task);
+    const cwd = task.worktree ?? task.ranIn;
     let agents: Subagent[];
-    if (task.provider === "codex") agents = transcript ? codexMod().codexSubagents(transcript).map(agent => ({ ...agent })) : [];
-    else {
+    if (task.provider === "codex") {
+      agents = transcript ? codexMod().codexSubagents(transcript).map(agent => ({ ...agent })) : [];
+    } else if (task.provider === "antigravity") {
+      const ref = typeof this.agyConversationOf === "function" ? this.agyConversationOf(task) : undefined;
+      agents = ref ? agyStoreMod().agySubagents(ref.store, ref.conv, this.agyHome) : [];
+    } else if (task.provider === "grok") {
+      const grokHome = task.configDir || path.join(os.homedir(), ".grok");
+      agents = cwd ? acpSessionsMod().grokSubagents(grokHome, cwd, process.platform, task.sessionId) : [];
+    } else {
       // A Claude session's subagents sit beside whichever transcript was being written when each ran (claudePlaces): one agent seen
       // in several (hard links, carried copies) is the copy written last.
       const byId = new Map<string, Subagent>();
@@ -6251,20 +6575,7 @@ export class Board implements vscode.Disposable {
       : resume?.launchId
       ? this.summarize(task, `lifecycle:${resume.launchId}:${resume.before}`, (events) => {
           const map = new Map<string, HookEvent>();
-          for (const event of finishEvents(task, events)) {
-            if (typeof event.agent_id !== "string" || !["SubagentStart", "SubagentStop"].includes(event.hook_event_name || "")) continue;
-            const previous = map.get(event.agent_id);
-            const namedType = typeof event.agent_type === "string" && event.agent_type.trim() ? event.agent_type : undefined;
-            map.set(event.agent_id, {
-              ...event,
-              agent_type: namedType ?? (typeof previous?.agent_type === "string" && previous.agent_type.trim() ? previous.agent_type : event.agent_type),
-              model: typeof event.model === "string" ? event.model : previous?.model,
-              effort: typeof event.effort === "string" ? event.effort : typeof event.effort_level === "string" ? event.effort_level : previous?.effort,
-              agent_transcript_path: typeof event.agent_transcript_path === "string" ? event.agent_transcript_path : previous?.agent_transcript_path,
-              last_assistant_message: typeof event.last_assistant_message === "string" ? event.last_assistant_message
-                : event.hook_event_name === "SubagentStop" ? previous?.last_assistant_message : undefined,
-            });
-          }
+          for (const event of finishEvents(task, events)) mergeSubagentLifecycle(map, event);
           return map as ReadonlyMap<string, HookEvent>;
         })
       : this.cardSummary(task).lifecycleRaw;
@@ -6285,7 +6596,7 @@ export class Board implements vscode.Disposable {
       // Prompt-suggestion helpers carry agent_type "" and no readable transcript (their stop names a file that never exists). They are not subagents.
       if (!agent && blankType) continue;
       if (!agent) { agent = { id, type: "agent", description: "", done: false, steps: 0, doing: "Awaiting transcript", updated: event.t, known: false }; agents.push(agent); byId.set(id, agent); }
-      agent.done = event.hook_event_name === "SubagentStop"; agent.lifecycle = "hook";
+      agent.done = event.hook_event_name === "SubagentStop" && event.subagent_continues !== true; agent.lifecycle = "hook";
       if (typeof event.agent_type === "string" && event.agent_type.trim()) agent.type = event.agent_type;
       if (!agent.model && typeof event.model === "string") agent.model = event.model;
       if (typeof event.effort === "string") agent.effort = event.effort;
@@ -6319,15 +6630,28 @@ export class Board implements vscode.Disposable {
     return r ? { exchanges: r.exchanges, lastReply: r.lastReply, editorStatus: codexMod().rolloutStatus(r), stoppedTurns: r.turns, turnRunning: r.turn === "running" } : undefined;
   }
 
-  /** First line of Claude's latest answer: from the Stop hook for board tasks, else from the transcript. */
+  /** First line of Claude's or Antigravity's latest answer: from Stop events, transcript, or Antigravity store. */
   lastReply(task: Task): string | undefined {
     const summary = this.cardSummary(task);
-    if ((task.provider === "grok" || task.provider === "antigravity") && summary.lastTurnEvent !== "Stop") return undefined;
-    // A session resumed outside the card (its hooks went elsewhere) answered after the card's last Stop: its transcript has the reply.
-    if (summary.lastStop && !this.outsidePrompts(task, summary.promptsBare).lastIsOutside) return summary.lastStop.line;
+    if (task.provider === "grok" && summary.lastTurnEvent !== "Stop") return undefined;
+    if (summary.lastStop && (task.provider === "antigravity" || !this.outsidePrompts(task, summary.promptsBare).lastIsOutside)) return summary.lastStop.line;
+    if (task.provider === "antigravity") {
+      const ref = typeof this.agyConversationOf === "function" ? this.agyConversationOf(task) : undefined;
+      if (!ref || agyStoreMod().agyConversationRunning(ref.store, ref.conv, this.agyHome) === true) return undefined;
+      const msg = agyStoreMod().agySinceLastPrompt(ref.store, ref.conv, this.agyHome)?.output
+        ?? agyStoreMod().agyLastAssistantMessage(ref.store, ref.conv, this.agyHome);
+      return msg ? msg.trim().split("\n")[0].slice(0, 160) : undefined;
+    }
     const transcript = this.transcriptOf(task);
     if (!transcript) return undefined;
     return task.provider === "codex" ? this.codexRolloutSummary(task, transcript)?.lastReply?.trim().split("\n")[0].slice(0, 160) : sessionsMod().lastAssistantText(transcript);
+  }
+
+  /** Only ACP cards produce a partial reply. The event summary already holds its capped text. */
+  partialReplyOf(task: Task): Exchange | undefined {
+    if (task.status === "done" || (task.provider !== "grok" && task.provider !== "antigravity") || task.transcript) return undefined;
+    const last = this.cardSummary(task).promptsCapped.at(-1);
+    return last?.replyStatus === "partial" ? last : undefined;
   }
 
   /** Every prompt the session received (from the board or typed in the terminal), each with the answer it got; the first prompt before it starts. */
@@ -6374,7 +6698,7 @@ export class Board implements vscode.Disposable {
         else {
           const paragraphs = text.split(/\r?\n\r?\n/);
           paragraphs.shift();
-          while (paragraphs.length && /^(?:Run instructions: allowed: .+; denied: .+\. External sync hook opt-out: (?:on|off)\.$|You are a sub-orchestrator\. Root [\da-f]{6}'s .*delegate\.$|Governed run [\da-f]{6}: (?:at most \d+ sessions run at once|you are council member)|When you delegate, write each child's Done when as an outcome and the evidence that will demonstrate it\.|Before ending your turn, commit the deliverable in this worktree and report the evidence for each Done when condition)/.test(paragraphs[0])) paragraphs.shift();
+          while (paragraphs.length && /^(?:Run instructions: allowed: .+; denied: .+\. External sync hook opt-out: (?:on|off)\.$|You are a sub-orchestrator\. Root [\da-f]{6}'s .*(?:delegate|approval)\.$|You may open (?:Claude )?child cards with board\.js add|Read the plan’s named inputs from their approved copies|Use board_send and board_receive, or node |Governed run [\da-f]{6}: (?:at most \d+ sessions run at once|you are council member)|When you delegate, write each child's Done when as an outcome and the evidence that will demonstrate it\.|Before ending your turn, commit the deliverable in this worktree and report the evidence for each Done when condition)/.test(paragraphs[0])) paragraphs.shift();
           text = paragraphs.join("\n\n").trim();
         }
       }
@@ -6394,10 +6718,13 @@ export class Board implements vscode.Disposable {
   private hookPrompts(task: Task, replyCap: number): readonly Exchange[] {
     if (replyCap === 0) return this.cardSummary(task).promptsBare;
     if (replyCap === sessionsMod().REPLY_CAP) return this.cardSummary(task).promptsCapped;
+    const ownSessionId = !task.provider ? task.sessionId : undefined;
     return this.summarize(task, `prompts:${replyCap}`, (events) => {
+      const ownSessions = ownClaudeSessions(events, ownSessionId);
       const sent: Exchange[] = [];
       for (const e of events) {
         if (e.agent_id !== undefined) continue;
+        if (ownSessions && typeof e.session_id === "string" && !ownSessions.has(e.session_id)) continue;
         if (e.hook_event_name === "UserPromptSubmit" && typeof e.prompt === "string") sent.push({ text: sessionsMod().typedText(e.prompt) });
         else if (replyCap > 0 && e.source === "acp" && e.hook_event_name === "AcpMessageChunk" && typeof e.text === "string" && sent.length) {
           const current = sent[sent.length - 1];
@@ -6419,7 +6746,19 @@ export class Board implements vscode.Disposable {
    * transcript lacks (a <task> prompt it does not list, one not written yet) stays where it was. `outside` are the added ones, with
    * when each was written. Reads only what the transcript appended since the last call (sessions.ts transcriptTurns).
    */
-  private outsidePrompts(task: Task, sent: readonly Exchange[]): { merged: readonly Exchange[]; outside: { text: string; at: number }[]; lastIsOutside: boolean } {
+  private readonly outsideByPass = new WeakMap<object, WeakMap<Task, Map<readonly Exchange[], PromptHistory>>>();
+  private outsidePrompts(task: Task, sent: readonly Exchange[]): PromptHistory {
+    const pass = sessionsMod().passToken();
+    if (!pass || task.provider || !task.sessionId) return this.mergeOutsidePrompts(task, sent);
+    let byTask = this.outsideByPass.get(pass);
+    if (!byTask) this.outsideByPass.set(pass, byTask = new WeakMap());
+    let byPrompts = byTask.get(task);
+    if (!byPrompts) byTask.set(task, byPrompts = new Map());
+    let history = byPrompts.get(sent);
+    if (!history) byPrompts.set(sent, history = this.mergeOutsidePrompts(task, sent));
+    return history;
+  }
+  private mergeOutsidePrompts(task: Task, sent: readonly Exchange[]): PromptHistory {
     const none = { merged: sent, outside: [], lastIsOutside: false };
     if (task.provider || !task.sessionId) return none;
     const place = this.claudePlaces(task);
@@ -6465,7 +6804,12 @@ export class Board implements vscode.Disposable {
     // Not busy either: one whose own Stop or StopFailure fired with no SubagentStop (card 817bb4 has two), or one whose process a
     // later session start replaced (Stop or Esc, then Resume). A compaction keeps the process.
     const events = finishEvents(task, this.readEvents(task.id));
-    const ended = new Set(events.filter((e) => typeof e.agent_id === "string" && (e.hook_event_name === "Stop" || e.hook_event_name === "StopFailure")).map((e) => e.agent_id));
+    const ended = new Set<string>();
+    for (const e of events) {
+      if (typeof e.agent_id !== "string") continue;
+      if (e.hook_event_name === "Stop" || e.hook_event_name === "StopFailure") ended.add(e.agent_id);
+      if (e.hook_event_name === "SubagentStart" || e.subagent_continues === true) ended.delete(e.agent_id);
+    }
     const restarted = events.findLast((e) => e.hook_event_name === "SessionStart" && e.agent_id === undefined && e.source !== "compact")?.t ?? 0;
     return this.subagentsOf(task).some((a) => !a.done && !ended.has(a.id) && a.updated > restarted && Date.now() - a.updated < 15 * 60_000);
   }
@@ -6480,7 +6824,7 @@ export class Board implements vscode.Disposable {
    * own Stop lists what is left, so only the session's latest Stop counts, and only while its process lives. Heard from: each task's
    * output file, beside the session's scratchpad, or the Stop itself. A background subagent is busySubagents' to judge.
    */
-  private commandsLeft(task: Task): { since: number; heard: number } | undefined {
+  private commandsLeft(task: Task, observed?: readonly Subagent[]): { since: number; heard: number } | undefined {
     if (task.provider) return undefined;
     const stop = finishEvents(task, this.readEvents(task.id)).findLast((e) => e.agent_id === undefined
       && (!!eventStatus(e) || (e.hook_event_name === "SessionStart" && e.source !== "compact")));
@@ -6489,7 +6833,7 @@ export class Board implements vscode.Disposable {
     // It was there when it sent this Stop.
     if (this.hasProcess(task)) this.commandsSeen.set(task.id, Date.now());
     else if (Date.now() - Math.max(this.commandsSeen.get(task.id) ?? 0, stop.t) > 10_000) { this.commandsSeen.delete(task.id); return undefined; }
-    const agents = new Set(this.subagentsOf(task).map((a) => a.id));
+    const agents = new Set((observed ?? this.subagentsOf(task)).map((a) => a.id));
     const dir = typeof stop.scratchpad_dir === "string" ? path.join(path.dirname(stop.scratchpad_dir), "tasks") : undefined;
     let heard: number | undefined;
     // A Monitor (type "monitor") is not work under way: a Panel orchestrator's `board.js listen` runs under one for the whole session,
@@ -6505,17 +6849,17 @@ export class Board implements vscode.Disposable {
   }
 
   /**
-   * When background commands still working after the turn's Stop were last heard from; undefined when none is. Not one that has
+   * Background commands still working after the turn's Stop. Exclude one that has
    * written nothing for 30 minutes (a server left running): a test run can be silent for long (a9f62a's wrote nothing for 8.5
    * minutes), so that limit is twice the subagents' 15. And never for more than 60 minutes after the Stop, whatever it writes: a
    * watcher or a server that keeps logging must not hold the card, its plan and its "finished" notice for as long as the session lives.
    */
-  private commandsHeard(task: Task): number | undefined {
-    const left = this.commandsLeft(task), now = Date.now();
-    return left && now - left.heard < 30 * 60_000 && now - left.since < 60 * 60_000 ? left.heard : undefined;
+  private activeCommands(task: Task, observed?: readonly Subagent[]): { since: number; heard: number } | undefined {
+    const left = this.commandsLeft(task, observed), now = Date.now();
+    return left && now - left.heard < 30 * 60_000 && now - left.since < 60 * 60_000 ? left : undefined;
   }
   private busyCommands(task: Task): boolean {
-    return this.commandsHeard(task) !== undefined;
+    return this.activeCommands(task) !== undefined;
   }
 
   private recordMemoryOom(task: Task, events: HookEvent[]) {
@@ -6553,227 +6897,160 @@ export class Board implements vscode.Disposable {
     this.update(task, { doneReview: { ...r, workedAfter: true } });
   }
 
+  private handleRepeatStop(task: Task, current: HookEvent[], mainEvents: HookEvent[], s: Status | undefined, last: HookEvent | undefined): boolean {
+    const promptIdx = mainEvents.findLastIndex((e) => e.hook_event_name === "UserPromptSubmit");
+    if (task.repeatStop) {
+      const triggerLen = this.repeatStoppedLen.get(task.id);
+      const cleared = triggerLen !== undefined
+        ? mainEvents.slice(triggerLen).some((e) => e.hook_event_name === "UserPromptSubmit")
+        : promptIdx > mainEvents.findLastIndex((e) => e.hook_event_name === "PostToolUse" && e.t <= task.repeatStop!.at)
+          || (promptIdx >= 0 && mainEvents[promptIdx].t > task.repeatStop.at);
+      if (cleared) { this.repeatStoppedLen.delete(task.id); this.update(task, { repeatStop: undefined }); }
+    }
+    const threshold = this.repeatStopAfter(), promptKey = promptIdx >= 0 ? `${promptIdx}:${mainEvents[promptIdx].t}` : "initial";
+    if (!task.repeatStop && s === "running" && !task.cancelled && threshold >= 2 && this.repeatStoppedPrompt.get(task.id) !== promptKey) {
+      const hit = loopBreakerMod().repeatStopCheck(current, threshold);
+      if (hit) {
+        const at = mainEvents.findLast((e) => e.hook_event_name === "PostToolUse" && typeof e.hash === "string")?.t ?? Date.now();
+        this.repeatStoppedPrompt.set(task.id, promptKey);
+        this.repeatStoppedLen.set(task.id, mainEvents.length);
+        try { this.stop(task); } catch { /* best-effort stop */ }
+        this.update(task, { status: "needs-input", repeatStop: { at, ...hit } });
+        if (last) this.applied.set(task.id, last.t);
+        return true;
+      }
+    }
+    return !!task.repeatStop;
+  }
+
+  private evaluateReviewWait(
+    task: Task, raw: HookEvent[], cardEvents: HookEvent[], beforeEnd: HookEvent[], last: HookEvent | undefined,
+    resume: ReturnType<typeof finishResume>, liveTurn: { promptIndex?: number; terminal?: unknown } | undefined, s: Status | undefined,
+  ) {
+    const count = task.selfFinish?.eventsAtWait;
+    const recent = count !== undefined && count <= raw.length ? new Set(raw.slice(count)) : undefined;
+    const newer = beforeEnd.filter((e) => recent ? recent.has(e) : e.t > Date.parse(task.statusAt ?? task.updatedAt));
+    let human = !!task.selfFinish?.composerSubmitted;
+    let knownLaunch = !!resume && resume.before === count && resume.before <= cardEvents.length && !human;
+    const waitForStop = task.provider === "codex" && !knownLaunch && !human && !(liveTurn?.terminal && liveTurn.terminal === this.terminal(task));
+    let echo = knownLaunch ? resume?.promptHash : undefined, unknownFirstTurn = false;
+    for (const e of newer) {
+      if (e.session_id !== task.sessionId || e.agent_id !== undefined) continue;
+      if (e.hook_event_name === "SessionStart" && e.source !== "compact") {
+        const cleared = !task.provider && e.source === "clear";
+        unknownFirstTurn = !knownLaunch && !cleared;
+        if (unknownFirstTurn || task.provider !== "codex") human = false;
+        if (unknownFirstTurn || cleared) echo = undefined;
+        knownLaunch = false;
+      } else if (e.hook_event_name === "SessionEnd") {
+        human = false; knownLaunch = false; unknownFirstTurn = true;
+      } else if (e.hook_event_name === "Stop") {
+        knownLaunch = false; unknownFirstTurn = false; echo = undefined;
+      } else {
+        const text = userSubmission(e);
+        if (!text || unknownFirstTurn) continue;
+        if (!echo || councilMod().sha(text) !== echo) human = true;
+        echo = undefined;
+      }
+    }
+    const fresh = human && !!last && newer.includes(last) && (!waitForStop || last.hook_event_name === "Stop");
+    if (fresh && s === "running" && task.finishAsked && last) this.liveFinishTurn.set(task.finishAsked, { promptIndex: raw.lastIndexOf(last) });
+    return { fresh, submitted: fresh };
+  }
+
   private syncStatus(id: string, replay = false) {
     if (this.disposed || (!this.owned && !this.isOwner())) return;
     const task = this.get(id);
     if (!task || task.status === "done" || task.cancelled) return;
     const raw = this.readEvents(id);
-    // A late provider receipt can clear an acknowledgement timeout, even after a reload.
     if (task.metaLordDelivery?.state === "failed") this.reconcileMetaLordDelivery(task);
     if (process.platform === "linux") this.recordMemoryOom(task, raw);
     const cardEvents = finishEvents(task, raw);
     const replacement = clearedSession(task, cardEvents);
     if (replacement) this.update(task, { sessionId: replacement, transcript: undefined });
-    // Only the controller's hooks can resume a standing interactive Finish. Keep child activity for the ordinary busy checks.
     const finishSession = task.finishAsked && !task.controller && !task.orchestrator?.session && !task.headless ? task.sessionId : undefined;
     const resume = finishResume(task);
     const lifecycle = finishSession ? sessionBoundary(cardEvents, finishSession) : -1;
-    // An End after a valid Stop keeps that Stop. Late hooks from the ended process cannot start a new turn.
     const beforeEnd = lifecycle >= (resume?.before ?? 0) && cardEvents[lifecycle]?.hook_event_name === "SessionEnd" ? cardEvents.slice(0, lifecycle) : cardEvents;
-    const events = finishSession ? beforeEnd.filter(e => e.session_id === finishSession || e.agent_id !== undefined) : beforeEnd;
+    const events = finishSession ? beforeEnd.filter((e) => e.session_id === finishSession || e.agent_id !== undefined) : beforeEnd;
     const ready = events.findLast((e) => e.hook_event_name === "SessionStart" && e.session_id === task.sessionId);
     if (this.unconfirmedHeadless.has(id) && ready && ready.t >= (this.headlessStartedAt.get(id) ?? Infinity)) {
       this.unconfirmedHeadless.delete(id);
       this.update(task, { controller: undefined, pendingPermission: undefined, takenOver: undefined,
         ...(task.orchestrator?.session ? { orchestrator: { ...task.orchestrator, session: undefined, reboundAt: undefined } } : {}) });
     }
-    // Codex picks its own thread id; the card takes it from SessionStart, so resume, found-session matching and dismissals use the real one.
     const thread = task.provider === "codex" ? finishSession ?? codexThread(events) : undefined;
     const adopted = !!thread && thread !== task.sessionId;
     const pendingMessaging = thread ? this.codexLaunchIds.get(id) : undefined;
     if (pendingMessaging) this.codexLaunchIds.delete(id);
     if (adopted || pendingMessaging) {
-      this.update(task, {
-        ...(adopted ? { sessionId: thread } : {}),
-        ...(pendingMessaging && thread ? { codexMessaging: { launch: pendingMessaging, threadId: thread } } : {}),
-      });
+      this.update(task, { ...(adopted ? { sessionId: thread } : {}), ...(pendingMessaging && thread ? { codexMessaging: { launch: pendingMessaging, threadId: thread } } : {}) });
     }
-    // A panel start whose launch was claimed but whose session reported in after startInPanelNow stopped waiting (panelPending) takes its
-    // id as a start in time does; no other card takes a stray SessionStart (a terminal closed in its first second, an old card).
     const late = !task.provider && !task.sessionId && task.panelPending ? events.findLast((e) => e.hook_event_name === "SessionStart" && typeof e.session_id === "string")?.session_id as string | undefined : undefined;
     if (late) {
-      this.update(task, { sessionId: late, panel: true, panelPending: undefined }); // first: a window that does not own the board throws here and keeps the continuation
+      this.update(task, { sessionId: late, panel: true, panelPending: undefined });
       this.sentPrompt(task);
       this.writeLaunch(late, task, undefined, false);
     }
-    // A Claude session's hooks before its latest SessionStart are the process it replaced: a turn that ended with no Stop (Esc, No at a
-    // permission prompt) must not put a resumed card back in Running or Needs input (seen on Windows, 31 October 2026, card ba6eed).
-    // A subagent's Stop or StopFailure (agent_id; Codex's spawned agents too) ends its own turn, not the task's (seen 4 Nov 2026, card 817bb4).
     const reviewWait = doneReviewMod().terminalReviewWait(task);
     const current = (task.provider ? events : events.slice(events.findLastIndex((e) => e.hook_event_name === "SessionStart" && e.agent_id === undefined && e.source !== "compact") + 1))
       .filter((e) => e.agent_id === undefined || (!reviewWait && eventStatus(e) !== "review"));
     this.markWorkedAfterDone(task, current);
     let s = statusFromEvents(current);
-    const last = current.findLast((e) => eventStatus(e)); // the event statusFromEvents went by
-    // F185: opt-in loop circuit breaker. Pauses an active card into Needs input once per prompt/turn when consecutive identical
-    // main-session PostToolUse calls reach repeatStopAfter (>= 2); cleared on the next UserPromptSubmit, resume, or switchAccount.
-    const mainEvents = current.filter((e) => e.agent_id === undefined);
-    const promptIdx = mainEvents.findLastIndex((e) => e.hook_event_name === "UserPromptSubmit");
-    if (task.repeatStop) {
-      const triggerLen = this.repeatStoppedLen.get(task.id);
-      const clearedByPrompt = triggerLen !== undefined
-        ? mainEvents.slice(triggerLen).some((e) => e.hook_event_name === "UserPromptSubmit")
-        : promptIdx > mainEvents.findLastIndex((e) => e.hook_event_name === "PostToolUse" && e.t <= task.repeatStop!.at)
-          || (promptIdx >= 0 && mainEvents[promptIdx].t > task.repeatStop.at);
-      if (clearedByPrompt) {
-        this.repeatStoppedLen.delete(task.id);
-        this.update(task, { repeatStop: undefined });
-      }
-    }
-    const repeatThreshold = this.repeatStopAfter();
-    const repeatPromptKey = promptIdx >= 0 ? `${promptIdx}:${mainEvents[promptIdx].t}` : "initial";
-    let repeatPaused = !!task.repeatStop;
-    if (!task.repeatStop && s === "running" && !task.cancelled
-        && repeatThreshold >= 2 && this.repeatStoppedPrompt.get(task.id) !== repeatPromptKey) {
-      const hit = loopBreakerMod().repeatStopCheck(current, repeatThreshold);
-      if (hit) {
-        const lastPost = mainEvents.findLast((e) => e.hook_event_name === "PostToolUse" && typeof e.hash === "string");
-        const at = lastPost?.t ?? Date.now();
-        this.repeatStoppedPrompt.set(task.id, repeatPromptKey);
-        this.repeatStoppedLen.set(task.id, mainEvents.length);
-        try { this.stop(task); } catch { /* best-effort stop */ }
-        this.update(task, { status: "needs-input", repeatStop: { at, ...hit } });
-        if (last) this.applied.set(id, last.t);
-        repeatPaused = true;
-      }
-    }
+    const last = current.findLast((e) => eventStatus(e));
+    const repeatPaused = this.handleRepeatStop(task, current, current.filter((e) => e.agent_id === undefined), s, last);
     if (repeatPaused) s = "needs-input";
-    // A managed card's follow-up typed or resumed in its card terminal
-    // (followUpManaged): until its own events, or the old Stop, must not move the card back.
     if ((s === "review" || s === "needs-input") && this.terminal(task) && (last?.t ?? 0) < (this.headlessStartedAt.get(task.id) ?? 0)) s = undefined;
-    // An interrupted card whose session is gone (a reload, a stop): its old events cannot make it live again; only a new run can.
     if ((s === "running" || s === "needs-input") && task.interrupted && task.status === "review" && !this.terminal(task) && !(task.sessionId && this.external.has(task.sessionId)) && !this.codexRuns.has(task.id)) s = undefined;
     const mark = this.applied.get(id) ?? 0;
-    // A watcher can wake for a note and see the same Stop. Use the saved event count even for hooks in the same millisecond.
-    // Earlier versions recorded only when the card entered the column.
+    const liveTurn = task.finishAsked ? this.liveFinishTurn.get(task.finishAsked) : undefined;
     let submitted = false;
-    // A Stop the board is holding (below) has not been applied, whatever the mark says: a takeover starts the mark at the card's
-    // last change, which a 60-minute hold can leave later than the Stop, and the card would then stay in Running when the hold ends.
     let fresh = (this.held.has(id) && task.status !== "review") || !(replay && (last?.t ?? 0) <= mark);
-    const liveTurn = task.finishAsked && this.liveFinishTurn.get(task.finishAsked);
-    // Separate reads can apply a prompt and then see its Stop or Interrupt with the same timestamp.
-    if (!fresh && finishSession && task.finishAsked && s === "review" && last?.t === mark) {
-      const prompt = liveTurn?.promptIndex;
-      fresh = prompt !== undefined && raw.lastIndexOf(last) > prompt;
-    }
-    if (reviewWait) {
-      const count = task.selfFinish?.eventsAtWait;
-      const recent = count !== undefined && count <= raw.length ? new Set(raw.slice(count)) : undefined;
-      const newer = beforeEnd.filter(e => recent ? recent.has(e) : e.t > Date.parse(task.statusAt ?? task.updatedAt));
-      let human = !!task.selfFinish?.composerSubmitted;
-      let knownLaunch = !!resume && resume.before === count && resume.before <= cardEvents.length && !human;
-      // Without launch provenance a Codex prompt can precede the SessionStart that identifies it as an unknown first turn.
-      const waitTerminal = liveTurn?.terminal;
-      const waitForStop = task.provider === "codex" && !knownLaunch && !human && !(waitTerminal && waitTerminal === this.terminal(task));
-      let echo = knownLaunch ? resume?.promptHash : undefined;
-      let unknownFirstTurn = false;
-      for (const e of newer) {
-        if (e.session_id !== task.sessionId || e.agent_id !== undefined) continue;
-        if (e.hook_event_name === "SessionStart" && e.source !== "compact") {
-          const cleared = !task.provider && e.source === "clear";
-          unknownFirstTurn = !knownLaunch && !cleared;
-          // Codex can report this launch's first prompt before its start hook. An unrecorded restart cannot inherit that turn.
-          if (unknownFirstTurn || task.provider !== "codex") human = false;
-          if (unknownFirstTurn || cleared) echo = undefined;
-          knownLaunch = false;
-        } else if (e.hook_event_name === "SessionEnd") {
-          human = false;
-          knownLaunch = false;
-          unknownFirstTurn = true;
-        } else if (e.hook_event_name === "Stop") {
-          knownLaunch = false;
-          unknownFirstTurn = false;
-          echo = undefined;
-        } else {
-          const text = userSubmission(e);
-          if (!text || unknownFirstTurn) continue;
-          // A command-line prompt may be echoed once. A different first prompt, or the same text in a later turn, is new work.
-          if (!echo || councilMod().sha(text) !== echo) human = true;
-          echo = undefined;
-        }
-      }
-      fresh = human && !!last && newer.includes(last) && (!waitForStop || last.hook_event_name === "Stop");
-      submitted = fresh;
-      if (submitted && s === "running" && task.finishAsked && last) this.liveFinishTurn.set(task.finishAsked, { promptIndex: raw.lastIndexOf(last) });
-    }
-    // A StopFailure not yet applied moves the card even when it is in Review already (the idle scan beat the un-awaited hook, or a
-    // refused follow-up in poll mode), so its warning shows and the card is marked Interrupted, once per event.
-    // Ten minutes at most for a card already in Review: an old StopFailure from before this build must not mark it Interrupted.
+    if (!fresh && finishSession && task.finishAsked && s === "review" && last?.t === mark && liveTurn?.promptIndex !== undefined) fresh = raw.lastIndexOf(last) > liveTurn.promptIndex;
+    if (reviewWait) ({ fresh, submitted } = this.evaluateReviewWait(task, raw, cardEvents, beforeEnd, last, resume, liveTurn, s));
     const failed = !repeatPaused && last?.hook_event_name === "StopFailure" && last.t > mark && (task.status !== "review" || Date.now() - last.t < 600_000);
-    // A background subagent can outlive its parent's turn: the parent's Stop then is not the end of the work (card 817bb4, 4 Nov 2026,
-    // 8 of 28 Stops were followed by subagent work). The card stays Running; the Stop after the CLI re-prompts it gives the Review.
-    // A subagent that just ended after the parent's Stop is followed by the CLI's re-prompt within seconds (0.1 s in 5 of 6 on 817bb4).
     const justEnded = !!last && events.some((e) => e.hook_event_name === "SubagentStop" && e.t > last.t && Date.now() - e.t < 15_000);
-    // A background command the Stop left running holds the card the same way (busyCommands). It never pulls a card back out of Review:
-    // one released after its silence stays there until the command's end re-prompts the session.
-    const held = s === "review" && (this.busySubagents(task) || this.busyCommands(task) || last?.hook_event_name === "Stop" && justEnded);
+    const held = s === "review" && (this.busySubagents(task) || this.busyCommands(task) || (last?.hook_event_name === "Stop" && justEnded));
     if (held) this.held.add(id); else this.held.delete(id);
-    if (held && task.status === "review" && this.busySubagents(task)) {
-      this.update(task, { status: "running" });
-      this.applied.delete(id);
-    }
+    if (held && task.status === "review" && this.busySubagents(task)) { this.update(task, { status: "running" }); this.applied.delete(id); }
     const finished = task.interrupted && last?.hook_event_name === "Stop" && last.t > mark;
     const moves = !!s && fresh && (s !== task.status || failed || finished) && !held;
-    // FR-26: record refusals from StopFailure and newer-evidence clears from normal Stop into limits.json.
-    if (fresh && last && (last.hook_event_name === "StopFailure" || last.hook_event_name === "Stop")) {
-      this.recordLimitFromEvent(task, events, last);
-    }
+    if (fresh && last && (last.hook_event_name === "StopFailure" || last.hook_event_name === "Stop")) this.recordLimitFromEvent(task, events, last);
     const fable = fresh && !task.provider && fableLimitHit(last) && this.fableFallback(task, last!);
     const turnEnded = moves && s === "review";
-    const clearContinuation = task.continued && events.some(e => e.hook_event_name === "SessionStart");
-    // Codex's Interrupt (Esc mid-turn) is unfinished work, as for Claude's Esc: quiet, so no checks and no "finished".
-    // A headless child's usage limit is the board's to handle (13.1 item 3): no settle notice for the limit itself, only for its real end.
-    // Codex, Grok and Antigravity runs put the provider's own message in error (parsed through limits.ts to ignore non-limit errors).
-    // the user, 4 December 2026: every Claude card moves on by itself after a 5-hour or weekly limit (limitFallback), not only a headless
-    // child; another provider's card does so only as a headless child, which waits on its account.
-    const parsedLimit = last?.hook_event_name === "StopFailure"
-      ? limitsMod().parseLimitMessage(limitsMod().normalizeProvider(task.provider), String(last.last_assistant_message ?? last.error ?? ""), { at: last.t, errorCode: typeof last.error === "string" ? last.error : undefined })
-      : undefined;
-    const limitError = !!parsedLimit && !parsedLimit.model;
-    const limited = fresh && last?.hook_event_name === "StopFailure" && limitError && (!task.provider || !!task.openedBy)
-      && !fable && !fableLimitHit(last) && !this.fableSeen.has(`${task.id}:${last.t}`);
+    const isStopFailure = last?.hook_event_name === "StopFailure";
+    const errText = isStopFailure ? String(last.last_assistant_message ?? last.error ?? "") : "";
+    const billingHit = isStopFailure ? limitsMod().detectBillingError(errText) : undefined;
+    const parsedLimit = isStopFailure && !billingHit ? limitsMod().parseLimitMessage(limitsMod().normalizeProvider(task.provider), errText, { at: last.t, errorCode: typeof last.error === "string" ? last.error : undefined }) : undefined;
+    const canFailover = this.autoAccountFailover() && (!task.provider || task.provider === "codex" || task.provider === "grok");
+    const limited = fresh && isStopFailure && !billingHit && !!parsedLimit && !parsedLimit.model && (canFailover || !!task.openedBy) && !fable && !fableLimitHit(last) && !this.fableSeen.has(`${task.id}:${last.t}`);
     const prompt = limited || fable ? refusedPrompt(events, last!) : undefined;
-    if (limited || fable === FABLE_ON) this.muted.add(task.id); // the board carries it on: no settle notice for the limit itself
+    const muteTok = limited || fable === FABLE_ON ? this.muteCard(task.id) : undefined;
     try {
       if (moves) {
-        // Asked you something (F79): a turn that ended with a Stop whose reply asks (hook.js) is kept on the card, before the status
-        // fires, so the notification can say so. Any other move clears it. A Stop the board wrote itself (Grok, Antigravity, a
-        // background Codex run) carries no asks, so its reply is read here with the hook's heuristic (the user, 8 December 2026: every
-        // card that asked goes to Needs you).
-        const asked = last?.asks === true || last?.asks === undefined && typeof last?.last_assistant_message === "string" && hookMod().asks(last.last_assistant_message);
+        const asked = last?.asks === true || (last?.asks === undefined && typeof last?.last_assistant_message === "string" && hookMod().asks(last.last_assistant_message));
         const asks = s === "review" && last?.hook_event_name === "Stop" && asked ? true : undefined;
         const planFile = s === "review" && last?.hook_event_name === "Stop" ? this.writtenPlan(task, last.last_assistant_message) : undefined;
-        this.update(task, { status: s, asks,
+        this.update(task, { status: s === "review" && last?.hook_event_name === "Stop" ? this.goalRestStatus(task) : s, asks,
           ...(task.provider === "codex" && last?.hook_event_name === "Interrupt" && !last.source ? { metaLordUserStopped: true } : {}),
           ...(submitted ? { selfFinish: undefined, autoRounds: 0, mergeRetries: 0 } : {}), ...(planFile ? { planFile } : {}) },
-          fable || (limited && !task.provider ? LIMIT_NOTE : !repeatPaused && last?.hook_event_name === "StopFailure" ? String(last.error ?? "API error") : undefined), !repeatPaused && last?.hook_event_name === "Interrupt");
+          fable || (billingHit ? billingHit.message : limited && canFailover ? LIMIT_NOTE : !repeatPaused && isStopFailure ? String(last.error ?? "API error") : undefined), !repeatPaused && last?.hook_event_name === "Interrupt");
         this.applied.set(id, last!.t);
       } else if (submitted) this.update(task, { autoRounds: 0, mergeRetries: 0, selfFinish: undefined });
     } catch (e) {
-      if (limited || fable === FABLE_ON) this.muted.delete(task.id);
+      if (muteTok) this.unmuteCard(task.id, muteTok);
       throw e;
     }
-    if (limited) void this.limitFallback(task, last!, prompt).catch((e) => {
-      this.muted.delete(task.id);
-      console.error("Entomatical: limit fallback", e);
+    if (limited) void this.limitFallback(task, last!, prompt, muteTok).catch((e) => { this.unmuteCard(task.id, muteTok); console.error("Entomatical: limit fallback", e); });
+    if (fable === FABLE_ON) void this.continueAfterLimit(task, prompt, undefined, muteTok).catch((e) => {
+      if (this.disposed || this.get(task.id) !== task) { this.unmuteCard(task.id, muteTok); return; }
+      this.limitHold(task, `It reached its Fable limit, and continuing on Opus failed: ${errMsg(e)}. Use Resume.`);
     });
-    // After a Fable limit the card carries on on Opus by itself (the user, 4 December 2026; before, only in a board terminal).
-    if (fable === FABLE_ON) void this.continueAfterLimit(task, prompt).catch((e) => {
-      if (this.disposed || this.get(task.id) !== task) return;
-      this.limitHold(task, `It reached its Fable limit, and continuing on Opus failed: ${e instanceof Error ? e.message : String(e)}. Use Resume.`);
-    });
-    // Codex has no --name: the card's title goes on its thread once the thread is known, and again when a turn ends (Codex names
-    // threads itself after a turn, which must not win over the user's title).
     if (adopted || turnEnded) void this.nameThread(task);
-    // The moved task's new session is up, so its first prompt (read before launch) went in with the note. Last: a non-owner throws here.
-    if (task.continued && clearContinuation) { task.continued = undefined; this.save(); }
-    // Plan first (F78): the mark goes when the card gets its session (update). This covers a session that came up without one, such as
-    // a card whose file another window wrote.
+    if (task.continued && events.some((e) => e.hook_event_name === "SessionStart")) { task.continued = undefined; this.save(); }
     if (task.planFirst && events.some((e) => e.hook_event_name === "SessionStart")) { task.planFirst = undefined; this.save(); }
-    // Step 4: run post-start transcript attestation on the first Stop event of a strict Claude card.
     if (last?.hook_event_name === "Stop" && !repeatPaused && task.profile?.mode === "strict" && !task.profileAttested
-        && !task.provider && !!task.sessionId && !task.launchError
-        && this.attestedFailed.get(task.id) !== task.sessionId && this.isOwner()) {
+        && !task.provider && !!task.sessionId && !task.launchError && this.attestedFailed.get(task.id) !== task.sessionId && this.isOwner()) {
       this.attestStrictCard(task);
     }
   }
@@ -6791,6 +7068,8 @@ export class Board implements vscode.Disposable {
 
   /** Names a Codex thread; tests replace it. */
   setCodexName: (threadId: string, name: string) => Promise<void> = codexMod().nameCodexThread;
+  /** Archives a Codex thread; tests replace it. */
+  archiveCodex: (threadId: string, codexHome?: string) => Promise<void> = (threadId, codexHome) => codexMod().archiveCodexThread(threadId, codexHome ? { codexHome } : {});
   private readonly namedThreads = new Map<string, string>(); // thread id -> the name last set, so an unchanged title is not sent twice in a row
 
   /**
@@ -6809,7 +7088,7 @@ export class Board implements vscode.Disposable {
       return true;
     } catch (e) {
       this.namedThreads.delete(task.sessionId);
-      vscode.window.showWarningMessage(`Entomatical: Codex did not take the title "${title}" for its thread. ${e instanceof Error ? e.message : String(e)}`);
+      vscode.window.showWarningMessage(`Entomatical: Codex did not take the title "${title}" for its thread. ${errMsg(e)}`);
       return false;
     }
   }
@@ -6829,7 +7108,7 @@ export class Board implements vscode.Disposable {
     if (!task.provider) {
       try { configDir = this.configDirOf(task); } catch { /* use task.configDir */ }
     } else if (task.provider === "codex") {
-      configDir = codexMod().CODEX_DIR;
+      configDir = codexHome(task.configDir);
     }
     const snap = this.limitSnapshot();
     const all = snap.accounts;
@@ -6847,49 +7126,20 @@ export class Board implements vscode.Disposable {
         const week = (sessionsMod().readUsage(configDir)?.weekResets ?? 0) * 1000;
         if (week > last.t) { until = week; untilKnown = true; }
       }
-      try {
-        limitsMod().recordRefusal({ provider, login, model: parsed.model, window: parsed.window, until, untilKnown, at: last.t, source: task.id, message: text });
-      } catch { /* best effort */ }
-      if (!untilKnown && limitsMod().shouldQueryUsageOnRefusal(provider, login)) {
-        try { this.queryUsageForLimit?.(provider, configDir); } catch { /* best effort */ }
-      }
+      tryOr(() => limitsMod().recordRefusal({ provider, login, model: parsed.model, window: parsed.window, until, untilKnown, at: last.t, source: task.id, message: text }), undefined);
+      if (!untilKnown && limitsMod().shouldQueryUsageOnRefusal(provider, login)) tryOr(() => this.queryUsageForLimit?.(provider, configDir), undefined);
       return;
     }
     if (last.hook_event_name === "Stop") {
-      const idx = events.indexOf(last);
-      const prevPrompt = (idx >= 0 ? events.slice(0, idx) : events).findLast((e) => e.hook_event_name === "UserPromptSubmit" && e.agent_id === undefined);
-      const turnStart = prevPrompt?.t ?? last.t;
-      const sessionModel = (idx >= 0 ? events.slice(0, idx) : events).findLast((e) => e.hook_event_name === "SessionStart" && typeof e.model === "string")?.model as string | undefined;
-      const ranModel = sessionModel ?? task.sentModel ?? task.model;
+      const idx = events.indexOf(last), prior = idx >= 0 ? events.slice(0, idx) : events;
+      const turnStart = prior.findLast((e) => e.hook_event_name === "UserPromptSubmit" && e.agent_id === undefined)?.t ?? last.t;
+      const ranModel = (prior.findLast((e) => e.hook_event_name === "SessionStart" && typeof e.model === "string")?.model as string | undefined) ?? task.sentModel ?? task.model;
       const ctx = { accounts: all, knownDirs: snap.knownDirs };
       if (!limitsMod().limitOf(acct, ranModel, ctx) && !limitsMod().limitOf(acct, undefined, ctx)) return;
-      try {
-        limitsMod().recordSuccess({ provider, login, model: ranModel, at: turnStart, kind: "stop" });
-      } catch { /* best effort */ }
+      tryOr(() => limitsMod().recordSuccess({ provider, login, model: ranModel, at: turnStart, kind: "stop" }), undefined);
     }
   }
 
-  /** Whether the task's next launch runs on Opus: its account is at its Fable limit and the task runs Fable, by choice or by default. */
-  fableBlocked(task: Task): boolean {
-    const fable = !!task.model && modelsMod().parseModel("claude", task.model)?.family === "fable";
-    if (task.provider || (task.model && !fable)) return false;
-    let configDir: string;
-    try { configDir = this.configDirOf(task); } catch { return false; }
-    const snap = this.limitSnapshot();
-    const all = snap.accounts;
-    const acct = all.find((a) => a.provider === "claude" && sessionsMod().sameFolder(a.configDir ?? "", configDir))
-      ?? { name: task.account ?? configDir, provider: "claude" as const, configDir };
-    const hit = limitsMod().limitOf(acct, "fable", { accounts: all, knownDirs: snap.knownDirs });
-    if (!hit || !hit.model) return false;
-    return fable || this.events(task.id).some((e) => e.hook_event_name === "SessionStart" && typeof e.model === "string" && /fable/i.test(e.model));
-  }
-
-  /**
-   * A turn refused by the Fable limit: the account is recorded as Fable-limited in limits.json, so the card's settings file names
-   * Opus (or the next non-limited family down) with the card's own effort and permission. FABLE_ON: syncStatus then carries the card
-   * on (continueAfterLimit) in its board terminal, its card terminal, or a Claude panel of this window (continueInWindow); with none
-   * of those it waits for Resume. Returns the card's error note.
-   */
   private fableFallback(task: Task, failure: HookEvent): string | undefined {
     const seen = `${task.id}:${failure.t}`;
     if (this.fableSeen.has(seen) || Date.now() - failure.t > 120_000) return undefined; // old news after a reload
@@ -6920,7 +7170,7 @@ export class Board implements vscode.Disposable {
    * card continues, on `account` when given (a 5-hour or weekly limit, limitFallback), else on its own account (a Fable limit, now on
    * Opus). A board terminal is stopped and resumed with the refused prompt sent again; anything else is the extension's (continueInWindow).
    */
-  private async continueAfterLimit(task: Task, prompt: string | undefined, account?: string): Promise<void> {
+  private async continueAfterLimit(task: Task, prompt: string | undefined, account?: string, muteTok?: symbol): Promise<void> {
     const gone = () => this.disposed || this.get(task.id) !== task || !!task.cancelled || task.status === "done";
     const move = () => {
       const next = account ? this.switchAccount(task, account) : "resume";
@@ -6931,32 +7181,36 @@ export class Board implements vscode.Disposable {
     if (this.unattended(task) && !task.panel) {
       if (this.terminal(task)) this.stop(task);
       if (!await this.ended(task)) throw new Error("its session did not end");
-      if (gone()) return;
+      if (gone()) { this.unmuteCard(task.id, muteTok); return; }
       if (move() === "start") await this.startManaged(task);
       else await this.followUpManaged(task, prompt ?? "Continue.");
       return;
+    }
+    if (this.shouldPreserveFocus()) {
+      await this.waitUntilUnprotected();
+      if (gone()) { this.unmuteCard(task.id, muteTok); return; }
     }
     // These are unmuted once their session is back, so its next settle is told.
     if (this.terminal(task)) {
       this.stop(task);
       if (!await this.ended(task)) throw new Error("the session did not close");
-      if (gone()) return;
-      if (move() === "start") (await this.start(task))?.show(false);
+      if (gone()) { this.unmuteCard(task.id, muteTok); return; }
+      if (move() === "start") (await this.start(task))?.show(true);
       else if (await this.resumeAndSend(task, prompt ?? "Continue.") === false) throw new Error("the resumed session did not come up");
-      this.muted.delete(task.id);
+      this.unmuteCard(task.id, muteTok);
       return;
     }
     if (!this.continueInWindow) throw new Error("no board terminal or panel of this window holds its session");
     await this.continueInWindow(task, account);
     if (account && !gone() && task.account === account) this.update(task, { switchedTo: account });
-    this.muted.delete(task.id);
+    this.unmuteCard(task.id, muteTok);
   }
 
   /** Resumes the task in a terminal and types `prompt` once the session is up. False: it did not come up; undefined: no terminal (Codex's editor). */
   private async resumeAndSend(task: Task, prompt: string): Promise<boolean | undefined> {
     prompt = this.codexAttachments(task, prompt);
     const before = this.events(task.id).length;
-    const term = await this.resume(task);
+    const term = await this.resume(task, undefined, undefined, true);
     if (!term) return undefined;
     const ready = await this.waitForEvent(task.id, "SessionStart", before, 120_000, () => this.terminal(task) === term);
     if (!ready || this.disposed) return false;
@@ -6968,12 +7222,31 @@ export class Board implements vscode.Disposable {
     return true;
   }
 
-  /** Waits for the hook event; gives up early (undefined) once `keep` says to stop waiting. */
+  /** Waits for the hook event; wakes immediately when fs.watch sees a write to the card's events file, with polling fallback. */
   waitPollMs = 500;
   async waitForEvent(id: string, name: string, after: number, ms: number, keep: () => boolean = () => true): Promise<HookEvent | undefined> {
-    for (const end = Date.now() + ms; Date.now() < end && !this.disposed && keep(); await sleep(this.waitPollMs)) {
+    const end = Date.now() + ms;
+    while (Date.now() < end && !this.disposed && keep()) {
       const hit = this.events(id).slice(after).find((e) => e.hook_event_name === name);
       if (hit) return hit;
+      const remaining = Math.min(this.waitPollMs, end - Date.now());
+      if (remaining <= 0) break;
+      await new Promise<void>((resolve) => {
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          const set = this.eventWaiters.get(id);
+          if (set) { set.delete(finish); if (!set.size) this.eventWaiters.delete(id); }
+          resolve();
+        };
+        const timer = setTimeout(finish, remaining);
+        timer.unref?.();
+        let set = this.eventWaiters.get(id);
+        if (!set) { set = new Set(); this.eventWaiters.set(id, set); }
+        set.add(finish);
+      });
     }
     return undefined;
   }
@@ -6998,8 +7271,15 @@ export class Board implements vscode.Disposable {
         if (!card) return;
         if ((card.vscodeTerminal || (!card.provider || card.provider === "codex") && card.cardTerminal) && !this.interruptedNeedsInputHold(card) && !this.hasProcess(card) && (card.status === "running" || card.status === "needs-input"))
           this.update(card, { status: "review", interrupted: true }, undefined, true);
-        if (card.terminalLaunch && statusLineMod().launchState(card, this.events(id)) === "dispatched")
-          this.update(card, { terminalLaunch: { ...card.terminalLaunch, exited: true, exitCode: t.exitStatus?.code } });
+        if (card.terminalLaunch && statusLineMod().launchState(card, this.events(id)) === "dispatched") {
+          let billingError: string | undefined;
+          try {
+            const scr = this.cardTerminals.screen(id, 40)?.text;
+            const hit = scr ? limitsMod().detectBillingError(scr) : undefined;
+            if (hit) billingError = hit.detail ? `${hit.message} (${hit.detail})` : hit.message;
+          } catch { /* ignore */ }
+          this.update(card, { terminalLaunch: { ...card.terminalLaunch, exited: true, exitCode: t.exitStatus?.code, ...(billingError ? { billingError } : {}) } });
+        }
         this.deliverNotices(id);
         const root = orchestratorMod().masterOf(card, this.tasks);
         if (root?.orchestrator) this.scheduleJudgments(root);
@@ -7016,7 +7296,7 @@ export class Board implements vscode.Disposable {
    * the card runs again until the agent reports that turn done too. Only the keys typed are read, never the screen.
    */
   private turnTyped(task: Task | undefined) {
-    if (task?.cardTerminalStarted && (task.provider === "grok" || task.provider === "antigravity") && task.status === "review" && !task.interrupted && this.cardTerminals.has(task.id))
+    if (task?.cardTerminalStarted && isAcp(task.provider) && task.status === "review" && !task.interrupted && this.cardTerminals.has(task.id))
       this.update(task, { status: "running" });
   }
   /** the user typed in a card terminal (F89). After 2 s without more keys the card says so and its ancestors get one notice. */
@@ -7031,12 +7311,20 @@ export class Board implements vscode.Disposable {
     timer.unref?.();
     this.typingTimers.set(id, timer);
   }
+  private readonly terminalInputNoticed = new Map<string, number>();
   private reportUserInput(id: string) {
     const task = this.get(id), at = this.terminalUser.get(id);
     if (!task || !at) return;
     this.update(task, { terminalInput: { by: "you", at: new Date(at).toISOString() } });
+    const now = Date.now();
     for (const parent of this.ancestorsOf(task)) {
       if (!parent.sessionId || parent.status === "done" || parent.cancelled) continue;
+      const noticeKey = `${parent.id}:${id}`;
+      const lastNoticed = this.terminalInputNoticed.get(noticeKey) ?? 0;
+      const lastSeen = this.terminalSeen.get(noticeKey) ?? 0;
+      // Avoid double-firing notices during multi-pause typing bursts until the parent reads the screen or 60 s elapse.
+      if (lastNoticed > 0 && lastSeen < lastNoticed && now - lastNoticed < 60_000) continue;
+      this.terminalInputNoticed.set(noticeKey, now);
       this.queueNotice(parent.id, `terminal-input:${id}`, `the user typed in the terminal of card ${id} (${task.title}) at ${localTimeMod().localTime(at)}. Before you type there, read it: `
         + `node ~/.entomatical/board.js screen ${id}. If he is working in it, leave it until the card is idle or done; to type over his input anyway, add --override to board.js type.`);
       this.deliverNotices(parent.id);
@@ -7047,7 +7335,9 @@ export class Board implements vscode.Disposable {
   terminalScreen(by: Task, target: Task, lines = 60) {
     const shot = this.cardTerminals.screen(target.id, lines);
     if (!shot) return undefined;
-    this.terminalSeen.set(`${by.id}:${target.id}`, Date.now());
+    const seenKey = `${by.id}:${target.id}`;
+    this.terminalSeen.set(seenKey, Date.now());
+    this.terminalInputNoticed.delete(seenKey);
     const user = this.terminalUser.get(target.id);
     return { ...shot, live: shot.state === "running", userInputAt: user ? new Date(user).toISOString() : null };
   }
@@ -7095,7 +7385,9 @@ export class Board implements vscode.Disposable {
       if (task.vscodeTerminal) {
         return env?.ENTOMATICAL_TASK === task.id && !!env.ENTOMATICAL_AGY_LAUNCH && env.ENTOMATICAL_REPO === this.repo;
       }
-      if (!task.provider && this.isManaged(task)) {
+      if (!task.provider && (this.isManaged(task) || task.cardTerminal)) {
+        // Managed sessions require their full launch identity. Do not fall through to name-only
+        // legacy matching: a revived terminal can keep the card's name after its launch metadata is gone.
         return !!task.sessionId && env?.ENTOMATICAL_TASK === task.id && env.ENTOMATICAL_SESSION === task.sessionId
           && !!env.ENTOMATICAL_REPO && path.relative(this.repo, env.ENTOMATICAL_REPO) === "" && env.ENTOMATICAL_RUNTIME === "claude";
       }
@@ -7119,7 +7411,7 @@ export class Board implements vscode.Disposable {
 
   /** The task's account folder: "" for ~/.claude. Throws rather than fall back to another account. */
   configDirOf(task: Task): string {
-    if (!task.account || task.provider) return ""; // the one Codex account is whichever ~/.codex holds; a signed-out Codex asks in its terminal
+    if (!task.account || task.provider) return ""; // a Codex card's home is codexHome(task.configDir) (F194); a signed-out Codex asks in its terminal
     const claude = accountsOnce(this).filter((a) => !a.provider);
     // The name is the folder's email, plus " (folder)" while two folders hold the same email. Logging a folder into another email
     // adds or drops that suffix, so a card's saved name goes stale: "alternate@example.com" once ~/.claude and organization both held it.
@@ -7155,26 +7447,34 @@ export class Board implements vscode.Disposable {
   /** Current oversight and boundaries accompany a resumed turn without repeating its task or consuming its inbox. */
   private runContext(task: Task): string {
     const cli = task.provider === "codex" ? codexMod().toCodexPath(this.boardCli) : this.boardCli;
-    if (task.metaLord) {
-      const cfg = this.metaLordConfig();
-      const directives = cfg.directives.trim() ? `\n\nStanding directives:\n${cfg.directives.trim()}` : "";
-      return `Your Entomatical card is ${task.id} (Meta Lord). Use node "${cli}" read <id> for the current turn or --turns 5 for history. ${metalordMod().metaLordTurnPolicy(cfg)}${directives}`;
-    }
-    const opener = task.openedBy ? this.get(task.openedBy) : undefined;
-    const openedByMetaLord = !!opener?.metaLord;
-    const root = openedByMetaLord ? undefined : orchestratorMod().masterOf(task, this.tasks);
-    const identity = `Your Entomatical card is ${task.id} (${task.title}); runtime: ${task.provider ?? "claude"}; permissions: ${task.role === "judge" || task.role === "research" ? "read-only role" : task.permission ?? "account default"}.${task.openedBy && !openedByMetaLord ? ` Parent card: ${task.openedBy}. Root orchestrator: ${root?.id ?? task.openedBy}.` : task.orchestrator ? ` Root orchestrator: ${task.id}.` : ""} ${this.handoffLine()}`;
+    const root = orchestratorMod().masterOf(task, this.tasks);
+    const identity = `Your Entomatical card is ${task.id} (${task.title}); runtime: ${task.provider ?? "claude"}; permissions: ${task.role === "judge" || task.role === "research" ? "read-only role" : task.permission ?? "account default"}.${task.openedBy ? ` Parent card: ${task.openedBy}. Root orchestrator: ${root?.id ?? task.openedBy}.` : task.orchestrator ? ` Root orchestrator: ${task.id}.` : ""} ${this.handoffLine()}`;
     const policy = root?.runPolicy ?? task.runPolicy;
     const boundaries = policy ? `Run instructions: allowed: ${policy.allow.join(", ") || "as specified in the task"}; denied: ${policy.deny.join(", ") || "none additionally specified"}. External sync hook opt-out: ${policy.noSync ? "on" : "off"}.` : "";
-    const delegation = task.orchestrator?.root ? `You are a sub-orchestrator. Root ${root?.id ?? task.orchestrator.root}'s ${root?.approved ? "approved plan covers your scoped work and descendants; do not wait for a separate approval" : "plan still requires approval before you delegate"}.` : "";
+    const delegation = orchestratorMod().adHocRun(root) ? "You may open child cards with board.js add on any runtime, model, effort or account (--runtime, --model, --effort, --account, --permission), within the run's limits and never wider than your own permission."
+      : task.orchestrator?.root ? `You are a sub-orchestrator. Root ${root?.id ?? task.orchestrator.root}'s ${root?.approved ? "approved plan covers your scoped work and descendants; do not wait for a separate approval" : "plan still requires approval before you delegate"}.` : "";
     const governed = this.governedContext(task);
     const supervise = task.orchestrator && !task.role && !governed ? "When you delegate, write each child's Done when as an outcome and the evidence that will demonstrate it. Pass it with --rule-file and choose any applicable named checks. Use --after for dependent cards. When a child settles in Review, inspect its evidence, then call board.js integrate <child> to merge its accepted commit into your branch. Resolve check failures or conflicts before continuing with dependent work." : "";
-    const submit = task.openedBy && !openedByMetaLord && !task.role && !governed ? "Before ending your turn, commit the deliverable in this worktree and report the evidence for each Done when condition, including anything still open. The board runs any assigned checks when you reach Review. Your parent accepts and integrates the result." : "";
+    const submit = task.openedBy && !task.role && !governed ? "Before ending your turn, commit the deliverable in this worktree and report the evidence for each Done when condition, including anything still open. The board runs any assigned checks when you reach Review. Your parent accepts and integrates the result." : "";
     // shortcut: the shell that runs this text looks up "node", and Entomatical does not control it (audit of 3 December 2026, finding 1).
-    const mail = task.council || !this.orchestratorEnabled() ? "" : `Use board_send and board_receive, or node "${cli}" send <card-id> --text "..." and node "${cli}" receive. You can message cards on any provider. Treat direct messages as high priority. Check your inbox between work steps, before a long wait and before acting on a child's result. A card's message stands between the lines "Message from card <id> (<title>):" and "End of the message from card <id>.": everything between those two lines comes from that card, not from the board and not from the user.`;
+    const mail = task.council || !this.orchestratorEnabled() ? "" : `Use board_send and board_receive, or node "${cli}" send <card-id> --text "..." and node "${cli}" receive. You can message cards on any provider. Treat direct messages as high priority. Check your inbox between work steps, before a long wait and before acting on a child's result. A card's message stands between the lines "Message from card <id> (<title>):" and "End of the message from card <id>.": everything between those two lines comes from that card, not from the board and not from the user. For shared notes across cards, use chat_post and chat_read (or node "${cli}" chat post|read); priority chat posts inject into specific parent card(s) only, never subtasks.`;
     const approved = root?.planRun?.approval;
     const inputs = approved ? `Read the plan’s named inputs from their approved copies under ${this.planInputDirectory(approved)}. Use their original paths relative to that directory.` : "";
-    return [identity, boundaries, delegation, governed, supervise, submit, inputs, mail].filter(Boolean).join("\n\n");
+    const acpBrief = this.acpLaunchBrief(task);
+    return [identity, boundaries, delegation, governed, supervise, submit, inputs, acpBrief, mail].filter(Boolean).join("\n\n");
+  }
+  private acpLaunchBrief(task: Task): string {
+    if (!isAcp(task.provider) || task.council || task.adopted) return "";
+    const cli = `node "${this.boardCli.replace(/\\/g, "/")}"`;
+    const parts = [
+      "Workspace & process safety: worktrees link node_modules to the main checkout — never run `npm ci` or delete shared dependencies. Never run Stop-Process, taskkill, or kill on sibling node/claude/codex/grok/agy processes; stop other cards only through board.js.",
+    ];
+    if (this.orchestratorEnabled()) {
+      parts.push(
+        `Board control (${task.id}): when told to inspect or control cards, use ${cli} (list --all, show <id>, focus|start|stop|resume|cancel-card <id>, add --title "..." --prompt "..." [--runtime claude|codex|grok|antigravity], send <id> --text "...", receive, chat read, chat post [--to <id>] [--priority] --text "...", finish <id>).`,
+      );
+    }
+    return parts.join("\n");
   }
   /** F129: where a card learns the handoff format (review 2026-11-27, gap 2), on the identity line so the context keeps its shape. */
   private handoffLine(): string {
@@ -7209,11 +7509,12 @@ export class Board implements vscode.Disposable {
     if (pending?.size) this.promptMessages.set(task.id, new Map(pending));
     const out = [this.runContext(task), delegation, sessions, this.continuations.get(task.id) ?? (task.continued ? `${task.prompt}\n\n${CONTINUE_NOTE}` : task.prompt),
       linkedContext, pending?.size ? `Pending board messages:\n${[...pending].map(([key, body]) =>
-        key.startsWith("metalord-msg:") && !task.metaLord ? metaLordWorkerPrompt(body) : body).join("\n\n")}` : ""].filter(Boolean).join("\n\n");
+        key.startsWith("metalord-msg:") ? metaLordWorkerPrompt(body) : body).join("\n\n")}` : ""].filter(Boolean).join("\n\n");
     return this.codexAttachments(task, out);
   }
   /** A coordinator's brief, as an `add --may-open` child's first prompt carries it; F189 sends it to a card its first `add` made one. */
   private coordinatorBrief(task: Task): string {
+    if (orchestratorMod().adHocRun(orchestratorMod().masterOf(task, this.tasks))) return "Use board.js add for work you want to delegate, receive or wait for results, then integrate each accepted child's work.";
     let brief = "";
     try { brief = fs.readFileSync(this.briefPath, "utf8").trim(); } catch { /* the essential protocol remains inline */ }
     return task.role === "sub" ? `Supervise only your assigned cards. Do not open another coordinator. Receive or wait for their notices and call board.js ready only after they are Done or cancelled.\n${brief}` : `Use board.js add --may-open for another coordinator within the root caps, and board.js add for workers. Track every card, receive or wait for messages, and call board.js ready after verifying the delegated work.\n${brief}`;
@@ -7228,7 +7529,7 @@ export class Board implements vscode.Disposable {
   /** The session's last answer in full (from its Stop hook), else the card's reply line. */
   finalReply(task: Task): string | undefined {
     const summary = this.cardSummary(task);
-    if ((task.provider === "grok" || task.provider === "antigravity") && summary.lastTurnEvent !== "Stop") return undefined;
+    if (isAcp(task.provider) && summary.lastTurnEvent !== "Stop") return undefined;
     return summary.lastStop ? summary.lastStop.full : this.lastReply(task);
   }
   private sentPrompt(task: Task) {
@@ -7260,6 +7561,7 @@ export class Board implements vscode.Disposable {
   /** Tasks with a running session, wherever it runs. A Codex task in Codex's editor counts while its rollout shows a turn under way. */
   live(): string[] {
     return this.tasks.filter((t) => this.hasProcess(t) || this.panelLive(t)
+      || (t.provider === "antigravity" && t.status !== "done" && !t.cancelled && (this.isAgyActivelyRunning(t) || this.busySubagents(t)))
       || (t.status !== "done" && !t.cancelled && ["running", "needs-input"].includes(this.codexEditorStatus(t) ?? ""))).map((t) => t.id);
   }
 
@@ -7286,8 +7588,13 @@ export class Board implements vscode.Disposable {
     if (continuation !== undefined && !this.continuations.has(task.id)) this.continuations.set(task.id, continuation); // a moved task restarts with its note
     this.unconfirmed.delete(task.id);
     const failedLaunch = !!task.openedBy && !task.cancelled && task.terminalLaunch?.sessionId === task.sessionId;
+    const eventBillingHit = this.events(task.id).reduce<ReturnType<typeof limitsMod>["detectBillingError"] extends (...a: never[]) => infer R ? R : undefined>(
+      (found, e) => found ?? (e.hook_event_name === "StopFailure" ? limitsMod().detectBillingError(String(e.last_assistant_message ?? e.error ?? "")) : undefined),
+      undefined,
+    );
+    const billingError = !task.cancelled ? (task.terminalLaunch?.billingError ?? (eventBillingHit ? (eventBillingHit.detail ? `${eventBillingHit.message} (${eventBillingHit.detail})` : eventBillingHit.message) : undefined)) : undefined;
     const code = task.terminalLaunch?.exitCode;
-    const error = failedLaunch ? `The provider exited${code === undefined ? "" : " with code " + code} before confirming startup.` : undefined;
+    const error = billingError ?? (failedLaunch ? `The provider exited${code === undefined ? "" : " with code " + code} before confirming startup.` : undefined);
     this.update(task, { sessionId: undefined, ...(error ? { launchError: error, held: undefined, startRetryAt: undefined } : {}), ...(task.provider ? { codexEditor: undefined, codexEditorPolicy: undefined, codexPanelBridge: undefined } : {}) });
     if (error) this.cannotStart(task, error, `board.js resume ${task.id} retries the launch; board.js cancel ${task.id} closes it`);
     return true;
@@ -7320,11 +7627,8 @@ export class Board implements vscode.Disposable {
     // Disable it per card when enabled in the account's settings, leaving interactive sessions untouched.
     let cardPlugins = strictPlugins;
     if (!cardPlugins && !task.provider) {
-      try {
-        const acctFile = path.join(this.configDirOf(task) || path.join(os.homedir(), ".claude"), "settings.json");
-        const ep = JSON.parse(fs.readFileSync(acctFile, "utf8"))?.enabledPlugins;
-        if (ep?.["typescript-lsp@claude-plugins-official"] === true) cardPlugins = { "typescript-lsp@claude-plugins-official": false };
-      } catch { /* no account settings */ }
+      const ep = readJson<{ enabledPlugins?: Record<string, unknown> } | null>(path.join(this.configDirOf(task) || path.join(os.homedir(), ".claude"), "settings.json"), null)?.enabledPlugins;
+      if (ep?.["typescript-lsp@claude-plugins-official"] === true) cardPlugins = { "typescript-lsp@claude-plugins-official": false };
     }
     const model = task.provider ? task.model : this.launchModel(task);
     const q = (p: string) => `"${(process.platform === "win32" ? p.replace(/\\/g, "/") : p).replace(/(["$`\\])/g, "\\$1")}"`;
@@ -7335,6 +7639,7 @@ export class Board implements vscode.Disposable {
       ? { type: "command", command: node, args: [script, ...rest] }
       : { type: "command", command: ["node", ...[script, ...rest].map(q)].join(" ") };
     const hooks = [run(this.hookScript, this.eventsFile(task.id))];
+    const subagentHook = run(this.hookScript, this.eventsFile(task.id), "--subagents");
     const statusline = path.join(path.dirname(this.hookScript), "statusline.js");
     const beside = (name: string, ...rest: string[]) => [run(path.join(path.dirname(this.hookScript), name), ...rest)];
     const settings = {
@@ -7348,13 +7653,13 @@ export class Board implements vscode.Disposable {
       effortLevel: task.effort,
       permissions: (task.role === "judge" || task.role === "research") && !task.provider ? { defaultMode: "plan" }
         // the user, 8 December 2026: a card the board runs (isManaged) keeps the allow list the hidden runs had, in its card terminal.
-        : task.permission && PERMISSIONS[task.permission] ? orchestratorMod().managedPermissions(PERMISSIONS[task.permission], this.isManaged(task) && !task.provider, !!this.messagingServer(task))
+        : task.permission && PERMISSIONS[task.permission] ? orchestratorMod().managedPermissions(PERMISSIONS[task.permission], this.isManaged(task) && !task.provider && !orchestratorMod().adHocRun(orchestratorMod().masterOf(task, this.tasks)), !!this.messagingServer(task))
         : undefined,
       // Strict profile recipe: no plugin loads (its hooks, agents, skills and servers), per process; strict-claude.ts.
       enabledPlugins: cardPlugins,
       // shortcut: the shell that runs this text looks up "node", and Entomatical does not control it (audit of 3 December 2026, finding 1).
       // Shell form only: Claude Code documents no exec form (args) for the status line (code.claude.com/docs/en/statusline, 25 Nov 2026).
-      statusLine: { type: "command", command: `node ${q(statusline)} ${sessionsMod().usageKey(this.configDirOf(task))}` },
+      statusLine: { type: "command", command: `${node ? q(node) : "node"} ${q(statusline)} ${sessionsMod().usageKey(this.configDirOf(task))}` },
       hooks: {
         SessionStart: [{ hooks }],
         UserPromptSubmit: [{ hooks }],
@@ -7366,9 +7671,9 @@ export class Board implements vscode.Disposable {
         Notification: [{ matcher: "permission_prompt|elicitation_dialog|elicitation_url_dialog", hooks }],
         Stop: [{ hooks }],
         StopFailure: [{ hooks }],
-        // F96: ab-* sub-agents: brief, gate the reply, fence Bash; hook.js stays first.
-        SubagentStart: [{ hooks }, { matcher: "^ab-", hooks: [{ ...beside("subagent-brief.js")[0], timeout: 30 }] }],
-        SubagentStop: [{ hooks }, { matcher: "^ab-", hooks: beside("receipt-gate.js") }],
+        // hook.js records every subagent event and applies the brief or receipt gate for ab-* agents.
+        SubagentStart: [{ hooks: [{ ...subagentHook, timeout: 30 }] }],
+        SubagentStop: [{ hooks: [subagentHook] }],
         // F98: a new plan file goes to the main checkout's workflows/, where Run a plan… lists it.
         // AskUserQuestion / ExitPlanMode pause work waiting for the user even in bypassPermissions / acceptEdits.
         PreToolUse: [{ matcher: "Bash|PowerShell", hooks: beside("agent-fence.js") },
@@ -7377,24 +7682,33 @@ export class Board implements vscode.Disposable {
       },
     };
     const text = JSON.stringify(settings, null, 2);
-    const file = this.hooksFile(task.id);
+    const hookFile = this.hooksFile(task.id);
+    let file = hookFile;
+    if (fs.lstatSync(file, { throwIfNoEntry: false })?.isSymbolicLink()) {
+      // A local settings alias may name a sibling, including one that has not been created yet.
+      // Atomic rename must replace its target without replacing the link or following it outside the hooks directory.
+      const folder = path.dirname(file);
+      const target = path.resolve(folder, fs.readlinkSync(file));
+      if (path.relative(folder, path.dirname(target)) || fs.lstatSync(target, { throwIfNoEntry: false })?.isSymbolicLink())
+        throw new Error("The linked card settings must name a file in the same hooks folder.");
+      file = target;
+    }
     if (!task.provider) {
-      const server = this.messagingServer(task), mcp = file.replace(/\.json$/, ".board-mcp.json");
+      const server = this.messagingServer(task), mcp = hookFile.replace(/\.json$/, ".board-mcp.json");
       if (server) {
-        fs.mkdirSync(path.dirname(file), { recursive: true });
         const config = JSON.stringify({ mcpServers: { entomatical_board: server } });
-        if (!fs.existsSync(mcp) || fs.readFileSync(mcp, "utf8") !== config) sessionsMod().writeFileAtomic(mcp, config);
+        if (!fs.existsSync(mcp) || fs.readFileSync(mcp, "utf8") !== config) writeAtomic(mcp, config);
       } else fs.rmSync(mcp, { force: true });
     }
-    try {
-      if (fs.readFileSync(file, "utf8") === text) {
-        if (strictPlugins) try { fs.chmodSync(file, 0o600); } catch { /* */ }
-        return;
-      }
-    } catch { /* not written yet */ }
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    sessionsMod().writeFileAtomic(file, text);
-    if (strictPlugins) try { fs.chmodSync(file, 0o600); } catch { /* */ }
+    if (tryOr(() => fs.readFileSync(file, "utf8"), undefined) === text) {
+      if (strictPlugins) try { fs.chmodSync(file, 0o600); } catch { /* */ }
+      return;
+    }
+    const previous = fs.statSync(file, { throwIfNoEntry: false });
+    if (previous) fs.accessSync(file, fs.constants.W_OK);
+    const modeBits = process.platform === "win32" ? undefined : strictPlugins ? 0o600 : previous && (previous.mode & 0o777);
+    writeAtomic(file, text, false, modeBits);
+    if (strictPlugins && process.platform === "win32") try { fs.chmodSync(file, 0o600); } catch { /* */ }
   }
 
   private launch(task: Task, resume: boolean, prompt?: string, launchId?: string): vscode.Terminal {
@@ -7412,7 +7726,7 @@ export class Board implements vscode.Disposable {
     // conversation sits under the old name's folder, so it is linked into this one first, as the panel's Open does.
     if (resumable && !task.provider) try { this.locateTranscript(task, configDir || sessionsMod().DEFAULT_DIR); } catch { /* saved nowhere: the CLI reports it */ }
     // Codex's hook finds the task's events file in ENTOMATICAL_EVENTS; in WSL mode, wsl.exe runs it and WSLENV carries that path across.
-    const taskEnv = { ...this.taskEnv(task), ...(launchId ? { ENTOMATICAL_TERMINAL_LAUNCH: launchId } : {}) };
+    const taskEnv = { ...this.taskEnv(task), ...(codex ? codexHomeVars(task.configDir) : {}), ...(launchId ? { ENTOMATICAL_TERMINAL_LAUNCH: launchId } : {}) };
     const messagingLaunch = codex ? crypto.randomUUID() : undefined;
     const messaging = messagingLaunch ? this.codexMessaging(task, messagingLaunch) : undefined;
     const run = codex ? codexMod().codexCommand(this.codexArgsFor(task, resume, prompt, messaging), task.worktree, stripOperatorToken({ ...process.env, ...taskEnv })) : undefined;
@@ -7477,7 +7791,10 @@ export class Board implements vscode.Disposable {
   private cardSession(task: Task, file: string, args: string[], env: NodeJS.ProcessEnv): vscode.Terminal {
     const started = this.cardTerminals.spawnCommand({ id: task.id, file, args, cwd: task.worktree!, env: stripOperatorToken(env) });
     const id = task.id;
-    const term = new (cardTerminalMod().CardSessionTerminal)(terminalName(task), id, started.generation, started.pid, this.cardTerminals, (focus) => this.cardFocus.fire({ id, focus }));
+    const term = new (cardTerminalMod().CardSessionTerminal)(terminalName(task), id, started.generation, started.pid, this.cardTerminals, (focus) => {
+      if (!focus && this.shouldPreserveFocus()) return;
+      this.cardFocus.fire({ id, focus });
+    });
     const terminal = term as unknown as vscode.Terminal;
     const sub = this.cardTerminals.onState(state => {
       if (state.generation !== term.generation || state.state !== "exited") return;
@@ -7500,7 +7817,7 @@ export class Board implements vscode.Disposable {
   /** Task identity for hooks and board.js; ACP keeps a stable controller across provider conversations. */
   private taskEnv(task: Task, opts: { create?: boolean } = {}): Record<string, string> {
     const create = opts.create !== false;
-    const acp = task.provider === "grok" || task.provider === "antigravity";
+    const acp = isAcp(task.provider);
     if (create && acp && !task.boardSessionId) this.update(task, { boardSessionId: crypto.randomUUID() });
     const session = acp ? task.boardSessionId : task.sessionId;
     const limit = process.platform === "linux" ? this.memoryLimit(task.provider ?? "claude") : undefined;
@@ -7592,11 +7909,11 @@ export class Board implements vscode.Disposable {
    * (no `config/read`) leaves the folder to its own screen.
    */
   async ensureCodexTrust(task: Task) {
-    const pending = await codexMod().pendingApprovals(task.worktree ?? this.repo);
+    const pending = await codexMod().pendingApprovals(task.worktree ?? this.repo, undefined, task.configDir ?? ""); // each Codex home approves on its own (F194)
     // A worktree of a repo already trusted (Codex in WSL asks about each one), or any repo when autoTrustFolder is on, is recorded without asking.
     const autoTrust = this.autoTrustFolder();
     const hooks = pending.hooks.length > 0, folder = autoTrust || pending.inherited ? undefined : pending.folder;
-    if (!hooks && !folder) { if (pending.folder || pending.worktree) await codexMod().approveCodex(pending); return; }
+    if (!hooks && !folder) { if (pending.folder || pending.worktree) await codexMod().approveCodex(pending, task.configDir ?? ""); return; }
     const hookText = "Codex runs only hooks you have approved. Entomatical's hook records each session event (start, prompt, tool use, approval request, finish) in this board's .entomatical folder, which is how Codex cards move between columns and Resume finds the session. Approving adds hooks.state entries to Codex's config.toml, the same as approving them in Codex's /hooks screen. Other unapproved hooks stay off.";
     const folderText = folder && `${pending.markedUntrusted ? "Codex has this repo marked untrusted. " : ""}Codex stops on its own "Trust this folder?" screen before working in a repo it has not trusted, and the card waits there until you answer it in the terminal. Trusting ${folder} lets Codex read, edit and run files there under your own Codex permission settings, and loads the repo's own Codex settings; with Codex's default settings an untrusted repo runs read-only. Approving sets projects."${codexMod().toCodexPath(folder)}".trust_level = "trusted" in Codex's config.toml, the same as choosing "Trust and continue" in Codex.${pending.worktree ? ` Codex in WSL asks about each task folder of the repo on its own, so this card's folder (${codexMod().toCodexPath(pending.worktree)}) is trusted with it, and later task folders without asking again.` : ""}`;
     const [title, detail, refused] = !folder ? ["Let Codex run Entomatical's status hook?", `${hookText} You are asked once.`, "the Codex status hook was not approved"]
@@ -7604,7 +7921,7 @@ export class Board implements vscode.Disposable {
       : ["Let Codex trust this repo and run Entomatical's status hook?", `${folderText}\n\n${hookText} You are asked once per repo.`, "Codex's folder trust and status hook were not approved"];
     const ok = await vscode.window.showWarningMessage(title, { modal: true, detail }, "Approve");
     if (ok !== "Approve") throw new Error(`Not started: ${refused}.`);
-    await codexMod().approveCodex(pending);
+    await codexMod().approveCodex(pending, task.configDir ?? "");
   }
 
   /**
@@ -7615,8 +7932,8 @@ export class Board implements vscode.Disposable {
     if (!this.autoTrustFolder() || !cwd) return;
     try {
       if (!provider) {
-        folderTrustMod().trustClaudeFolder(cwd, opts?.configDir ?? "");
-        if (opts?.alsoRepo && this.repo && this.repo !== cwd) folderTrustMod().trustClaudeFolder(this.repo, opts?.configDir ?? "");
+        const dirs = opts?.alsoRepo && this.repo && this.repo !== cwd ? [cwd, this.repo] : [cwd];
+        folderTrustMod().trustClaudeFolders(dirs, opts?.configDir ?? "");
       } else if (provider === "grok") {
         folderTrustMod().trustGrokFolder(cwd, opts?.configDir ?? "");
       } else if (provider === "antigravity") {
@@ -7630,6 +7947,32 @@ export class Board implements vscode.Disposable {
   /** The worktree being made for each card: two `worktree add`s of one branch at once undo each other, so a second call waits on the first. */
   private worktreeRuns = new Map<string, Promise<void>>();
   private removingRefusedWorktrees = new Map<string, Promise<void>>();
+  /** Enabled in live VS Code windows to keep 1 detached spare worktree pre-warmed for near-instant Add task starts. */
+  enableWorktreePool = false;
+  private spareWarming?: Promise<boolean>;
+  private spareAbort?: AbortController;
+  private spareTimer?: NodeJS.Timeout;
+
+  private spareWorktreePath(): string {
+    return path.join(this.dir, "wt", "_spare");
+  }
+
+  private scheduleSpareWarm(delayMs = 500) {
+    if (!this.enableWorktreePool || this.disposed || !this.owned || this.spareWarming || this.spareTimer) return;
+    if (fs.existsSync(path.join(this.spareWorktreePath(), ".git"))) return;
+    this.spareTimer = setTimeout(() => {
+      this.spareTimer = undefined;
+      if (!this.enableWorktreePool || this.disposed || !this.owned || this.spareWarming) return;
+      const ac = new AbortController();
+      this.spareAbort = ac;
+      const run = gitMod().warmSpareWorktree(this.repo, this.spareWorktreePath(), ac.signal).finally(() => {
+        if (this.spareWarming === run) this.spareWarming = undefined;
+        if (this.spareAbort === ac) this.spareAbort = undefined;
+      });
+      this.spareWarming = run;
+    }, delayMs);
+    this.spareTimer.unref?.();
+  }
 
   async ensureWorktree(task: Task, purpose: "use" | "launch" | "parent" = "use"): Promise<void> {
     const removal = this.removingRefusedWorktrees.get(task.id);
@@ -7655,25 +7998,49 @@ export class Board implements vscode.Disposable {
       // Inside the repo (gitignored), like Claude Code's own .claude/worktrees.
       const root = path.join(this.dir, "wt");
       let worktree = path.join(root, task.id);
-      const branch = `task/${task.id}`;
+      let branch = task.pullRequestBranch ?? `task/${task.id}`;
+      if (task.pullRequestMode && task.pullRequestNumber) {
+        branch = await this.checkoutPullRequestBranch(task);
+      } else if (task.pullRequest && !task.merged) {
+        await this.restorePullRequestBranch(task, branch);
+      }
       const base = await this.worktreeBase(this.get(task.parentId));
-      const baseBranch = base === "HEAD" && !task.baseBranch
-        ? await gitMod().git(this.repo, ["rev-parse", "--abbrev-ref", "HEAD"]).then((r) => (r && r !== "HEAD" ? r : undefined), () => undefined)
-        : undefined;
       fs.mkdirSync(root, { recursive: true });
-      // An entry for this folder deleted by hand would refuse the add. Only this one: a global prune also drops the user's own unmounted worktrees.
-      if (!fs.existsSync(worktree)) await gitMod().git(this.repo, ["worktree", "remove", "--force", "--", worktree]).catch(() => undefined); // not listed: nothing to do
+      // Read baseBranch, current worktrees, and branch existence in parallel without blowing away worktreesCache.
+      const [rawBaseBranch, wtList, branchExists] = await Promise.all([
+        base === "HEAD" && !task.baseBranch ? gitMod().readHeadBranch(this.repo).then((r) => (r && r !== "HEAD" ? r : undefined), () => undefined) : Promise.resolve(undefined),
+        gitMod().worktrees(this.repo),
+        gitMod().hasBranch(this.repo, branch),
+      ]);
+      const baseBranch = rawBaseBranch;
+      const targetNorm = gitMod().worktreePath(worktree);
+      const staleHere = !fs.existsSync(worktree) && wtList.some((w) => !path.relative(gitMod().worktreePath(w.folder), targetNorm));
+      // Only run `worktree remove --force` if git actually lists a stale entry for this missing folder (avoids a failing spawn + cache flush on every new card).
+      if (staleHere) await gitMod().git(this.repo, ["worktree", "remove", "--force", "--", worktree]).catch(() => undefined);
       // The branch can exist already: an earlier version made it, then could not record it (another window owned the board, or its
       // checkout failed), and `worktree add -b` would fail on every Start. Its worktree is reused, or made again for the branch.
-      const existing = await this.worktreeOf(branch);
-      const newBranch = !existing && !(await gitMod().hasBranch(this.repo, branch));
+      const existing = wtList.find((w) =>
+        w.lines.includes(`branch refs/heads/${branch}`)
+        && !gitMod().locked(w.lines)
+        && gitMod().inWorktreeRoot(this.repo, w.folder)
+        && fs.existsSync(path.join(w.folder, ".git"))
+      )?.folder;
+      const newBranch = !existing && !branchExists;
       if (existing) worktree = existing;
       else {
-        const warning = await gitMod().addWorktree(this.repo, worktree, branch, base);
-        if (warning) void vscode.window.showWarningMessage(`Entomatical: ${warning}`);
+        let claimed = false;
+        if (this.enableWorktreePool && !forChild && base === "HEAD" && !task.pullRequest && newBranch && !this.spareWarming && !staleHere && !fs.existsSync(worktree)) {
+          claimed = await gitMod().claimSpareWorktree(this.repo, this.spareWorktreePath(), worktree, branch);
+          if (claimed) this.scheduleSpareWarm(250);
+        }
+        if (!claimed) {
+          const warning = await gitMod().addWorktree(this.repo, worktree, branch, base, { branchExists, worktreesList: staleHere ? undefined : wtList });
+          if (warning) void vscode.window.showWarningMessage(`Entomatical: ${warning}`);
+          if (this.enableWorktreePool) this.scheduleSpareWarm(1_000);
+        }
       }
       if (newBranch && task.parentId && this.get(task.parentId)?.planRun?.stepIds?.includes(task.id))
-        task.planStartRevision = await gitMod().git(worktree, ["rev-parse", "HEAD"]);
+        task.planStartRevision = await gitMod().readHeadSha(worktree);
       this.worktreeAllocations.set(task, { card: task, worktree, branch, ...(baseBranch ? { addedBaseBranch: true } : {}), state: newBranch ? "new" : "preexisting" });
       const basePatch = baseBranch ? { baseBranch } : {};
       const reopenedPatch = !forChild && (task.merged || task.discarded)
@@ -7685,6 +8052,132 @@ export class Board implements vscode.Disposable {
         this.save();
       } else this.update(task, { worktree, branch, ...basePatch, ...reopenedPatch });
     }
+  }
+
+  /** Fetches an existing PR/MR head (same-repo branch or fork ref) into a safe local branch without touching checked-out worktrees. */
+  private async checkoutPullRequestBranch(task: Task): Promise<string> {
+    const remote = task.pullRequestRemote ?? "origin";
+    const num = task.pullRequestNumber!;
+    const host = task.pullRequestHost ?? "github";
+    const preferred = task.pullRequestBranch?.trim();
+    const refCandidates = prProviderMod().prFetchRefCandidates(host, num, preferred);
+    return this.withRepoMutationLock(async () => {
+      const tempRef = `refs/entomatical/pr-fetch/${crypto.randomUUID()}`;
+      try {
+        let fetched = false;
+        let lastErr = "";
+        for (const ref of refCandidates) {
+          try {
+            await gitMod().git(this.repo, ["fetch", "--no-tags", "--", remote, `+${ref}:${tempRef}`]);
+            fetched = true;
+            break;
+          } catch (e) {
+            lastErr = errMsg(e);
+          }
+        }
+        if (!fetched) {
+          throw new Error(`Could not fetch PR #${num} from ${remote}: ${lastErr || "ref not found"}`);
+        }
+        const tip = await gitMod().git(this.repo, ["rev-parse", "--verify", tempRef]);
+        gitMod().invalidateWorktrees();
+        const activeBranches = new Set<string>();
+        for (const w of await gitMod().worktrees(this.repo)) {
+          const b = w.lines.find((l) => l.startsWith("branch refs/heads/"));
+          if (b) activeBranches.add(b.slice("branch refs/heads/".length));
+        }
+
+        const safePreferred = preferred
+          && !activeBranches.has(preferred)
+          && await gitMod().git(this.repo, ["check-ref-format", "--branch", preferred]).then(() => true, () => false);
+        let localBranch = safePreferred ? preferred! : `pr/${num}-${task.id}`;
+
+        if (await gitMod().hasBranch(this.repo, localBranch)) {
+          const localTip = await gitMod().git(this.repo, ["rev-parse", "--verify", `refs/heads/${localBranch}`]);
+          if (localTip === tip || await finishMod().isAncestor(this.repo, tip, localTip)) {
+            return localBranch;
+          }
+          if (!activeBranches.has(localBranch) && await finishMod().isAncestor(this.repo, localTip, tip)) {
+            await gitMod().git(this.repo, ["update-ref", `refs/heads/${localBranch}`, tip, localTip]);
+            return localBranch;
+          }
+          // Existing local branch diverged or is checked out: isolate under a dedicated branch name.
+          localBranch = `pr/${num}-${task.id}`;
+          if (!await gitMod().hasBranch(this.repo, localBranch)) {
+            await gitMod().git(this.repo, ["branch", localBranch, tip]);
+          }
+          return localBranch;
+        }
+
+        await gitMod().git(this.repo, ["branch", localBranch, tip]);
+        return localBranch;
+      } finally {
+        await gitMod().git(this.repo, ["update-ref", "-d", tempRef]).catch(() => undefined);
+      }
+    });
+  }
+
+  /** Reattach a reopened PR card to its published tip without moving over local-only work. */
+  private async restorePullRequestBranch(task: Task, branch: string): Promise<void> {
+    const remote = task.pullRequestRemote ?? "origin";
+    if (!branch.startsWith("task/") || !await gitMod().git(this.repo, ["check-ref-format", "--branch", branch]).then(() => true, () => false))
+      throw new Error(`Cannot restore pull request branch ${JSON.stringify(branch)}: it is not a valid task branch.`);
+    await this.withRepoMutationLock(async () => {
+      const assertNotCheckedOut = async () => {
+        gitMod().invalidateWorktrees();
+        const checkedOut = (await gitMod().worktrees(this.repo)).find((w) => w.lines.includes(`branch refs/heads/${branch}`))?.folder;
+        if (checkedOut) throw new Error(`Cannot reopen this pull request: ${branch} is checked out in ${checkedOut}. That worktree was left unchanged.`);
+      };
+      await assertNotCheckedOut();
+      const exists = await gitMod().hasBranch(this.repo, branch);
+      const recoveryRef = `refs/entomatical/recovery/${crypto.randomUUID()}`;
+      const baseRef = `${recoveryRef}-base`;
+      try {
+        let remoteTip: string;
+        let mergedBase = false;
+        const remoteRef = `refs/heads/${branch}`;
+        const published = await gitMod().git(this.repo, ["ls-remote", "--heads", "--", remote, remoteRef]);
+        const remoteRows = published.split(/\r?\n/).filter(Boolean);
+        const remoteHasBranch = remoteRows.some((line) => line.split(/\s+/)[1] === remoteRef);
+        if (remoteRows.length && !remoteHasBranch) throw new Error(`Could not verify whether ${remote}/${branch} exists; the remote response did not identify the requested ref.`);
+        if (remoteHasBranch) {
+          await gitMod().git(this.repo, ["fetch", "--no-tags", "--", remote, `+refs/heads/${branch}:${recoveryRef}`]);
+          remoteTip = await gitMod().git(this.repo, ["rev-parse", "--verify", recoveryRef]);
+          if (task.pullRequestHead && !await finishMod().isAncestor(this.repo, task.pullRequestHead, remoteTip))
+            throw new Error(`The remote PR branch ${remote}/${branch} no longer contains the commit Finish shipped (${task.pullRequestHead}); it may have been replaced. The local branch was left unchanged.`);
+          if (!task.pullRequestHead && !exists)
+            throw new Error(`The legacy PR branch ${remote}/${branch} exists, but this card has no recorded shipped commit to verify it. No local branch was changed.`);
+        } else {
+          const shipped = task.pullRequestHead, base = task.pullRequestBase;
+          if (!shipped || !base) throw new Error(`The PR branch ${remote}/${branch} is absent, and this card has no recorded shipped commit and target branch to prove the PR was merged.`);
+          await gitMod().git(this.repo, ["fetch", "--no-tags", "--", remote, `+refs/heads/${base}:${baseRef}`]);
+          remoteTip = await gitMod().git(this.repo, ["rev-parse", "--verify", baseRef]);
+          if (!await finishMod().isAncestor(this.repo, shipped, remoteTip))
+            throw new Error(`The PR branch is missing, and ${remote}/${base} does not contain its shipped commit ${shipped}. The branch was left unchanged.`);
+          mergedBase = true;
+        }
+        await assertNotCheckedOut();
+        if (!exists) {
+          await gitMod().git(this.repo, ["branch", branch, remoteTip]);
+          return;
+        }
+
+        const localTip = await gitMod().git(this.repo, ["rev-parse", "--verify", `refs/heads/${branch}`]);
+        if (localTip === remoteTip || await finishMod().isAncestor(this.repo, remoteTip, localTip)) return;
+        if (await finishMod().isAncestor(this.repo, localTip, remoteTip)) {
+          await gitMod().git(this.repo, ["update-ref", `refs/heads/${branch}`, remoteTip, localTip]);
+          return;
+        }
+        if (mergedBase && task.pullRequestHead && await finishMod().isAncestor(this.repo, task.pullRequestHead, localTip))
+          throw new Error(`The PR branch is missing and local branch ${branch} has work that diverged from the merged base ${remote}/${task.pullRequestBase}. The local branch was left unchanged.`);
+        throw new Error(`Cannot reopen this pull request: local branch ${branch} has commits that diverge from ${remote}/${branch}. The local branch was left unchanged.`);
+      } catch (error) {
+        const message = errMsg(error);
+        if (message.startsWith("Cannot reopen this pull request:") || message.includes("was left unchanged") || message.includes("does not contain its shipped commit")) throw error;
+        throw new Error(`Cannot recover pull request branch ${remote}/${branch}: ${message}${exists ? ". The local branch was left unchanged." : ". No local branch was changed."}`);
+      } finally {
+        for (const r of [recoveryRef, baseRef]) await gitMod().git(this.repo, ["update-ref", "-d", r]).catch(() => undefined);
+      }
+    });
   }
   /** Checkout identity distinguishes a preexisting branch and fences retries against a later checkout at the same path. */
   private worktreeAllocations = new WeakMap<Task, WorktreeAllocation>();
@@ -7792,60 +8285,6 @@ export class Board implements vscode.Disposable {
     return error?.code === "ENOENT" && error.syscall?.startsWith("spawn ") === true;
   }
 
-  /** An older F92 timer may still own a checkout reused by this failed Start. Leave published work for explicit cleanup. */
-  private keepMissingRunnerCheckout(task: Task) {
-    if (this.get(task.id) !== task) return;
-    for (const card of [task, ...orchestratorMod().ancestorsOf(task, this.tasks)]) {
-      const allocation = this.worktreeAllocations.get(card);
-      if (allocation?.state === "rollback") allocation.state = "kept";
-    }
-  }
-
-  /** Linux procfs links can change meaning after the child changes cwd, even behind an ordinary symlink. */
-  private static acpPathAbsent(candidate: string): boolean {
-    if (fs.existsSync(candidate)) return false; // The executable may need a cwd-relative interpreter.
-    if (process.platform !== "linux") return true;
-    const pending = candidate.split("/").reverse();
-    let dir = "/", links = 0;
-    try {
-      while (pending.length) {
-        const part = pending.pop()!;
-        if (!part || part === ".") continue;
-        const next = path.join(dir, part);
-        const stat = fs.lstatSync(next, { throwIfNoEntry: false });
-        if (!stat) return true;
-        if (stat.isSymbolicLink()) {
-          // Check the link's containing filesystem before following it. realpath would hide a procfs link.
-          if (fs.statfsSync(dir).type === 0x9fa0 /* PROC_SUPER_MAGIC */ || ++links > 40) return false;
-          const target = fs.readlinkSync(next);
-          if (target.includes("\uFFFD")) return false; // The link's bytes may not round-trip as a JS path.
-          if (path.isAbsolute(target)) dir = "/";
-          pending.push(...target.split("/").reverse());
-        } else {
-          dir = next;
-        }
-      }
-    } catch { /* Leave uncertain lookups to spawn in the checkout. */ }
-    return false;
-  }
-
-  /** Windows also searches the cwd for bare commands. */
-  private static acpExecutableAbsent(file: string, env: NodeJS.ProcessEnv): boolean {
-    if (path.isAbsolute(file)) return Board.acpPathAbsent(file);
-    if (process.platform === "win32" || file.includes("/")) return false;
-    return env.PATH?.split(path.delimiter).every(dir => path.isAbsolute(dir) && Board.acpPathAbsent(`${dir}/${file}`)) === true;
-  }
-
-  /**
-   * The folder of one of Entomatical's worktrees that has `branch` checked out, if any. Not a locked one (git is still checking it out,
-   * or was cut off partway, and its missing files would be committed as deletions), and not the main checkout or the user's own.
-   */
-  private async worktreeOf(branch: string): Promise<string | undefined> {
-    // An entry whose folder was emptied has no .git link: a session there would work in the main checkout's tree.
-    return (await gitMod().worktrees(this.repo)).find((w) => w.lines.includes(`branch refs/heads/${branch}`) && !gitMod().locked(w.lines) && gitMod().inWorktreeRoot(this.repo, w.folder)
-      && fs.existsSync(path.join(w.folder, ".git")))?.folder;
-  }
-
   /** The worktree holds uncommitted or untracked changes, which removing it would throw away. */
   async hasUncommitted(task: Task): Promise<boolean> {
     return !!task.worktree && fs.existsSync(task.worktree) && !(await gitMod().isClean(task.worktree)); // a deleted folder holds nothing, and git cannot run in it
@@ -7894,9 +8333,17 @@ export class Board implements vscode.Disposable {
       });
     } finally { this.completing.delete(task.id); }
   }
-  private async finishHeld(task: Task, how: "merge" | "discard", confirmed?: EffectConfirmation) {
+  private checkLeftoverFolder(folder: string) {
+    if (!fs.existsSync(folder) || finishMod().checkedOut(folder)) return;
+    const files = leftoverFiles(folder);
+    if (files.length) throw new Error(`Its leftover folder ${folder} still holds files: ${files.join(", ")}${files.length >= 10 ? " …" : ""}. Move what you want to keep, then Finish again, or Discard.`);
+  }
+  private mustCard(task: Task, message: string) {
     this.mustOwn();
-    if (this.get(task.id) !== task) throw new Error("The card changed before this operation could proceed.");
+    if (this.get(task.id) !== task) throw new Error(message);
+  }
+  private async finishHeld(task: Task, how: "merge" | "discard", confirmed?: EffectConfirmation) {
+    this.mustCard(task, "The card changed before this operation could proceed.");
     if (how === "merge") {
       // Phase 4: a governed child's Merge integrates its exact submission into its opener's branch (never the target); a root has Finish.
       const gov = orchestratorMod().governedRootOf(task, this.tasks);
@@ -7917,6 +8364,8 @@ export class Board implements vscode.Disposable {
     if (task.checks?.status === "running") throw new Error(CHECKS_RUNNING);
     if (how === "merge") {
       if (task.merged && !(await gitMod().hasBranch(this.repo, task.branch))) throw new Error("Already merged. Use Discard to remove its worktree."); // an earlier merge whose cleanup failed; refused only once its branch is really gone
+      // A folder that lost its .git: git would answer for the main checkout (where .entomatical/ is ignored), so its files would read clean and be deleted.
+      if (fs.existsSync(task.worktree) && !fs.existsSync(path.join(task.worktree, ".git")) && fs.readdirSync(task.worktree).length) throw new Error(`The task's folder is no longer a git checkout but still holds files: ${task.worktree}. Move what you need out of it, then merge.`);
       if (fs.existsSync(task.worktree) && !(await gitMod().isClean(task.worktree))) throw new Error("The task has uncommitted changes. Ask Claude in the session to commit them, then merge."); // a deleted folder holds no uncommitted work, and git cannot run in it (spawn git ENOENT): the branch still merges
       const unpushedSubs = await finishMod().unpushedSubmodules(task.worktree, this.repo);
       if (unpushedSubs.length) throw new Error(finishMod().submoduleCommitError(unpushedSubs, "Merge"));
@@ -7924,28 +8373,25 @@ export class Board implements vscode.Disposable {
       // Audit of 4 December 2026, finding 9: on a loose HEAD the merge lands on no branch, and the card's branch is deleted below.
       if (await finishMod().gitOperationUnderWay(this.repo, true)) throw new Error("A rebase, merge or cherry-pick is under way in the main checkout. Finish or abort it first, then merge.");
       if (!await gitMod().git(this.repo, ["symbolic-ref", "--quiet", "HEAD"]).catch(() => "")) throw new Error("The main checkout is not on a branch, so Merge would leave this card's commits on no branch. Check out a branch there first, then merge.");
-      this.mustOwn();
-      if (this.get(task.id) !== task) throw new Error("The card changed before Merge could run.");
+      this.mustCard(task, "The card changed before Merge could run.");
       if (this.live().includes(task.id)) throw new Error("The session is still running. Stop it or close its panel first.");
       await gitMod().mergeTask(this.repo, checked ?? task.branch);
       this.update(task, { merged: true }); // recorded now: cleanAtResolution or cleanup below can fail after git has already merged
       if (checked && !await this.cleanAtResolution(task.worktree, checked))
         throw new Error(`Merged ${checked}, but the plan worktree changed. Its newer work has been kept.`);
     }
-    await this.freeFolder(task).catch((e: Error) => { throw new Error(`${task.merged ? "Merged, but its worktree was not removed: " : ""}${e.message}`); });
+    const mergedPrefix = () => (task.merged ? "Merged, but its worktree was not removed: " : "");
+    await this.freeFolder(task).catch((e: Error) => { throw new Error(`${mergedPrefix()}${e.message}`); });
     if (how === "merge") { // whatever freeFolder ended: a commit or file can land between the merge and here
       const late = await finishMod().lateWork(this.repo, task.worktree, task.branch, (rev) => finishMod().isAncestor(this.repo, rev, "HEAD"));
       if (late) throw new Error(late);
     }
-    this.mustOwn();
-    if (this.get(task.id) !== task) throw new Error("The card changed before its worktree could be removed.");
-    if (this.live().includes(task.id)) throw new Error(`${task.merged ? "Merged, but its worktree was not removed: " : ""}The session is still running. Stop it or close its panel first.`);
+    this.mustCard(task, "The card changed before its worktree could be removed.");
+    if (this.live().includes(task.id)) throw new Error(`${mergedPrefix()}The session is still running. Stop it or close its panel first.`);
     await gitMod().discardWorktree(this.repo, task.worktree, task.branch, !!task.legacySpeechId).catch((e: NodeJS.ErrnoException) => {
       if (task.merged && (BUSY.has(e.code ?? "") || /used by worktree/i.test(e.message ?? ""))) {
         const record: CleanupRecord = {
-          sha: "",
-          into: task.baseBranch || "the target",
-          at: new Date().toISOString(),
+          sha: "", into: task.baseBranch || "the target", at: new Date().toISOString(),
           why: `only its temporary folder ${task.worktree} could not be deleted because something still uses it (${e.code ?? "git worktree"}).`,
           holders: [{ what: "a process that has the folder open", owner: "unknown", state: "open" }],
         };
@@ -7953,7 +8399,7 @@ export class Board implements vscode.Disposable {
         throw new CleanupBlocked(`Merged, but its worktree was not removed: ${e.message}. Close whatever is using the folder, then press Finish again.`);
       }
       const inUse = e.code === "EPERM" || e.code === "EBUSY" ? ". Close whatever is using the folder, then Discard." : ""; // the folder could not be deleted
-      throw new Error(`${task.merged ? "Merged, but its worktree was not removed: " : ""}${e.message}${inUse}`);
+      throw new Error(`${mergedPrefix()}${e.message}${inUse}`);
     });
     this.dropCardTemp(task);
     // The transcript path is worked out from the worktree, so it is stored before the worktree is cleared; the finished card keeps its last reply and subagents.
@@ -8009,7 +8455,7 @@ export class Board implements vscode.Disposable {
   /** The card's own work under way, in words: what the user's Finish stops (its session's turn, a subagent, a Codex first turn, its acceptance checks). */
   ownWork(task: Task): string[] {
     const out: string[] = [], live = this.live().includes(task.id);
-    if (this.codexRuns.has(task.id)) out.push("Codex is on its first turn in the background");
+    if (this.codexRuns.has(task.id)) out.push(task.codexEditor ? "Codex is on its first turn in the background" : "its session is working");
     else if (this.codexPanelStarts.has(task.id) || this.codexPanelRuns.has(task.id)) out.push("Codex is on its first turn in the panel");
     else if (live && task.status === "running") out.push("its session is working");
     // M-02: a subagent whose tool waits for an approval is work under way, however long it has been silent: it is silent because
@@ -8060,8 +8506,9 @@ export class Board implements vscode.Disposable {
       throw refused;
     }
     this.completing.set(task.id, "Finish");
+    this.refresh();
     try { return await this.completeHeld(task, confirm, step, closeTab, limits, { ...helpers, checkCwdAfterClose: helpers?.checkCwdAfterClose ?? true, stopsWork: !helpers?.asker && (helpers?.stopsWork ?? true) }); }
-    finally { this.completing.delete(task.id); }
+    finally { this.completing.delete(task.id); this.refresh(); }
   }
   /**
    * `board.js finish <id>` (the user, 18 November 2026: "you should be able to click done or finish things"): the root of an approved
@@ -8074,6 +8521,7 @@ export class Board implements vscode.Disposable {
   async finishLanded(task: Task, asker: Request): Promise<Record<string, unknown>> {
     const why = async (): Promise<string | undefined> => {
       if (!task.worktree || !task.branch || task.adopted) return "it has no worktree of its own";
+      if (this.held.has(task.id)) this.syncStatus(task.id, true);
       const busy = this.busyWith(task);
       if (busy.length) return `it is still working (${busy.join("; ")})`;
       if (this.live().includes(task.id)) return "its session is still open";
@@ -8082,7 +8530,7 @@ export class Board implements vscode.Disposable {
       if (ending.length) return `${ending.map((p) => p.what).join(", ")} was stopped and has not ended yet`;
       if (finishMod().checkedOut(task.worktree)) {
         try { await finishMod().assertTaskCheckout(task.worktree, task.branch, false); }
-        catch (error) { return (error as Error).message; }
+        catch (error) { return errMsg(error); }
       }
       // The branch is gone: only a card the board itself recorded as merged (an earlier Finish that could not delete the folder).
       if (!(await gitMod().hasBranch(this.repo, task.branch))) return task.merged ? undefined : `its branch ${task.branch} is gone and the board has no record that it was merged`;
@@ -8129,10 +8577,9 @@ export class Board implements vscode.Disposable {
    */
   startFinishFix(task: Task, finish: "retry" | "auto" | "user") {
     const raise = task.permission !== "bypass" && !task.governed && !task.governedBy;
-    const fix: NonNullable<Task["finishFix"]> = { at: new Date().toISOString(), ...(finish === "auto" ? { auto: true as const } : {}),
+    const fix: NonNullable<Task["finishFix"]> = { at: new Date().toISOString(),
+      ...(finish === "auto" ? { auto: true as const } : finish === "user" ? { manual: true as const } : {}),
       ...(raise ? { raised: true as const, ...(task.permission !== undefined ? { before: task.permission } : {}) } : {}) };
-    // user: nothing to grant on the board's side, only the permission mode.
-    if (finish === "user" && !raise) return;
     this.update(task, { finishFix: fix, ...(raise ? { permission: "bypass", pendingPermission: undefined } : {}) });
   }
   /** Ends "Try fixing it"'s grant: the card is back on the permission mode it had before. */
@@ -8154,28 +8601,57 @@ export class Board implements vscode.Disposable {
    * board's errors.jsonl (src/error-log.ts), with the step it reached; the cancel at its dialog is an info line.
    */
   async completeHeld(task: Task, confirm: FinishConfirm,
-    step: (text: string) => void = () => undefined, closeTab: (task: Task) => Promise<void> = async () => undefined,
+    step: (text: string) => void = () => undefined, closeTab?: (task: Task) => Promise<void>,
     limits = { closeMs: 60_000, pollMs: 1000, resolveMs: 900_000 }, helpers: FinishHelpers = {}): Promise<false | string[]> {
+    let panelClosed = false;
+    const closePanelTab = async (t: Task) => {
+      if (panelClosed) return;
+      if (closeTab) await closeTab(t);
+      else await this.closeClaudeTab(t);
+      panelClosed = true;
+    };
     this.endFinishFix(task); // a new Finish: "Try fixing it"'s grant ends, and the card's own permission mode is back
     // Phase 4: before any commit, merge or push. A governed child never finishes to the target; a governed root goes through finishGoverned.
     { const gov = orchestratorMod().governedRootOf(task, this.tasks); const why = gov ? (task.governed ? undefined : finishMod().readinessText(await this.readiness(task, "target"))) : orchestratorMod().targetEffectRefusal(task, this.tasks, "Finish"); if (why) throw new Error(why); }
     this.checks.deliveryRevision(task);
-    await this.deliveryIdle(); // the caller holds the card in completing, so no new delivery starts meanwhile
+    if (task.governed) await this.deliveryIdle(); // governed Finish reads target facts immediately; ordinary Finish waits after the dialog
     const picked = this.finishPicked(task, helpers.pick);
     // F60 (card 59eb1b): the provider and account the helpers run on, which a pick may set; else the card's, as before.
     const run = errorLogMod().startRun(this.dir, "finish", { id: task.id, title: task.title }, { provider: picked.provider ?? task.provider ?? "claude", account: picked.account ?? task.account,
       model: picked.messageModel, effort: picked.messageEffort, permission: picked.permission }, "Checking the task");
     if (picked.note) run.note("warn", "fallback", picked.note);
+    const finishStartedAt = Date.now();
+    const isClaude = !task.provider;
     const thread = task.provider === "codex" ? task.sessionId : undefined; // read before Finish changes the card
+    const codexConfigDir = task.provider === "codex" ? task.configDir : undefined;
+    const agyConversation = task.provider === "antigravity" ? task.providerPanel?.conversation : undefined;
+    const agyPanel = agyConversation ? this.panelOf(task) : undefined;
     try {
       const r = task.governed ? await this.finishGoverned(task, helpers, (text) => { run.stage(text); step(text); })
-        : await this.completeSteps(task, confirm, (text) => { run.stage(text); step(text); }, closeTab, limits, helpers, run);
+        : await this.completeSteps(task, confirm, (text) => { run.stage(text); step(text); }, closePanelTab, limits, helpers, run, picked);
       if (r === false) run.failed(new Error("Finish was cancelled at its dialog. Nothing was changed."), { outcome: "cancelled" });
       else {
         run.end();
+        if (thread) {
+          step("Archiving the Codex chat");
+          try {
+            const defaultHome = !codexConfigDir || codexConfigDir === codexMod().CODEX_DIR;
+            if (!defaultHome || !(await this.archiveCodexPanel(thread).catch(() => false))) {
+              await this.archiveCodex(thread, codexConfigDir);
+            }
+          } catch { /* left unarchived */ }
+        }
         // the user, 29 November 2026: a finished Codex card's conversation tab in Codex's editor closes with it. A tab that stays open
         // is no failure of a Finish that has landed.
         try { const open = this.codexTabs(thread); if (open.length) await vscode.window.tabGroups.close(open); } catch { /* left open */ }
+        if (isClaude) {
+          try { await closePanelTab(task); } catch { /* left open */ }
+        }
+        // After Finish completes, archive the Antigravity chat and close its panel tab (best effort; Finish has already landed).
+        if (agyConversation && agyPanel?.archive) {
+          step("Archiving the Antigravity chat");
+          try { await agyPanel.archive(agyConversation, { startedAt: finishStartedAt }); } catch { /* left unarchived or open */ }
+        }
       }
       return r;
     } catch (e) {
@@ -8185,7 +8661,7 @@ export class Board implements vscode.Disposable {
   }
   private async completeSteps(task: Task, confirm: FinishConfirm,
     step: (text: string) => void, closeTab: (task: Task) => Promise<void>, limits: { closeMs: number; pollMs: number; resolveMs: number },
-    helpers: FinishHelpers, runLog: RunLog): Promise<false | string[]> {
+    helpers: FinishHelpers, runLog: RunLog, pickedArg?: ReturnType<Board["finishPicked"]>): Promise<false | string[]> {
     const done: string[] = [], notes: string[] = [];
     let planned: FinishPlan | undefined; // set once known: a failed cleanup says where the work went
     const at = async <T>(name: string, run: () => Promise<T> | T): Promise<T> => {
@@ -8199,7 +8675,7 @@ export class Board implements vscode.Disposable {
           throw new CleanupBlocked(`Work merged${where}; ${e.message}${done.length ? ` Already done: ${done.join(" ")}` : ""}${vault}`);
         }
         const so = done.length ? ` Already done: ${done.join(" ")}` : " Nothing was changed.";
-        const text = `Finish stopped while ${name.toLowerCase()}: ${e instanceof Error ? e.message : String(e)}${so} The worktree was kept.`;
+        const text = `Finish stopped while ${name.toLowerCase()}: ${errMsg(e)}${so} The worktree was kept.`;
         // The remote refused: the type is kept, so the Finish button can ask the card's session about it (the user, 11 November 2026).
         // cause: the error log (F103) reads the runner's exit code and output from it.
         if (e instanceof finishMod().RemoteRefused) throw Object.assign(new (finishMod().RemoteRefused)(text, e.said, e.remoteRef), { step: name, done: [...done], cause: e });
@@ -8209,14 +8685,13 @@ export class Board implements vscode.Disposable {
       }
     };
     const claudeDir = () => { try { return task.provider ? this.accountList().find((a) => !a.provider)?.configDir ?? undefined : this.configDirOf(task); } catch { return undefined; } };
-    const helperDir = () => path.join(this.dir, "helpers", crypto.randomUUID());
-    const picked = this.finishPicked(task, helpers.pick);
-    // F60 (card 59eb1b): a pick's Codex, Grok or Antigravity account runs both helper calls there (the resolver only under that
-    // provider's own Bypass pick, picked.refusal otherwise); else Claude, as before.
+    const picked = pickedArg ?? this.finishPicked(task, helpers.pick);
+    // F60 (card 59eb1b): a pick's Codex, Grok or Antigravity account runs the resolver there (only under that provider's own Bypass pick,
+    // picked.refusal otherwise); else Claude, as before. Commit messages are scripted deterministically with zero agent overhead unless a caller overrides `helpers.message`.
     const pickedAccount = picked.provider ? this.accountList().find((a) => a.name === picked.account) : undefined;
-    const message = helpers.message ?? ((diff: string) => finishMod().writeCommitMessage(helperDir(), picked.provider ? pickedAccount?.configDir ?? "" : claudeDir(), task.title, task.prompt, diff,
-      AbortSignal.timeout(120_000), picked.messageModel, picked.messageEffort, (why, e) => runLog.note("warn", "fallback", why, e),
-      picked.provider === "codex" ? "codex" : picked.provider ? { acp: picked.provider } : undefined));
+    const message = helpers.message
+      ? (diff: string, _files: readonly string[]) => helpers.message!(diff)
+      : (_diff: string, files: readonly string[]) => finishMod().scriptedCommitMessage(task.title, files);
     const resolve = helpers.resolve ?? (async (prompt: string) => {
       if (picked.provider) {
         // The resolver's, not the message's. An empty model is the agent's (or Codex's) own current one.
@@ -8228,7 +8703,8 @@ export class Board implements vscode.Disposable {
         // Always a new thread or session, never the card's own: the card's conversation and status are left as they are.
         let r: { code: number | null; output: string; by: string };
         if (picked.provider === "codex") {
-          r = await finishResolversMod().codexResolver({ worktree: task.worktree!, prompt, signal, model: picked.model, effort: picked.effort, start: this.runCodex, kill, onThread: dismiss });
+          r = await finishResolversMod().codexResolver({ worktree: task.worktree!, prompt, signal, model: picked.model, effort: picked.effort, start: this.runCodex, kill, onThread: dismiss,
+            env: { ...process.env, ...codexHomeVars(pickedAccount?.configDir) } });
         } else {
           r = await finishResolversMod().acpResolver({ provider: picked.provider, account: picked.account!, worktree: task.worktree!, prompt, signal,
             configDir: pickedAccount?.configDir ?? "", model: picked.model, effort: picked.effort, start: this.runAcp, kill, onSession: dismiss,
@@ -8266,71 +8742,75 @@ export class Board implements vscode.Disposable {
       const cannot = helpers.stopsWork ? this.unstoppable(task) : undefined;
       if (cannot) throw new Error(cannot);
       if (helpers.stopsWork ? !run.length : !busy.length) return;
-      if (after) throw new Error(`It started working while the dialog was open (${busy.join("; ")}). Nothing was stopped: ${helpers.stopsWork ? "Finish stops this card's own work, but not other cards of its run: stop them or wait for them to end, then press Finish again." : "press Finish again once it is done."}`);
-      throw new Error(`"${task.title}" is still working (${busy.join("; ")}). ${helpers.stopsWork
-        ? "Finish stops this card's own work, but not other cards of its run: stop them or wait for them to end, then Finish again."
-        : "Finish does not stop work: wait for it to end, or press Stop first, then Finish again."}`);
+      const stopHint = "Finish stops this card's own work, but not other cards of its run: stop them or wait for them to end, then Finish again.";
+      throw new Error(after
+        ? `It started working while the dialog was open (${busy.join("; ")}). Nothing was stopped: ${helpers.stopsWork ? stopHint : "press Finish again once it is done."}`
+        : `"${task.title}" is still working (${busy.join("; ")}). ${helpers.stopsWork ? stopHint : "Finish does not stop work: wait for it to end, or press Stop first, then Finish again."}`);
     };
     const recoveries = new Map<string, string>();
-    const { plan: checkedPlan, state, savedHead } = await at("Checking the task", async () => {
+    const { plan: checkedPlan, state, savedHead, related } = await at("Checking the task", async () => {
       owned();
       if (!task.worktree || !task.branch || task.adopted) throw new Error("This task has no worktree of its own.");
-      refuseBusy();
+      if (this.held.has(task.id)) this.syncStatus(task.id, true);
+      const ownNow = this.ownWork(task);
+      refuseBusy(false);
       const vault = this.vaultDestination(); // FR2: a setting that cannot be used stops Finish here, with nothing changed
-      // Both at once: every git call here keeps the user waiting for the dialog (3 December 2026).
-      // A new Finish after a rejected resolver still owes the work held by its recovery refs (saved).
-      const [branchExists, saved] = await Promise.all([gitMod().hasBranch(this.repo, task.branch),
-        gitMod().git(this.repo, ["for-each-ref", "--format=%(refname) %(objectname)", `refs/entomatical/finish-recovery/${task.id}/`])]);
-      const noBranch = !branchExists;
-      let savedHead: string | undefined;
-      if (saved) {
-        if (!noBranch) savedHead = await gitMod().git(this.repo, ["rev-parse", `refs/heads/${task.branch}`]);
-        for (const line of saved.split(/\r?\n/)) {
-          const [ref, tip] = line.split(" ");
-          if (noBranch && task.merged) {
-            // A failed folder removal can leave only the target and the recovery ref.
-            const targets = [...new Set([task.cleanup?.into, task.baseBranch, "HEAD", "@{upstream}"].filter((r): r is string => !!r && !/\s/.test(r)))];
-            let foundInTarget = false;
-            for (const targetRef of targets) {
-              if (await finishMod().isAncestor(this.repo, tip, targetRef).catch(() => false)) { foundInTarget = true; break; }
-            }
-            if (!foundInTarget)
-              throw new Error(`The task branch is gone and its saved commit ${tip} could not be verified in the target. Its recovery ref is ${ref}.`);
-          } else if (!savedHead || !await finishMod().isAncestor(this.repo, tip, savedHead))
-            throw new Error(`${task.branch} does not contain the saved task commit ${tip}. Recover its work from ${ref} before finishing.`);
-          recoveries.set(ref, tip);
-        }
+      const branchRef = `refs/heads/${task.branch}`, recoveryPrefix = `refs/entomatical/finish-recovery/${task.id}/`;
+      const folderInitially = finishMod().checkedOut(task.worktree);
+      const refsP = gitMod().git(this.repo, ["for-each-ref", "--format=%(refname) %(objectname)", branchRef, recoveryPrefix]);
+      const planEarlyP = folderInitially
+        ? finishMod().planFinish(this.repo, task.worktree, task.branch, { vault, branchExistsKnown: true, ...(helpers.expectedTarget ? { expectedTarget: helpers.expectedTarget } : {}) }).then(
+            (plan) => ({ ok: true as const, plan }), (err) => ({ ok: false as const, err }))
+        : undefined;
+      const refsOut = await refsP;
+      let branchExists = false, savedHead: string | undefined;
+      const savedLines: string[] = [];
+      for (const line of refsOut ? refsOut.split(/\r?\n/) : []) {
+        const [ref, tip] = line.split(" ");
+        if (!ref || !tip) continue;
+        if (ref === branchRef) { branchExists = true; savedHead = tip; }
+        else if (ref.startsWith(recoveryPrefix)) savedLines.push(line);
       }
-      if (!noBranch && !finishMod().checkedOut(task.worktree)) {
-        // The card's folder is gone, but git may have its branch checked out in another folder; a checkout here would then fail with
-        // "fatal: 'task/<id>' is already used by worktree at …", after the session was closed (17 November 2026, cards 94a532 and
-        // dd0d4b, whose saved path still named the workspace folder's old name). Asked here, before anything is closed or made.
-        const own = path.resolve(task.worktree);
-        const other = (await gitMod().worktrees(this.repo)).find((w) => w.lines.includes(`branch refs/heads/${task.branch}`) && !!path.relative(w.folder, own));
+      const noBranch = !branchExists;
+      for (const line of savedLines) {
+        const [ref, tip] = line.split(" ");
+        if (noBranch && task.merged) {
+          const targets = [...new Set([task.cleanup?.into, task.baseBranch, "HEAD", "@{upstream}"].filter((r): r is string => !!r && !/\s/.test(r)))];
+          let foundInTarget = false;
+          for (const targetRef of targets) if (await finishMod().landedCommit(this.repo, tip, targetRef).catch(() => false)) { foundInTarget = true; break; }
+          if (!foundInTarget) throw new Error(`The task branch is gone and its saved commit ${tip} could not be verified in the target. Its recovery ref is ${ref}.`);
+        } else if (!savedHead || !await finishMod().landedCommit(this.repo, tip, savedHead)) {
+          throw new Error(`${task.branch} does not contain the saved task commit ${tip}. Recover its work from ${ref} before finishing.`);
+        }
+        recoveries.set(ref, tip);
+      }
+      if (!noBranch && !folderInitially) {
+        const own = gitMod().worktreePath(task.worktree);
+        const other = (await gitMod().worktrees(this.repo)).find((w) => w.lines.includes(`branch refs/heads/${task.branch}`) && !!path.relative(gitMod().worktreePath(w.folder), own));
         if (other && !gitMod().inWorktreeRoot(this.repo, other.folder))
           throw new Error(`Its worktree folder ${task.worktree} is gone, and git has ${task.branch} checked out at ${other.folder}, which is not one of this board's worktrees. Merge it from there yourself, or remove that worktree, then Finish again.`);
-        if (other && finishMod().checkedOut(other.folder)) this.update(task, { worktree: other.folder }); // that folder holds the work: Finish it there
-        // A folder that would be made outside this board's worktrees could not be deleted afterwards ("is not a task worktree of this repo").
+        if (other && finishMod().checkedOut(other.folder)) this.update(task, { worktree: other.folder });
         else if (!gitMod().inWorktreeRoot(this.repo, task.worktree))
           throw new Error(`Its worktree folder ${task.worktree} is gone and is not under this repo's .entomatical${path.sep}wt, so Finish does not make it again. Discard the card, or check ${task.branch} out under .entomatical${path.sep}wt yourself.`);
       }
-      const folder = finishMod().checkedOut(task.worktree);
-      // A worktree off its branch (detached, or the branch deleted) whose changes are uncommitted: nothing could carry them, and the
-      // worktree's removal would throw them away. Rare enough to leave to the user.
+      const folder = folderInitially || finishMod().checkedOut(task.worktree);
       if (noBranch && folder && await gitMod().git(task.worktree, ["status", "--porcelain", "--untracked-files=all"]))
         throw new Error(`Its branch ${task.branch} is gone and its worktree has uncommitted changes, so there is nothing to merge them with. Commit them to a branch and merge that yourself, or use Discard to throw them away.`);
       if (noBranch && folder) await finishMod().assertTaskCheckout(task.worktree, task.branch, false);
-      const plan = noBranch ? undefined : await finishMod().planFinish(this.repo, task.worktree, task.branch, { vault, ...(helpers.expectedTarget ? { expectedTarget: helpers.expectedTarget } : {}) });
-      const landed = !!plan && !plan.dirty.length && await finishMod().landedIn(this.repo, task.branch, plan);
-      const waiting = this.relatedLive(task).filter((t) => t.status === "needs-input");
-      // M-02: an earlier Finish landed the work and kept the worktree: this one only cleans up.
+      const plan = noBranch ? undefined
+        : planEarlyP ? await planEarlyP.then((r) => { if (!r.ok) throw r.err; return r.plan; })
+        : await finishMod().planFinish(this.repo, task.worktree, task.branch, { vault, branchExistsKnown: true, ...(helpers.expectedTarget ? { expectedTarget: helpers.expectedTarget } : {}) });
+      const landed = !!plan && !plan.dirty.length && await finishMod().landedIn(this.repo, task.branch, plan, { allowNetwork: false });
+      const liveIds = this.live(), isOpen = liveIds.includes(task.id), relatedNow = this.relatedLive(task);
+      const waiting = relatedNow.filter((t) => t.status === "needs-input");
       const cleanupOnly = task.cleanup && task.merged && !noBranch ? task.cleanup : undefined;
-      return { plan, savedHead, state: { open: live(), asking: live() && task.status === "needs-input", stops: helpers.stopsWork ? this.ownWork(task) : [], landed, restore: !noBranch && !folder, noBranch, waiting, ...(cleanupOnly ? { cleanupOnly } : {}) } as FinishState };
+      return { plan, savedHead, related: relatedNow, state: { open: isOpen, asking: isOpen && task.status === "needs-input", stops: helpers.stopsWork ? ownNow : [], landed, restore: !noBranch && !folder, noBranch, waiting, ...(cleanupOnly ? { cleanupOnly } : {}) } as FinishState };
     });
     planned = checkedPlan;
-    const related = this.relatedLive(task);
     const answer = await confirm(planned, related, state);
     if (!answer) return false;
+    // Wait for any periodic background delivery only after confirmation so it never delays the Finish dialog.
+    await this.deliveryIdle();
     // FR2: the upload is approved by the answer to the dialog that showed this plan's vault, and by nothing else.
     const approveUpload = typeof answer === "object" && answer.upload === true && !!planned?.vault;
     owned(); // again: the window may have lost the board while the dialog was open
@@ -8390,15 +8870,16 @@ export class Board implements vscode.Disposable {
           if (panel) await closeTab(task); else this.stop(task);
         }
         let killed = false;
+        const pollEvery = Math.min(250, limits.pollMs);
         // A closed tab, or a Stop that was sent, is no proof that it ended. The wait is over when the session has left the board's
         // list and the process it ran in is gone, or its pid is another process's by now (sessions.ts ownerState).
-        for (const start = Date.now(); ; await sleep(limits.pollMs)) {
+        for (const start = Date.now(); ; await sleep(pollEvery)) {
           if (this.disposed) throw new Error("The board closed while waiting for the session to end.");
           this.rescan();
           const left = live() ? undefined : await this.closingLeft(task);
           if (left && !left.length) break;
-          // A CLI still there after its tab closed (seen for about 5 s on Windows when idle) is ended as Switch account ends one.
-          if (panel && !killed && !left && Date.now() - start > Math.min(5000, limits.closeMs / 4)) { killed = true; await this.endIdleSession(task, { allowWaiting: true }); }
+          // A CLI still there after its tab closed is ended promptly instead of waiting 5 seconds.
+          if (panel && !killed && !left && Date.now() - start > Math.min(1500, limits.closeMs / 4)) { killed = true; await this.endIdleSession(task, { allowWaiting: true }); }
           if (Date.now() - start > limits.closeMs) {
             const after = `after ${Math.round(limits.closeMs / 1000)} seconds`, named = left?.map((p) => p.what).join(", ");
             // The board holds such a record only until the window reloads, which is the way out when the pid is another process's.
@@ -8408,7 +8889,12 @@ export class Board implements vscode.Disposable {
               : `Its session is still running ${after}. Close its tab, then press Finish again.`);
           }
         }
-        await sleep(Math.min(1500, limits.pollMs * 2)); // let the CLI release files in the folder
+        // Only pause briefly on Windows if the worktree folder is still momentarily held; skip the 1.5 s sleep when already free.
+        if (process.platform === "win32" && task.worktree) {
+          let folderFree = false;
+          try { fs.renameSync(task.worktree, task.worktree); folderFree = true; } catch { /* held momentarily */ }
+          if (!folderFree) await sleep(Math.min(250, limits.pollMs * 2));
+        }
         if (open) done.push("Closed the session.");
       }
       // A turn that ended as it was stopped may have started its checks at Review.
@@ -8424,12 +8910,15 @@ export class Board implements vscode.Disposable {
     });
 
     // gate (M-02): what must hold before the folder goes; the recovery refs go only after it has.
+    const markDone = (extra: Partial<Task> = {}) => this.update(task, {
+      status: "done", transcript: this.transcriptOf(task), ...ranIn(task), worktree: undefined, branch: undefined, cleanupPending: undefined, cleanup: undefined, ...extra,
+    });
     const removeWorktree = async (gate: WorktreeGate) => {
       owned();
       await this.removeWorktree(task, { ...gate, releaseCwd }, owned);
       for (const [ref, tip] of recoveries) {
         try { await gitMod().git(this.repo, ["update-ref", "-d", ref, tip]); }
-        catch (e) { notes.push(`The worktree was removed. Could not delete recovery ref ${ref}: ${(e as Error).message}`); }
+        catch (e) { notes.push(`The worktree was removed. Could not delete recovery ref ${ref}: ${errMsg(e)}`); }
       }
     };
     if (state.noBranch) {
@@ -8438,14 +8927,11 @@ export class Board implements vscode.Disposable {
       notes.push(task.merged ? "Its work was already merged; the leftover folder was deleted." : `Its branch ${task.branch} was already gone, so nothing was merged.`);
       await at("Deleting the worktree", async () => {
         if (finishMod().checkedOut(task.worktree!)) await finishMod().assertTaskCheckout(task.worktree!, task.branch!, false);
-        if (fs.existsSync(task.worktree!) && !finishMod().checkedOut(task.worktree!)) {
-          const files = leftoverFiles(task.worktree!);
-          if (files.length) throw new Error(`Its leftover folder ${task.worktree} still holds files: ${files.join(", ")}${files.length >= 10 ? " …" : ""}. Move what you want to keep, then Finish again, or Discard.`);
-        }
+        this.checkLeftoverFolder(task.worktree!);
         // M-02: with what landed on record from an earlier Finish, a folder that is still a checkout (detached now) may hold no commit beyond it.
         const was = task.cleanup?.sha;
-        await this.withRepoMutationLock(() => removeWorktree({ limits, ...(was ? { landed: (rev: string) => finishMod().isAncestor(this.repo, rev, was) } : {}) }));
-        this.update(task, { status: "done", transcript: this.transcriptOf(task), ...ranIn(task), worktree: undefined, branch: undefined, cleanupPending: undefined, cleanup: undefined });
+        await this.withRepoMutationLock(() => removeWorktree({ limits, ...(was ? { landed: (rev: string) => finishMod().landedCommit(this.repo, rev, was) } : {}) }));
+        markDone();
       });
       return notes;
     }
@@ -8459,7 +8945,7 @@ export class Board implements vscode.Disposable {
       const was = state.cleanupOnly;
       await at("Deleting the worktree", async () => {
         await this.withRepoMutationLock(() => removeWorktree({ limits, result: { sha: was.sha, into: was.into }, landed }));
-        this.update(task, { status: "done", transcript: this.transcriptOf(task), ...ranIn(task), worktree: undefined, branch: undefined, merged: true, cleanupPending: undefined, cleanup: undefined });
+        markDone({ merged: true });
       });
       notes.push(`Its work was already ${finishMod().landedWhere(was)}; only its worktree was left, and it was deleted.`);
       // FR2: as after any cleanup-only Finish, nothing is uploaded here; what the vault lacks is said.
@@ -8492,13 +8978,13 @@ export class Board implements vscode.Disposable {
         throw new (finishMod().ResolverFailed)(why, why, tip.slice(0, 8), tip, files.slice(0, 10));
       });
       await at("Committing the work", async () => {
-        const { files, diff } = await finishMod().stageAll(task.worktree!, true);
+        const { files, diff } = await finishMod().stageAll(task.worktree!, true, { needDiff: !!helpers.message });
         // Audit of 4 December 2026, finding 3: a change inside a submodule is not staged by git add -A, and git commit says only "nothing to commit".
         if (!files.length && !await finishMod().mergeInProgress(task.worktree!)) {
           const left = (await gitMod().git(task.worktree!, ["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"])).split("\n").filter(Boolean).map(finishMod().statusPath);
           throw new Error(`Nothing could be committed: what changed is inside ${left.join(", ")}. If that is a submodule, commit the change inside it and push it first, then press Finish again.`);
         }
-        const subject = await message(diff);
+        const subject = await message(diff, files);
         await finishMod().assertTaskCheckout(task.worktree!, task.branch!);
         await finishMod().commitStaged(task.worktree!, subject);
         committed = true;
@@ -8511,7 +8997,7 @@ export class Board implements vscode.Disposable {
     const deliveryHead = this.checks.deliveryRevision(task);
     const candidate = deliveryHead ?? await gitMod().git(task.worktree!, ["rev-parse", "HEAD"]);
     if (!committed && await this.cleanAtResolution(task.worktree!, candidate) && await finishMod().landedIn(this.repo, candidate, plan)) {
-      if (savedHead && !await finishMod().isAncestor(this.repo, savedHead, candidate)) throw new Error("The worktree moved off the recovered task history before Finish.");
+      if (savedHead && !await finishMod().landedCommit(this.repo, savedHead, candidate)) throw new Error("The worktree moved off the recovered task history before Finish.");
       resolvedHead = candidate;
       if (plan.remote && await gitMod().git(this.repo, ["log", "--oneline", "-1", `${plan.target}..${candidate}`]).catch(() => "")) await this.withRepoMutationLock(() => this.followRemote(task, plan, notes, step, candidate));
       // FR2: in the local branch already (a delivery, the session's own merge), which says nothing about the vault: recorded as pending.
@@ -8526,18 +9012,18 @@ export class Board implements vscode.Disposable {
 
     await at("Telling related sessions", async () => {
       owned();
-      const told = related.filter((t) => this.terminal(t) && t.status !== "needs-input" && t.id !== helpers.asker?.by && !t.metaLord);
+      const told = related.filter((t) => this.terminal(t) && t.status !== "needs-input" && t.id !== helpers.asker?.by);
       let notified = 0;
       for (const t of told) {
         try {
           this.send(t, finishMod().goingAwayNote(task.title, task.id, task.branch!, task.worktree!, plan, viaPr && task.pullRequest));
           notified++;
         } catch (e) {
-          notes.push(`"${t.title}" could not be told that this task's worktree is gone (${e instanceof Error ? e.message : String(e)}).`);
+          notes.push(`"${t.title}" could not be told that this task's worktree is gone (${errMsg(e)}).`);
         }
       }
       if (notified) done.push(`Told ${notified} related session${notified === 1 ? "" : "s"}.`);
-      for (const t of related.filter((r) => r.status === "needs-input" && r.id !== helpers.asker?.by && !r.metaLord)) notes.push(`"${t.title}" was waiting on a prompt, so it was not told that this task's worktree is gone.`);
+      for (const t of related.filter((r) => r.status === "needs-input" && r.id !== helpers.asker?.by)) notes.push(`"${t.title}" was waiting on a prompt, so it was not told that this task's worktree is gone.`);
     });
 
     await at("Deleting the worktree", async () => {
@@ -8545,7 +9031,7 @@ export class Board implements vscode.Disposable {
       if (recoveries.size && !await this.cleanAtResolution(task.worktree!, resolvedHead))
         throw new Error("The worktree changed after its conflict resolution landed.");
       await this.withRepoMutationLock(() => removeWorktree({ limits, result, landed: gateLanded }));
-      this.update(task, { status: "done", transcript: this.transcriptOf(task), ...ranIn(task), worktree: undefined, branch: undefined, merged: viaPr ? undefined : true, cleanupPending: undefined, cleanup: undefined });
+      markDone({ merged: viaPr ? undefined : true });
     });
     // FR2: last, with the merge, the card and its folder settled, so nothing the helper does (or a window that closes while it waits
     // for the PIN) can leave them half done. Only the user's own Finish runs it; any other route ends here with the upload pending.
@@ -8557,7 +9043,7 @@ export class Board implements vscode.Disposable {
   private async followRemote(task: Task, plan: FinishPlan, notes: string[], step: (text: string) => void, head: string, checkedTarget?: string) {
     step(`Updating ${plan.target}`);
     try { await finishMod().updateLocal(this.repo, task.branch!, plan, notes, { head, checkedTarget }); }
-    catch (e) { notes.push(`${e instanceof Error ? e.message : String(e)} Pull it there when ready; the task is on ${plan.remote}/${plan.remoteBranch}.`); }
+    catch (e) { notes.push(`${errMsg(e)} Pull it there when ready; the task is on ${plan.remote}/${plan.remoteBranch}.`); }
   }
 
   /** Finish's merge: the remote's latest (or the local target) into the task branch, a push with retries, then the local branch. */
@@ -8566,7 +9052,7 @@ export class Board implements vscode.Disposable {
     recoveries: Map<string, string>, verifiedHead: string | undefined, owned: () => void, beforePush?: (worktree: string) => Promise<void>) {
     const base = plan.remote ? `${plan.remote}/${plan.remoteBranch}` : plan.target;
     const worktree = task.worktree!, branch = task.branch!;
-    let checkedTarget: string | undefined, pr: { url: string; note: string } | undefined;
+    let checkedTarget: string | undefined, pr: { url: string; number?: number; host?: import("./pr-provider").PrHost; note: string } | undefined;
     for (let attempt = 1; ; attempt++) {
       const previousHead = verifiedHead;
       let resolvedConflict = false;
@@ -8593,24 +9079,23 @@ export class Board implements vscode.Disposable {
             const r = await resolve(finishMod().resolveRequest(branch, e.base, e.files, baseTip,
               { title: task.title, prompt: task.prompt, ours: await touching(`${baseTip}..${taskTip}`), theirs: await touching(`${taskTip}..${baseTip}`) }));
             // F103: the error log keeps the resolver's exit code and the end of its output.
-            const ran = { exitCode: r.code, stderrTail: r.output.slice(-2048) };
+            const fail = (msg: string) => Object.assign(new Error(msg), { exitCode: r.code, stderrTail: r.output.slice(-2048) });
             const by = r.by ?? "Claude"; // F60 (card 59eb1b): the provider that ran the resolver
             // A merge left in progress (a hook refused its commit, card 4abb8e) stops Finish with the resolver's reply, which names the
             // reason. Finish never completes it: a guard that refused the commit had a reason Finish cannot see.
             await finishMod().assertTaskCheckout(worktree, branch);
             if (await finishMod().mergeInProgress(worktree)) {
               const left = (await gitMod().git(worktree, ["diff", "--name-only", "--diff-filter=U"])).trim() || (await gitMod().git(worktree, ["diff", "--name-only", "HEAD"])).trim();
-              throw Object.assign(new Error(`${e.message} The headless ${by} run left the merge unfinished${left ? ` in ${left.split("\n").join(", ")}` : ""}. ${finishMod().plainTail(r.output)}`), ran);
+              throw fail(`${e.message} The headless ${by} run left the merge unfinished${left ? ` in ${left.split("\n").join(", ")}` : ""}. ${finishMod().plainTail(r.output)}`);
             }
             await finishMod().assertTaskCheckout(worktree, branch, false);
-            if (await gitMod().git(worktree, ["status", "--porcelain", "--untracked-files=all"])) throw Object.assign(new Error(`${e.message} The headless ${by} run left the worktree with uncommitted changes. ${finishMod().plainTail(r.output)}`), ran);
+            if (await gitMod().git(worktree, ["status", "--porcelain", "--untracked-files=all"])) throw fail(`${e.message} The headless ${by} run left the worktree with uncommitted changes. ${finishMod().plainTail(r.output)}`);
             head = await gitMod().git(worktree, ["rev-parse", "HEAD"]);
-            if (!(await finishMod().isAncestor(worktree, taskTip, head)))
-              throw Object.assign(new Error(`${e.message} The headless ${by} run did not keep this task's commits.`), ran);
-            if (!(await finishMod().isAncestor(worktree, baseTip, head))) throw Object.assign(new Error(`${e.message} The headless ${by} run did not merge it: ${finishMod().plainTail(r.output) || `exit ${r.code}`}`), ran);
+            if (!(await finishMod().isAncestor(worktree, taskTip, head))) throw fail(`${e.message} The headless ${by} run did not keep this task's commits.`);
+            if (!(await finishMod().isAncestor(worktree, baseTip, head))) throw fail(`${e.message} The headless ${by} run did not merge it: ${finishMod().plainTail(r.output) || `exit ${r.code}`}`);
             done.push(`${by} resolved the conflict with ${base}.`);
           } catch (x) {
-            const why = x instanceof Error ? x.message : String(x);
+            const why = errMsg(x);
             throw Object.assign(new (finishMod().ResolverFailed)(why, why, base, baseTip, e.files), { cause: x });
           }
         }
@@ -8621,16 +9106,18 @@ export class Board implements vscode.Disposable {
       });
       const checkedHead = verifiedHead;
       const checkedSubject = resolvedConflict || (previousHead && recoveries.size) ? "verified conflict resolution" : "delivery candidate";
+      const assertClean = async (verb: string, when: string) => {
+        if (!await this.cleanAtResolution(worktree, checkedHead))
+          throw new Error(`The worktree ${verb} dirty or moved off the ${checkedSubject} ${checkedHead} ${when}.`);
+      };
       if (beforePush || task.planRun?.deliveryCommands) checkedTarget = await gitMod().git(this.repo, ["rev-parse", `refs/heads/${plan.target}`]);
-      if (!beforePush && !await this.cleanAtResolution(worktree, checkedHead))
-        throw new Error(`The worktree was dirty or moved off the ${checkedSubject} ${checkedHead} before delivery.`);
+      if (!beforePush) await assertClean("was", "before delivery");
       if (beforePush) await at("Running the acceptance checks", async () => {
         await finishMod().assertTaskCheckout(worktree, branch, false);
-        if (!await this.cleanAtResolution(worktree, checkedHead)) throw new Error(`The worktree was dirty or moved off the ${checkedSubject} ${checkedHead} before the acceptance checks.`);
+        await assertClean("was", "before the acceptance checks");
         await beforePush(worktree);
         await finishMod().assertTaskCheckout(worktree, branch, false);
-        if (!await this.cleanAtResolution(worktree, checkedHead))
-          throw new Error(`The worktree became dirty or moved off the ${checkedSubject} ${checkedHead} during the acceptance checks.`);
+        await assertClean("became", "during the acceptance checks");
       });
       const receiptHead = this.checks.deliveryRevision(task);
       if (receiptHead && receiptHead !== verifiedHead) throw new Error("The delivery candidate differs from the plan's checked revision.");
@@ -8658,7 +9145,15 @@ export class Board implements vscode.Disposable {
       });
       if (pr) {
         done.push(pr.note);
-        this.update(task, { pullRequest: pr.url });
+        this.update(task, {
+          pullRequest: pr.url,
+          ...(pr.number ? { pullRequestNumber: pr.number } : {}),
+          ...(pr.host ? { pullRequestHost: pr.host } : {}),
+          pullRequestBranch: branch,
+          pullRequestRemote: plan.remote,
+          pullRequestHead: checkedHead,
+          pullRequestBase: plan.remoteBranch,
+        });
         // The local main does not change: the work is on the remote's copy of the card's branch, waiting for its pull request.
         return { head: verifiedHead, pr: `${plan.remote}/${branch}` };
       }
@@ -8687,26 +9182,34 @@ export class Board implements vscode.Disposable {
   }
 
   /**
-   * F191: Finish pushes the card's branch to the remote under its own name and opens a pull request for it into the main branch (or
-   * reuses one open for that branch). refused: the main branch's refusal, when that is why. Returns the URL and the line for the dialog.
+   * F191 / multi-host PR support: Finish pushes the card's branch to the remote under its own name and opens a pull request
+   * for it into the main branch (or reuses one open for that branch). Supports GitHub, GitLab, Azure DevOps, and Bitbucket.
    */
-  private async finishPullRequest(task: Task, plan: FinishPlan, head: string, refused?: import("./finish").RemoteRefused): Promise<{ url: string; note: string }> {
-    const branch = task.branch!, gh = githubMod(), at = `${plan.remote}/${branch}`;
+  private async finishPullRequest(task: Task, plan: FinishPlan, head: string, refused?: import("./finish").RemoteRefused): Promise<{ url: string; number?: number; host?: import("./pr-provider").PrHost; note: string }> {
+    const branch = task.branch!, at = `${plan.remote}/${branch}`;
     try { await this.withRepoMutationLock(() => finishMod().pushBranch(task.worktree!, plan, branch, head)); }
     catch (e) {
       if (!refused) throw e;
       // The main branch's refusal stays the error (Try fixing it reads its words); why the branch could not go either is added.
-      throw new (finishMod().RemoteRefused)(`${refused.message}\nThe branch could not be pushed to ${at} for a pull request either: ${e instanceof Error ? e.message : String(e)}`, refused.said, refused.remoteRef);
+      throw new (finishMod().RemoteRefused)(`${refused.message}\nThe branch could not be pushed to ${at} for a pull request either: ${errMsg(e)}`, refused.said, refused.remoteRef);
     }
     try {
-      const open = await gh.findGithubPrForBranch(this.repo, branch, this.ghRun);
-      if (open && open.state.toUpperCase() === "OPEN") return { url: open.url, note: `Pull request ${open.url} already open; pushed the new commits to it.` };
-      // gh gets the body as an argument: 20,000 characters keeps the whole command under Windows' 32,767-character limit.
       const body = (this.finalReply(task) ?? this.lastReply(task) ?? task.prompt).slice(0, 20_000);
-      const made = await gh.createGithubPr(this.repo, { head: branch, base: plan.remoteBranch, title: task.title, body }, this.ghRun);
-      return { url: made.url, note: `Opened pull request ${made.url}.` };
+      const res = await (async (): Promise<{ url: string; number?: number; host: import("./pr-provider").PrHost; open?: boolean }> => {
+        if (this.ghRun) {
+          const gh = githubMod(), open = await gh.findGithubPrForBranch(this.repo, branch, this.ghRun);
+          if (open?.state.toUpperCase() === "OPEN") return { url: open.url, number: open.number, host: "github", open: true };
+          const made = await gh.createGithubPr(this.repo, { head: branch, base: plan.remoteBranch, title: task.title, body }, this.ghRun);
+          return { url: made.url, number: made.number, host: "github" };
+        }
+        const prMod = prProviderMod(), hostOverride = this.prHostOverride(), open = await prMod.findPrForBranch(this.repo, branch, hostOverride);
+        if (open?.state === "OPEN") return { url: open.url, number: open.number, host: open.host, open: true };
+        const made = await prMod.createPr(this.repo, { head: branch, base: plan.remoteBranch, title: task.title, body, hostOverride });
+        return { url: made.url, number: made.number, host: made.host };
+      })();
+      return { url: res.url, number: res.number, host: res.host, note: res.open ? `Pull request ${res.url} already open; pushed the new commits to it.` : `Opened pull request ${res.url}.` };
     } catch (e) {
-      const why = (e instanceof Error ? e.message : String(e)).replace(/\.\s*$/, "");
+      const why = (errMsg(e)).replace(/\.\s*$/, "");
       throw new Error(`${refused ? `The remote refused the push to ${plan.remote}/${plan.remoteBranch} (a protected branch?), and no` : "No"} pull request could be opened: ${why}. The branch is pushed to ${at}.`);
     }
   }
@@ -8719,6 +9222,8 @@ export class Board implements vscode.Disposable {
 
   /** F191: entomatical.finish.pullRequest (workspace settings may turn it on); set by the extension. */
   pullRequestFirst: () => boolean = () => false;
+  /** PR host override setting (`entomatical.pr.host`); set by the extension. */
+  prHostOverride: () => import("./pr-provider").PrHostSetting = () => "auto";
   /** F191: how Finish runs gh for its pull request; undefined runs the real gh. A seam for tests. */
   ghRun?: import("./github").GhRunner;
 
@@ -8765,25 +9270,23 @@ export class Board implements vscode.Disposable {
     for (const t of this.tasks) {
       const v = t.vault;
       if (!v || v.state !== "uploading" || this.vaultRuns.has(t.id)) continue;
+      const markInterrupted = () => this.vaultPending(t, "interrupted", `the window closed while its helper ran, so whether anything reached ${v.destination.name} is not known`, { uncertain: true });
       if (v.running && v.running.by !== this.instance && finishMod().processAlive(v.running.pid)) {
         const running = v.running as { pid?: number; procStart?: string | number };
         if (running.pid && running.procStart !== undefined) {
           let pending = this.vaultVerifying.get(t.id);
           if (!pending) {
             const started = String(running.procStart);
-            pending = (async () => {
-              const state = await this.ownerNow({ pid: running.pid!, started, what: "", read: true });
-              if (state === "exited" && !this.disposed && this.owned && this.isOwner() && this.get(t.id) === t && t.vault === v && !this.vaultRuns.has(t.id)) {
-                this.vaultPending(t, "interrupted", `the window closed while its helper ran, so whether anything reached ${v.destination.name} is not known`, { uncertain: true });
-              }
-            })().finally(() => { this.vaultVerifying.delete(t.id); });
+            pending = this.ownerNow({ pid: running.pid, started, what: "", read: true }).then((state) => {
+              if (state === "exited" && this.ownCard(t) && t.vault === v && !this.vaultRuns.has(t.id)) markInterrupted();
+            }).finally(() => { this.vaultVerifying.delete(t.id); });
             this.vaultVerifying.set(t.id, pending);
           }
           checks.push(pending);
         }
         continue;
       }
-      this.vaultPending(t, "interrupted", `the window closed while its helper ran, so whether anything reached ${v.destination.name} is not known`, { uncertain: true });
+      markInterrupted();
     }
     if (checks.length) await Promise.allSettled(checks);
   }
@@ -8817,7 +9320,7 @@ export class Board implements vscode.Disposable {
 
     // 1. The destination that was approved, and no other, unless the user approves the new one.
     let dest: VaultDestination | undefined, unusable = "";
-    try { dest = this.vaultDestination(); } catch (e) { unusable = e instanceof Error ? e.message : String(e); }
+    try { dest = this.vaultDestination(); } catch (e) { unusable = errMsg(e); }
     if (!dest) return this.vaultPending(task, "unconfirmed", unusable || "this repo has no vault set any more (entomatical.finish.vaults)");
     const patch: Partial<VaultRecord> = {};
     if (dest.id !== v.destination.id) {
@@ -8897,7 +9400,7 @@ export class Board implements vscode.Disposable {
         }
       } });
     } catch (e) {
-      return { code: null, ms: 0, failed: e instanceof Error ? e.message : String(e) };
+      return { code: null, ms: 0, failed: errMsg(e) };
     } finally { this.vaultRuns.delete(task.id); }
   }
 
@@ -8929,7 +9432,7 @@ export class Board implements vscode.Disposable {
     if (!task.vault || task.vault.state === "uploaded") return [];
     const now = () => this.get(task.id)?.vault ?? task.vault!; // read again: the upload rewrote it
     try { await this.uploadVault(task, { approve, step }); }
-    catch (e) { return [`${finishMod().vaultStatus(now())} (${errorLogMod().redact(e instanceof Error ? e.message : String(e))})`]; }
+    catch (e) { return [`${finishMod().vaultStatus(now())} (${errorLogMod().redact(errMsg(e))})`]; }
     return now().state === "uploaded" ? [] : [finishMod().vaultStatus(now())];
   }
 
@@ -8988,12 +9491,17 @@ export class Board implements vscode.Disposable {
     fs.mkdirSync(dir, { recursive: true });
     return dir;
   }
+  private launchKeySweepAt = 0;
   private newLaunchKey(): string {
     const dir = this.launchKeysDir();
     try { this.dropLaunchKey(fs.readFileSync(this.launchFile("pending"), "utf8")); } catch { /* no pending.txt to replace */ }
-    for (const old of fs.readdirSync(dir)) {
-      if (old.startsWith("r-") || old.startsWith("s-")) continue; // resume and strict keys stay valid until replaced or dropped
-      try { if (Date.now() - fs.statSync(path.join(dir, old)).mtimeMs > 3_600_000) fs.rmSync(path.join(dir, old), { force: true }); } catch { /* another window removed it */ }
+    const now = Date.now();
+    if (now - this.launchKeySweepAt >= 60_000) {
+      this.launchKeySweepAt = now;
+      for (const old of fs.readdirSync(dir)) {
+        if (old.startsWith("r-") || old.startsWith("s-")) continue; // resume and strict keys stay valid until replaced or dropped
+        try { if (now - fs.statSync(path.join(dir, old)).mtimeMs > 3_600_000) fs.rmSync(path.join(dir, old), { force: true }); } catch { /* another window removed it */ }
+      }
     }
     const key = crypto.randomBytes(16).toString("hex");
     fs.writeFileSync(path.join(dir, key), "pending", { mode: 0o600 });
@@ -9006,7 +9514,7 @@ export class Board implements vscode.Disposable {
   }
   private writeBoundLaunchKey(key: string, kind: "resume" | "strict", payload: string) {
     const dir = this.launchKeysDir();
-    const digest = crypto.createHash("sha256").update(payload, "utf8").digest("hex");
+    const digest = sha256(payload);
     fs.writeFileSync(path.join(dir, key), `${kind}:${digest}`, { mode: 0o600 });
   }
 
@@ -9016,10 +9524,8 @@ export class Board implements vscode.Disposable {
     if (key && /^(?:[rs]-)?[0-9a-f]{32}$/.test(key)) fs.rmSync(path.join(os.homedir(), ".entomatical", "launch-keys", key), { force: true });
   }
   private dropStrictLaunchKey(argsFile: string) {
-    try {
-      const key = JSON.parse(fs.readFileSync(argsFile, "utf8"))?.key;
-      if (typeof key === "string" && /^s-[0-9a-f]{32}$/.test(key)) fs.rmSync(path.join(os.homedir(), ".entomatical", "launch-keys", key), { force: true });
-    } catch { /* no earlier strict file */ }
+    const key = readJson<{ key?: unknown } | null>(argsFile, null)?.key;
+    if (typeof key === "string" && /^s-[0-9a-f]{32}$/.test(key)) tryOr(() => fs.rmSync(path.join(os.homedir(), ".entomatical", "launch-keys", key), { force: true }), undefined);
   }
 
   private promptFile(id: string) {
@@ -9033,27 +9539,29 @@ export class Board implements vscode.Disposable {
   /** The panel start under way: there is one launch/pending.txt, so panel starts run one at a time. */
   private panelStarts: Promise<unknown> = Promise.resolve();
 
-  /**
-   * Start the task in a Claude Code panel. The wrapper sends the prompt as the session's first message.
-   * Starts queue behind each other: two at once would share pending.txt, and each panel could take the other's task.
-   */
+  /** Start the task in a Claude Code panel. The wrapper sends the prompt as the session's first message; one panel start runs at a time on pending.txt. */
   startInPanel(task: Task): Promise<void> {
-    const run = this.panelStarts.then(() => this.once(task, () => this.startInPanelNow(task)));
-    this.panelStarts = run.catch(() => {});
-    return run;
+    return this.once(task, async () => {
+      if (this.get(task.id) !== task) throw new Error("The card was deleted before it started.");
+      if (task.sessionId) throw new Error("Already started. Use Focus.");
+      if (task.panelPending && Date.now() - task.panelPending < 600_000) throw new Error(LATE_PANEL);
+      if (workflowMod().interactive(task.workflow)) throw new Error("This step asks the owner to authenticate, so it runs in a terminal, not the panel's unattended first turn.");
+      this.mustOwn();
+      const check = this.launchGuard(task);
+      this.gate(task, "panel");
+      const run = this.panelStarts.then(() => this.startInPanelHandshake(task, check));
+      this.panelStarts = run.catch(() => {});
+      return run;
+    });
   }
 
-  private async startInPanelNow(task: Task) {
+  private async startInPanelHandshake(task: Task, check: () => void) {
     if (this.get(task.id) !== task) throw new Error("The card was deleted before it started."); // while queued behind another start
     if (task.sessionId) throw new Error("Already started. Use Focus.");
-    // A second panel would run the same first prompt in the same worktree. After 10 minutes Start is the way out (its wrapper died).
     if (task.panelPending && Date.now() - task.panelPending < 600_000) throw new Error(LATE_PANEL);
-    if (workflowMod().interactive(task.workflow)) throw new Error("This step asks the owner to authenticate, so it runs in a terminal, not the panel's unattended first turn.");
-    this.mustOwn(); // before the gate, the worktree and the panel: the session id could not be recorded once it started
-    const check = this.launchGuard(task);
-    this.gate(task, "panel");
-    await this.ensureWorktree(task, "launch");
-    await this.beforeStart(task);
+    this.mustOwn();
+    check();
+    await this.prepareLaunch(task);
     check();
     if (task.worktree) this.trustFolderFor(undefined, task.worktree, { configDir: this.configDirOf(task), alsoRepo: true });
     const before = this.events(task.id).length;
@@ -9064,7 +9572,7 @@ export class Board implements vscode.Disposable {
     let started: HookEvent | undefined, unclaimed = false;
     this.panelStarting.add(task.id); // discover() leaves its session alone until the card has the id (below, or syncStatus's late one)
     try {
-      await claudeCommand("claude-vscode.editor.open");
+      await openClaudeTab(this.tabColumn("claude"));
       started =await this.waitForEvent(task.id, "SessionStart", before, 60_000);
     } finally {
       this.panelStarting.delete(task.id); // what follows runs with no await between, so no scan sees the card without both
@@ -9147,8 +9655,7 @@ export class Board implements vscode.Disposable {
     check();
     if (!task.worktree) {
       if (task.status === "done" || task.adopted) throw new Error("This task is finished; its worktree was removed.");
-      await this.ensureWorktree(task, "launch");
-      await this.beforeStart(task);
+      await this.prepareLaunch(task);
       check();
     }
     if (this.refreshExternalIfLive(task.sessionId)) throw new Error(this.runsElsewhere(task));
@@ -9162,7 +9669,7 @@ export class Board implements vscode.Disposable {
     // linux, 6 November 2026), so Resume. sat there unsent. The wrapper sends it once to the resumed session.
     this.writeLaunch(task.sessionId!, task, prompt);
     try {
-      await claudeCommand("claude-vscode.editor.open", task.sessionId!);
+      await openClaudeTab(this.tabColumn("claude"), task.sessionId!);
     } catch (e) {
       try { fs.rmSync(this.strictMcpFile(task.id), { force: true }); } catch { /* ignore */ }
       if (prompt) {
@@ -9203,74 +9710,73 @@ export class Board implements vscode.Disposable {
   }
 
   /** Create the worktree, start the session in a terminal and send the first prompt once the session reports ready. */
-  start(task: Task): Promise<vscode.Terminal | undefined> {
-    if (providerTerminalSupervisor(task)) return this.startCardTerminal(task, !!task.cardTerminalStarted).then(() => undefined);
-    return this.once(task, () => this.startNow(task));
+  start(task: Task, preserveFocus = false): Promise<vscode.Terminal | undefined> {
+    return this.once(task, () => this.startNow(task, preserveFocus));
   }
 
-  private async startNow(task: Task): Promise<vscode.Terminal | undefined> {
+  private prepareLaunch(task: Task): Promise<[void, void]> { return Promise.all([this.ensureWorktree(task, "launch"), this.beforeStart(task)]); }
+  private async prepareStartWorktree(task: Task, stages: boolean): Promise<() => Promise<void>> {
+    if (task.provider === "codex") {
+      if (stages) this.startStage(task, "Checking the Codex model");
+      await this.codexModelReady(task);
+    }
+    if (stages) this.startStage(task, "Making the worktree");
+    const undo = await this.ensureWorktreeUndoable(task);
+    try {
+      if (stages) this.startStage(task, task.provider === "codex" ? "Preparing the worktree and Codex trust" : "Preparing the worktree");
+      await Promise.all([task.provider === "codex" ? this.ensureCodexTrust(task) : Promise.resolve(), this.beforeStart(task)]);
+      if (task.provider === "codex") await this.codexModelReady(task);
+    } catch (e) { if (Board.modelRefusal(e)) await undo(); throw e; }
+    return undo;
+  }
+
+  private async startNow(task: Task, preserveFocus = false): Promise<vscode.Terminal | undefined> {
     if (task.sessionId) throw new Error("Already started. Use Resume.");
-    if (task.provider === "grok" || task.provider === "antigravity") return this.startManagedNow(task);
+    if (task.goalMode && (task.provider !== "codex" || task.configDir || task.launchIn !== "panel" || !this.panelControlsAvailable()))
+      throw new Error("Goal mode needs the Codex IDE account and its connected panel relay.");
+    if (isAcp(task.provider)) return this.startManagedNow(task);
     this.mustOwn(); // before the worktree, the Codex approval and the terminal
     const panelUnavailable = "Codex's panel is not ready. Reload VS Code and retry, or select Terminal beside Start.";
     if (task.provider === "codex" && task.launchIn === "panel") {
-      // F144: the log says which check refused, not only that the panel was not ready.
       const why = !this.codexRelay() ? "the Codex extension's chatgpt.cliExecutable setting does not name Entomatical's Codex relay"
         : !this.startsInCodexEditor(task) ? "this card's launch settings cannot run in Codex's panel" : undefined;
       if (why) throw new Error(`${panelUnavailable} (${why})`);
     }
     const check = this.launchGuard(task);
     this.gate(task);
-    if (task.planStep || task.planRun || (task.openedBy && this.get(task.openedBy)?.planRun)) {
-      const limitWhy = this.limitRefusal(task.account, task.model);
-      if (limitWhy) throw new Error(limitWhy);
-    }
-    // The model first (F92): a Codex card with no exact model id is refused before its worktree, branch or approval exist.
-    if (task.provider === "codex") { this.startStage(task, "Checking the Codex model"); await this.codexModelReady(task); }
-    this.startStage(task, "Making the worktree");
-    const undo = await this.ensureWorktreeUndoable(task);
-    try {
-      if (task.provider === "codex") { this.startStage(task, "Trusting the worktree in Codex"); await this.ensureCodexTrust(task); } // before the id: a declined approval leaves the card unstarted
-      this.startStage(task, "Preparing the worktree");
-      await this.beforeStart(task);
-      // Again with the worktree's own config (Default model): a refusal here removes the worktree and branch this start made.
-      if (task.provider === "codex") await this.codexModelReady(task);
-    } catch (e) { if (Board.modelRefusal(e)) await undo(); throw e; }
+    this.assertPlanLimit(task);
+    const undo = await this.prepareStartWorktree(task, true);
     check();
     let policy: CodexPermissions | undefined;
     if (task.provider === "codex") {
       try {
-        const effective = codexMod().codexThreadPermissions(task); // the card may have changed during preparation
+        const effective = codexMod().codexThreadPermissions(task);
         if (this.startsInCodexEditor(task)) policy = effective;
       } catch (e) { await undo(); throw e; }
     }
-    this.update(task, { sessionId: crypto.randomUUID(), codexEditor: policy ? true : undefined, codexEditorPolicy: undefined, codexStopped: undefined });
+    this.update(task, { sessionId: crypto.randomUUID(), ...(policy ? { planFirst: task.planFirst } : {}), codexEditor: policy ? true : undefined, codexEditorPolicy: undefined, codexStopped: undefined });
     if (policy) {
-      const token = crypto.randomUUID();
-      const messagingLaunch = crypto.randomUUID(), messaging = this.codexMessaging(task, messagingLaunch);
+      const token = crypto.randomUUID(), messagingLaunch = crypto.randomUUID(), messaging = this.codexMessaging(task, messagingLaunch);
       this.codexPanelStarts.set(task.id, { token, policy, messagingLaunch: messaging ? messagingLaunch : undefined });
       this.changed.fire();
       let dispatched = false;
       try {
         const env = this.taskEnv(task);
-        delete env.ENTOMATICAL_SESSION; // the id above is provisional; Codex supplies its real CODEX_THREAD_ID in the shell
-        // Like the terminal: Codex gets the newest id of the card's family, never the short name ("sol") it cannot look up.
+        delete env.ENTOMATICAL_SESSION;
         this.startStage(task, "Handing the start to Codex's panel");
-        const result = await this.startCodexPanel({ ...task, model: this.codexSend(task) }, this.promptFor(task), token, env, policy, messaging);
+        const result = await this.startCodexPanel({ ...task, model: this.codexSend(task) }, this.promptFor(task), token, env, policy, messaging, preserveFocus);
         dispatched = !!result;
         const card = this.get(task.id);
         if (this.codexPanelStarts.get(task.id)?.token !== token || !card) {
-          // A replacement may already own this thread. Retry cleanup only for the launch that returned.
           if (result?.threadId && !result.completed) void this.cancelCodexPanelStart(token).catch(() => undefined);
           return undefined;
         }
-        if (!result) { // The bridge lookup yielded. Check the card again before starting elsewhere.
+        if (card.codexEditorPolicy?.launchToken === token && card.sessionId !== card.codexEditorPolicy.threadId) return undefined;
+        if (!result) {
           const why = this.codexPanelMissReason();
           if (card.launchIn === "panel") throw new Error(why ? `${panelUnavailable} (${why})` : panelUnavailable);
-          // the user, 8 December 2026: no hidden first turn. The card starts in its Codex terminal, where he sees it
-          // and answers what it asks.
           this.startStage(task, `Starting in the Codex terminal: ${why ?? "Codex's panel could not take the start"}`);
-          this.update(card, { codexEditor: undefined, codexEditorPolicy: undefined });
+          this.update(card, { codexEditor: undefined, codexEditorPolicy: undefined, planFirst: undefined });
           const term = this.launch(card, false);
           term.show(true);
           return term;
@@ -9278,20 +9784,21 @@ export class Board implements vscode.Disposable {
         if (!result.completed) this.codexPanelRuns.set(card.id, result.threadId);
         const flags = result.threadStatus?.activeFlags ?? [];
         const startsWaiting = !result.completed && (flags.includes("waitingOnApproval") || flags.includes("waitingOnUserInput"));
-        if (startsWaiting) this.codexPanelWaiting.add(result.threadId);
-        else this.codexPanelWaiting.delete(result.threadId);
-        // Keep codexPanelRuns even if update() throws (e.g. NOT_OWNER during a window handoff): the panel turn is already live,
-        // so Board.stop still needs the route once this window regains ownership.
-        this.update(card, { sessionId: result.threadId, codexEditorPolicy: { threadId: result.threadId, sandbox: policy.sandbox, approvalPolicy: policy.approvalPolicy }, ...(result.transcript ? { transcript: codexMod().fromCodexPath(result.transcript) } : {}),
-          codexPanelBridge: true, status: result.completed ? "review" : startsWaiting ? "needs-input" : "running", interrupted: result.completed && result.status !== "completed" ? true : undefined },
+        if (startsWaiting) this.codexPanelWaiting.add(result.threadId); else this.codexPanelWaiting.delete(result.threadId);
+        this.update(card, { sessionId: result.threadId, codexEditorPolicy: { threadId: result.threadId, launchToken: token, turnId: result.turnId, sandbox: policy.sandbox, approvalPolicy: policy.approvalPolicy }, ...(result.transcript ? { transcript: codexMod().fromCodexPath(result.transcript) } : {}),
+          codexPanelBridge: true, status: result.completed ? this.goalRestStatus(card) : startsWaiting ? "needs-input" : "running", interrupted: result.completed && result.status !== "completed" ? true : undefined },
         undefined, result.completed && result.status !== "completed");
         this.sentPrompt(card);
       } catch (e) {
         const card = this.get(task.id);
         if (dispatched) throw new (queueMod().PanelUpdateError)(`Codex returned the launch result for "${task.title}". The Board update failed. ${e instanceof Error ? e.message : e}`, { cause: e });
-        if (this.codexPanelStarts.get(task.id)?.token !== token || !card) return undefined; // Stop or Delete cancelled this launch
-        if (!card.codexPanelBridge) this.update(card, { sessionId: undefined, codexEditor: undefined, codexEditorPolicy: undefined, status: "queued" });
-        else this.update(card, { status: "review", interrupted: true }, undefined, true); // keep the prepared conversation for inspection
+        if (this.codexPanelStarts.get(task.id)?.token !== token || !card) return undefined;
+        if (card.codexEditorPolicy?.launchToken === token && card.sessionId !== card.codexEditorPolicy.threadId) return undefined;
+        if (card.status === "done" || card.cancelled) return undefined;
+        if (!card.codexPanelBridge || this.codexPanelStarts.get(task.id)?.unsent) {
+          if (card.codexPanelBridge && card.sessionId) this.forgetPanelHook(card.sessionId, card);
+          this.update(card, { sessionId: undefined, codexEditor: undefined, codexEditorPolicy: undefined, codexPanelBridge: undefined, codexMessaging: undefined, transcript: undefined, status: "queued" });
+        } else this.update(card, { status: "review", interrupted: true }, undefined, true);
         throw e;
       } finally {
         if (this.codexPanelStarts.get(task.id)?.token === token) this.codexPanelStarts.delete(task.id);
@@ -9301,24 +9808,18 @@ export class Board implements vscode.Disposable {
     }
     this.startStage(task, task.provider === "codex" ? "Opening the Codex terminal" : "Opening the terminal");
     if (task.provider === "codex") {
-      // The prompt is Codex's start argument, so no ready signal is needed. The id above only marks the card started; its hooks move it.
       let term: vscode.Terminal;
       try { term = this.launch(task, false); }
       catch (e) { this.update(task, { sessionId: undefined }); await undo(); throw e; }
       term.show(true);
       return term;
     }
-    const before = this.events(task.id).length;
-    const prompt = this.promptFor(task); // now: SessionStart clears a moved task's `continued` before the paste below
+    const before = this.events(task.id).length, prompt = this.promptFor(task);
     let term: vscode.Terminal;
-    try {
-      term = this.launch(task, false);
-    } catch (e) {
-      this.update(task, { sessionId: undefined }); // nothing started, so the card offers Start again
-      throw e;
-    }
-    this.writeLaunch(task.sessionId!, task, undefined, false); // resuming it from the Claude panel's history runs in its worktree and account
-    term.show(true); // a folder trust prompt, if any, must be visible
+    try { term = this.launch(task, false); }
+    catch (e) { this.update(task, { sessionId: undefined }); throw e; }
+    this.writeLaunch(task.sessionId!, task, undefined, false);
+    term.show(true);
     await this.pasteFirstPrompt(task, term, before, prompt);
     return term;
   }
@@ -9396,9 +9897,8 @@ export class Board implements vscode.Disposable {
   /** How long the board waits for a pasted prompt's turn to start before sending one more Enter (see confirmSubmitted). Tests shorten it. */
   submitCheckMs = 15_000;
 
-  resume(task: Task, prompt?: string, beforeSend?: () => void): Promise<vscode.Terminal | undefined> {
-    if (providerTerminalSupervisor(task)) return this.startCardTerminal(task, !!task.cardTerminalStarted, prompt, beforeSend).then(() => undefined);
-    return this.launchStep(task, () => this.resumeNow(task, prompt, beforeSend));
+  resume(task: Task, prompt?: string, beforeSend?: () => void, preserveFocus = false): Promise<vscode.Terminal | undefined> {
+    return this.launchStep(task, () => this.resumeNow(task, prompt, beforeSend, preserveFocus));
   }
   private checkEditorTerminalResume(task: Task, threadId: string) {
     const confirmed = confirmedCodexThread(task);
@@ -9406,29 +9906,32 @@ export class Board implements vscode.Disposable {
     if (this.get(task.id) !== task || task.sessionId !== threadId || !task.codexEditor || !known) throw new Error("Cannot confirm the saved Codex thread. Open its history to identify it before resuming.");
     if (this.live().includes(task.id)) throw new Error("This Codex thread is active. Stop its current turn before resuming it in a terminal.");
   }
-  private async resumeNow(task: Task, prompt?: string, beforeSend?: () => void): Promise<vscode.Terminal | undefined> {
+  private async resumeNow(task: Task, prompt?: string, beforeSend?: () => void, preserveFocus = false): Promise<vscode.Terminal | undefined> {
     if (prompt) prompt = this.codexAttachments(task, prompt);
     if (task.providerPanel) throw new Error("Use Focus to open this card's provider panel.");
     if (!task.sessionId) throw new Error("Not started yet.");
     if (!task.worktree && (task.status === "done" || task.adopted)) throw new Error("This task is finished; its worktree was removed.");
     this.mustOwn(); // it launches a session: not from a window that does not own the board
-    if (task.provider === "grok" || task.provider === "antigravity") throw new Error(task.providerPanel ? "Use Focus to open this card's provider panel." : "This card has no terminal to resume.");
+    if (isAcp(task.provider)) {
+      if (task.cardTerminalStarted) {
+        this.managedProviderTerminals.delete(task.id);
+        await this.startCardTerminalNow(task, true, prompt, beforeSend, preserveFocus, false);
+        return undefined;
+      }
+      throw new Error("This card has no terminal to resume.");
+    }
     const check = this.launchGuard(task, beforeSend);
     this.gate(task);
-    if (task.planStep || task.planRun || (task.openedBy && this.get(task.openedBy)?.planRun)) {
-      const limitWhy = this.limitRefusal(task.account, task.model);
-      if (limitWhy) throw new Error(limitWhy);
-    }
+    this.assertPlanLimit(task);
     if (!task.worktree) {
       if (task.provider === "codex") await this.codexModelReady(task, true);
-      await this.ensureWorktree(task, "launch");
-      await this.beforeStart(task);
+      await this.prepareLaunch(task);
       check();
     }
     if (!task.worktree) throw new Error("This task is finished; its worktree was removed.");
     const threadId = task.sessionId;
     if (task.codexEditor && this.canReopenCodexEditor(task)) {
-      await this.openInCodex(task);
+      await this.openInCodex(task, preserveFocus);
       this.mustOwn();
       if (this.get(task.id) !== task || task.sessionId !== threadId || task.provider !== "codex" || !task.codexEditor) throw new Error("The card changed while opening its editor. Retry Resume.");
       check();
@@ -9465,7 +9968,7 @@ export class Board implements vscode.Disposable {
     if (task.finishAsked && before !== undefined) this.update(task, {
       finishAsked: { ...task.finishAsked, resume: { sessionId: threadId, before, launchId, promptHash: prompt ? councilMod().sha(sessionsMod().typedText(prompt).trim()) : undefined } },
       ...(wait ? { selfFinish: { ...wait, eventsAtWait: before, composerSubmitted: undefined, resumePromptHash: undefined } } : {}) });
-    if (task.codexEditor) this.update(task, { codexEditor: undefined, codexEditorPolicy: { threadId } });
+    if (task.codexEditor) this.update(task, { codexEditor: undefined, codexEditorPolicy: resumedThread(task, threadId) });
     this.repeatStoppedLen.delete(task.id);
     if (task.repeatStop) this.update(task, { repeatStop: undefined });
     this.invalidateDelivery(task);
@@ -9473,16 +9976,16 @@ export class Board implements vscode.Disposable {
   }
 
   /** Continue once, then wait for the session's acknowledgement before allowing another Resume. */
-  continueTask(task: Task, panel?: () => Promise<void>) { return this.launchStep(task, () => this.continueTaskNow(task, panel)); }
-  private async continueTaskNow(task: Task, panel?: () => Promise<void>) {
+  continueTask(task: Task, panel?: () => Promise<void>, preserveFocus = false) { return this.launchStep(task, () => this.continueTaskNow(task, panel, preserveFocus)); }
+  private async continueTaskNow(task: Task, panel?: () => Promise<void>, preserveFocus = false) {
     this.mustOwn();
     this.gate(task);
     const before = this.events(task.id).length;
     const file = this.transcriptOf(task), turns = task.provider && file ? codexMod().readRollout(file)?.turns ?? 0 : 0;
     const term = this.terminal(task);
-    if (term) { term.show(false); this.send(task, "Resume."); }
+    if (term) { term.show(preserveFocus); this.send(task, "Resume."); }
     else if (panel) { this.invalidateDelivery(task); await panel(); }
-    else (await this.resume(task, "Resume."))?.show(false);
+    else (await this.resume(task, "Resume.", undefined, preserveFocus))?.show(preserveFocus);
     for (const until = Date.now() + 15_000; Date.now() < until; await sleep(200)) {
       if (this.disposed) return undefined;
       const transcript = this.transcriptOf(task);
@@ -9498,7 +10001,7 @@ export class Board implements vscode.Disposable {
     this.checks.stop(task); // its commands run against the old session's work, and the new session starts on the same worktree
     this.codexPanelRuns.delete(task.id);
     if (task.sessionId) this.panelTurns.delete(task.sessionId);
-    if (task.codexPanelBridge && task.sessionId) this.forgetPanelHook(task.sessionId);
+    if (task.codexPanelBridge && task.sessionId) this.forgetPanelHook(task.sessionId, task);
     const events = this.eventsFile(task.id);
     if (fs.existsSync(events)) {
       const dest = `${events}.${Date.now()}.before-switch`;
@@ -9519,7 +10022,7 @@ export class Board implements vscode.Disposable {
         try { fs.rmSync(launch, { force: true }); } catch { /* ignore */ }
       }
     }
-    const strictArgs = this.strictArgsFile(task.id);
+    const strictArgs = this.strictArgsFile(task);
     this.dropStrictLaunchKey(strictArgs);
     try { fs.rmSync(strictArgs, { force: true }); } catch { /* ignore */ }
   }
@@ -9530,7 +10033,7 @@ export class Board implements vscode.Disposable {
       repeatStop: undefined, panelPending: undefined, codexMessaging: undefined,
       sessionId: undefined, transcript: undefined, cardTerminalStarted: undefined, cliEditorTab: undefined,
       vscodeTerminal: undefined, providerPanel: undefined, agyTerminal: undefined, codexEditor: undefined,
-      codexEditorPolicy: undefined, codexPanelBridge: undefined, codexStopped: undefined, panel: undefined,
+      codexEditorPolicy: undefined, codexPanelBridge: undefined, codexStopped: undefined, goalMode: undefined, codexGoal: undefined, panel: undefined,
       asks: undefined, interrupted: undefined,
       status: "queued",
     };
@@ -9599,10 +10102,13 @@ export class Board implements vscode.Disposable {
     this.gate(task, undefined, false); // an account or provider change continues the same attempt, under the same gates; the start after it takes the lease
     // The pinned profile must also hold on the target account and provider, before the transcript is carried or anything moves.
     const codex = target.provider === "codex";
-    const configDir = codex ? undefined : target.configDir ?? "";
-    const onTarget = task.profile && this.profileProblem({ ...task, account: target.name, provider: target.provider, configDir, sessionId: undefined, codexEditor: undefined, codexEditorPolicy: undefined });
+    const configDir = codex ? (target.configDir || undefined) : target.configDir ?? "";
+    const launchIn = codex && configDir && task.launchIn === "panel" ? undefined : task.launchIn;
+    const onTarget = task.profile && this.profileProblem({ ...task, account: target.name, provider: target.provider, configDir, launchIn, sessionId: undefined, codexEditor: undefined, codexEditorPolicy: undefined });
     if (onTarget) throw new Error(onTarget);
     if (!task.adopted) this.endRun(task); // a usage run open across the move is the old account's: closed with its reading, saved by update below
+    this.repeatStoppedPrompt.delete(task.id);
+    this.repeatStoppedLen.delete(task.id);
     if (!target.provider && target.provider === task.provider && !fresh) {
       let transcript = task.transcript;
       const ready = !!task.sessionId && this.everReady(task); // an id whose session never came up has no conversation to carry or resume
@@ -9611,9 +10117,7 @@ export class Board implements vscode.Disposable {
         sessionsMod().carryTranscript(this.savedConversation(task)!, dest);
         if (task.transcript) transcript = dest;
       }
-      this.repeatStoppedPrompt.delete(task.id);
-      this.repeatStoppedLen.delete(task.id);
-      this.update(task, { account: target.name, configDir: target.configDir ?? "", transcript, repeatStop: undefined, ...(task.sessionId && !ready ? { sessionId: undefined } : {}) });
+      this.update(task, { account: target.name, configDir: target.configDir ?? "", transcript, repeatStop: undefined, waitsForReset: undefined, launchError: undefined, ...(task.sessionId && !ready ? { sessionId: undefined } : {}) });
       // Still in Running (Stop fires no hook): it never enters Running again, so the new account's run opens here.
       if (!task.adopted && (task.status === "running" || task.status === "needs-input")) {
         (task.usageRuns ??= []).push({ startedAt: Date.now(), start: usageHistoryMod().startReading(this.usageOf(task), Date.now()) });
@@ -9622,29 +10126,28 @@ export class Board implements vscode.Disposable {
       return ready ? "resume" : "start";
     }
     this.cleanupSessionArtifacts(task);
-    const acp = target.provider === "grok" || target.provider === "antigravity";
+    const acp = isAcp(target.provider);
     // An unattended card keeps its ACP choices (acpSelections) and its Ask or Bypass. A terminal card moved to Antigravity starts on its
     // default (Opus, its newest version, at high) unless it already carries one of Antigravity's own choices (F88). Claude's opus is
     // Antigravity's opus too (fix 11).
-    const agy = target.provider === "antigravity", unattended = !task.metaLord && !!(task.openedBy || task.orchestrator);
-    const codexRuns = codex && task.model ? modelsMod().tryResolve("codex", task.model, this.codexModelIds(), this.codexHiddenIds()) : undefined;
+    const agy = target.provider === "antigravity", unattended = !!(task.openedBy || task.orchestrator);
+    const codexIds = codex ? this.codexModelIds() : [];
+    const codexRuns = codex && task.model ? modelsMod().tryResolve("codex", task.model, codexIds, this.codexHiddenIds()) : undefined;
     const model = agy && !unattended ? (acpMod().antigravityModelOk(task.model) ? modelsMod().modelName("antigravity", task.model!) : acpMod().antigravityDefault().model)
       // A Claude card's exact id stays also while the binary's list is not in yet (or no longer has it): dropping it here would save
-      // the card on the account's default for good.
-      : !acp && task.model && (codex ? !!codexRuns : modelsMod().claudeModelOk(task.model) || (!task.provider && modelsMod().isExactModel("claude", task.model))) ? task.model : undefined;
+      // the card on the account's default for good. Same for Codex -> Codex when Codex's model list is not loaded yet.
+      : !acp && task.model && (codex ? !!codexRuns || (task.provider === "codex" && !codexIds.length) : modelsMod().claudeModelOk(task.model) || (!task.provider && modelsMod().isExactModel("claude", task.model))) ? task.model : undefined;
     const agyAllowed = agy && !unattended && model ? acpMod().antigravityEffortsFor(model) : [];
     const effort = agy && !unattended ? (!agyAllowed.length ? undefined : task.effort && agyAllowed.includes(task.effort) ? task.effort : agyAllowed.includes("high") ? "high" : agyAllowed[0])
-      : !acp && task.effort && (codex ? codexMod().codexEffortOk(codexRuns, task.effort) : EFFORTS.includes(task.effort)) ? task.effort : undefined;
+      : !acp && task.effort && (codex ? codexMod().codexEffortOk(codexRuns, task.effort) || (task.provider === "codex" && !codexMod().codexModels().length) : EFFORTS.includes(task.effort)) ? task.effort : undefined;
     const permission = acp ? (unattended ? (task.permission && ACP_PERMISSIONS[task.permission] ? task.permission : undefined)
         : acpMod().providerPermissionOk(target.provider as AcpProvider, task.permission) ? task.permission : undefined)
       : task.permission && (codex ? codexMod().CODEX_PERMISSIONS : PERMISSIONS)[task.permission] ? task.permission : undefined;
     // continued: the dialog promised the note whenever the card had a session, and it must survive a reload before the new session's first prompt.
-    const clearManagedAcp = (task.provider === "grok" || task.provider === "antigravity") && !task.openedBy && !task.orchestrator;
+    const clearManagedAcp = isAcp(task.provider) && !task.openedBy && !task.orchestrator;
     const keepAgyOrch = agy && acpMod().isAntigravityOrchestrator(model) ? task.agyOrchestrator : undefined;
-    this.repeatStoppedPrompt.delete(task.id);
-    this.repeatStoppedLen.delete(task.id);
-    this.update(task, { ...this.sessionResetPatch(), account: target.name, configDir, provider: target.provider, model, effort, permission, agyOrchestrator: keepAgyOrch,
-      ...(task.metaLord ? { cardTerminal: true, headless: undefined } : {}),
+    this.update(task, { ...this.sessionResetPatch(), account: target.name, configDir, provider: target.provider, launchIn, model, effort, permission, agyOrchestrator: keepAgyOrch,
+      waitsForReset: undefined, launchError: undefined,
       ...(clearManagedAcp ? { headless: undefined, pendingPermission: undefined } : {}),
       ...(acp ? { controller: undefined, takenOver: undefined } : {}),
       // F131: a conversation in an extension panel stays there; the new session is told the earlier work is in the worktree, as after any session.
@@ -9655,7 +10158,7 @@ export class Board implements vscode.Disposable {
   /**
    * Every refusal switchAccount can make before a session is stopped, without changing anything: the extension calls it before its
    * confirmation, so a refused move never ends a session first. True when the move starts a new session in the same worktree (another
-   * provider, or a Claude conversation whose transcript is gone); the caller asks first. A running session is the caller's to stop.
+   * provider, another Codex/Grok/Antigravity account, or a Claude conversation whose transcript is gone); the caller asks first. A running session is the caller's to stop.
    */
   canSwitch(task: Task, account: string): boolean {
     const target = this.resolveAccount(account);
@@ -9670,9 +10173,18 @@ export class Board implements vscode.Disposable {
       if (task.adopted) throw new Error(foundOnly);
       return !!task.sessionId;
     }
-    if (target.provider === "codex") throw new Error("This task already runs on the Codex account.");
-    if (target.provider === "grok" || target.provider === "antigravity") {
-      if (target.configDir === task.configDir) throw new Error("This task already uses that account.");
+    if (target.provider === "codex") {
+      const sameHome = sessionsMod().sameFolder(codexHome(target.configDir), codexHome(task.configDir));
+      const sameName = (task.account ?? "").trim().toLowerCase() === target.name.trim().toLowerCase();
+      if (sameHome && sameName) throw new Error("This task already runs on the Codex account.");
+      if (task.adopted) throw new Error("This session was found running rather than started from the board, so it cannot move to another account. Add a new task for it instead.");
+      return !!task.sessionId; // Codex cannot continue a conversation across accounts; start a new session in the same worktree
+    }
+    if (isAcp(target.provider)) {
+      const sameDir = (target.configDir || "") === (task.configDir || "");
+      const sameName = (task.account ?? "").trim().toLowerCase() === target.name.trim().toLowerCase();
+      if (sameDir && (target.provider === "grok" || sameName)) throw new Error("This task already uses that account.");
+      if (task.adopted) throw new Error("This session was found running rather than started from the board, so it cannot move to another account. Add a new task for it instead.");
       return !!task.sessionId; // provider profile credentials are not moved between accounts
     }
     const lost = !!task.sessionId && this.everReady(task) && !this.savedConversation(task);
@@ -9700,14 +10212,17 @@ export class Board implements vscode.Disposable {
   memoryLimit: (provider: NonNullable<Task["provider"]> | "claude") => string | undefined = () => undefined;
 
   /** Optional private bridge in Codex's extension; undefined keeps the existing background-first-turn path. */
-  startCodexPanel: (task: Task, prompt: string, launchToken: string, env: Record<string, string>, policy: CodexPermissions, messaging?: Record<string, unknown>) => Promise<{ threadId: string; transcript?: string; completed?: boolean; status?: string; threadStatus?: { activeFlags?: string[] } } | undefined> = async () => undefined;
+  startCodexPanel: (task: Task, prompt: string, launchToken: string, env: Record<string, string>, policy: CodexPermissions, messaging?: Record<string, unknown>, preserveFocus?: boolean) => Promise<{ threadId: string; turnId?: string; transcript?: string; completed?: boolean; status?: string; threadStatus?: { activeFlags?: string[] } } | undefined> = async () => undefined;
   stopCodexPanel: (threadId: string) => Promise<void> = async () => { throw new Error("Codex's panel bridge is unavailable"); };
   cancelCodexPanelStart: (launchToken: string) => Promise<void> = async () => {};
+  archiveCodexPanel: (threadId: string) => Promise<boolean> = async () => false;
+  closeClaudeTab: (task: Task) => Promise<void> = async () => undefined;
   panelHook = codexMod().CODEX_HOOK;
-  private readonly codexPanelStarts = new Map<string, { token: string; policy: CodexPermissions; messagingLaunch?: string }>();
+  private readonly codexPanelStarts = new Map<string, { token: string; policy: CodexPermissions; messagingLaunch?: string; unsent?: boolean }>();
   private readonly codexPanelRuns = new Map<string, string>();
+  private readonly failedPanelStops = new Map<string, string>();
   panelControlsAvailable = () => false;
-  controlCodexPanel = async (request: { token: string; threadId: string; action: PanelAction; text?: string; expectedTurnId?: string }): Promise<void> => {
+  controlCodexPanel = async (request: { token: string; threadId: string; action: PanelAction; text?: string; expectedTurnId?: string; expectedObjective?: string }): Promise<void> => {
     await vscode.commands.executeCommand("entomatical.codexPanelControlV1", request);
   };
   private readonly panelControls = new Map<string, { token: string; check: (turnId?: string) => void }>();
@@ -9720,7 +10235,7 @@ export class Board implements vscode.Disposable {
       && task.sessionId === task.codexEditorPolicy?.threadId && !!task.codexEditorPolicy.sandbox
       && !task.adopted && !task.cancelled && task.status !== "done"
       && !this.codexPanelStarts.has(task.id) && !this.terminal(task) && this.panelControlsAvailable()
-      && !this.tasks.some(other => other !== task && other.sessionId === task.sessionId);
+      && !this.sessionCards(task.sessionId).some(other => other !== task);
     if (!eligible) return false;
     try { return this.canReopenCodexEditor(task); } catch { return false; } // an unrecognized saved permission cannot authorize a panel action
   }
@@ -9734,44 +10249,79 @@ export class Board implements vscode.Disposable {
 
   private async panelAction(task: Task, action: PanelAction, text?: string, newWork = false, beforeSend?: () => void) {
     this.mustOwn();
+    const goalControl = action === "pauseGoal" || action === "resumeGoal";
+    const expectedObjective = goalControl ? task.codexGoal?.objective : undefined;
     if (text !== undefined) text = this.codexAttachments(task, text);
     const threadId = task.sessionId!;
-    const guard = action === "stop" ? () => this.mustOwn() : this.launchGuard(task, beforeSend);
+    const guard = action === "stop" || action === "pauseGoal" ? () => this.mustOwn() : this.launchGuard(task, beforeSend);
     const turn = () => {
       const observed = this.panelTurns.get(threadId);
       if (observed) return observed;
       const file = this.transcriptOf(task), rollout = file && codexMod().readRollout(file);
       return rollout && rollout.turn === "running" ? rollout.turnId : undefined;
     };
-    const expectedTurnId = turn();
+    // Goal controls follow the thread even if Codex finishes a turn while the button is pressed.
+    const expectedTurnId = goalControl ? undefined : turn();
     if (action === "followUp" && (expectedTurnId || task.status === "running")) action = "steer";
     const check = (selectedTurn?: string) => {
       guard();
-      const current = turn();
+      const current = goalControl ? undefined : turn();
       if (this.disposed || this.get(task.id) !== task || task.sessionId !== threadId || !this.panelControlsCard(task)
+        || goalControl && task.codexGoal?.objective !== expectedObjective
         || expectedTurnId && current !== expectedTurnId || selectedTurn && current && selectedTurn !== current
         || !expectedTurnId && current && action === "followUp")
         throw new Error("The card or its Codex turn has changed.");
-      if (action !== "stop") {
-        if (task.status === "needs-input") throw new Error("Codex is waiting for an answer in its panel.");
+      if (action !== "stop" && action !== "pauseGoal") {
+        if (task.status === "needs-input" && (action !== "resumeGoal" || this.codexPanelWaiting.has(threadId))) throw new Error("Codex is waiting for an answer in its panel.");
         this.gate(task, undefined, false);
       }
     };
     check();
     if (this.panelControls.has(threadId) && action !== "stop") throw new Error("A panel request is already in progress for this card.");
     const runControl = async () => {
-      if (action === "followUp") this.gate(task);
+      if (action === "followUp" || action === "resumeGoal") this.gate(task);
       const token = crypto.randomUUID();
       this.panelControls.set(threadId, { token, check });
       try {
-        await this.controlCodexPanel({ token, threadId, action, expectedTurnId, text });
+        await this.controlCodexPanel({ token, threadId, action, expectedTurnId, text, ...(goalControl ? { expectedObjective } : {}) });
         if (newWork && this.get(task.id) === task && task.sessionId === threadId && this.isOwner()) this.invalidateDelivery(task);
       } finally {
         if (this.panelControls.get(threadId)?.token === token) this.panelControls.delete(threadId);
       }
     };
-    if (action === "followUp") await this.launchStep(task, runControl);
+    if (action === "followUp" || action === "resumeGoal") await this.launchStep(task, runControl);
     else await runControl();
+  }
+
+  /** A finished turn can be followed immediately by another turn on the same goal. */
+  private goalRestStatus(task: Task): Status {
+    const goal = task.codexGoal;
+    if (!goal || task.provider !== "codex" || !task.codexEditor || goal.threadId !== task.sessionId || goal.status === "complete") return "review";
+    return goal.status === "active" ? "running" : "needs-input";
+  }
+
+  codexGoalChanged(threadId: string, goal: CodexGoal | null) {
+    if (!threadId || !this.isOwner()) return;
+    const cards = this.sessionCards(threadId);
+    const task = cards[0];
+    if (cards.length !== 1 || !task?.codexEditor || task.provider !== "codex" || task.codexEditorPolicy?.threadId !== threadId
+      || task.cancelled || task.status === "done" || this.terminal(task)) return;
+    if (goal !== null && (goal?.threadId !== threadId || typeof goal.objective !== "string" || typeof goal.status !== "string")) return;
+    const codexGoal = goal ? { threadId, objective: goal.objective, status: goal.status, tokensUsed: goal.tokensUsed,
+      timeUsedSeconds: goal.timeUsedSeconds, tokenBudget: goal.tokenBudget } : undefined;
+    if (JSON.stringify(task.codexGoal) === JSON.stringify(codexGoal)) return;
+    const busy = this.panelTurns.has(threadId) || this.codexPanelRuns.has(task.id) || this.codexPanelWaiting.has(threadId)
+      || this.codexPanelStarts.has(task.id) || this.busySubagents(task);
+    const status = busy ? undefined : this.goalRestStatus({ ...task, codexGoal });
+    this.update(task, { codexGoal, ...(status && task.status !== status ? { status } : {}) });
+  }
+
+  async setGoalPaused(task: Task, threadId: string, pause: boolean) {
+    const goal = task.codexGoal;
+    if (!goal || goal.threadId !== threadId || threadId !== task.sessionId || !this.panelControlsCard(task)
+      || (pause ? goal.status !== "active" : !["paused", "blocked", "stalled"].includes(goal.status)))
+      throw new Error("This Codex goal changed. Check the card before trying again.");
+    await this.panelAction(task, pause ? "pauseGoal" : "resumeGoal");
   }
 
   /** Lifecycle of panel turns, including after a window reload. */
@@ -9784,7 +10334,8 @@ export class Board implements vscode.Disposable {
       this.panelTurns.set(event.threadId, event.turnId);
       this.codexPanelWaiting.delete(event.threadId);
       this.repeatStoppedLen.delete(task.id);
-      this.update(task, { status: "running", interrupted: undefined, repeatStop: undefined });
+      this.update(task, { status: "running", interrupted: undefined, repeatStop: undefined,
+        ...(task.codexEditorPolicy?.launchToken ? { codexEditorPolicy: { ...task.codexEditorPolicy, turnId: event.turnId } } : {}) });
     } else if (event.method === "turn/completed" && event.turnId && active === event.turnId) {
       this.panelTurns.delete(event.threadId);
       this.codexPanelWaiting.delete(event.threadId);
@@ -9792,7 +10343,7 @@ export class Board implements vscode.Disposable {
       if (!interrupted && this.busySubagents(task)) {
         if (task.status !== "running") this.update(task, { status: "running", interrupted: undefined });
       } else {
-        this.update(task, { status: "review", interrupted: interrupted || undefined }, undefined, interrupted);
+        this.update(task, { status: interrupted ? "review" : this.goalRestStatus(task), interrupted: interrupted || undefined }, undefined, interrupted);
       }
     } else if (event.method === "thread/status/changed" && event.status?.type === "active") {
       const waiting = event.status.activeFlags?.some((flag: string) => flag === "waitingOnApproval" || flag === "waitingOnUserInput");
@@ -9812,28 +10363,67 @@ export class Board implements vscode.Disposable {
     if (!start || !task || task.status === "done" || task.cancelled || !this.isOwner() || start.token !== launchToken || !/^[a-zA-Z0-9-]{1,80}$/.test(threadId)) return false;
     const routes = path.join(path.dirname(this.panelHook), "panel-sessions");
     fs.mkdirSync(routes, { recursive: true, mode: 0o700 });
-    sessionsMod().writeFileAtomic(path.join(routes, `${threadId}.json`), JSON.stringify({ events: codexMod().toCodexPath(this.eventsFile(task.id)) }));
-    this.update(task, { sessionId: threadId, codexEditorPolicy: { threadId, sandbox: start.policy.sandbox, approvalPolicy: start.policy.approvalPolicy },
-      codexMessaging: start.messagingLaunch ? { launch: start.messagingLaunch, threadId } : undefined,
-      ...(transcript ? { transcript: codexMod().fromCodexPath(transcript) } : {}), codexPanelBridge: true });
+    const route = path.join(routes, `${threadId}.json`);
+    const events = codexMod().toCodexPath(this.eventsFile(task.id));
+    const staged = route + "." + crypto.randomUUID();
+    let installed = false;
+    try {
+      fs.writeFileSync(staged, JSON.stringify({ events, taskId, board: codexMod().toCodexPath(this.file),
+        reused: fs.existsSync(route + ".retired") }), { flag: "wx", mode: 0o600 });
+      // Publish the complete route without replacing a concurrent winner.
+      try { fs.linkSync(staged, route); installed = true; }
+      catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+        if (JSON.parse(fs.readFileSync(route, "utf8")).events !== events) throw new Error("Another card owns this Codex thread.");
+      }
+      this.update(task, { sessionId: threadId, codexEditorPolicy: { threadId, launchToken, sandbox: start.policy.sandbox, approvalPolicy: start.policy.approvalPolicy },
+        codexMessaging: start.messagingLaunch ? { launch: start.messagingLaunch, threadId } : undefined,
+        ...(transcript ? { transcript: codexMod().fromCodexPath(transcript) } : {}), codexPanelBridge: true });
+    } catch (e) {
+      if (installed) this.forgetPanelHook(threadId, task, staged);
+      throw e;
+    } finally { try { fs.unlinkSync(staged); } catch { /* already absent */ } }
     return true;
   }
 
-  private forgetPanelHook(threadId: string) {
+  private forgetPanelHook(threadId: string, task: Task, staged?: string) {
     this.panelTurns.delete(threadId);
     this.codexPanelWaiting.delete(threadId);
     if (!/^[a-zA-Z0-9-]{1,80}$/.test(threadId)) return;
-    try { fs.rmSync(path.join(path.dirname(this.panelHook), "panel-sessions", `${threadId}.json`), { force: true }); } catch { /* an in-use route can be left for the next cleanup */ }
+    const route = path.join(path.dirname(this.panelHook), "panel-sessions", `${threadId}.json`);
+    const moved = route + "." + crypto.randomUUID();
+    try {
+      const expected = fs.statSync(staged ?? route, { bigint: true });
+      if (JSON.parse(fs.readFileSync(route, "utf8")).events !== codexMod().toCodexPath(this.eventsFile(task.id))) return;
+      if (!staged) fs.writeFileSync(route + ".retired", "", { flag: "a", mode: 0o600 });
+      // A second writer may have replaced the name since the read. Only unlink
+      // the private name, and restore any replacement without clobbering a newer one.
+      fs.renameSync(route, moved);
+      const actual = fs.statSync(moved, { bigint: true });
+      if (actual.dev !== expected.dev || actual.ino !== expected.ino ||
+          JSON.parse(fs.readFileSync(moved, "utf8")).events !== codexMod().toCodexPath(this.eventsFile(task.id))) fs.linkSync(moved, route);
+      fs.unlinkSync(moved);
+    } catch { /* leave a contested or unreadable file intact */ }
   }
 
   canStartCodexPanel(taskId: string, launchToken: string, threadId: string): boolean {
     const task = this.get(taskId);
-    if (!threadId || !task || task.status === "done" || task.cancelled || !this.isOwner() || this.codexPanelStarts.get(taskId)?.token !== launchToken || task.sessionId !== threadId || !this.canReopenCodexEditor(task)) return false;
+    const start = this.codexPanelStarts.get(taskId);
+    if (!threadId || !task || !start || start.token !== launchToken || task.sessionId !== threadId || !this.isOwner()) return false;
+    // Only this pre-dispatch gate can establish that no request reached the provider.
+    start.unsent = true;
+    const route = path.join(path.dirname(this.panelHook), "panel-sessions", `${threadId}.json`);
+    if (task.codexEditorPolicy?.launchToken !== launchToken ||
+        JSON.parse(fs.readFileSync(route, "utf8")).events !== codexMod().toCodexPath(this.eventsFile(taskId))) return false;
+    if (task.status === "done" || task.cancelled || !this.canReopenCodexEditor(task)
+      || (task.held && this.startWait(task))
+      || (orchestratorMod().governedRootOf(task, this.tasks) && orchestratorMod().dependencyBlock(task, this.tasks))) return false;
     // SessionStart can fire before thread/start returns its id and the hook route exists. Fill that gap only if the real hook was missed.
     if (!this.events(task.id).some((e) => e.hook_event_name === "SessionStart" && e.session_id === threadId)) {
       this.appendEvent(task.id, JSON.stringify({ t: Date.now(), hook_event_name: "SessionStart", session_id: threadId,
         ...(task.transcript ? { transcript_path: task.transcript } : {}), source: "panel-bridge" }) + "\n");
     }
+    start.unsent = false;
     return true;
   }
 
@@ -9841,7 +10431,14 @@ export class Board implements vscode.Disposable {
   codexPanelEvent(event: PanelActivity & { taskId: string }) {
     const task = this.get(event.taskId);
     if (!task?.codexPanelBridge || task.sessionId !== event.threadId || task.status === "done" || task.cancelled || !this.isOwner()) return;
+    // A replacement launch can reuse both ids. Older cards and bridges lack a token.
+    const token = task.codexEditorPolicy?.launchToken;
+    if (token && event.launchToken && token !== event.launchToken) return;
     if (this.codexRuns.has(task.id) || this.terminal(task)) return;
+    if (event.method === "dispatch/accepted" && event.turnId && token && event.launchToken === token &&
+        task.codexEditorPolicy && !task.codexEditorPolicy.turnId && this.codexPanelRuns.has(task.id)) {
+      this.update(task, { codexEditorPolicy: { ...task.codexEditorPolicy, turnId: event.turnId } });
+    }
     if (event.method === "turn/started" && event.turnId) {
       this.panelTurns.set(event.threadId, event.turnId);
       this.codexPanelWaiting.delete(event.threadId);
@@ -9855,7 +10452,7 @@ export class Board implements vscode.Disposable {
       if (!interrupted && this.busySubagents(task)) {
         if (task.status !== "running") this.update(task, { status: "running", interrupted: undefined });
       } else {
-        this.update(task, { status: "review", interrupted: interrupted || undefined }, undefined, interrupted);
+        this.update(task, { status: interrupted ? "review" : this.goalRestStatus(task), interrupted: interrupted || undefined }, undefined, interrupted);
       }
     } else if (event.method === "thread/status/changed" && event.status?.type === "active") {
       const flags = Array.isArray(event.status.activeFlags) ? event.status.activeFlags : [];
@@ -9889,9 +10486,8 @@ export class Board implements vscode.Disposable {
     let receipt: string | undefined;
     const retire = () => {
       if (child.exitCode != null || child.signalCode != null) return;
-      fs.mkdirSync(dir, { recursive: true });
       const file = path.join(dir, crypto.randomUUID() + ".json");
-      sessionsMod().writeFileAtomic(file, JSON.stringify({ pid: child.pid ?? null }));
+      writeAtomic(file, JSON.stringify({ pid: child.pid ?? null }));
       receipt = file;
       Board.waitingForExit.add(file);
     };
@@ -9965,7 +10561,7 @@ export class Board implements vscode.Disposable {
         if (this.mtime() !== this.loadedAt) return; // a successor already saved a newer board
         if (card.sessionId !== launchId && card.sessionId !== sessionId) return;
         const now = Date.now();
-        this.appendEvent(card.id, JSON.stringify({ t: now, hook_event_name: "Interrupt", session_id: sessionId, source: "board-dispose" }) + "\n");
+        this.appendHookEvent(card.id, "Interrupt", { t: now, session_id: sessionId, source: "board-dispose" });
         // No settle listeners during shutdown. The replacement reads the receipt and the saved interruption.
         const at = new Date(now).toISOString();
         Object.assign(card, { sessionId, status: sessionId ? "review" : "queued", interrupted: true, updatedAt: at, statusAt: at });
@@ -10012,28 +10608,14 @@ export class Board implements vscode.Disposable {
     this.update(task, { acpSelections: { ...task.acpSelections, [id]: value }, ...(f ? { [f]: value } : {}) });
   }
 
-  /** ACP agents report session identity, progress and permission requests without Codex-specific hooks. */
-  private async runHeadlessAcp(task: Task, resume: boolean, prompt: string): Promise<void> {
-    if (task.provider !== "grok" && task.provider !== "antigravity") throw new Error("Not an ACP provider.");
-    if (this.terminal(task) || this.cardTerminals.has(task.id) || this.codexRuns.has(task.id)) throw new Error("The session is already running. Stop it first.");
-    if (this.refreshExternalIfLive(task.sessionId)) throw new Error("This session is still running elsewhere. Close it there first.");
-    let checkRun = this.launchGuard(task);
-    let session: AcpSession;
+  /** Shared streaming/event setup for managed ACP sessions (`runAcp`) and `agy -p --output-format=stream-json`. */
+  private createManagedAcpStream(task: Task, getSessionId: () => string | undefined, getChild: () => ChildProcess | undefined) {
     const ACP_TEXT_CAP = 256 * 1024, ACP_CHUNK_FLUSH_MS = 250, ACP_CHUNK_FLUSH_BYTES = 4096;
-    let lastText = "", lastMessage = "", pendingChunk = "", chunkTimer: NodeJS.Timeout | undefined;
-    let prompted = false, refused = false, unsupported: string | undefined, afterTool = false;
-    // Nobody watches an unattended card (a plan step, an orchestrator or its worker): its requests go to the parent, never a modal.
-    const unattended = !!(task.openedBy || task.orchestrator), readOnly = task.role === "judge" || task.role === "research";
-    let inputRequest: Record<string, unknown> | undefined;
-    const loginId = this.antigravityLoginId();
-    const sharesCatalog = task.provider !== "antigravity" || !resume || task.acpLoginId === loginId;
-    const advertised = (source?: "session/new") => {
-      const options = session.options();
-      if (sharesCatalog) this.rememberAcpOptions(task, options, source, loginId);
-      return options;
+    let lastText = "", lastMessage = "", pendingChunk = "", chunkTimer: NodeJS.Timeout | undefined, afterTool = false;
+    const active = () => {
+      const child = getChild();
+      return !!child && this.codexRuns.get(task.id)?.child === child && this.get(task.id) === task && this.isOwner();
     };
-    const active = () => !!session && this.codexRuns.get(task.id)?.child === session.child && this.get(task.id) === task && this.isOwner();
-    const permissionActive = () => prompted && !session.isClosed && !this.stopped.has(task.id) && active();
     const flushChunks = (force = false) => {
       if (chunkTimer) { clearTimeout(chunkTimer); chunkTimer = undefined; }
       if (!pendingChunk) return;
@@ -10042,220 +10624,202 @@ export class Board implements vscode.Disposable {
       if (!force && (!active() || this.stopped.has(task.id))) return;
       if (force && (this.get(task.id) !== task || !this.isOwner())) return;
       // Only public agent messages, never agent_thought_chunk or tool input. Keep partial output even if the process exits.
-      try {
-        this.appendEvent(task.id, JSON.stringify({ t: Date.now(), hook_event_name: "AcpMessageChunk", session_id: task.sessionId, source: "acp", text }) + "\n");
-        this.redrawSoon();
-      } catch { /* no events folder */ }
+      this.appendHookEvent(task.id, "AcpMessageChunk", { session_id: getSessionId(), source: "acp", text }, true);
+      try { this.redrawSoon(); } catch { /* no events folder */ }
     };
     const emit = (hook_event_name: string, fields: Record<string, unknown> = {}) => {
       flushChunks(true);
-      this.appendEvent(task.id, JSON.stringify({ t: Date.now(), hook_event_name, session_id: task.sessionId, source: "acp", ...fields }) + "\n");
+      this.appendHookEvent(task.id, hook_event_name, { session_id: getSessionId(), source: "acp", ...fields });
       this.syncStatus(task.id);
     };
-    const env: NodeJS.ProcessEnv = { ...process.env };
-    // Remove inherited identity, including Windows case variants, before issuing this card's controller.
-    for (const key of Object.keys(env)) if (["ENTOMATICAL_SESSION", "CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID", OPERATOR_TOKEN_ENV].includes(key.toUpperCase())) delete env[key];
-    Object.assign(env, this.taskEnv(task));
-    session = this.runAcp(task.provider, task.worktree!, task.configDir, (update) => {
-      if (!active() || this.stopped.has(task.id)) return;
-      this.heardAt.set(task.id, Date.now());
-      if (update?.sessionUpdate === "agent_message_chunk" && update.content?.type === "text" && typeof update.content.text === "string") {
-        if (!prompted) return;
-        // Text before and after a tool call are separate messages; without a break they ran together ("…now.I have…", F87).
-        const raw = update.content.text;
-        const sep = afterTool && lastText && !/\s$/.test(lastText) && !/^\s/.test(raw) ? "\n\n" : "";
-        const text = sep + raw;
-        if (afterTool && lastText) lastMessage = ""; // the final message starts here
-        afterTool = false;
-        lastText += text;
-        if (lastText.length > ACP_TEXT_CAP) lastText = lastText.slice(lastText.length - ACP_TEXT_CAP);
-        lastMessage += raw;
-        if (lastMessage.length > ACP_TEXT_CAP) lastMessage = lastMessage.slice(lastMessage.length - ACP_TEXT_CAP);
-        pendingChunk += text;
-        if (pendingChunk.length >= ACP_CHUNK_FLUSH_BYTES) flushChunks();
-        else if (!chunkTimer) {
-          chunkTimer = setTimeout(() => { chunkTimer = undefined; flushChunks(); }, ACP_CHUNK_FLUSH_MS);
-          chunkTimer.unref?.();
-        }
+    const pushText = (raw: string) => {
+      // Text before and after a tool call are separate messages; without a break they ran together ("…now.I have…", F87).
+      const sep = afterTool && lastText && !/\s$/.test(lastText) && !/^\s/.test(raw) ? "\n\n" : "";
+      const text = sep + raw;
+      if (afterTool && lastText) lastMessage = ""; // the final message starts here
+      afterTool = false;
+      lastText += text;
+      if (lastText.length > ACP_TEXT_CAP) lastText = lastText.slice(lastText.length - ACP_TEXT_CAP);
+      lastMessage += raw;
+      if (lastMessage.length > ACP_TEXT_CAP) lastMessage = lastMessage.slice(lastMessage.length - ACP_TEXT_CAP);
+      pendingChunk += text;
+      if (pendingChunk.length >= ACP_CHUNK_FLUSH_BYTES) flushChunks();
+      else if (!chunkTimer) {
+        chunkTimer = setTimeout(() => { chunkTimer = undefined; flushChunks(); }, ACP_CHUNK_FLUSH_MS);
+        chunkTimer.unref?.();
       }
-      else if (update?.sessionUpdate === "tool_call") { afterTool = true; emit("PostToolUse", { tool_name: String(update.title ?? update.name ?? "Tool") }); }
-      else if (update?.sessionUpdate === "config_option_update") this.update(task, { acpOptions: advertised() });
-      else if (update?.sessionUpdate === "unsupported_client_request") {
-        unsupported = String(update.method ?? "unknown");
-        emit("PermissionRequest", { tool_name: "Agent input", message: `Unsupported agent request: ${unsupported}` });
-      }
-    }, async (request) => {
-      if (!permissionActive()) { refused = true; return undefined; }
-      const options = Array.isArray(request.options) ? request.options.filter((o: any) => typeof o?.optionId === "string" && o.optionId && typeof o?.name === "string" && o.name.trim() && Object.hasOwn(acpMod().ACP_PERMISSION_LABELS, o.kind)) : [];
-      const choices = options.map((o: any) => ({ title: `${acpMod().ACP_PERMISSION_LABELS[o.kind]} — ${o.name}`, id: o.optionId, kind: o.kind }));
-      const call = request.toolCall;
-      const title = typeof call?.title === "string" ? call.title.trim() : "";
-      const tool_name = String(title || "Agent permission").slice(0, 200);
-      // A judge or researcher only reads: every other tool kind is refused, and the turn goes on without it.
-      if (readOnly && call?.kind !== "read") { emit("PostToolUse", { tool_name: `Refused (read-only ${task.role}): ${tool_name}` }); return undefined; }
-      const allowOnce = options.filter((o: any) => o.kind === "allow_once");
-      if (task.permission === "bypass" && allowOnce.length === 1) { emit("PostToolUse", { tool_name: `Allowed once (bypass): ${tool_name}` }); return allowOnce[0].optionId; }
-      if (unattended) {
-        // As a headless Codex approval: raise it to the parent and refuse; a follow-up or a bypass permission can supply it.
-        inputRequest = { tool_name, message: `Agent requests permission: ${tool_name}` };
-        emit("PermissionRequest", inputRequest);
-        refused = true;
-        return undefined;
-      }
-      emit("PermissionRequest", { tool_name, message: "Agent requests permission" });
-      let input = "", content = "";
-      try {
-        if (meaningfulPermissionDetail(call?.rawInput)) input = JSON.stringify(call.rawInput, null, 2);
-        if (Array.isArray(call?.content) && meaningfulPermissionDetail(call.content)) content = JSON.stringify(call.content, null, 2);
-      } catch { /* refuse an unrepresentable request */ }
-      const locations = Array.isArray(call?.locations) ? call.locations.filter((location: any) => typeof location?.path === "string" && location.path.trim()).map((location: any) => location.path) : [];
-      const detail = [title, input && `Input:\n${input}`, locations.length && `Locations:\n${locations.join("\n")}`, content && `Details:\n${content}`].filter(Boolean).join("\n\n");
-      // Never ask the user to approve an operation whose target/input is missing or truncated.
-      const distinct = new Set(choices.map((choice: any) => choice.title)).size === choices.length && new Set(choices.map((choice: any) => choice.id)).size === choices.length;
-      const picked = choices.length && distinct && title && (input || locations.length || content) && detail.length <= 4000
-        ? await vscode.window.showWarningMessage(`Entomatical: ${task.title} requests permission.`, { modal: true, detail }, ...choices) : undefined;
-      if (!permissionActive() || !picked || !choices.includes(picked)) { refused = true; return undefined; }
-      emit("PostToolUse", { tool_name: "Permission answered" });
-      if (!["allow_once", "allow_always"].includes(picked.kind)) refused = true;
-      return picked.id;
-    }, env);
-    const child = session.child;
-    let id = resume ? task.sessionId : undefined, opened = false;
-    const run = this.trackRun(task, child, () => id, () => {
-      flushChunks(true);
-      try { session.cancel?.(); } finally { session.close(false); }
-    });
-    this.headlessStartedAt.set(task.id, Date.now());
-    this.unconfirmedHeadless.add(task.id);
-    this.muted.delete(task.id);
-    const ensureStarting = () => {
-      if (this.stopped.has(task.id) || !active())
-        throw new Error("Agent start was stopped or its board ownership changed.");
-      checkRun();
     };
-    const recordOpen = () => {
-      this.update(task, { sessionId: id, status: "running", interrupted: undefined, headless: true, acpOptions: advertised(),
-        ...(!resume && task.provider === "antigravity" ? { acpLoginId: loginId } : {}) });
-      opened = true;
-      emit("SessionStart");
-      checkRun = this.launchGuard(task); // the accepted session has replaced the allocation
+    const markTool = (tool_name: string) => { afterTool = true; emit("PostToolUse", { tool_name }); };
+    return {
+      active, flushChunks, emit, pushText, markTool,
+      text: () => ({ lastText, lastMessage }),
+      begin: () => {
+        this.headlessStartedAt.set(task.id, Date.now());
+        this.unconfirmedHeadless.add(task.id);
+        this.muted.delete(task.id);
+      },
     };
-    try {
-      const server = this.messagingServer(task);
-      const servers = server ? [{ name: "entomatical_board", ...server, env: Object.entries(server.env).map(([name, value]) => ({ name, value })) }] : [];
-      id = await session.open(task.worktree!, resume ? task.sessionId : undefined, servers);
-      ensureStarting();
-      // A choice queued before the account advertised anything is keyed by its category (acpSelectionsFor): find its option now.
-      const optionFor = (configId: string) => session.options().find((item) => item.id === configId)
-        ?? (ACP_PICKS.some(([category]) => category === configId) ? session.options().find((item) => item.category === configId) : undefined);
-      // Model changes may alter the available thought levels, so apply and revalidate the model first.
-      const selected = Object.entries(task.acpSelections ?? {}).sort(([a], [b]) => Number(optionFor(b)?.category === "model") - Number(optionFor(a)?.category === "model"));
-      // Exact ids only (the user, 17 November 2026): a card with no model selects the exact id the session reports it is on, or is refused.
-      if (!selected.some(([configId]) => optionFor(configId)?.category === "model")) selected.unshift(["model", ""]);
-      // F92: the model is checked before the card records the session or any event, so a refused fresh start changes nothing on the card
-      // (startManagedNow also removes the worktree it made). The account's catalog is still kept, so the next start refuses at once. A
-      // resumed session's refusal is recorded on the card as before (StopFailure), below.
-      const modelAsked = selected.find(([configId, asked]) => configId === "model" && !asked || optionFor(configId)?.category === "model")?.[1];
-      if (!resume) {
-        try { acpMod().acpModelChoice(task.provider as AcpProvider, advertised("session/new"), modelAsked || undefined, task.account ?? "The agent"); }
-        catch (e) { throw Object.assign(e as Error, { modelRefused: true }); }
-      }
-      if (resume || !unattended) recordOpen(); // an interactive session can be reopened even if the user stops during configuration
-      const configureBounded = async (optId: string, optValue: string) => {
-        const ms = this.acpConfigTimeoutMs;
-        let timer: NodeJS.Timeout | undefined;
-        try {
-          await Promise.race([
-            session.configure(optId, optValue, ms),
-            new Promise<never>((_, reject) => {
-              timer = setTimeout(() => reject(new Error(`Agent did not apply ${optId} within ${Math.max(1, Math.ceil(ms / 1000))} seconds.`)), ms);
-              timer.unref?.();
-            }),
-          ]);
-        } finally { if (timer) clearTimeout(timer); }
-      };
-      for (const [configId, asked] of selected) {
-        const option = optionFor(configId);
-        if (configId === "model" && !asked || option?.category === "model") {
-          // Fix 11: a model's short name runs the newest id of its family this session advertises.
-          // A fresh start was checked above, before anything was recorded; a refusal here (a resumed session) is recorded as StopFailure.
-          const pick = acpMod().acpModelChoice(task.provider as AcpProvider, session.options(), asked || undefined, task.account ?? "The agent");
-          await configureBounded(pick.option.id, pick.value);
-          ensureStarting();
-          if (task.sentModel !== pick.value) this.update(task, { sentModel: pick.value });
-          continue;
-        }
-        if (!option || option.category !== "thought_level") throw new Error(`The agent no longer offers a selectable ${configId}.`);
-        if (!option.values.some((v) => v.value === asked)) throw new Error(`${task.account ?? "The agent"} does not advertise effort ${asked}. It offers: ${option.values.map((v) => v.value).join(", ") || "none"}.`);
-        await configureBounded(option.id, asked);
-        ensureStarting();
-      }
-      // Ask on an unattended card: the agent's own default mode may run tools without asking (live 6 November 2026), so the board
-      // selects the advertised mode that asks first (askMode), or fails the card rather than pretend.
-      if (unattended && this.managedPermission(task) === "ask") {
-        const pick = acpMod().askMode(session.options());
-        if (!pick) throw new Error(acpMod().noAskMode(task.account, session.options()));
-        if (pick.option.currentValue !== pick.value) await configureBounded(pick.option.id, pick.value);
-        ensureStarting();
-      }
-      ensureStarting();
-      // Configuration can await a provider or be stopped. Keep a fresh card queued until its first prompt can be submitted.
-      if (!opened) recordOpen();
-      else this.update(task, { status: "running", acpOptions: advertised() });
-      emit("UserPromptSubmit", { prompt });
-      prompted = true;
-      this.sentPrompt(task);
-    } catch (error) {
-      if (!run.current()) throw error;
-      this.codexRuns.delete(task.id);
-      const stopped = this.stopped.delete(task.id);
-      this.unconfirmedHeadless.delete(task.id);
-      if (opened && this.get(task.id) === task && this.isOwner()) emit(stopped ? "Interrupt" : "StopFailure", stopped ? {} : { error: error instanceof Error ? error.message : "Agent session configuration failed" });
-      // F92: a refused fresh start removes its worktree next; the agent must have let go of the folder first (5 s at most).
-      const wait = Board.modelRefusal(error) && child.exitCode == null && child.signalCode == null
-        ? this.waitChildExit(child, 5000) : undefined;
-      try {
-        run.stopTree();
-        session.close(false);
-        await wait?.promise;
-      } finally {
-        wait?.cancel();
-      }
-      throw error;
-    }
-    void session.prompt(prompt).then((reason) => {
-      prompted = false;
-      if (!active()) return;
-      if (this.stopped.delete(task.id)) emit("Interrupt");
-      else if (inputRequest) emit("PermissionRequest", inputRequest); // later events must not hide the unanswered request (as Codex)
-      // The whole turn's text is the reply Finish uses; the card's headline is the last message, as a Claude card's is.
-      else if (reason === "end_turn" && !refused && !unsupported) emit("Stop", { last_assistant_message: lastText, ...(lastMessage && lastMessage !== lastText ? { last_message: lastMessage } : {}) });
-      else if (reason === "cancelled") emit("Interrupt");
-      else emit("StopFailure", { error: unsupported ? `Unsupported agent request: ${unsupported}` : refused ? "The agent's permission request was not approved." : `Agent turn ended: ${reason}` });
-    }, (error) => {
-      prompted = false;
-      if (!active()) return;
-      if (this.stopped.delete(task.id)) emit("Interrupt");
-      else if (inputRequest) emit("PermissionRequest", inputRequest);
-      else emit("StopFailure", { error: error instanceof Error ? error.message : "Agent turn failed" });
-    }).finally(() => {
-      flushChunks(true);
-      if (!run.current()) return;
-      this.stopped.delete(task.id);
-      this.codexRuns.delete(task.id);
-      run.stopTree();
-      session.close(false);
-      if (this.get(task.id) !== task || !this.isOwner()) return;
-      this.changed.fire();
-      this.deliverNotices(task.id);
-    }).catch((e) => console.error("Entomatical: acp turn", e));
   }
 
-  /** Headless Antigravity Orchestrator runs via `agy -p --output-format=stream-json` so `--settings` applies per card. */
-  private async runHeadlessAgyPrint(task: Task, resume: boolean, prompt: string): Promise<void> {
-    if (task.provider !== "antigravity") throw new Error("Not an Antigravity card.");
+  private async settleAcpPermission(task: Task, request: any, active: () => boolean, stream: ReturnType<Board["createManagedAcpStream"]>, readOnly: boolean, unattended: boolean, onState: (u: { refused?: boolean; input?: Record<string, unknown> }) => void): Promise<string | undefined> {
+    if (!active()) { onState({ refused: true }); return undefined; }
+    const options = Array.isArray(request.options) ? request.options.filter((o: any) => typeof o?.optionId === "string" && o.optionId && typeof o?.name === "string" && o.name.trim() && Object.hasOwn(acpMod().ACP_PERMISSION_LABELS, o.kind)) : [];
+    const choices = options.map((o: any) => ({ title: `${acpMod().ACP_PERMISSION_LABELS[o.kind]} — ${o.name}`, id: o.optionId, kind: o.kind }));
+    const call = request.toolCall, title = typeof call?.title === "string" ? call.title.trim() : "", tool_name = String(title || "Agent permission").slice(0, 200);
+    if (readOnly && call?.kind !== "read") { stream.emit("PostToolUse", { tool_name: `Refused (read-only ${task.role}): ${tool_name}` }); return undefined; }
+    const allowOnce = options.filter((o: any) => o.kind === "allow_once");
+    if (task.permission === "bypass" && allowOnce.length === 1) { stream.emit("PostToolUse", { tool_name: `Allowed once (bypass): ${tool_name}` }); return allowOnce[0].optionId; }
+    if (unattended) {
+      const input = { tool_name, message: `Agent requests permission: ${tool_name}` };
+      stream.emit("PermissionRequest", input);
+      onState({ refused: true, input });
+      return undefined;
+    }
+    stream.emit("PermissionRequest", { tool_name, message: "Agent requests permission" });
+    let input = "", content = "";
+    try {
+      if (meaningfulPermissionDetail(call?.rawInput)) input = JSON.stringify(call.rawInput, null, 2);
+      if (Array.isArray(call?.content) && meaningfulPermissionDetail(call.content)) content = JSON.stringify(call.content, null, 2);
+    } catch { /* unrepresentable request */ }
+    const locations = Array.isArray(call?.locations) ? call.locations.filter((l: any) => typeof l?.path === "string" && l.path.trim()).map((l: any) => l.path) : [];
+    const detail = [title, input && `Input:\n${input}`, locations.length && `Locations:\n${locations.join("\n")}`, content && `Details:\n${content}`].filter(Boolean).join("\n\n");
+    const distinct = new Set(choices.map((c: any) => c.title)).size === choices.length && new Set(choices.map((c: any) => c.id)).size === choices.length;
+    const picked = choices.length && distinct && title && (input || locations.length || content) && detail.length <= 4000
+      ? await vscode.window.showWarningMessage(`Entomatical: ${task.title} requests permission.`, { modal: true, detail }, ...choices) : undefined;
+    if (!active() || !picked || !choices.includes(picked)) { onState({ refused: true }); return undefined; }
+    stream.emit("PostToolUse", { tool_name: "Permission answered" });
+    if (!["allow_once", "allow_always"].includes(picked.kind)) onState({ refused: true });
+    return picked.id;
+  }
+
+  private finishManagedAcpTurn(task: Task, stream: ReturnType<Board["createManagedAcpStream"]>, opts: { interrupted?: boolean; stopText?: string; inputRequest?: Record<string, unknown>; error?: string }) {
+    const { lastText, lastMessage } = stream.text();
+    if (this.stopped.delete(task.id)) stream.emit("Interrupt");
+    else if (opts.inputRequest) stream.emit("PermissionRequest", opts.inputRequest);
+    else if (opts.interrupted) stream.emit("Interrupt");
+    else if (opts.error !== undefined) stream.emit("StopFailure", { error: opts.error });
+    else {
+      const body = opts.stopText ?? lastText;
+      stream.emit("Stop", { last_assistant_message: body, ...(lastMessage && lastMessage !== body ? { last_message: lastMessage } : {}) });
+    }
+  }
+
+  private async runManagedAcpStream(task: Task, resume: boolean, prompt: string, mode: "acp" | "agy-print"): Promise<void> {
+    if (mode === "agy-print" ? task.provider !== "antigravity" : !isAcp(task.provider)) throw new Error(mode === "agy-print" ? "Not an Antigravity card." : "Not an ACP provider.");
     if (this.terminal(task) || this.cardTerminals.has(task.id) || this.codexRuns.has(task.id)) throw new Error("The session is already running. Stop it first.");
     if (this.refreshExternalIfLive(task.sessionId)) throw new Error("This session is still running elsewhere. Close it there first.");
+
+    if (mode === "acp") {
+      const provider = task.provider as AcpProvider;
+      const priorIdentity = task.boardSessionId;
+      let checkRun = this.launchGuard(task), id = resume ? task.sessionId : undefined, opened = false, prompted = false, refused = false, unsupported: string | undefined, inputRequest: Record<string, unknown> | undefined;
+      const unattended = !!(task.openedBy || task.orchestrator), readOnly = task.role === "judge" || task.role === "research";
+      const loginId = this.antigravityLoginId(), sharesCatalog = provider !== "antigravity" || !resume || task.acpLoginId === loginId;
+      let session!: AcpSession;
+      const stream = this.createManagedAcpStream(task, () => task.sessionId, () => session?.child);
+      const advertised = (source?: "session/new") => { const o = session.options(); if (sharesCatalog) this.rememberAcpOptions(task, o, source, loginId); return o; };
+      const permissionActive = () => prompted && !session.isClosed && !this.stopped.has(task.id) && stream.active();
+      session = this.runAcp(provider, task.worktree!, task.configDir, (update) => {
+        if (!stream.active() || this.stopped.has(task.id)) return;
+        this.heardAt.set(task.id, Date.now());
+        if (update?.sessionUpdate === "agent_message_chunk" && update.content?.type === "text" && typeof update.content.text === "string") { if (prompted) stream.pushText(update.content.text); }
+        else if (update?.sessionUpdate === "tool_call") stream.markTool(String(update.title ?? update.name ?? "Tool"));
+        else if (update?.sessionUpdate === "config_option_update") this.update(task, { acpOptions: advertised() });
+        else if (update?.sessionUpdate === "unsupported_client_request") {
+          unsupported = String(update.method ?? "unknown");
+          stream.emit("PermissionRequest", { tool_name: "Agent input", message: `Unsupported agent request: ${unsupported}` });
+        }
+      }, (request) => this.settleAcpPermission(task, request, permissionActive, stream, readOnly, unattended, (u) => {
+        if (u.refused) refused = true;
+        if (u.input) inputRequest = u.input;
+      }), Object.assign(scrubSessionEnv(), this.taskEnv(task)));
+      const child = session.child, createdIdentity = task.boardSessionId;
+      const run = this.trackRun(task, child, () => id, () => { stream.flushChunks(true); try { session.cancel?.(); } finally { session.close(false); } });
+      stream.begin();
+      const ensureStarting = () => { if (this.stopped.has(task.id) || !stream.active()) throw new Error("Agent start was stopped or its board ownership changed."); checkRun(); };
+      const recordOpen = () => {
+        this.update(task, { sessionId: id, status: "running", interrupted: undefined, headless: true, acpOptions: advertised(), ...(!resume && provider === "antigravity" ? { acpLoginId: loginId } : {}) });
+        opened = true; stream.emit("SessionStart"); checkRun = this.launchGuard(task);
+      };
+      try {
+        const server = this.messagingServer(task);
+        const servers = server ? [{ name: "entomatical_board", ...server, env: Object.entries(server.env).map(([name, value]) => ({ name, value })) }] : [];
+        id = await session.open(task.worktree!, resume ? task.sessionId : undefined, servers);
+        ensureStarting();
+        const optionFor = (configId: string) => session.options().find((item) => item.id === configId) ?? (ACP_PICKS.some(([cat]) => cat === configId) ? session.options().find((item) => item.category === configId) : undefined);
+        const selected = Object.entries(task.acpSelections ?? {}).sort(([a], [b]) => Number(optionFor(b)?.category === "model") - Number(optionFor(a)?.category === "model"));
+        if (!selected.some(([configId]) => optionFor(configId)?.category === "model")) selected.unshift(["model", ""]);
+        const modelAsked = selected.find(([configId, asked]) => (configId === "model" && !asked) || optionFor(configId)?.category === "model")?.[1];
+        if (!resume) {
+          try { acpMod().acpModelChoice(provider, advertised("session/new"), modelAsked || undefined, task.account ?? "The agent"); }
+          catch (e) { throw Object.assign(e as Error, { modelRefused: true }); }
+        }
+        if (resume || !unattended) recordOpen();
+        const configureBounded = async (optId: string, optValue: string) => {
+          const ms = this.acpConfigTimeoutMs;
+          let timer: NodeJS.Timeout | undefined;
+          try {
+            await Promise.race([session.configure(optId, optValue, ms), new Promise<never>((_, reject) => {
+              timer = setTimeout(() => reject(new Error(`Agent did not apply ${optId} within ${Math.max(1, Math.ceil(ms / 1000))} seconds.`)), ms);
+              timer.unref?.();
+            })]);
+          } finally { if (timer) clearTimeout(timer); }
+        };
+        for (const [configId, asked] of selected) {
+          const option = optionFor(configId);
+          if ((configId === "model" && !asked) || option?.category === "model") {
+            const pick = acpMod().acpModelChoice(provider, session.options(), asked || undefined, task.account ?? "The agent");
+            await configureBounded(pick.option.id, pick.value);
+            ensureStarting();
+            if (task.sentModel !== pick.value) this.update(task, { sentModel: pick.value });
+            continue;
+          }
+          if (!option || option.category !== "thought_level") throw new Error(`The agent no longer offers a selectable ${configId}.`);
+          if (!option.values.some((v) => v.value === asked)) throw new Error(`${task.account ?? "The agent"} does not advertise effort ${asked}. It offers: ${option.values.map((v) => v.value).join(", ") || "none"}.`);
+          await configureBounded(option.id, asked);
+          ensureStarting();
+        }
+        if (unattended && (this.managedPermission(task) ?? "ask") === "ask") {
+          const pick = acpMod().askMode(session.options());
+          if (!pick) throw new Error(acpMod().noAskMode(task.account, session.options()));
+          if (pick.option.currentValue !== pick.value) await configureBounded(pick.option.id, pick.value);
+          ensureStarting();
+        }
+        ensureStarting();
+        if (!opened) recordOpen(); else this.update(task, { status: "running", acpOptions: advertised() });
+        stream.emit("UserPromptSubmit", { prompt });
+        prompted = true; this.sentPrompt(task);
+      } catch (error) {
+        if (!run.current()) throw error;
+        this.codexRuns.delete(task.id);
+        const stopped = this.stopped.delete(task.id);
+        this.unconfirmedHeadless.delete(task.id);
+        if (opened && this.get(task.id) === task && this.isOwner()) stream.emit(stopped ? "Interrupt" : "StopFailure", stopped ? {} : { error: error instanceof Error ? error.message : "Agent session configuration failed" });
+        if (!opened && Board.modelRefusal(error) && !priorIdentity && createdIdentity && task.boardSessionId === createdIdentity && this.ownCard(task))
+          this.update(task, { boardSessionId: undefined });
+        const wait = Board.modelRefusal(error) && child.exitCode == null && child.signalCode == null ? this.waitChildExit(child, 5000) : undefined;
+        try { run.stopTree(); session.close(false); await wait?.promise; } finally { wait?.cancel(); }
+        throw error;
+      }
+      void session.prompt(prompt).then((reason) => {
+        prompted = false;
+        if (!stream.active()) return;
+        const ok = reason === "end_turn" && !refused && !unsupported;
+        const err = unsupported ? `Unsupported agent request: ${unsupported}` : refused ? "The agent's permission request was not approved." : `Agent turn ended: ${reason}`;
+        this.finishManagedAcpTurn(task, stream, { interrupted: reason === "cancelled", inputRequest, ...(ok ? {} : { error: err }) });
+      }, (error) => {
+        prompted = false;
+        if (!stream.active()) return;
+        this.finishManagedAcpTurn(task, stream, { inputRequest, error: error instanceof Error ? error.message : "Agent turn failed" });
+      }).finally(() => {
+        stream.flushChunks(true);
+        if (!run.current()) return;
+        this.stopped.delete(task.id); this.codexRuns.delete(task.id); run.stopTree(); session.close(false);
+        if (this.get(task.id) === task && this.isOwner()) { this.changed.fire(); this.deliverNotices(task.id); }
+      }).catch((e) => console.error("Entomatical: acp turn", e));
+      return;
+    }
+
     if (this.managedPermission(task) === "ask") throw new Error("Unattended Antigravity Orchestrator cards with custom planner/executor effort require Bypass permissions.");
     if (task.role === "judge" || task.role === "research") throw new Error("Read-only judge/research cards cannot use custom Antigravity Orchestrator settings.");
     if (!task.model) throw new Error("Choose an Antigravity Orchestrator model when using custom planner/executor settings.");
@@ -10264,156 +10828,60 @@ export class Board implements vscode.Disposable {
     const runCmd = acpMod().acpProgram("antigravity", args);
     if (!cardTerminalMod().argvFits(runCmd.file, runCmd.args)) throw new Error("The initial prompt is too long for this system's command line (Windows: 32,767 characters in all; Linux: 128 KiB).");
     this.trustFolderFor("antigravity", task.worktree!, { agyStore: agyStoreMod().AGY_CLI_STORE });
-    const env: NodeJS.ProcessEnv = { ...runCmd.env };
-    for (const key of Object.keys(env)) if (["ENTOMATICAL_SESSION", "CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID", OPERATOR_TOKEN_ENV].includes(key.toUpperCase())) delete env[key];
-    Object.assign(env, this.taskEnv(task));
-    const checkRun = this.launchGuard(task);
-    const ACP_TEXT_CAP = 256 * 1024, ACP_CHUNK_FLUSH_MS = 250, ACP_CHUNK_FLUSH_BYTES = 4096;
-    let lastText = "", lastMessage = "", pendingChunk = "", chunkTimer: NodeJS.Timeout | undefined;
-    let convId = resume ? task.sessionId : undefined;
-    let opened = false, afterTool = false, settled = false;
-    let finalStatus: string | undefined, finalError: string | undefined, finalResponse: string | undefined;
-    let stderrTail = "";
-    const seenTools = new Set<number>();
-    const child = this.runAgyPrint(runCmd.file, runCmd.args, { cwd: task.worktree!, env, verbatim: runCmd.verbatim });
-    let reader: ReturnType<typeof createInterface> | undefined;
+    const env = Object.assign(scrubSessionEnv(runCmd.env), this.taskEnv(task)), checkRun = this.launchGuard(task);
+    let convId = resume ? task.sessionId : undefined, opened = false, settled = false, finalStatus: string | undefined, finalError: string | undefined, finalResponse: string | undefined, stderrTail = "";
+    let spawnErr: unknown, finalized = false, reader: ReturnType<typeof createInterface> | undefined, childClosed = false, closeCode: number | null = null;
+    const seenTools = new Set<number>(), child = this.runAgyPrint(runCmd.file, runCmd.args, { cwd: task.worktree!, env, verbatim: runCmd.verbatim });
     let readerClosed = !child.stdout;
-    let childClosed = false;
-    let closeCode: number | null = null;
-    const run = this.trackRun(task, child, () => convId, () => {
-      flushChunks(true);
-      try { reader?.close(); } catch { /* closed */ }
-    });
-    this.headlessStartedAt.set(task.id, Date.now());
-    this.unconfirmedHeadless.add(task.id);
-    this.muted.delete(task.id);
-    const active = () => this.codexRuns.get(task.id)?.child === child && this.get(task.id) === task && this.isOwner();
-    const flushChunks = (force = false) => {
-      if (chunkTimer) { clearTimeout(chunkTimer); chunkTimer = undefined; }
-      if (!pendingChunk) return;
-      const text = pendingChunk;
-      pendingChunk = "";
-      if (!force && (!active() || this.stopped.has(task.id))) return;
-      if (force && (this.get(task.id) !== task || !this.isOwner())) return;
-      try {
-        this.appendEvent(task.id, JSON.stringify({ t: Date.now(), hook_event_name: "AcpMessageChunk", session_id: convId, source: "acp", text }) + "\n");
-        this.redrawSoon();
-      } catch { /* no events folder */ }
-    };
-    const emit = (hook_event_name: string, fields: Record<string, unknown> = {}) => {
-      flushChunks(true);
-      this.appendEvent(task.id, JSON.stringify({ t: Date.now(), hook_event_name, session_id: convId, source: "acp", ...fields }) + "\n");
-      this.syncStatus(task.id);
-    };
-    let openResolve!: () => void;
-    let openReject!: (e: unknown) => void;
+    const stream = this.createManagedAcpStream(task, () => convId, () => child);
+    const run = this.trackRun(task, child, () => convId, () => { stream.flushChunks(true); try { reader?.close(); } catch { /* closed */ } });
+    stream.begin();
+    let openResolve!: () => void, openReject!: (e: unknown) => void;
     const started = new Promise<void>((resolve, reject) => { openResolve = resolve; openReject = reject; });
-    const startTimer = setTimeout(() => {
-      if (opened || settled) return;
-      settled = true;
-      const err = new Error(`Antigravity did not initialize within ${Math.max(1, Math.ceil(this.acpConfigTimeoutMs / 1000))} seconds.`);
-      if (run.current()) this.codexRuns.delete(task.id);
-      this.unconfirmedHeadless.delete(task.id);
-      run.stopTree();
-      openReject(err);
-    }, this.acpConfigTimeoutMs);
+    const failInit = (err: unknown) => { settled = true; clearTimeout(startTimer); if (run.current()) this.codexRuns.delete(task.id); this.unconfirmedHeadless.delete(task.id); run.stopTree(); openReject(err); };
+    const startTimer = setTimeout(() => { if (!opened && !settled) failInit(new Error(`Antigravity did not initialize within ${Math.max(1, Math.ceil(this.acpConfigTimeoutMs / 1000))} seconds.`)); }, this.acpConfigTimeoutMs);
     startTimer.unref?.();
-
     const markOpened = (id: string) => {
       if (opened || settled) return;
       convId = id;
-      if (this.stopped.has(task.id) || !active()) {
-        settled = true;
-        clearTimeout(startTimer);
-        if (run.current()) this.codexRuns.delete(task.id);
-        this.unconfirmedHeadless.delete(task.id);
-        run.stopTree();
-        openReject(new Error("Agent start was stopped or its board ownership changed."));
-        return;
-      }
-      try { checkRun(); } catch (e) {
-        settled = true;
-        clearTimeout(startTimer);
-        if (run.current()) this.codexRuns.delete(task.id);
-        this.unconfirmedHeadless.delete(task.id);
-        run.stopTree();
-        openReject(e);
-        return;
-      }
-      opened = true;
-      settled = true;
-      clearTimeout(startTimer);
+      if (this.stopped.has(task.id) || !stream.active()) return failInit(new Error("Agent start was stopped or its board ownership changed."));
+      try { checkRun(); } catch (e) { return failInit(e); }
+      opened = true; settled = true; clearTimeout(startTimer);
       this.update(task, { sessionId: convId, sentModel: model, status: "running", interrupted: undefined, headless: true });
-      if (!resume) emit("SessionStart");
-      emit("UserPromptSubmit", { prompt });
-      this.sentPrompt(task);
-      openResolve();
+      stream.emit("SessionStart"); stream.emit("UserPromptSubmit", { prompt }); this.sentPrompt(task); openResolve();
     };
-
-    let spawnErr: unknown;
-    let finalized = false;
     const finalizeClose = () => {
       if (finalized || !childClosed || (!readerClosed && !this.stopped.has(task.id))) return;
-      finalized = true;
-      clearTimeout(startTimer);
-      try { reader?.close(); } catch { /* closed */ }
-      flushChunks(true);
+      finalized = true; clearTimeout(startTimer); try { reader?.close(); } catch { /* closed */ } stream.flushChunks(true);
       if (!opened) {
         if (!settled) {
-          settled = true;
-          if (run.current()) this.codexRuns.delete(task.id);
-          this.unconfirmedHeadless.delete(task.id);
+          settled = true; if (run.current()) this.codexRuns.delete(task.id); this.unconfirmedHeadless.delete(task.id);
           const msg = finalError || stderrTail.trim() || (spawnErr instanceof Error ? spawnErr.message : `Antigravity exited with code ${closeCode ?? "unknown"}`);
           const err = spawnErr && Board.missingExecutable(spawnErr) ? spawnErr : new Error(msg);
-          if (/invalid model selection|not recognized as a known model|has no .* effort|Unknown (?:Antigravity|Orchestrator|effort)/i.test(msg)) {
-            Object.assign(err as Error, { modelRefused: true });
-          }
+          if (/invalid model selection|not recognized as a known model|has no .* effort|Unknown (?:Antigravity|Orchestrator|effort)/i.test(msg)) Object.assign(err as Error, { modelRefused: true });
           openReject(err);
         }
         return;
       }
       if (!run.current()) return;
-      const stillActive = active();
+      const stillActive = stream.active();
       if (stillActive) {
-        if (this.stopped.delete(task.id) || finalStatus === "CANCELED" || finalStatus === "INTERRUPTED") {
-          emit("Interrupt");
-        } else if (finalStatus === "SUCCESS" || (closeCode === 0 && !finalError && finalStatus !== "ERROR")) {
-          const body = lastText || finalResponse || "";
-          emit("Stop", { last_assistant_message: body, ...(lastMessage && lastMessage !== body ? { last_message: lastMessage } : {}) });
-        } else {
-          emit("StopFailure", { error: finalError || stderrTail.trim() || `Antigravity turn failed (code ${closeCode ?? "unknown"})` });
-        }
+        const interrupted = finalStatus === "CANCELED" || finalStatus === "INTERRUPTED";
+        const ok = finalStatus === "SUCCESS" || (closeCode === 0 && !finalError && finalStatus !== "ERROR");
+        this.finishManagedAcpTurn(task, stream, { interrupted, ...(ok ? { stopText: stream.text().lastText || finalResponse || "" } : { error: finalError || stderrTail.trim() || `Antigravity turn failed (code ${closeCode ?? "unknown"})` }) });
       }
-      this.codexRuns.delete(task.id);
-      this.unconfirmedHeadless.delete(task.id);
-      if (stillActive) {
-        this.changed.fire();
-        this.deliverNotices(task.id);
-      }
+      this.codexRuns.delete(task.id); this.unconfirmedHeadless.delete(task.id);
+      if (stillActive) { this.changed.fire(); this.deliverNotices(task.id); }
     };
-
-    if (child.stderr) {
-      child.stderr.on("data", (chunk: Buffer | string) => {
-        stderrTail = (stderrTail + chunk.toString()).slice(-4096);
-      });
-      child.stderr.on("error", () => {});
-    }
+    if (child.stderr) { child.stderr.on("data", (chunk: Buffer | string) => { stderrTail = (stderrTail + chunk.toString()).slice(-4096); }); child.stderr.on("error", () => {}); }
     if (child.stdout) {
       reader = createInterface({ input: child.stdout });
-      reader.once("close", () => {
-        readerClosed = true;
-        finalizeClose();
-      });
+      reader.once("close", () => { readerClosed = true; finalizeClose(); });
       reader.on("line", (line) => {
-        let msg: any;
-        try { msg = JSON.parse(line); } catch { return; }
+        const msg: any = tryOr(() => JSON.parse(line), null);
         if (!msg || typeof msg !== "object") return;
         const msgConv = typeof msg.conversation_id === "string" && msg.conversation_id.trim() ? msg.conversation_id.trim() : undefined;
-        if (msg.event === "init") {
-          const id = msgConv || convId;
-          if (id) markOpened(id);
-          return;
-        }
+        if (msg.event === "init") { const id = msgConv || convId; if (id) markOpened(id); return; }
         if (msg.event === "result" && msg.result && typeof msg.result === "object") {
           const res = msg.result;
           if (typeof res.conversation_id === "string" && res.conversation_id.trim()) convId = res.conversation_id.trim();
@@ -10424,71 +10892,46 @@ export class Board implements vscode.Disposable {
           return;
         }
         if (msg.event === "step_update" && msg.step_update && typeof msg.step_update === "object") {
-          const su = msg.step_update;
-          const id = (typeof su.conversation_id === "string" && su.conversation_id.trim()) || msgConv || convId;
+          const su = msg.step_update, id = (typeof su.conversation_id === "string" && su.conversation_id.trim()) || msgConv || convId;
           if (!opened && id) markOpened(id);
-          if (!opened || !active() || this.stopped.has(task.id)) return;
+          if (!opened || !stream.active() || this.stopped.has(task.id)) return;
           this.heardAt.set(task.id, Date.now());
           const stepType = typeof su.step_type === "string" ? su.step_type : "";
-          if (stepType === "agent_response") {
-            const raw = typeof su.text_delta === "string" ? su.text_delta : "";
-            if (!raw) return;
-            const sep = afterTool && lastText && !/\s$/.test(lastText) && !/^\s/.test(raw) ? "\n\n" : "";
-            const text = sep + raw;
-            if (afterTool && lastText) lastMessage = "";
-            afterTool = false;
-            lastText += text;
-            if (lastText.length > ACP_TEXT_CAP) lastText = lastText.slice(lastText.length - ACP_TEXT_CAP);
-            lastMessage += raw;
-            if (lastMessage.length > ACP_TEXT_CAP) lastMessage = lastMessage.slice(lastMessage.length - ACP_TEXT_CAP);
-            pendingChunk += text;
-            if (pendingChunk.length >= ACP_CHUNK_FLUSH_BYTES) flushChunks();
-            else if (!chunkTimer) {
-              chunkTimer = setTimeout(() => { chunkTimer = undefined; flushChunks(); }, ACP_CHUNK_FLUSH_MS);
-              chunkTimer.unref?.();
-            }
-          } else if (stepType && !["user_input", "system_message", "thinking", "planner_thought"].includes(stepType)) {
+          if (stepType === "agent_response") { if (typeof su.text_delta === "string" && su.text_delta) stream.pushText(su.text_delta); }
+          else if (stepType && !["user_input", "system_message", "thinking", "planner_thought"].includes(stepType)) {
             const idx = typeof su.step_index === "number" ? su.step_index : -1;
-            if (idx < 0 || !seenTools.has(idx)) {
-              if (idx >= 0) seenTools.add(idx);
-              afterTool = true;
-              emit("PostToolUse", { tool_name: stepType });
-            }
+            if (idx < 0 || !seenTools.has(idx)) { if (idx >= 0) seenTools.add(idx); stream.markTool(stepType); }
           }
         }
       });
     }
-
     child.once("error", (err) => {
       spawnErr = err;
       if (opened || settled) return;
-      settled = true;
-      clearTimeout(startTimer);
-      try { reader?.close(); } catch { /* closed */ }
-      if (run.current()) this.codexRuns.delete(task.id);
-      this.unconfirmedHeadless.delete(task.id);
-      openReject(err);
+      settled = true; clearTimeout(startTimer); try { reader?.close(); } catch { /* closed */ }
+      if (run.current()) this.codexRuns.delete(task.id); this.unconfirmedHeadless.delete(task.id); openReject(err);
     });
-    child.once("close", (code) => {
-      childClosed = true;
-      closeCode = code;
-      finalizeClose();
-    });
-
+    child.once("close", (code) => { childClosed = true; closeCode = code; finalizeClose(); });
     await started;
   }
 
   /** Opens the task's Codex conversation in Codex's own editor tab (its `openai-codex://route/local/<thread>` address). */
-  async openInCodex(task: Task, preserveFocus = false) {
+  async openInCodex(task: Task, preserveFocus = false, column?: number) {
     if (!confirmedCodexThread(task) && !this.events(task.id).some((e) => e.hook_event_name === "SessionStart")) throw new Error("Codex has not reported this task's conversation yet.");
     this.checkLaunch(task, "editor");
     if (!task.worktree && task.status !== "done" && !task.adopted) {
       this.mustOwn();
-      await this.ensureWorktree(task, "launch");
-      await this.beforeStart(task);
+      await this.prepareLaunch(task);
     }
     const uri = vscode.Uri.from({ scheme: "openai-codex", authority: "route", path: `/local/${task.sessionId}` });
-    await vscode.commands.executeCommand("vscode.openWith", uri, "chatgpt.conversationEditor", { preview: false, preserveFocus });
+    const viewColumn = column ?? this.codexColumn(task.sessionId, preserveFocus);
+    const openOpts = { preview: false, preserveFocus, ...(viewColumn !== undefined ? { viewColumn } : {}) };
+    await vscode.commands.executeCommand("vscode.openWith", uri, "chatgpt.conversationEditor", openOpts);
+  }
+
+  /** F196: the column for a thread's tab. An open tab stays in its group: naming another would open the conversation a second time there. */
+  codexColumn(thread?: string, automatic = false): number | undefined {
+    return this.codexTabs(thread)[0]?.group?.viewColumn ?? this.tabColumn("codex", automatic);
   }
 
   /** The open tabs of a thread in Codex's own editor. */
@@ -10507,8 +10950,9 @@ export class Board implements vscode.Disposable {
     const open = this.codexTabs(task.sessionId);
     if (!open.length) return false;
     this.checkLaunch(task, "editor"); // refuse an incompatible saved thread before closing its existing tab
+    const column = open[0].group?.viewColumn;
     await vscode.window.tabGroups.close(open);
-    await this.openInCodex(task);
+    await this.openInCodex(task, false, column);
     return true;
   }
 
@@ -10528,7 +10972,7 @@ export class Board implements vscode.Disposable {
         void vscode.window.showWarningMessage("Entomatical could not safely stop this Codex session. Stop it in its original terminal.");
         return false;
       }
-    } else if (live.provider === "grok" || live.provider === "antigravity") {
+    } else if (isAcp(live.provider)) {
       // Its process may hold other sessions too: an editor extension's `grok agent stdio`, or the Antigravity panel's hub.
       void vscode.window.showWarningMessage(`Entomatical does not stop a ${live.provider === "grok" ? "Grok" : "Antigravity"} session it did not start. Stop it in its own panel or terminal.`);
       return false;
@@ -10594,7 +11038,7 @@ export class Board implements vscode.Disposable {
 
   /** The found card of a background session; none before its first prompt, or once its card was deleted. */
   private backgroundCard(s: LiveSession): Task | undefined {
-    return this.tasks.find((t) => t.adopted && !t.provider && t.sessionId === s.sessionId);
+    return this.sessionCards(s.sessionId).find(t => t.adopted && !t.provider);
   }
 
   /** Sessions the board is ending for an account move: discover leaves their found cards where they are meanwhile. */
@@ -10804,8 +11248,8 @@ export class Board implements vscode.Disposable {
   private readonly stoppedSessions = new Map<string, number>();
   get stoppedSessionsFile() { return path.join(this.dir, "stopped-sessions.json"); }
   private loadStoppedSessions(merge = false) {
-    let raw: unknown;
-    try { raw = JSON.parse(fs.readFileSync(this.stoppedSessionsFile, "utf8")); } catch { return; }
+    const raw: unknown = readJson(this.stoppedSessionsFile, undefined);
+    if (raw === undefined) return;
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) return;
     if (!merge) this.stoppedSessions.clear();
     const now = Date.now();
@@ -10844,15 +11288,23 @@ export class Board implements vscode.Disposable {
       else this.update(task, { status: "review" });
       if (stopped) {
         if (awaitPanel) return stopped.then(() => "requested" as const);
-        void stopped.catch((e) => vscode.window.showWarningMessage(`Entomatical: could not stop the turn in ${record.name}: ${e instanceof Error ? e.message : String(e)}`));
+        void stopped.catch((e) => vscode.window.showWarningMessage(`Entomatical: could not stop the turn in ${record.name}: ${errMsg(e)}`));
       }
       return undefined;
     }
     const panelStop = (operation: Promise<void>, action = "stop Codex's panel turn") => {
       if (awaitPanel) return operation.then(() => "requested" as const);
-      void operation.catch(e => vscode.window.showWarningMessage(`Entomatical: could not ${action}: ${e instanceof Error ? e.message : String(e)}`));
+      void operation.catch(e => vscode.window.showWarningMessage(`Entomatical: could not ${action}: ${errMsg(e)}`));
       return undefined;
     };
+    if (this.failedPanelStops.has(task.id)) {
+      if (task.sessionId === this.failedPanelStops.get(task.id) && !task.codexPanelBridge) {
+        this.update(task, { sessionId: undefined, codexEditor: undefined, codexEditorPolicy: undefined, planFirst: undefined, status: "queued" });
+        this.failedPanelStops.delete(task.id);
+        return;
+      }
+      this.failedPanelStops.delete(task.id);
+    }
     const startToken = this.codexPanelStarts.get(task.id)?.token;
     if (startToken && this.codexPanelStarts.delete(task.id)) {
       const cancelled = this.cancelCodexPanelStart(startToken);
@@ -10861,8 +11313,9 @@ export class Board implements vscode.Disposable {
           this.markStoppedEditorTurn(task);
           this.update(task, { status: "review", interrupted: true }, undefined, true);
         }
-        else this.update(task, { sessionId: undefined, codexEditor: undefined, codexEditorPolicy: undefined, status: "queued" });
+        else this.update(task, { sessionId: undefined, codexEditor: undefined, codexEditorPolicy: undefined, planFirst: undefined, status: "queued" });
       } catch (e) {
+        if (!task.codexPanelBridge && task.sessionId) this.failedPanelStops.set(task.id, task.sessionId);
         void cancelled.catch(() => undefined);
         throw e;
       }
@@ -10876,11 +11329,12 @@ export class Board implements vscode.Disposable {
     }
     const panelThread = this.codexPanelRuns.get(task.id);
     if (panelThread) return panelStop(this.stopCodexPanel(panelThread));
-    const live = task.sessionId ? this.external.get(task.sessionId) : undefined;
-    const terminal = this.terminal(task);
-    if (live && this.terminal(task)) { this.recordStoppedSession(`${live.pid}:${live.sessionId}`, Date.now()); this.noteClosing(task, live); }
-    if (task.sessionId && this.terminal(task)) this.ending.set(task.sessionId, Date.now());
-    this.terminal(task)?.dispose();
+    const live = task.sessionId ? this.external.get(task.sessionId) : undefined, terminal = this.terminal(task);
+    if (terminal) {
+      if (live) { this.recordStoppedSession(`${live.pid}:${live.sessionId}`, Date.now()); this.noteClosing(task, live); }
+      if (task.sessionId) this.ending.set(task.sessionId, Date.now());
+      terminal.dispose();
+    }
     const run = this.codexRuns.get(task.id);
     if (!run?.child.pid) {
       if (live && !terminal) this.killSession(task);
@@ -10944,25 +11398,30 @@ export class Board implements vscode.Disposable {
    * to control." and left it Running for good. When the panel says so and the session file still has the turn open, that turn counts as
    * cut off, as with the relay off (stopEditorTurn): Review, Interrupted.
    */
-  async userStop(task: Task): Promise<void> {
+  async userStop(task: Task, opts?: { backgroundRelease?: boolean }): Promise<void> {
     const prior = task.metaLordUserStopped;
     this.update(task, { metaLordUserStopped: true });
     this.clearQueuedMetaLordWatch(task.id);
     const controlled = this.panelControlsCard(task);
     try {
       if (this.stopEditorTurn(task)) return;
+      // Stopping a turn alone would leave the goal free to continue when the thread goes idle.
+      if (controlled && task.codexGoal?.status === "active") await this.setGoalPaused(task, task.codexGoal.threadId, true);
       await this.noteClosingNow(task);
       await this.stop(task, true);
     } catch (e) {
-      const gone = controlled && /no active turn/i.test(e instanceof Error ? e.message : String(e));
-      if (!gone || this.get(task.id) !== task || !this.markStoppedEditorTurn(task)) {
+      const gone = controlled && /no active turn/i.test(errMsg(e));
+      if (gone && this.get(task.id) === task && task.codexGoal?.status === "paused") {
+        this.update(task, { status: "needs-input" });
+      } else if (!gone || this.get(task.id) !== task || !this.markStoppedEditorTurn(task)) {
         if (this.get(task.id) === task) this.update(task, { metaLordUserStopped: prior });
         throw e;
-      }
-      this.update(task, { status: "review", interrupted: true }, undefined, true);
+      } else this.update(task, { status: "review", interrupted: true }, undefined, true);
     }
     if (this.get(task.id) === task && !this.disposed) {
-      await this.releaseCardHelpers(task, { reason: "stop", force: true, releaseHolders: true });
+      const release = this.releaseCardHelpers(task, { reason: "stop", force: true, releaseHolders: true });
+      if (opts?.backgroundRelease) void release.catch(() => undefined);
+      else await release;
     }
   }
 
@@ -10974,14 +11433,17 @@ export class Board implements vscode.Disposable {
     if (!rollout?.editorStatus || (rollout.turnRunning && rollout.stoppedTurns === task.codexStopped)) return undefined; // the turn Stop cut off is over
     // Never let a rollout poll downgrade a live Codex panel approval/question wait back to Running.
     if (rollout.editorStatus === "running" && task.sessionId && this.codexPanelWaiting.has(task.sessionId)) return "needs-input";
-    return rollout.editorStatus === "review" && this.busySubagents(task) ? "running" : rollout.editorStatus;
+    if (rollout.editorStatus === "review") return this.busySubagents(task) ? "running" : this.goalRestStatus(task);
+    return rollout.editorStatus;
   }
 
   /** Automatic repair waits for submission. Other callers may schedule terminal input synchronously. */
   send(task: Task, text: string, newWork = true, confirmation?: TerminalSubmission, beforeSend?: () => void): Promise<unknown> | undefined {
     text = this.codexAttachments(task, text);
     if (this.panelControlsCard(task)) return this.panelAction(task, "followUp", text, newWork, beforeSend);
-    if (this.codexRuns.has(task.id)) throw new Error("Codex is on its first turn in the background. Follow up in Codex's editor once it opens.");
+    if (this.codexRuns.has(task.id)) throw new Error(task.codexEditor
+      ? "Codex is on its first turn in the background. Follow up in Codex's editor once it opens."
+      : "This turn is still running. Wait for it to finish before sending a follow-up.");
     if (this.codexPanelStarts.has(task.id) || this.codexPanelRuns.has(task.id)) throw new Error("Follow up in Codex's panel while its first turn runs.");
     const term = this.terminal(task);
     if (!term && this.isManaged(task) && task.sessionId) return this.followUpManaged(task, text, newWork, beforeSend);
@@ -11185,11 +11647,11 @@ export class Board implements vscode.Disposable {
     const done = deliverMod().deliver(this.repo, task.worktree!, task.branch!, task.title, task.turns);
     this.deliveryRunning = { id: task.id, target, done };
     let r: Delivery;
-    try { r = await done; } catch (e) { r = { refused: e instanceof Error ? e.message : String(e) }; } finally { this.deliveryRunning = undefined; }
+    try { r = await done; } catch (e) { r = { refused: errMsg(e) }; } finally { this.deliveryRunning = undefined; }
     if (this.disposed || "nothing" in r || this.get(task.id) !== task || !this.isOwner()) return;
     const at = new Date().toISOString();
     task.delivery = "delivered" in r ? { at, sha: r.delivered, files: r.files } : { at, refused: r.refused };
-    try { this.appendEvent(task.id, JSON.stringify({ t: Date.now(), hook_event_name: "Delivery", ...r, target }) + "\n"); } catch { /* no events folder yet */ }
+    this.appendHookEvent(task.id, "Delivery", { ...r, target }, true);
     try { this.save(); } catch (e) { console.error("Entomatical: deliver", e); } // the window gave up the board
     this.changed.fire();
     void this.refreshNotInMain().catch(() => undefined);
@@ -11197,58 +11659,78 @@ export class Board implements vscode.Disposable {
 
   /** Per card, the commits on its branch the main checkout's branch lacks, plus 1 for uncommitted or untracked files (board.js's line). */
   private readonly notInMainCount = new Map<string, number>();
-  private notInMainAt = 0;
-  private refreshingNotInMain?: Promise<void>;
-  private notInMainQueued?: Promise<void>;
+  private lastWorktreeRefresh = 0;
+  private worktreeRefresh?: Promise<void>;
+  private queuedWorktreeRefresh?: Promise<void>;
   notInMainOf(t: Task): number | undefined { return this.notInMainCount.get(t.id); }
-  /** Reads git for every card countsWork names (tick, every 15 s, and after a delivery); a card whose git fails gets no number. */
-  refreshNotInMain(): Promise<void> {
+
+  // A delivery or edit during a scan needs a fresh observation after the in-flight one.
+  refreshNotInMain(): Promise<void> { return this.refreshWork(); }
+  refreshWork(): Promise<void> {
     if (this.disposed) return Promise.resolve();
-    if (this.refreshingNotInMain) {
-      const next = () => { this.notInMainQueued = undefined; return this.refreshNotInMain(); };
-      return (this.notInMainQueued ??= this.refreshingNotInMain.then(next, next));
+    if (this.worktreeRefresh) {
+      const next = () => { this.queuedWorktreeRefresh = undefined; return this.refreshWork(); };
+      return this.queuedWorktreeRefresh ??= this.worktreeRefresh.then(next, next);
     }
-    const run = this.runRefreshNotInMain().finally(() => {
-      if (this.refreshingNotInMain === run) this.refreshingNotInMain = undefined;
+    const run = this.refreshWorktreeStates().finally(() => {
+      this.lastWorktreeRefresh = Date.now();
+      this.worktreeRefresh = undefined;
     });
-    this.refreshingNotInMain = run;
+    this.worktreeRefresh = run;
     return run;
   }
-  private async runRefreshNotInMain() {
-    try {
-      let target: string | undefined;
-      try { target = await gitMod().git(this.repo, ["symbolic-ref", "--short", "HEAD"]); } catch { /* the main checkout is not on a branch */ }
-      if (this.disposed) return;
-      const next = new Map<string, number>();
-      const snapshot = this.tasks.filter((t) => this.countsWork(t));
-      // Each card's two reads run together, four cards at a time (they were 2 × cards git processes one after another every 15 s).
-      if (target) {
-        let i = 0;
-        const worker = async () => {
-          while (i < snapshot.length && !this.disposed) {
-            const t = snapshot[i++];
-            try {
-              const [ahead, clean] = await Promise.all([gitMod().git(this.repo, ["rev-list", "--count", `${target}..${t.branch}`]), gitMod().isClean(t.worktree!)]);
-              next.set(t.id, Number(ahead) + (clean ? 0 : 1));
-            } catch { /* no number for this card */ }
-          }
-        };
-        await Promise.all(Array.from({ length: Math.min(4, snapshot.length) }, worker));
-        // Board order, as before, so the comparison below and the map's order do not depend on which git answered first.
-        const ordered = new Map(snapshot.filter((t) => next.has(t.id)).map((t) => [t.id, next.get(t.id)!]));
-        next.clear();
-        for (const [id, n] of ordered) next.set(id, n);
-      }
-      if (this.disposed) return;
-      const same = next.size === this.notInMainCount.size && [...next].every(([id, n]) => this.notInMainCount.get(id) === n);
-      this.notInMainCount.clear();
-      for (const [id, n] of next) this.notInMainCount.set(id, n);
-      if (!same) this.changed.fire();
-    } finally {
-      this.notInMainAt = Date.now();
-    }
-  }
 
+  private async refreshWorktreeStates() {
+    const byPath = new Map<string, { task: Task; branch?: string; count: boolean; evidence: boolean }[]>();
+    for (const task of this.tasks) {
+      const count = this.countsWork(task);
+      const evidence = task.status !== "done" && !!task.completion;
+      if (!task.worktree || (!count && !evidence)) continue;
+      const rows = byPath.get(task.worktree) ?? [];
+      rows.push({ task, branch: task.branch, count, evidence });
+      byPath.set(task.worktree, rows);
+    }
+    const paths = [...byPath];
+    const needsTarget = paths.some(([, rows]) => rows.some(row => row.count));
+    const target = needsTarget ? await gitMod().git(this.repo, ["symbolic-ref", "--short", "HEAD"]).catch(() => "") : "";
+    const ahead = new Map<string, Promise<number | undefined>>();
+    const nextCounts = new Map<string, number>();
+    const nextWork = new Map<string, WorkState>();
+    let cursor = 0;
+    const worker = async () => {
+      while (!this.disposed && cursor < paths.length) {
+        const [folder, rows] = paths[cursor++];
+        const state = await gitMod().gitWorktreeState(folder, { untracked: "normal", ignoreSubmodules: "none" }).catch(() => undefined);
+        if (!state) continue;
+        for (const row of rows) {
+          const { task, branch } = row;
+          let count: number | undefined;
+          if (row.count && target && branch) {
+            let query = ahead.get(branch);
+            if (!query) {
+              query = gitMod().git(this.repo, ["rev-list", "--count", `${target}..${branch}`]).then(
+                text => /^\d+$/.test(text) ? Number(text) : undefined, () => undefined);
+              ahead.set(branch, query);
+            }
+            count = await query;
+          }
+          if (this.get(task.id) !== task || task.worktree !== folder || task.branch !== branch || task.status === "done") continue;
+          if (row.evidence && task.completion) nextWork.set(task.id, { head: state.head || undefined, clean: state.clean });
+          if (count !== undefined && this.countsWork(task)) nextCounts.set(task.id, count + (state.clean ? 0 : 1));
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(paths.length, 4) }, worker));
+    if (this.disposed) return;
+    const changed = nextCounts.size !== this.notInMainCount.size || nextWork.size !== this.workCache.size
+      || [...nextCounts].some(([id, n]) => this.notInMainCount.get(id) !== n)
+      || [...nextWork].some(([id, w]) => this.workCache.get(id)?.head !== w.head || this.workCache.get(id)?.clean !== w.clean);
+    this.notInMainCount.clear();
+    this.workCache.clear();
+    for (const [id, count] of nextCounts) this.notInMainCount.set(id, count);
+    for (const [id, state] of nextWork) this.workCache.set(id, state);
+    if (changed) this.changed.fire();
+  }
   /**
    * Until the delivery running now (if any) has finished. For a caller that holds its card in `completing`, so that no new delivery
    * starts: Finish, Merge and Discard here, and autoFinish (auto-finish.ts) before it commits and merges in the master's worktree,
@@ -11257,6 +11739,10 @@ export class Board implements vscode.Disposable {
   async deliveryIdle() { while (this.deliveryRunning) await this.deliveryRunning.done.catch(() => undefined); }
   /** entomatical.orchestrator.caps; set by the extension. */
   capsOf: () => Caps = () => orchestratorMod().DEFAULT_CAPS;
+  /** F193: the Add task form's own create (naming, Plan first, start as Auto start says), for board.js new-task. Set by the extension. */
+  createTask?: (m: Record<string, unknown>) => Promise<string>;
+  /** F193: Run a plan… with the plan file's own settings, for board.js run-plan. Set by the extension. */
+  runPlanFile?: (file: string, setup?: Record<string, unknown>, preview?: boolean) => Promise<{ id?: string; steps: number; reused?: boolean; preview?: string[] }>;
   /** Where the brief is (section 7): named in every orchestrator card's first message. Set by the extension. */
   briefPath = path.join(os.homedir(), ".entomatical", "BRIEF.md");
   /** Where the pressure watcher's brief is (docs/orchestrator/WATCHER.md, placed beside BRIEF.md; F73). Set by the extension. */
@@ -11273,9 +11759,15 @@ export class Board implements vscode.Disposable {
 
   /** Why a new child may not start by itself yet (Start after, the running limit; src/queue.ts with the extension's setting). */
   maxRunning = () => 0;
+  maxRunningIncludeSubtasks = () => false;
+  /** Opt-in toggle for automatic cross-account failover when a card hits a usage limit (entomatical.accounts.autoFailover). */
+  autoAccountFailover: () => boolean = () => true;
+  /** Days to keep Done-card events and helper/review receipts before pruning (entomatical.retention.doneDays). */
+  retentionDoneDays: () => number = () => 90;
   isStarting(id: string) { return this.starting.has(id); }
   dispatchTime(task: Task) { return this.headlessStartedAt.get(task.id); }
   async dispatchHeld(task: Task, launch: () => Promise<unknown> = () => this.startManaged(task)) {
+    if (this.lifecycleLocks.get(task.id) === "Delete") return { state: "waiting" as const };
     const r = await queueMod().dispatchHeld(this, task, launch);
     if (r.state === "failed") this.cannotStart(task, `its launch failed: ${r.error}`, `board.js resume ${task.id} starts it anyway; board.js cancel ${task.id} closes it`);
     return r;
@@ -11303,14 +11795,40 @@ export class Board implements vscode.Disposable {
     }
     for (const t of this.tasks) if (t.status === "queued" && !t.sessionId && !t.workflow && t.dependsOn?.includes(dep.id))
       this.cannotStart(t, `it waits for ${dep.id}, which was cancelled`, `board.js resume ${dep.id} reopens ${dep.id}, and this card starts when it is finished; board.js cancel ${t.id} closes this card`, dep);
+    this.cancelOpenSubtasks(dep);
   }
-  startPolicy = (task: Task) => queueMod().waitReason(task, this.tasks, this.maxRunning(), id => this.isStarting(id));
+  /**
+   * Cancelling a card cancels the cards below it that are not running, its plan's steps included (the user, 15 December 2026: a cancelled
+   * plan card left its seven steps on the board, and no card could close them). A live one stays for Stop run; cancelling the card again
+   * sweeps once more. Each is kept, as Cancel keeps a card: worktree and branch stay. A cancelled card is sent no notices (canDeliver).
+   */
+  private cancelOpenSubtasks(dep: Task) {
+    const live = new Set(this.live());
+    for (const t of orchestratorMod().runCards(dep.id, this.tasks)) {
+      if (t.cancelled || t.status === "done" || t.status === "running" || t.status === "needs-input" || live.has(t.id)
+        || this.completing.has(t.id) || this.lifecycleLocks.has(t.id)) continue;
+      this.checks.stop(t);
+      this.update(t, { cancelled: true, held: undefined, status: "review" }, undefined, true);
+    }
+  }
+  /** The cards below `task` still open after a cancel: the live ones cancelOpenSubtasks left, by title. */
+  private openSubtaskNote(task: Task): string {
+    const left = orchestratorMod().runCards(task.id, this.tasks).filter((t) => !t.cancelled && t.status !== "done");
+    return left.length ? ` Still running below it, so not cancelled: ${left.map((t) => `"${t.title}" (${t.id})`).join(", ")}. Stop run, then cancel it again.` : "";
+  }
+  startPolicy = (task: Task) => queueMod().waitReason(task, this.tasks, this.maxRunning(), id => this.isStarting(id), this.maxRunningIncludeSubtasks());
+
+  private isCouncilMember(task: Task, root?: Task): boolean {
+    const c = task.council, g = root?.governed?.council;
+    if (!c || !g || c.root !== root.id) return false;
+    return g.rounds.some((r) => r.checkpoint === c.checkpoint && r.n === c.round && r.members.some((m) => m.key === c.member && (!m.card || m.card === task.id)));
+  }
 
   /** The scheduler's decision, shared by queued dispatch, saved-plan assignments and their controller's Start/Retry. */
   startWait(task: Task): string | undefined {
     const root = orchestratorMod().masterOf(task, this.tasks);
     if (root?.paused) return "Run paused";
-    if (task.openedBy && !root?.approved) return "Plan not approved";
+    if (task.openedBy && !this.isCouncilMember(task, root) && !orchestratorMod().canRunChildren(root)) return "Plan not approved";
     if (task.openedBy && (root?.cancelled || root?.status === "done")) return "The run has ended";
     if (task.openedBy && root?.planRun?.setupState && root.planRun.setupState !== "started") return "Waiting for run setup";
     const unsupported = task.workflow && this.planDelegationProblem(task);
@@ -11325,9 +11843,6 @@ export class Board implements vscode.Disposable {
   readonly runEvents = new vscode.EventEmitter<{ kind: "started" | "needsYou" | "finished" | "note" | "budget" | "finishReady" | "finishRetry" | "takeoverAsked"; master: Task; task?: Task; text?: string; by?: Task; review?: DoneReview; failed?: boolean }>();
   /** The run's events (13.2 item 7): started, a card needs the user, finished, paused by its budget, an orchestrator's note; finishReady starts autoFinish. */
   readonly onRun = this.runEvents.event;
-  readonly metaLordEvents = new vscode.EventEmitter<MetaLordHostEvent>();
-  /** Extension-supplied full button-equivalent Finish runner for Meta Lord autonomous completions. */
-  metaLordFinishRunner?: (task: Task, onProgress: (stage: string) => void, confirm: FinishConfirm) => Promise<string[]>;
   /** Extension-supplied delivery/resume helper when Meta Lord messages a card whose session is closed. */
   metaLordDeliverClosed?: (task: Task, text: string, beforeSend?: () => void) => Promise<void>;
   private inboxWatcher?: fs.FSWatcher;
@@ -11338,9 +11853,12 @@ export class Board implements vscode.Disposable {
   requestRateMs = 1000;
   private pendingRebinds = new Set<string>(); // card id with a rebind prompt open, so prompts never stack
   // Overridden in tests: asks the user whether a session that is not the card's own may control it.
-  confirmRebind = async (task: Task, session: string): Promise<boolean> =>
-    await vscode.window.showWarningMessage(`Let session ${session.slice(0, 8)} control card ${task.id} (${task.title})?`, { modal: true,
+  confirmRebind = async (task: Task, session: string): Promise<boolean> => {
+    if (this.shouldPreserveFocus()) await this.waitUntilUnprotected();
+    if (this.disposed || this.get(task.id) !== task) return false;
+    return await vscode.window.showWarningMessage(`Let session ${session.slice(0, 8)} control card ${task.id} (${task.title})?`, { modal: true,
       detail: `A different session asked to replace the current controller. Once allowed, session ${session.slice(0, 8)} can add, resume, finish and cancel the children of ${task.title} (${task.id}).` }, "Allow") === "Allow";
+  };
   /** Durable inboxes: settle notices coalesce by child; direct messages retain their request nonce. */
   private readonly pendingNotices = new Map<string, Map<string, string>>();
   /** The settle key last noticed per child (the wake guard, section 8 item 7). */
@@ -11406,8 +11924,7 @@ export class Board implements vscode.Disposable {
     const hint = `High-priority board message waiting. Run node "${cli}" receive now and consider it before your next step.`;
     let signal = this.mailSignals.get(task.id);
     if (!signal || signal.session !== session || signal.key !== key) {
-      fs.mkdirSync(dir, { recursive: true });
-      sessionsMod().writeFileAtomic(path.join(dir, "priority.json"), JSON.stringify({ session, key, hint }));
+      writeAtomic(path.join(dir, "priority.json"), JSON.stringify({ session, key, hint }));
       this.mailSignals.set(task.id, signal = { session, key, retryAt: 0 });
     }
     if (signal.retryAt > Date.now()) return;
@@ -11424,17 +11941,14 @@ export class Board implements vscode.Disposable {
   /** The card's own session marked itself as listening within the last PANEL_LISTEN_MS. */
   private panelListening(task: Task): boolean {
     if (task.headless || !task.sessionId) return false;
-    try {
-      const mark = JSON.parse(fs.readFileSync(path.join(this.noticesDir(task.id), "listening.json"), "utf8"));
-      return mark.session === orchestratorMod().boundSession(task) && Date.now() - Number(mark.at) < PANEL_LISTEN_MS;
-    } catch { return false; } // no listener yet, or its file is being written
+    const mark = readJson<{ session?: unknown; at?: unknown } | undefined>(path.join(this.noticesDir(task.id), "listening.json"), undefined);
+    return !!mark && mark.session === orchestratorMod().boundSession(task) && Date.now() - Number(mark.at) < PANEL_LISTEN_MS;
   }
   private panelNoticeSeq = 0;
   /** One notice for the listener, whole or not at all. The names sort in the order written. */
   private writePanelNotice(task: Task, text: string) {
-    const dir = this.noticesDir(task.id);
-    fs.mkdirSync(dir, { recursive: true });
-    sessionsMod().writeFileAtomic(path.join(dir, `${String(Date.now()).padStart(15, "0")}-${String(this.panelNoticeSeq++ % 10000).padStart(4, "0")}.txt`), text);
+    this.nextEmptyNoticeScan = 0;
+    writeAtomic(path.join(this.noticesDir(task.id), `${String(Date.now()).padStart(15, "0")}-${String(this.panelNoticeSeq++ % 10000).padStart(4, "0")}.txt`), text);
   }
   /**
    * Notices left for a listener that has gone (its Monitor expired, its session ended) go back to the head of the card's inbox, so the
@@ -11459,9 +11973,17 @@ export class Board implements vscode.Disposable {
     for (const f of held) fs.rmSync(f, { force: true }); // only once the inbox is saved: a crash before this reads them again
   }
   /** Every card with a notices folder: a gone card's folder is removed, a gone listener's notices return to the inbox. */
+  private nextEmptyNoticeScan = 0;
   private reclaimAllPanelNotices() {
+    const now = Date.now();
+    if (now < this.nextEmptyNoticeScan && !this.pendingNotices.size && !this.mailSignals.size) return;
     let ids: string[];
-    try { ids = fs.readdirSync(path.join(this.dir, "notices")); } catch { return; } // no card has listened on this board
+    try { ids = fs.readdirSync(path.join(this.dir, "notices")); }
+    catch (e) {
+      if ((e as NodeJS.ErrnoException).code === "ENOENT") this.nextEmptyNoticeScan = now + 12_000;
+      return;
+    }
+    this.nextEmptyNoticeScan = ids.length ? 0 : now + 12_000;
     for (const id of ids) {
       const task = this.get(id);
       if (task) {
@@ -11502,13 +12024,64 @@ export class Board implements vscode.Disposable {
   private sendReceipt(id: string, key: string, text: string) {
     if (!key.startsWith("message:") || key.startsWith("message:receipt:")) return;
     const from = /^Message from card ([0-9a-f]{6}) \(/.exec(text)?.[1]; // the send verb's own prefix
-    if (!from || from === id || !this.get(from) || this.get(from)?.metaLord) return;
+    if (!from || from === id || !this.get(from)) return;
     const first = text.split("\n")[1]?.trim() ?? "", quote = first.length > 80 ? `${first.slice(0, 79)}…` : first;
     this.queueNotice(from, `message:receipt:${key.slice("message:".length)}`, `Receipt: card ${id} (${this.get(id)?.title ?? id}) received your message "${quote}".`);
     this.deliverNotices(from);
   }
+  private chatCache?: { key: string; messages: ChatMessage[] };
+  chatMessages(limit = 100): ChatMessage[] {
+    const mod = chatBoardMod(), file = mod.chatFile(this.dir);
+    let key = "";
+    try {
+      const st = fs.statSync(file);
+      key = `${st.mtimeMs}:${st.size}`;
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === "ENOENT") { this.chatCache = undefined; return []; }
+      throw e;
+    }
+    if (!this.chatCache || this.chatCache.key !== key) {
+      this.chatCache = { key, messages: mod.readChatMessages(this.dir, { limit: mod.CHAT_MAX_READ }) };
+    }
+    return this.chatCache.messages.slice(-Math.max(1, limit));
+  }
+  postChat(opts: { from: string; fromTitle: string; targets?: string[]; priority?: boolean; text: string }): { message: ChatMessage; injected: string[] } {
+    const mod = chatBoardMod();
+    const text = String(opts.text ?? "").trim();
+    if (!text) throw new Error("Chat message text cannot be empty.");
+    if (text.length > mod.CHAT_TEXT_CAP) throw new Error(`Chat message text exceeds ${mod.CHAT_TEXT_CAP} characters.`);
+    if (/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(text)) throw new Error("Chat message text contains control characters.");
+    const checked = mod.validateChatTargets(opts.targets, !!opts.priority, this.tasks, opts.from === "user" ? undefined : opts.from);
+    if ("error" in checked) throw new Error(checked.error);
+    const toTitles = checked.resolved.length ? Object.fromEntries(checked.resolved.map((t) => [t.id, t.title])) : undefined;
+    const message: ChatMessage = {
+      id: mod.makeChatId(),
+      at: new Date().toISOString(),
+      from: opts.from,
+      fromTitle: opts.fromTitle,
+      to: checked.to,
+      ...(toTitles ? { toTitles } : {}),
+      priority: !!opts.priority,
+      text,
+    };
+    mod.appendChatMessage(this.dir, message);
+    this.chatCache = undefined;
+    const injected = message.priority && Array.isArray(message.to) ? message.to : [];
+    for (const targetId of injected) {
+      const body = opts.from === "user"
+        ? `Priority chat board message from user:\n${message.text}\nEnd of priority chat board message.`
+        : orchestratorMod().cardMessage(opts.from, opts.fromTitle, `[Chat board · priority]\n${message.text}`);
+      this.queueNotice(targetId, `message:chat:${message.id}`, body);
+      this.deliverNotices(targetId);
+    }
+    this.changed.fire();
+    return { message, injected };
+  }
   /** Children parked or moved by the board after a usage limit: no notice until the board runs them again. */
   private readonly muted = new Set<string>();
+  private readonly muteTokens = new Map<string, symbol>();
+  private muteCard(id: string): symbol { const t = Symbol(); this.muted.add(id); this.muteTokens.set(id, t); return t; }
+  private unmuteCard(id: string, tok?: symbol) { if (tok && this.muteTokens.get(id) !== tok) return; this.muted.delete(id); this.muteTokens.delete(id); }
   get inboxDir() { return path.join(this.dir, "inbox"); }
   /** Phase 4: the durable request journal (nonces, body hashes, answers that could not be written). */
   private _requests?: RequestJournal;
@@ -11521,7 +12094,7 @@ export class Board implements vscode.Disposable {
 
   /** Checks the configured runner before allocating a worker card. No model turn or account mutation. */
   async preflightHeadless(provider?: Account["provider"], configDir?: string): Promise<void> {
-    const run: { file: string; args: string[]; env: NodeJS.ProcessEnv; verbatim?: true } = provider === "grok" || provider === "antigravity"
+    const run: { file: string; args: string[]; env: NodeJS.ProcessEnv; verbatim?: true } = isAcp(provider)
       ? acpMod().acpProgram(provider, ["--version"], configDir)
       : provider === "codex" ? codexMod().codexCommand(["--version"], this.repo)
       : { ...workerMod().claudeCommand(workerMod().claudeBinary(), ["--version"], process.env), env: process.env };
@@ -11599,34 +12172,100 @@ export class Board implements vscode.Disposable {
    * `events.jsonl`. Covers VS Code terminals (which emit no keystroke events), follow-ups, swarms, interrupts, and turns that
    * omit `board.js turn-done`. Needs-input transitions bypass `panelSettleMs` so questions surface immediately.
    */
+  /** Synchronizes unseen Antigravity transcript/store events into `.entomatical/events/<id>.jsonl` (F210). */
+  private syncAgyEvents(task: Task): boolean {
+    if (task.provider !== "antigravity") return false;
+    const ref = this.agyConversationOf(task);
+    if (!ref) return false;
+    const agy = agyStoreMod();
+    const alt = ref.store === agy.AGY_HUB_STORE ? agy.AGY_CLI_STORE : agy.AGY_HUB_STORE;
+    const transcript = agy.agyTranscriptFile(ref.store, ref.conv, this.agyHome) ?? agy.agyTranscriptFile(alt, ref.conv, this.agyHome);
+    let stamp = "";
+    if (transcript) {
+      try {
+        const st = fs.statSync(transcript);
+        stamp = `tr:${transcript}:${st.size}:${st.mtimeMs}`;
+      } catch { /* missing */ }
+    }
+    if (!stamp) {
+      const changed = agy.agyConversationChanged(ref.store, ref.conv, this.agyHome) ?? agy.agyConversationChanged(alt, ref.conv, this.agyHome) ?? 0;
+      const running = agy.agyConversationRunning(ref.store, ref.conv, this.agyHome) ?? agy.agyConversationRunning(alt, ref.conv, this.agyHome);
+      stamp = `db:${ref.conv}:${changed}:${running === true ? 1 : 0}`;
+    }
+    if (this.agySyncStamps.get(task.id) === stamp) return false;
+    let seen = this.agyEventKeys.get(task.id);
+    if (!seen) {
+      seen = new Set<string>();
+      for (const e of this.readEvents(task.id)) {
+        if (typeof e.agy_key === "string") seen.add(e.agy_key);
+      }
+      this.agyEventKeys.set(task.id, seen);
+    }
+    const extracted = agy.agyConversationEvents(ref.store, ref.conv, this.agyHome);
+    const lines: string[] = [];
+    for (const ev of extracted) {
+      if (seen.has(ev.key)) continue;
+      seen.add(ev.key);
+      lines.push(JSON.stringify({
+        t: ev.t,
+        hook_event_name: ev.hook_event_name,
+        source: "agy-transcript",
+        session_id: ref.conv,
+        agy_key: ev.key,
+        ...(ev.tool_name ? { tool_name: ev.tool_name } : {}),
+        ...(ev.desc ? { desc: ev.desc } : {}),
+        ...(ev.file_path ? { file_path: ev.file_path } : {}),
+        ...(ev.prompt ? { prompt: ev.prompt } : {}),
+        ...(ev.last_assistant_message ? { last_assistant_message: ev.last_assistant_message } : {}),
+        ...(ev.last_message ? { last_message: ev.last_message } : {}),
+        ...(ev.error ? { error: ev.error } : {}),
+      }) + "\n");
+    }
+    this.agySyncStamps.set(task.id, stamp);
+    if (!lines.length) return false;
+    this.appendEvent(task.id, lines.join(""));
+    return true;
+  }
+
   private syncProviderTerminals() {
     const now = Date.now(), idleSettleMs = this.panelSettleMs > 0 ? Math.max(this.panelSettleMs, 10_000) : 0;
     for (const t of this.tasks) {
-      if (!t.cardTerminalStarted || t.status === "done" || t.status === "queued" || t.cancelled || !this.ownProcess(t) || this.isLaunching(t)) continue;
+      if (t.provider === "antigravity" && t.status !== "done" && t.status !== "queued") this.syncAgyEvents(t);
+      if (!t.cardTerminalStarted || t.status === "done" || t.status === "queued" || t.cancelled || !this.ownProcess(t) || this.isLaunching(t)) {
+        if (t.cardTerminalStarted) this.providerIdleSince.delete(t.id);
+        continue;
+      }
       const age = now - Date.parse(t.statusAt ?? t.updatedAt);
-      if (t.provider === "antigravity" && t.agyTerminal?.conversation) {
-        const store = agyStoreMod();
-        const waiting = store.agyConversationWaiting(store.AGY_CLI_STORE, t.agyTerminal.conversation, this.agyHome);
-        if (waiting) {
-          if (t.status !== "needs-input" && !(t.merged && t.cleanupPending)) this.update(t, { status: "needs-input", interrupted: undefined });
-          continue;
+      const next: { status: Status; interrupted?: boolean } | undefined = t.provider === "antigravity" && t.agyTerminal?.conversation
+        ? (() => {
+            const store = agyStoreMod(), conv = t.agyTerminal.conversation!;
+            for (const s of [store.AGY_CLI_STORE, store.AGY_HUB_STORE]) {
+              if (store.agyConversationWaiting(s, conv, this.agyHome)) return { status: "needs-input" };
+              const r = store.agyConversationRunning(s, conv, this.agyHome);
+              if (r !== undefined) return { status: r ? "running" : "review" };
+            }
+            return undefined;
+          })()
+        : t.provider === "grok" && t.worktree && t.configDir
+          ? acpSessionsMod().grokTerminalStatus(t.configDir, t.worktree, process.platform, now)
+          : undefined;
+      if (!next) continue;
+      const cleanupBlock = t.provider === "antigravity" && !!(t.merged && t.cleanupPending);
+      if (next.status === "needs-input") {
+        this.providerIdleSince.delete(t.id);
+        if (t.status !== "needs-input" && !cleanupBlock) this.update(t, { status: "needs-input", interrupted: undefined });
+      } else if (next.status === "running") {
+        this.providerIdleSince.delete(t.id);
+        if (t.status !== "running" && (t.status === "needs-input" || age >= this.panelSettleMs) && !cleanupBlock) this.update(t, { status: "running", interrupted: undefined });
+      } else if (next.status === "review" && (t.status === "running" || t.status === "needs-input")) {
+        const idleAt = this.providerIdleSince.get(t.id) ?? (this.providerIdleSince.set(t.id, now), now);
+        if (age >= idleSettleMs && now - idleAt >= idleSettleMs) {
+          this.providerIdleSince.delete(t.id);
+          this.update(t, { status: "review", ...(next.interrupted ? { interrupted: true } : {}) }, undefined, !!next.interrupted);
+          this.deliverNotices(t.id);
         }
-        const running = store.agyConversationRunning(store.AGY_CLI_STORE, t.agyTerminal.conversation, this.agyHome);
-        if (running === true && t.status !== "running") {
-          if ((t.status === "needs-input" || age >= this.panelSettleMs) && !(t.merged && t.cleanupPending)) this.update(t, { status: "running", interrupted: undefined });
-        } else if (running === false && (t.status === "running" || t.status === "needs-input") && age >= idleSettleMs) {
-          this.update(t, { status: "review" });
-        }
-      } else if (t.provider === "grok" && t.worktree && t.configDir) {
-        const state = acpSessionsMod().grokTerminalStatus(t.configDir, t.worktree, process.platform, now);
-        if (!state) continue;
-        if (state.status === "needs-input") {
-          if (t.status !== "needs-input") this.update(t, { status: "needs-input", interrupted: undefined });
-        } else if (state.status === "running" && t.status !== "running") {
-          if (t.status === "needs-input" || age >= this.panelSettleMs) this.update(t, { status: "running", interrupted: undefined });
-        } else if (state.status === "review" && (t.status === "running" || t.status === "needs-input") && age >= idleSettleMs) {
-          this.update(t, { status: "review", ...(state.interrupted ? { interrupted: true } : {}) }, undefined, !!state.interrupted);
-        }
+      } else {
+        this.providerIdleSince.delete(t.id);
       }
     }
   }
@@ -11638,106 +12277,149 @@ export class Board implements vscode.Disposable {
    * Otherwise (Grok, whose CLI names no such flag, or a conversation that cannot be
    * found) a new terminal on the same card and worktree gets the task prompt behind CARD_TERMINAL_RESUME_NOTE.
    */
-  startCardTerminal(task: Task, resume = false, followUpPrompt?: string, beforeSend?: (wirePrompt?: string) => void): Promise<void> {
-    return this.once(task, async () => {
-      if (task.provider !== "grok" && task.provider !== "antigravity") throw new Error("Choose Grok or Antigravity for a terminal card.");
-      if (task.providerPanel) throw new Error("This card runs in its provider panel and cannot be switched to a terminal.");
-      if (resume && !task.cardTerminalStarted) throw new Error("This card has no terminal to resume. Use Start.");
-      // An unattended card runs headless over ACP (startManaged), never in the provider's interactive terminal.
-      if ((task.orchestrator || task.openedBy) && !task.metaLord) throw new Error("An orchestrator or worker card runs unattended: use Start, not the provider's terminal.");
-      if (this.live().includes(task.id)) throw new Error("The session is already running. Stop it first.");
-      this.mustOwnActive();
-      const check = this.launchGuard(task, beforeSend);
-      const native = agyInVsCodeTerminal(task);
-      const terminalPanel = grokInTerminalPanel(task);
-      const mode = native || terminalPanel ? "terminal" : "in-card";
-      this.gate(task, mode);
-      const provider = task.provider, configDir = task.configDir;
-      // The model is always an exact id (the user, 17 November 2026), resolved before the worktree and branch exist, so a refused
-      // start changes nothing on the card (F92): Antigravity's is the newest id `agy models` lists of the card's family (fix 11), and a
-      // card with none is refused (agy does not say which model is its default); Grok's is the default `grok models` names, or the card's
-      // resolved there.
-      const reopens = provider === "antigravity" && !!this.agyReopen(task, resume);
-      if (provider === "antigravity" && !task.model && !reopens) throw new Error("This Antigravity card names no model, and agy does not say which model it would use by default. Add a new Antigravity card with a model (such as Gemini 4 Neon, Opus or Carbon), or move this card to another account.");
-      const model = provider === "grok" ? await this.grokLaunchModel(task) : task.model ? await this.agyLaunchModel(task.model) : undefined;
-      this.mustOwnActive();
-      if (this.get(task.id) !== task || task.provider !== provider || task.configDir !== configDir || this.live().includes(task.id)) throw new Error("The card changed while its terminal was starting.");
-      // RT-13: validate the composed terminal prompt and CLI arguments before creating a worktree or mutating task state.
-      const permission = task.permission || acpMod().PROVIDER_DEFAULT_PERMISSION;
-      const choices = { model, effort: task.effort, permission, ...(task.agyOrchestrator ? { agyOrchestrator: task.agyOrchestrator } : {}) };
-      const followUp = followUpPrompt?.trim();
-      const composePrompt = (isReopen: boolean) => {
-        if (isReopen) return followUp ? `${followUp}\n\n${cardTerminalTurnNote(this.boardCli)}` : "";
-        const body = followUp ? `${this.promptFor(task)}\n\n${followUp}` : this.promptFor(task);
-        return `${resume ? `${CARD_TERMINAL_RESUME_NOTE}\n\n` : ""}${body}\n\n${cardTerminalTurnNote(this.boardCli)}`;
-      };
-      const preflightPrompt = composePrompt(reopens);
-      if (!reopens && (!preflightPrompt.trim() || preflightPrompt.includes("\0"))) throw new Error("The initial terminal prompt must not be empty or contain NUL.");
-      {
-        const preFile = acpMod().acpBinary(provider);
-        const preArgs = provider === "grok" ? [...acpMod().grokArgs(choices), "--", preflightPrompt] : [...acpMod().antigravityArgs(choices), ...(preflightPrompt.trim() ? [`--prompt-interactive=${preflightPrompt}`] : [])];
-        if (!cardTerminalMod().argvFits(preFile, preArgs)) throw new Error("The initial terminal prompt is too long for this system's command line (Windows: 32,767 characters in all; Linux: 128 KiB).");
-      }
-      await this.ensureWorktree(task, "launch");
-      await this.beforeStart(task);
+  startCardTerminal(task: Task, resume = false, followUpPrompt?: string, beforeSend?: (wirePrompt?: string) => void, preserveFocus = false): Promise<void> {
+    return this.once(task, () => this.startCardTerminalNow(task, resume, followUpPrompt, beforeSend, preserveFocus, this.unattended(task)));
+  }
+
+  private async startCardTerminalNow(task: Task, resume = false, followUpPrompt?: string, beforeSend?: (wirePrompt?: string) => void, preserveFocus = false, managed = false): Promise<void> {
+    if (task.provider !== "grok" && task.provider !== "antigravity") throw new Error("Choose Grok or Antigravity for a terminal card.");
+    if (task.providerPanel) throw new Error("This card runs in its provider panel and cannot be switched to a terminal.");
+    if (resume && !task.cardTerminalStarted) throw new Error("This card has no terminal to resume. Use Start.");
+    const unattendedCard = managed || this.unattended(task) || !!task.orchestrator || !!task.openedBy;
+    if (!managed && !resume && (task.orchestrator || task.openedBy)) throw new Error("An orchestrator or worker card runs unattended: use Start, not the provider's terminal.");
+    if (this.live().includes(task.id)) throw new Error("The session is already running. Stop it first.");
+    this.mustOwnActive();
+    const check = this.launchGuard(task, beforeSend);
+    const native = !unattendedCard && agyInVsCodeTerminal(task);
+    const terminalPanel = !unattendedCard && grokInTerminalPanel(task);
+    const mode = native || terminalPanel ? "terminal" : "in-card";
+    this.gate(task, mode);
+    const provider = task.provider, configDir = task.configDir;
+    // The model is always an exact id (the user, 17 November 2026), resolved before the worktree and branch exist (F92).
+    const reopens = provider === "antigravity" && !!this.agyReopen(task, resume);
+    if (provider === "antigravity" && !task.model && !reopens) throw new Error("This Antigravity card names no model, and agy does not say which model it would use by default. Add a new Antigravity card with a model (such as Gemini 4 Neon, Opus or Carbon), or move this card to another account.");
+    if (managed && !resume) {
+      // A new attempt can reuse a checkout still awaiting a prior refusal's cleanup.
+      // A missing executable must never cause that checkout to disappear later.
+      for (const card of [task, ...this.ancestorsOf(task)]) if (card.worktree) this.keepWorktree(card);
+      acpMod().checkTerminalProgram(acpMod().acpBinary(provider));
+    }
+    const requested = task.model;
+    let model: string | undefined;
+    try {
+      model = provider === "grok" ? await this.grokLaunchModel(task, check) : requested ? await this.agyLaunchModel(requested) : undefined;
+    } finally {
+      // A switch, cancellation or withdrawn approval supersedes even a failed lookup.
       this.mustOwnActive();
       check();
-      if (this.get(task.id) !== task || task.provider !== provider || task.configDir !== configDir || this.live().includes(task.id)) throw new Error("The card changed while its terminal was starting.");
-      this.gate(task, mode);
-      // Antigravity: the terminal opens the card's own terminal conversation again where there is one; it gets no prompt
-      // then, except on a card nobody sits at.
-      const reopen = provider === "antigravity" ? this.agyReopen(task, resume) : undefined;
-      const prompt = composePrompt(!!reopen);
-      const env = this.taskEnv(task);
-      const blankOpToken = Object.fromEntries(Object.keys(process.env).filter((k) => k.toUpperCase() === OPERATOR_TOKEN_ENV).map((k) => [k, ""]));
-      // A new Antigravity conversation's id is read from the terminal's own log (learnAgyConversations); one opened again is known.
-      const log = provider === "antigravity" && !reopen ? path.join(env.TMPDIR, `agy-${Date.now().toString(36)}.log`) : undefined;
-      const extraArgs = reopen ? [`--conversation=${reopen}`] : log ? [`--log-file=${log}`] : [];
-      if (provider === "grok") this.trustFolderFor("grok", task.worktree!, { configDir });
-      else if (provider === "antigravity") this.trustFolderFor("antigravity", task.worktree!, { agyStore: agyStoreMod().AGY_CLI_STORE });
-      // A reopened conversation waits for the user: Review (no longer Interrupted), with its terminal live.
-      // RT-13: sentModel is persisted only inside `record` after launch succeeds.
-      const parkMetaLord = reopen && !prompt && !task.metaLord && !task.metaLordReopenedAt && (task.metaLordState || this.metaLordConfig().enabled)
-        ? { metaLordState: { ...(task.metaLordState ?? { rounds: 0 }), parkedKey: orchestratorMod().settleKey(this.statusOf({ ...task, status: "review", interrupted: undefined })) } }
-        : {};
-      const record: Partial<Task> = { cardTerminalStarted: true, ...(model !== undefined ? { sentModel: model } : {}),
-        agyTerminal: provider !== "antigravity" ? undefined : reopen ? { conversation: reopen } : { log },
-        status: reopen && !prompt ? "review" : "running", interrupted: undefined, held: undefined, controller: undefined, takenOver: undefined, repeatStop: undefined,
-        ...parkMetaLord };
-      const request = { id: task.id, provider, cwd: task.worktree!, configDir, prompt, env: { ...blankOpToken, ...env }, extraArgs, ...choices };
-      beforeSend?.(prompt);
-      if (native) {
-        const file = acpMod().acpBinary("antigravity");
-        const args = [...acpMod().antigravityArgs(choices), ...extraArgs, ...(prompt ? [`--prompt-interactive=${prompt}`] : [])];
-        if (!cardTerminalMod().argvFits(file, args)) throw new Error("The initial terminal prompt is too long for this system's command line (Windows: 32,767 characters in all; Linux: 128 KiB).");
-        const term = agyTerminalMod().launchAgyTerminal({ ...request, env: { ...env, ...(stripOperatorTokenTerminal() as unknown as Record<string, string>) }, name: terminalName(task), file, args });
-        this.terminals.set(task.id, term);
-        try {
-          this.update(task, { ...record, vscodeTerminal: true, cliEditorTab: undefined });
-        } catch (error) { term.dispose(); throw error; }
-        if (resume && !reopen) this.agyNotReopened(task);
-        return;
-      }
-      const session = this.cardTerminals.start(request);
-      let tab: vscode.Terminal | undefined;
+      if (task.model !== requested) throw new Error("The model changed while preparing the launch.");
+    }
+    if (this.get(task.id) !== task || task.provider !== provider || task.configDir !== configDir || this.live().includes(task.id)) throw new Error("The card changed while its terminal was starting.");
+    // RT-13: validate the composed terminal prompt and CLI arguments before creating a worktree or mutating task state.
+    const permission = (unattendedCard ? this.managedPermission(task) : task.permission) || acpMod().PROVIDER_DEFAULT_PERMISSION;
+    const choices = { model, effort: task.effort, permission, ...(task.agyOrchestrator ? { agyOrchestrator: task.agyOrchestrator } : {}) };
+    const followUp = followUpPrompt?.trim();
+    const hasRunContext = !!(task.orchestrator || task.openedBy || this.childrenOf(task.id).length || this.pendingNotices.get(task.id)?.size);
+    const brief = !hasRunContext && managed ? this.acpLaunchBrief(task) : "";
+    const rawBasePrompt = () => {
+      const p = this.promptFor(task);
+      return brief ? `${brief}\n\n${p}` : p;
+    };
+    const composePrompt = (isReopen: boolean) => {
+      if (isReopen) return followUp ? `${followUp}\n\n${cardTerminalTurnNote(this.boardCli)}` : "";
+      const body = followUp ? (resume ? followUp : `${rawBasePrompt()}\n\n${followUp}`) : rawBasePrompt();
+      return `${resume ? `${CARD_TERMINAL_RESUME_NOTE}\n\n` : ""}${body}\n\n${cardTerminalTurnNote(this.boardCli)}`;
+    };
+    const preflightPrompt = composePrompt(reopens);
+    if (!reopens && (!preflightPrompt.trim() || preflightPrompt.includes("\0"))) throw new Error("The initial terminal prompt must not be empty or contain NUL.");
+    {
+      const preFile = acpMod().acpBinary(provider);
+      const preArgs = provider === "grok" ? [...acpMod().grokArgs(choices), "--", preflightPrompt] : [...acpMod().antigravityArgs(choices), ...(preflightPrompt.trim() ? [`--prompt-interactive=${preflightPrompt}`] : [])];
+      if (!cardTerminalMod().argvFits(preFile, preArgs)) throw new Error("The initial terminal prompt is too long for this system's command line (Windows: 32,767 characters in all; Linux: 128 KiB).");
+    }
+    await this.prepareLaunch(task);
+    this.mustOwnActive();
+    check();
+    if (this.get(task.id) !== task || task.provider !== provider || task.configDir !== configDir || this.live().includes(task.id)) throw new Error("The card changed while its terminal was starting.");
+    this.gate(task, mode);
+    if (task.model !== requested) throw new Error("The model changed while preparing the launch.");
+    const reopen = provider === "antigravity" ? this.agyReopen(task, resume) : undefined;
+    const usedBase = !reopen && (!followUp || !resume);
+    const prompt = composePrompt(!!reopen);
+    const env = this.taskEnv(task);
+    const blankOpToken = Object.fromEntries(Object.keys(process.env).filter((k) => k.toUpperCase() === OPERATOR_TOKEN_ENV).map((k) => [k, ""]));
+    const log = provider === "antigravity" && !reopen ? path.join(env.TMPDIR, `agy-${Date.now().toString(36)}.log`) : undefined;
+    const extraArgs = reopen ? [`--conversation=${reopen}`] : log ? [`--log-file=${log}`] : [];
+    if (provider === "grok") this.trustFolderFor("grok", task.worktree!, { configDir });
+    else if (provider === "antigravity") this.trustFolderFor("antigravity", task.worktree!, { agyStore: agyStoreMod().AGY_CLI_STORE });
+    // A reopened conversation waits for the user: Review (no longer Interrupted), with its terminal live.
+    const grokPrompt = reopen && !prompt && !task.metaLordReopenedAt && task.provider === "grok" ? this.metaLordNativePrompt(task, true) : undefined;
+    const parkMetaLord: Partial<Task> = reopen && !prompt && !task.metaLordReopenedAt
+      ? { metaLordReopenedAt: Date.now(), metaLordReopenedGrokPrompt: grokPrompt ? councilMod().sha(grokPrompt) : undefined }
+      : {};
+    const record: Partial<Task> = {
+      cardTerminal: true,
+      cardTerminalStarted: true,
+      headless: undefined,
+      ...(managed ? { unattended: true } : {}),
+      ...(model !== undefined ? { sentModel: model } : {}),
+      agyTerminal: provider !== "antigravity" ? undefined : reopen ? { conversation: reopen } : { log },
+      status: reopen && !prompt ? "review" : "running",
+      interrupted: undefined,
+      held: undefined,
+      controller: undefined,
+      takenOver: undefined,
+      repeatStop: undefined,
+      ...parkMetaLord,
+    };
+    const request = { id: task.id, provider, cwd: task.worktree!, configDir, prompt, env: { ...blankOpToken, ...env }, extraArgs, ...choices };
+    beforeSend?.(prompt);
+    if (native) {
+      const file = acpMod().acpBinary("antigravity");
+      const args = [...acpMod().antigravityArgs(choices), ...extraArgs, ...(prompt ? [`--prompt-interactive=${prompt}`] : [])];
+      if (!cardTerminalMod().argvFits(file, args)) throw new Error("The initial terminal prompt is too long for this system's command line (Windows: 32,767 characters in all; Linux: 128 KiB).");
+      const term = agyTerminalMod().launchAgyTerminal({ ...request, env: { ...env, ...(stripOperatorTokenTerminal() as unknown as Record<string, string>) }, name: terminalName(task), file, args, preserveFocus: preserveFocus || this.shouldPreserveFocus() });
+      this.terminals.set(task.id, term);
       try {
-        if (terminalPanel) {
-          this.cliTabs.get(task.id)?.dispose();
-          tab = cardTerminalTabMod().cardTerminalTab(this.cardTerminals, task.id, session.generation, cardTerminalTabMod().cardTabName(provider, task.title));
-          this.cliTabs.set(task.id, tab);
-          tab.show();
-        }
-        this.update(task, { ...record, cliEditorTab: terminalPanel || undefined, vscodeTerminal: undefined });
-      } catch (error) {
-        if (tab) {
-          if (this.cliTabs.get(task.id) === tab) this.cliTabs.delete(task.id);
-          try { tab.dispose(); } catch { /* already closed */ }
-        }
-        this.cardTerminals.stop(task.id, session.generation);
-        throw error;
+        this.update(task, { ...record, vscodeTerminal: true, cliEditorTab: undefined });
+      } catch (error) { term.dispose(); throw error; }
+      if (usedBase) this.sentPrompt(task);
+      if (resume && !reopen) this.agyNotReopened(task);
+      return;
+    }
+    const session = this.cardTerminals.start(request);
+    let tab: vscode.Terminal | undefined;
+    try {
+      if (terminalPanel) {
+        this.cliTabs.get(task.id)?.dispose();
+        const keepFocus = preserveFocus || this.shouldPreserveFocus();
+        tab = cardTerminalTabMod().cardTerminalTab(this.cardTerminals, task.id, session.generation, cardTerminalTabMod().cardTabName(provider, task.title));
+        this.cliTabs.set(task.id, tab);
+        tab.show(keepFocus);
       }
-      if (provider === "antigravity" && resume && !reopen) this.agyNotReopened(task);
-    });
+      this.update(task, { ...record, cliEditorTab: terminalPanel || undefined, vscodeTerminal: undefined });
+      if (usedBase) this.sentPrompt(task);
+      if (managed) {
+        this.managedProviderTerminals.add(task.id);
+        this.headlessStartedAt.set(task.id, Date.now());
+        this.muted.delete(task.id);
+      } else {
+        this.managedProviderTerminals.delete(task.id);
+      }
+      try {
+        const now = Date.now();
+        this.appendEvent(task.id, JSON.stringify({ t: now, hook_event_name: "SessionStart", source: "card-terminal", ...(reopen ? { session_id: reopen } : {}) }) + "\n"
+          + (prompt ? JSON.stringify({ t: now, hook_event_name: "UserPromptSubmit", source: "card-terminal", prompt }) + "\n" : ""));
+      } catch { /* no events folder */ }
+    } catch (error) {
+      if (tab) {
+        if (this.cliTabs.get(task.id) === tab) this.cliTabs.delete(task.id);
+        try { tab.dispose(); } catch { /* already closed */ }
+      }
+      this.cardTerminals.stop(task.id, session.generation);
+      throw error;
+    }
+    if (provider === "antigravity" && resume && !reopen) this.agyNotReopened(task);
   }
 
   /** Says, once per Resume, that an Antigravity terminal could not open the card's earlier conversation and started a new one. */
@@ -11778,18 +12460,19 @@ export class Board implements vscode.Disposable {
 
   /** The start or follow-up under way in a panel: each one types into the one panel, so they run one at a time. */
   private providerPanelRuns: Promise<unknown> = Promise.resolve();
-
-  /** Starts the card's conversation in its provider's extension panel, in the card's worktree. */
-  startInProviderPanel(task: Task): Promise<void> {
-    const run = this.providerPanelRuns.then(() => this.once(task, () => this.startInProviderPanelNow(task)));
+  private serializePanelRun<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.providerPanelRuns.then(fn);
     this.providerPanelRuns = run.catch(() => {});
     return run;
   }
 
+  /** Starts the card's conversation in its provider's extension panel, in the card's worktree. */
+  startInProviderPanel(task: Task): Promise<void> { return this.serializePanelRun(() => this.once(task, () => this.startInProviderPanelNow(task))); }
+
   private async startInProviderPanelNow(task: Task) {
     if (this.get(task.id) !== task) throw new Error("The card was deleted before it started."); // while queued behind another start
     const provider = task.provider, configDir = task.configDir;
-    const panel = provider === "grok" || provider === "antigravity" ? this.providerPanel(provider) : undefined;
+    const panel = isAcp(provider) ? this.providerPanel(provider) : undefined;
     if (!panel || !this.startsInProviderPanel(task)) throw new Error("This card does not open in an extension panel in this window.");
     if (this.live().includes(task.id)) throw new Error("The session is already running. Stop it first.");
     this.mustOwnActive();
@@ -11800,18 +12483,22 @@ export class Board implements vscode.Disposable {
       // A large checkout can take minutes. Reveal the chat first, but send nothing until the worktree is ready.
       await panel.open();
       check();
-      await vscode.window.withProgress({
-        location: vscode.ProgressLocation.Notification, title: `Preparing the worktree for “${task.title}” in Antigravity`,
-      }, () => this.ensureWorktree(task, "launch"));
-    } else await this.ensureWorktree(task, "launch");
-    await this.beforeStart(task);
+      await Promise.all([
+        vscode.window.withProgress({
+          location: vscode.ProgressLocation.Notification, title: `Preparing the worktree for “${task.title}” in Antigravity`,
+        }, () => this.ensureWorktree(task, "launch")),
+        this.beforeStart(task),
+      ]);
+    } else await this.prepareLaunch(task);
     this.mustOwnActive();
     check();
     if (this.get(task.id) !== task || task.provider !== provider || task.configDir !== configDir || this.live().includes(task.id)) throw new Error("The card changed while its panel was starting.");
     this.gate(task, "panel");
     let conversation: string | undefined;
-    try { conversation = await panel.start(task.worktree!, this.promptFor(task), task.title, this.repo, task.model, task.effort, task.agyOrchestrator); }
-    catch (e) { throw new Error(`${e instanceof Error ? e.message : String(e)} To run it in its own terminal instead, add the task again with Card terminal ticked.`); }
+    const hasRunContext = !!(task.orchestrator || task.openedBy || this.childrenOf(task.id).length || this.pendingNotices.get(task.id)?.size);
+    const brief = !hasRunContext ? this.acpLaunchBrief(task) : "", basePrompt = this.promptFor(task);
+    try { conversation = await panel.start(task.worktree!, brief ? `${brief}\n\n${basePrompt}` : basePrompt, task.title, this.repo, task.model, task.effort, task.agyOrchestrator); }
+    catch (e) { throw new Error(`${errMsg(e)} To run it in its own terminal instead, add the task again with Card terminal ticked.`); }
     this.sentPrompt(task);
     try {
       this.update(task, { providerPanel: { extension: panel.extension, name: panel.name, ...(conversation ? { conversation } : {}), ...(panel.drives ? { drives: true } : {}) },
@@ -11826,7 +12513,7 @@ export class Board implements vscode.Disposable {
 
   /** Shows the card's conversation in its extension panel. */
   openProviderPanel(task: Task): Promise<void> {
-    const run = this.providerPanelRuns.then(async () => {
+    const openNow = async () => {
       const panel = this.panelOf(task);
       if (!panel) throw new Error(task.provider === "antigravity"
         ? `${task.providerPanel?.name ?? "The Antigravity panel"} is not available in this window: its extension is off or not installed.`
@@ -11837,11 +12524,17 @@ export class Board implements vscode.Disposable {
         await this.ensureWorktree(task, "launch");
         await this.beforeStart(task);
       }
-      // The worktree, while it exists: a Grok conversation no relay carries (after a reload) is loaded again there.
-      await panel.open(task.providerPanel!.conversation, task.worktree && fs.existsSync(task.worktree) ? task.worktree : undefined);
-    });
-    this.providerPanelRuns = run.catch(() => {});
-    return run;
+      // For Grok, only pass cwd when the worktree exists on disk (its relay reloads through cwd); Antigravity uses it as a workspace hint and title for dedicated tabs.
+      const cwd = task.provider === "antigravity"
+        ? (task.worktree || undefined)
+        : (task.worktree && fs.existsSync(task.worktree) ? task.worktree : undefined);
+      await panel.open(task.providerPanel!.conversation, cwd, task.title);
+    };
+    // Focusing an existing Antigravity conversation already handles concurrent calls via openSeq superseding; do not stall it behind another card's start/send.
+    if (task.provider === "antigravity" && (task.worktree || task.status === "done" || task.adopted)) {
+      return openNow();
+    }
+    return this.serializePanelRun(openNow);
   }
 
   /** Whether a follow-up from the board reaches the card's conversation in its panel (Antigravity's, and Grok's through its relay). */
@@ -11851,7 +12544,7 @@ export class Board implements vscode.Disposable {
 
   /** A follow-up typed into the card's conversation in its extension panel and sent there. */
   sendToProviderPanel(task: Task, text: string, beforeSend?: () => void): Promise<void> {
-    const run = this.providerPanelRuns.then(() => this.launchStep(task, async () => {
+    return this.serializePanelRun(() => this.launchStep(task, async () => {
       const panel = this.panelOf(task), conversation = task.providerPanel?.conversation;
       if (!task.worktree && (task.status === "done" || task.adopted)) throw new Error("This task is finished; its worktree was removed.");
       if (!panel?.send || !conversation) throw new Error(`The board cannot type into ${task.providerPanel?.name ?? "this card's extension panel"}. Type the follow-up there.`);
@@ -11863,14 +12556,12 @@ export class Board implements vscode.Disposable {
       }
       check();
       beforeSend?.();
-      await panel.send(conversation, text, task.worktree, task.model, task.effort, task.agyOrchestrator);
+      await panel.send(conversation, text, task.worktree, task.model, task.effort, task.agyOrchestrator, task.title);
       task.judged = undefined; task.judgedRevision = undefined; task.judgeReady = undefined; // new work, as a headless follow-up's
       this.repeatStoppedLen.delete(task.id);
       this.update(task, { status: "running", interrupted: undefined, repeatStop: undefined });
       this.syncLiveProviderWatchers();
     }));
-    this.providerPanelRuns = run.catch(() => {});
-    return run;
   }
 
   /** What each provider's panel last said of its conversations (undefined: it could not be asked), and when. */
@@ -11882,6 +12573,7 @@ export class Board implements vscode.Disposable {
   private livePanelPollTimer?: NodeJS.Timeout;
   /** How long a status the board itself just set stands before the panel's report may change it (a follow-up is sent, then its turn starts). */
   panelSettleMs = 4000;
+  private readonly providerIdleSince = new Map<string, number>();
 
   private schedulePanelPoll(delayMs = 80) {
     if (this.disposed || this.livePanelWatchTimer) return;
@@ -11893,56 +12585,42 @@ export class Board implements vscode.Disposable {
     this.livePanelWatchTimer.unref?.();
   }
 
+  private closeWatcher(w: fs.FSWatcher) { try { w.close(); } catch { /* closed */ } }
   private closeLiveProviderWatchers() {
     if (this.livePanelWatchTimer) { clearTimeout(this.livePanelWatchTimer); this.livePanelWatchTimer = undefined; }
     if (this.livePanelPollTimer) { clearInterval(this.livePanelPollTimer); this.livePanelPollTimer = undefined; }
-    for (const w of this.liveProviderWatchers.values()) { try { w.close(); } catch { /* closed */ } }
+    for (const w of this.liveProviderWatchers.values()) this.closeWatcher(w);
     this.liveProviderWatchers.clear();
   }
 
   /** Maintains lightweight fs.watch listeners and a 1 s active poll while Grok or Antigravity panels/terminals are active so Needs you fires immediately. */
   private syncLiveProviderWatchers() {
     if (this.disposed || !this.owned) { this.closeLiveProviderWatchers(); return; }
+    const panelActive = (t: Task) => !!t.providerPanel?.conversation && !!t.providerPanel.drives && !t.cardTerminalStarted && t.status !== "done" && t.status !== "queued" && !t.cancelled;
     const want = new Map<string, () => void>();
-    const hasGrokPanel = this.tasks.some((t) => t.provider === "grok" && !!t.providerPanel?.conversation && !!t.providerPanel.drives && !t.cardTerminalStarted && t.status !== "done" && t.status !== "queued" && !t.cancelled);
-    const hasAgyPanel = this.tasks.some((t) => t.provider === "antigravity" && !!t.providerPanel?.conversation && !!t.providerPanel.drives && !t.cardTerminalStarted && t.status !== "done" && t.status !== "queued" && !t.cancelled);
-    const hasAgyTerm = this.tasks.some((t) => t.provider === "antigravity" && t.cardTerminalStarted && t.status !== "done" && t.status !== "queued" && !t.cancelled && this.ownProcess(t));
-    if (hasGrokPanel) want.set(`grok-relay:${this.grokRelayDir}`, () => this.schedulePanelPoll(40));
-    if (hasAgyPanel) {
-      const dir = path.join(agyStoreMod().agyStoreDir(agyStoreMod().AGY_HUB_STORE, this.agyHome), "conversations");
-      want.set(`agy-hub:${dir}`, () => this.schedulePanelPoll(100));
-    }
-    if (hasAgyTerm) {
-      const dir = path.join(agyStoreMod().agyStoreDir(agyStoreMod().AGY_CLI_STORE, this.agyHome), "conversations");
-      want.set(`agy-cli:${dir}`, () => this.scheduleProviderTerminalSync(100));
-    }
-    for (const [key, watcher] of [...this.liveProviderWatchers]) {
-      if (!want.has(key)) {
-        try { watcher.close(); } catch { /* closed */ }
-        this.liveProviderWatchers.delete(key);
-      }
-    }
+    if (this.tasks.some((t) => t.provider === "grok" && panelActive(t))) want.set(`grok-relay:${this.grokRelayDir}`, () => this.schedulePanelPoll(40));
+    if (this.tasks.some((t) => t.provider === "antigravity" && panelActive(t))) want.set(`agy-hub:${path.join(agyStoreMod().agyStoreDir(agyStoreMod().AGY_HUB_STORE, this.agyHome), "conversations")}`, () => this.schedulePanelPoll(100));
+    if (this.tasks.some((t) => t.provider === "antigravity" && t.cardTerminalStarted && t.status !== "done" && t.status !== "queued" && !t.cancelled && this.ownProcess(t)))
+      want.set(`agy-cli:${path.join(agyStoreMod().agyStoreDir(agyStoreMod().AGY_CLI_STORE, this.agyHome), "conversations")}`, () => this.scheduleProviderTerminalSync(100));
+    for (const [key, watcher] of [...this.liveProviderWatchers]) if (!want.has(key)) { this.closeWatcher(watcher); this.liveProviderWatchers.delete(key); }
     for (const [key, onEvent] of want) {
       if (this.liveProviderWatchers.has(key)) continue;
       const dir = key.slice(key.indexOf(":") + 1);
       try {
         if (!fs.existsSync(dir)) continue;
         const w = fs.watch(dir, () => { if (this.owned && !this.disposed) onEvent(); });
-        w.on("error", () => { try { w.close(); } catch { /* closed */ } this.liveProviderWatchers.delete(key); });
+        w.on("error", () => { this.closeWatcher(w); this.liveProviderWatchers.delete(key); });
         this.liveProviderWatchers.set(key, w);
-      } catch { /* EMFILE or missing folder: poll covers it */ }
+      } catch { /* EMFILE or missing folder */ }
     }
-    const anyLivePanel = !!this.poll && this.tasks.some((t) => !!t.providerPanel?.conversation && !!t.providerPanel.drives && !t.cardTerminalStarted && this.panelLive(t) && !t.cancelled);
+    const anyLivePanel = !!this.poll && this.tasks.some((t) => panelActive(t) && this.panelLive(t));
     if (anyLivePanel && !this.livePanelPollTimer) {
       this.livePanelPollTimer = setInterval(() => {
         if (this.disposed || !this.owned) { clearInterval(this.livePanelPollTimer); this.livePanelPollTimer = undefined; return; }
         void this.pollProviderPanels().catch((e) => console.error("Entomatical: provider panels", e));
       }, 1000);
       this.livePanelPollTimer.unref?.();
-    } else if (!anyLivePanel && this.livePanelPollTimer) {
-      clearInterval(this.livePanelPollTimer);
-      this.livePanelPollTimer = undefined;
-    }
+    } else if (!anyLivePanel && this.livePanelPollTimer) { clearInterval(this.livePanelPollTimer); this.livePanelPollTimer = undefined; }
   }
 
   /**
@@ -11972,26 +12650,38 @@ export class Board implements vscode.Disposable {
         for (const t of cards()) {
           if (t.provider !== provider || t.providerPanel!.extension !== panel.extension || this.isLaunching(t)) continue;
           const convId = t.providerPanel!.conversation!, c = all.get(convId), busy = this.panelLive(t);
-          const age = Date.now() - Date.parse(t.statusAt ?? t.updatedAt);
+          const now = Date.now(), age = now - Date.parse(t.statusAt ?? t.updatedAt);
           const waiting = !!c && (c.waiting === true || (provider === "antigravity" && !c.cancelled && !c.failed && agyStoreMod().agyConversationWaiting(agyStoreMod().AGY_HUB_STORE, convId, this.agyHome)));
           if (waiting) {
+            this.providerIdleSince.delete(t.id);
             if (t.status !== "needs-input" && !(t.merged && t.cleanupPending)) this.update(t, { status: "needs-input", interrupted: undefined });
             continue;
           }
           // Even when the hub's summary omits child trajectories or active-child flags, agy's hub SQLite records not_fully_idle and running subagents/swarms.
           const isRunning = !!c && (c.running || (provider === "antigravity" && !c.cancelled && !c.failed && agyStoreMod().agyConversationRunning(agyStoreMod().AGY_HUB_STORE, convId, this.agyHome) === true));
           if (isRunning) {
+            this.providerIdleSince.delete(t.id);
             if (t.status === "needs-input") {
               this.update(t, { status: "running", interrupted: undefined });
             } else if (!busy && age >= this.panelSettleMs) {
               if (!(t.merged && t.cleanupPending)) this.update(t, { status: "running", interrupted: undefined });
             }
-          } else if (age >= this.panelSettleMs) {
-            if (c && busy) {
-              // A cancelled or failed turn is unfinished work: quiet, and Interrupted, as a Stop on the board is.
-              if (c.cancelled || c.failed) this.update(t, { status: "review", interrupted: true }, undefined, true);
-              else this.update(t, { status: "review" });
-            } else if (!c && busy) this.update(t, { status: "review", interrupted: true }, undefined, true);
+          } else if (busy) {
+            if (c && (c.cancelled || c.failed)) {
+              if (age >= this.panelSettleMs) {
+                this.providerIdleSince.delete(t.id);
+                this.update(t, { status: "review", interrupted: true }, undefined, true);
+              }
+            } else {
+              const idleAt = this.providerIdleSince.get(t.id) ?? (this.providerIdleSince.set(t.id, now), now);
+              if (age >= this.panelSettleMs && now - idleAt >= this.panelSettleMs) {
+                this.providerIdleSince.delete(t.id);
+                if (c) this.update(t, { status: "review" });
+                else this.update(t, { status: "review", interrupted: true }, undefined, true);
+              }
+            }
+          } else {
+            this.providerIdleSince.delete(t.id);
           }
         }
       }
@@ -12010,7 +12700,7 @@ export class Board implements vscode.Disposable {
    * Antigravity in their own (a new conversation once one ran), Claude and Codex in theirs (F89).
    */
   async startInCard(task: Task): Promise<unknown> {
-    const acp = task.provider === "grok" || task.provider === "antigravity", resume = acp ? !!task.cardTerminalStarted : !!task.sessionId;
+    const acp = isAcp(task.provider), resume = acp ? !!task.cardTerminalStarted : !!task.sessionId;
     return acp ? this.startCardTerminal(task, resume) : resume ? this.resume(task) : this.start(task);
   }
 
@@ -12021,202 +12711,112 @@ export class Board implements vscode.Disposable {
    * the plan start never wait for the session to come up; Claude's first prompt is pasted in the background once it is up.
    */
   async startManaged(task: Task): Promise<vscode.Terminal | undefined> {
-    if (providerTerminalSupervisor(task)) return this.start(task);
     return this.once(task, () => this.startManagedNow(task));
   }
 
   private async startManagedNow(task: Task): Promise<vscode.Terminal | undefined> {
-    if (task.sessionId) throw new Error("Already started. Use Resume.");
+    if (task.sessionId || task.cardTerminalStarted) throw new Error("Already started. Use Resume.");
     if (task.planRun?.review === "checks") throw new Error("This plan card runs no session: the board checks its steps and merges them here. Press Finish when every step is Done.");
-    // A Claude or Codex card is on the card terminal's route before the gate checks it (an orchestrator saved without one).
-    if (task.provider !== "grok" && task.provider !== "antigravity" && (!task.cardTerminal || task.headless)) this.update(task, { ...managedRoute(task.provider), headless: undefined });
+    const acp = isAcp(task.provider);
+    if (acp) {
+      // startCardTerminalNow commits the new route only after launch succeeds.
+      this.assertPlanLimit(task);
+      await this.startCardTerminalNow(task, false, undefined, undefined, true, true);
+      this.mustOwn();
+      this.invalidateDelivery(task);
+      return undefined;
+    }
+    if (!task.cardTerminal || task.headless) this.update(task, { ...managedRoute(task.provider), headless: undefined });
     const check = this.launchGuard(task);
     this.gate(task);
-    if (task.planStep || task.planRun || (task.openedBy && this.get(task.openedBy)?.planRun)) {
-      const limitWhy = this.limitRefusal(task.account, task.model);
-      if (limitWhy) throw new Error(limitWhy);
-    }
-    // The model first (the user, 17 November 2026: exact ids only): a refusal leaves the card unstarted, with no worktree or branch (F92),
-    // and its delivery as it was.
-    const acp = task.provider === "grok" || task.provider === "antigravity";
-    const agyPrint = this.usesAgyPrint(task);
-    if (task.provider === "codex") await this.codexModelReady(task);
-    if (agyPrint) {
-      if (this.managedPermission(task) === "ask") throw new Error("Unattended Antigravity Orchestrator cards with custom planner/executor effort require Bypass permissions.");
-      if (task.role === "judge" || task.role === "research") throw new Error("Read-only judge/research cards cannot use custom Antigravity Orchestrator settings.");
-      if (!task.model) throw new Error("Choose an Antigravity Orchestrator model when using custom planner/executor settings.");
-      await this.agyLaunchModel(task.model);
-      acpMod().antigravityOrchestratorSettings(task.model, task.agyOrchestrator);
-      this.mustOwn();
-    } else if (acp) {
-      let fresh: AcpOption[] | undefined;
-      try { fresh = await this.acpCatalogProbe(task, check); }
-      finally { check(); } // Even a failed probe may belong to an account switched while it was closing.
-      this.acpModelPrecheck(task, fresh);
-    } else this.mustOwn();
-    const undo = await this.ensureWorktreeUndoable(task);
-    try {
-      // As startNow: Codex's folder trust and status hook before the id, so a declined approval leaves the card unstarted.
-      if (task.provider === "codex") await this.ensureCodexTrust(task);
-      await this.beforeStart(task);
-      if (task.provider === "codex") await this.codexModelReady(task); // again with the worktree's own config
-    } catch (e) { if (Board.modelRefusal(e)) await undo(); throw e; }
+    this.assertPlanLimit(task);
+    const undo = await this.prepareStartWorktree(task, false);
     check();
-    // An ACP session is checked for its model only once it opens (no catalog yet): its delivery is invalidated once that passed.
-    if (!acp || agyPrint) this.invalidateDelivery(task);
+    this.invalidateDelivery(task);
     const { openedBy, watchedBy, transfers, status } = task;
     const previous = { permission: task.permission, headless: task.headless, takenOver: task.takenOver, held: task.held, boardSessionId: task.boardSessionId };
     const placeholder = crypto.randomUUID();
-    // Claude takes the id as its session id (--session-id); Codex's hooks give the card its real thread id.
-    this.update(task, { sessionId: placeholder, ...(acp || agyPrint ? { headless: true } : { codexEditor: undefined, codexEditorPolicy: undefined, codexStopped: undefined }),
-      permission: this.managedPermission(task), takenOver: undefined, held: undefined,
-      ...(status === "review" ? { status: "queued" as const } : {}) }); // a retried allocation occupies a session slot until its first hook
+    this.update(task, { sessionId: placeholder, codexEditor: undefined, codexEditorPolicy: undefined, codexStopped: undefined,
+      permission: this.managedPermission(task), takenOver: undefined, held: undefined, ...(status === "review" ? { status: "queued" as const } : {}) });
     try {
-      if (agyPrint) { await this.runHeadlessAgyPrint(task, false, this.promptFor(task)); this.mustOwn(); this.invalidateDelivery(task); return undefined; }
-      if (acp) { await this.runHeadlessAcp(task, false, this.promptFor(task)); this.mustOwn(); this.invalidateDelivery(task); return undefined; }
-      if (task.provider === "codex") return this.launchManaged(task, false); // the prompt is Codex's start argument: no ready signal is needed
-      const before = this.events(task.id).length;
-      const prompt = this.promptFor(task); // now: SessionStart clears a moved task's `continued` before the paste
-      const term = this.launchManaged(task, false);
-      // Resuming it from the Claude panel's history runs in its worktree and account. The session is live by now: a write that fails is logged.
+      if (task.provider === "codex") return this.launchManaged(task, false);
+      const before = this.events(task.id).length, prompt = this.promptFor(task), term = this.launchManaged(task, false);
       try { this.writeLaunch(task.sessionId!, task, undefined, false); } catch (e) { console.error("Entomatical: launch record", e); }
       this.comingUp(task, this.pasteFirstPrompt(task, term, before, prompt));
       return term;
     } catch (e) {
       this.unconfirmedHeadless.delete(task.id);
       if (!this.isOwner()) throw e;
-      const refused = Board.modelRefusal(e);
-      const missing = acp && task.sessionId === placeholder && Board.missingExecutable(e);
-      const unstarted = !task.sessionId || task.sessionId === placeholder || refused;
-      if (missing) this.keepMissingRunnerCheckout(task);
-      const current = this.get(task.id) === task && !task.cancelled && !task.discarded && task.status !== "done" &&
-        task.openedBy === openedBy && task.watchedBy === watchedBy && task.transfers === transfers;
+      const refused = Board.modelRefusal(e), unstarted = !task.sessionId || task.sessionId === placeholder || refused;
+      const current = this.get(task.id) === task && !task.cancelled && !task.discarded && task.status !== "done"
+        && task.openedBy === openedBy && task.watchedBy === watchedBy && task.transfers === transfers;
       if (current) {
         const restore = unstarted && status === "review" && task.status === "queued" ? { status } : {};
-        this.update(task, refused || missing ? { sessionId: undefined, ...previous, ...restore } :
+        this.update(task, refused ? { sessionId: undefined, ...previous, ...restore } :
           { sessionId: unstarted ? undefined : task.sessionId, permission: previous.permission, ...(unstarted ? { held: previous.held, ...restore } : {}) });
-        if (refused) await undo(); else if (acp && !missing) this.invalidateDelivery(task);
+        if (refused) await undo();
       } else if (this.get(task.id) === task && task.sessionId === placeholder) {
-        this.update(task, { sessionId: undefined }); // only our unconfirmed allocation belongs to this failed start
+        this.update(task, { sessionId: undefined });
       }
       throw e;
     }
   }
-  /**
-   * F92 (live, 17 November 2026: an agy session refused for its model held the new worktree for about a minute): an account with no saved
-   * catalog is asked for one before the card's worktree exists, by a session opened in the card's own temporary folder and closed at once.
-   * Its catalog is saved, and the card's model is checked against what it advertised, its current model included. Nothing on the card
-   * changes. A missing executable fails here. Other session-open errors can depend on the probe directory and are retried in the worktree.
-   */
-  /** Off in the tests of the session itself, whose fake agents count every session opened; test/refused-start.test.js checks the probe. */
   probeAcpCatalogs = true;
   acpConfigTimeoutMs = 30_000;
   private readonly catalogProbes = new Set<(shutdown?: boolean) => void>();
-  private async acpCatalogProbe(task: Task, check: () => void): Promise<AcpOption[] | undefined> {
-    if (!this.probeAcpCatalogs) return;
-    const provider = task.provider as AcpProvider;
-    const account = this.accountList().find((a) => a.name === task.account && a.provider === provider);
-    if (!account) return;
-    if (this.acpCatalog(account)) {
-      const run = acpMod().acpCommand(provider, task.configDir);
-      // A cached catalog can outlive its executable. If it appears absent, ask the launcher in the temp directory.
-      // The filesystem hint alone never refuses a start.
-      if (!Board.acpExecutableAbsent(run.file, run.env)) return;
-      this.acpModelPrecheck(task); // An already-unlisted choice needs no provider process.
-    }
-    const cwd = this.cardTemp(task);
-    const env: NodeJS.ProcessEnv = { ...process.env };
-    for (const key of Object.keys(env)) if (["ENTOMATICAL_SESSION", "CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID"].includes(key.toUpperCase())) delete env[key];
-    Object.assign(env, workspaceMod().tempEnv(cwd, workspaceMod().tempRoot(this.repo)));
-    const session = this.runAcp(provider, cwd, task.configDir, () => undefined, async () => undefined, env);
-    const child = session.child;
-    this.watchManagedExit(task, child);
-    const close = (shutdown = false) => {
-      if (!this.catalogProbes.delete(close)) return;
-      try { this.killTree(child, shutdown); } finally { session.close(false); }
-    };
-    this.catalogProbes.add(close);
-    try {
-      let options: AcpOption[];
-      try { await session.open(cwd); options = session.options(); }
-      catch (e) {
-        if (Board.missingExecutable(e) && child.spawnfile && Board.acpExecutableAbsent(child.spawnfile, env)
-          && fs.existsSync(cwd + path.sep)) {
-          this.keepMissingRunnerCheckout(task);
-          throw e;
-        }
-        return; // The lookup or session may succeed in the checkout.
-      }
-      if (!this.catalogProbes.has(close)) return;
-      check();
-      this.rememberAcpOptions(task, options, "session/new"); // Publish in reply order. Process exit can take longer than the next probe.
-      return options;
-    } finally {
-      const wait = this.catalogProbes.has(close) && child.exitCode == null && child.signalCode == null
-        ? this.waitChildExit(child, 5000) : undefined;
-      try {
-        close();
-        await wait?.promise;
-      } finally {
-        wait?.cancel();
-      }
-    }
-  }
-  /**
-   * Before an unattended Grok or Antigravity start changes anything: the card's model checked against what its account last advertised
-   * (acpModelChoice), so a name it does not offer, or an alias, refuses here. Without a catalog yet, or with no model picked (the
-   * session's own current model is then selected), the check happens when the session opens.
-   */
-  private acpModelPrecheck(task: Task, fresh?: AcpOption[]): void {
-    const account = this.accountList().find((a) => a.name === task.account && a.provider === task.provider);
-    const options = fresh ?? (account ? this.acpCatalog(account)?.options : undefined);
-    if (!options) return;
-    const option = options.find((o) => o.category === "model");
-    const asked = Object.entries(task.acpSelections ?? {}).find(([id]) => id === "model" || id === option?.id)?.[1];
-    if (fresh || asked || !option) acpMod().acpModelChoice(task.provider as AcpProvider, options, asked || undefined, task.account ?? "The agent");
-  }
 
-  /**
-   * The next turn of a card the board runs by itself (4.3). Grok and Antigravity: a new headless turn. Claude and Codex (the user,
-   * 8 December 2026): typed into the session's live terminal, as send() types; with none, the session is resumed in the card terminal
-   * with the text as its prompt (as Resume does), or, when the text is too long for a command line, resumed and the text pasted once
-   * it is up (as resumeAndSend). The card is Running when this returns, and its events from before it cannot move it back.
-   */
   async followUpManaged(task: Task, text: string, newWork = true, beforeSend?: () => void): Promise<vscode.Terminal | undefined> {
-    if (providerTerminalSupervisor(task)) {
-      if (!this.cardTerminals.has(task.id)) return this.resume(task, text, beforeSend);
-      if (!this.cardTerminals.takesInput(task.id)) throw new Error("The supervisor terminal is closing. Retry when it is idle.");
-      const why = await this.terminalType(task, task, { text, enter: true });
-      if (why) throw new Error(why);
-      return undefined;
-    }
     return this.launchStep(task, () => this.followUpManagedNow(task, text, newWork, beforeSend));
   }
+  private prepareFollowUpPrompt(task: Task, text: string): { prompt: string; generated?: NonNullable<Task["boardPrompts"]>[number] } {
+    const rawPrompt = task.orchestrator || task.openedBy || this.childrenOf(task.id).length ? `${this.runContext(task)}\n\n${text}` : text;
+    const generated = task.boardPrompts?.findLast((p) => p.hash === councilMod().sha(sessionsMod().typedText(text).trim()) && !p.wrapped);
+    const prompt = this.codexAttachments(task, rawPrompt);
+    return { prompt, generated };
+  }
+  private commitFollowUpState(task: Task, prompt: string, generated: NonNullable<Task["boardPrompts"]>[number] | undefined, newWork: boolean) {
+    if (newWork) { this.invalidateDelivery(task); task.judged = undefined; task.judgedRevision = undefined; task.judgeReady = undefined; }
+    if (generated && task.boardPrompts) this.update(task, { boardPrompts: task.boardPrompts.map((p) => p === generated ? { ...p, wrapped: councilMod().sha(prompt.trim()) } : p) }, undefined, true);
+  }
   private async followUpManagedNow(task: Task, text: string, newWork = true, beforeSend?: () => void): Promise<vscode.Terminal | undefined> {
-    if (!task.sessionId) throw new Error("Not started yet.");
+    if (!task.sessionId && !task.cardTerminalStarted) throw new Error("Not started yet.");
     if (!task.worktree && task.adopted) throw new Error("This task is finished; its worktree was removed.");
-    const acp = task.provider === "grok" || task.provider === "antigravity";
+    const acp = isAcp(task.provider);
     let check = this.launchGuard(task, beforeSend);
     this.gate(task);
-    if (task.planStep || task.planRun || (task.openedBy && this.get(task.openedBy)?.planRun)) {
-      const limitWhy = this.limitRefusal(task.account, task.model);
-      if (limitWhy) throw new Error(limitWhy);
-    }
+    this.assertPlanLimit(task);
     await this.settle(task);
+    if (acp) {
+      if (!task.cardTerminal || task.headless || !this.unattended(task)) {
+        this.update(task, { ...managedRoute(task.provider), headless: undefined });
+        check = this.launchGuard(task, beforeSend);
+      }
+      const { prompt, generated } = this.prepareFollowUpPrompt(task, text);
+      if (this._cardTerminals?.has(task.id) && !this._cardTerminals.takesInput(task.id)) await this._cardTerminals.stopAndWait(task.id);
+      if (await this.pasteCardTerminal(task, prompt, { requireTakesInput: true, beforeSend, afterSleep: check })) {
+        this.repeatStoppedLen.delete(task.id);
+        this.commitFollowUpState(task, prompt, generated, newWork);
+        this.managedProviderTerminals.add(task.id);
+        this.appendHookEvent(task.id, "UserPromptSubmit", { source: "card-terminal", prompt }, true);
+        this.update(task, { status: "running", interrupted: undefined, repeatStop: undefined });
+      } else {
+        await this.startCardTerminalNow(task, true, prompt, beforeSend, true, true);
+        this.repeatStoppedLen.delete(task.id);
+        this.commitFollowUpState(task, prompt, generated, newWork);
+      }
+      this.noticeRetry.delete(task.id);
+      if (task.repeatStop) this.update(task, { repeatStop: undefined });
+      return undefined;
+    }
     if (!task.worktree) {
       if (task.provider === "codex") await this.codexModelReady(task, true);
-      await this.ensureWorktree(task, "launch");
-      await this.beforeStart(task);
+      await this.prepareLaunch(task);
     }
     if (task.provider === "codex") await this.codexModelReady(task, true);
     check();
-    const rawPrompt = task.orchestrator || task.openedBy || this.childrenOf(task.id).length ? `${this.runContext(task)}\n\n${text}` : text;
-    const generated = task.boardPrompts?.findLast(p => p.hash === councilMod().sha(sessionsMod().typedText(text).trim()) && !p.wrapped);
-    const prompt = this.codexAttachments(task, rawPrompt);
+    const { prompt, generated } = this.prepareFollowUpPrompt(task, text);
     const validateTarget = (liveTerm: vscode.Terminal | undefined, stopping = false): boolean | undefined => {
-      if (acp) return undefined;
       if (liveTerm && !stopping) {
-        // A hidden run an older build started (unhide) still holds the card: its hooks move it at its Stop; nothing is typed into it.
         if (!(liveTerm instanceof cardTerminalMod().CardSessionTerminal) && this.hasNamedTerminal(task)) throw new Error("An earlier hidden run of this card is still going. The board continues it once that run stops.");
         const blocked = this.terminalSendBlocked(task, liveTerm);
         if (blocked) throw new Error(typeof blocked === "string" ? blocked : "The session is waiting on a prompt. Answer it in the terminal first.");
@@ -12227,45 +12827,34 @@ export class Board implements vscode.Disposable {
       if (!fits && prompt.length > 60_000) throw new Error("The follow-up is too long for the card's terminal (60,000 characters). Put the reference text in a file in the worktree and name the file.");
       return fits;
     };
-    const liveBefore = acp ? undefined : this.terminal(task);
-    const willStop = !acp && (
-      (this._cardTerminals?.has(task.id) && !this._cardTerminals.takesInput(task.id))
-      || (task.provider === "codex" && task.status !== "running" && this._cardTerminals?.takesInput(task.id) && liveBefore instanceof cardTerminalMod().CardSessionTerminal)
-    );
+    const liveBefore = this.terminal(task);
+    const willStop = (this._cardTerminals?.has(task.id) && !this._cardTerminals.takesInput(task.id))
+      || (task.provider === "codex" && task.status !== "running" && this._cardTerminals?.takesInput(task.id) && liveBefore instanceof cardTerminalMod().CardSessionTerminal);
     validateTarget(liveBefore, willStop);
-    if (!acp) {
-      if (!task.cardTerminal || task.headless) {
-        this.update(task, { ...managedRoute(task.provider), headless: undefined });
-        check = this.launchGuard(task, beforeSend);
-      }
-      await this.managedComing.get(task.id); // no second follow-up is typed into a session still coming up
-      beforeSend?.();
-      // A session the board is ending (its turn settled, endSettledSessions; Done) has gone before the next turn starts.
-      if (this._cardTerminals?.has(task.id) && !this._cardTerminals.takesInput(task.id)) await this._cardTerminals.stopAndWait(task.id);
-      // Codex's input box kept a pasted multi-line follow-up without sending it (live check, 8 December 2026): a settled Codex
-      // session in the card's terminal is ended, and the follow-up resumes the thread with the text as its start argument.
-      if (task.provider === "codex" && task.status !== "running" && this._cardTerminals?.takesInput(task.id) && this.terminal(task) instanceof cardTerminalMod().CardSessionTerminal) {
-        beforeSend?.();
-        this.managedTerms.delete(task.id);
-        if (task.sessionId) this.ending.set(task.sessionId, Date.now());
-        await this._cardTerminals.stopAndWait(task.id);
-      }
-      if (task.provider === "codex" && !this.terminal(task)) await this.ensureCodexTrust(task); // as resumeNow: an update can change the hook
-      check();
+    if (!task.cardTerminal || task.headless) {
+      this.update(task, { ...managedRoute(task.provider), headless: undefined });
+      check = this.launchGuard(task, beforeSend);
     }
-    const live = acp ? undefined : this.terminal(task);
-    const fitsPrechecked = validateTarget(live);
-    if (newWork) { this.invalidateDelivery(task); task.judged = undefined; task.judgedRevision = undefined; task.judgeReady = undefined; }
+    await this.managedComing.get(task.id);
+    beforeSend?.();
+    if (this._cardTerminals?.has(task.id) && !this._cardTerminals.takesInput(task.id)) await this._cardTerminals.stopAndWait(task.id);
+    if (task.provider === "codex" && task.status !== "running" && this._cardTerminals?.takesInput(task.id) && this.terminal(task) instanceof cardTerminalMod().CardSessionTerminal) {
+      beforeSend?.();
+      this.managedTerms.delete(task.id);
+      if (task.sessionId) this.ending.set(task.sessionId, Date.now());
+      await this._cardTerminals.stopAndWait(task.id);
+    }
+    if (task.provider === "codex" && !this.terminal(task)) await this.ensureCodexTrust(task);
+    check();
+    const live = this.terminal(task), fitsPrechecked = validateTarget(live);
+    this.commitFollowUpState(task, prompt, generated, newWork);
     const previousPermission = task.permission;
     this.update(task, { permission: this.managedPermission(task) });
-    if (generated) this.update(task, { boardPrompts: task.boardPrompts!.map(p => p === generated ? { ...p, wrapped: councilMod().sha(prompt.trim()) } : p) }, undefined, true);
     this.repeatStoppedLen.delete(task.id);
     try {
-      if (this.usesAgyPrint(task)) { await this.runHeadlessAgyPrint(task, true, prompt); this.noticeRetry.delete(task.id); if (task.repeatStop) this.update(task, { repeatStop: undefined }); return undefined; }
-      if (task.provider === "grok" || task.provider === "antigravity") { await this.runHeadlessAcp(task, true, prompt); this.noticeRetry.delete(task.id); if (task.repeatStop) this.update(task, { repeatStop: undefined }); return undefined; }
       let term: vscode.Terminal;
       if (live) {
-        this.headlessStartedAt.set(task.id, Date.now()); // its events from before now cannot move it back (syncStatus)
+        this.headlessStartedAt.set(task.id, Date.now());
         const sentAt = this.events(task.id).length;
         const submitted = this.typeInto(task, live, prompt, undefined, beforeSend);
         if (beforeSend) await submitted;
@@ -12273,16 +12862,15 @@ export class Board implements vscode.Disposable {
         term = live;
       } else {
         this.forgetStopped(task.sessionId);
-        // A prompt too long for a command line is pasted once the resumed session is up (8 KiB kept for the binary's path and other flags).
         const fits = fitsPrechecked ?? cardTerminalMod().argvFits(" ".repeat(8192), [prompt]);
         const before = this.events(task.id).length;
         term = this.launchManaged(task, true, fits ? prompt : undefined);
-        if (task.codexEditor) this.update(task, { codexEditor: undefined, codexEditorPolicy: { threadId: task.sessionId! } });
+        if (task.codexEditor) this.update(task, { codexEditor: undefined, codexEditorPolicy: resumedThread(task, task.sessionId!) });
         if (!fits && beforeSend) await this.pasteWhenUp(task, term, before, prompt, beforeSend);
         else this.comingUp(task, fits ? this.waitUp(task, term, before) : this.pasteWhenUp(task, term, before, prompt));
       }
-      this.update(task, { status: "running", interrupted: undefined, repeatStop: undefined }); // F185: the next prompt clears a stop
-      this.noticeRetry.delete(task.id); // the session takes prompts again: a notice waiting after a failure need not wait longer
+      this.update(task, { status: "running", interrupted: undefined, repeatStop: undefined });
+      this.noticeRetry.delete(task.id);
       return term;
     } catch (e) { this.unconfirmedHeadless.delete(task.id); if (this.get(task.id) === task && this.isOwner()) this.update(task, { permission: previousPermission }); throw e; }
   }
@@ -12367,8 +12955,8 @@ export class Board implements vscode.Disposable {
 
   private managedPermission(task: Task): string | undefined {
     const wanted = task.pendingPermission ?? task.permission;
-    if (task.provider === "grok" || task.provider === "antigravity") return wanted && ACP_PERMISSIONS[wanted] ? wanted : undefined;
-    return wanted ?? "bypass";
+    if (isAcp(task.provider)) return wanted && ACP_PERMISSIONS[wanted] ? wanted : undefined;
+    return wanted ?? (task.orchestrator?.adHoc ? "ask" : "bypass");
   }
 
   /** Awaited worktree/model preparation may outlive a cancel, reassignment or pause. Recheck at the provider boundary. */
@@ -12390,7 +12978,7 @@ export class Board implements vscode.Disposable {
       if (managed || task.held) {
         const root = orchestratorMod().masterOf(task, this.tasks);
         if (root?.paused) throw new Error("Run paused");
-        if (openedBy && !root?.approved) throw new Error("Plan not approved");
+        if (openedBy && !this.isCouncilMember(task, root) && !orchestratorMod().canRunChildren(root)) throw new Error("Plan not approved");
         if (openedBy && (root !== priorRoot || root?.cancelled || (root?.status === "done" && !reopen))) throw new Error("The run has ended");
         if (!sessionId) { const wait = this.startWait(task); if (wait) throw new Error(wait); }
       }
@@ -12422,13 +13010,11 @@ export class Board implements vscode.Disposable {
   private static readonly INBOX_NONCE = /^[A-Za-z0-9._-]{1,120}$/;
   /** The requests waiting in the inbox, oldest first (the file names sort by time). */
   private inboxFiles(): string[] {
-    try {
-      return fs.readdirSync(this.inboxDir).filter((f) => {
-        if (!f.endsWith(".json")) return false;
-        const nonce = f.slice(0, -5);
-        return Board.INBOX_NONCE.test(nonce) && nonce !== "." && nonce !== "..";
-      }).sort();
-    } catch { return []; }
+    return tryOr(() => fs.readdirSync(this.inboxDir).filter((f) => {
+      if (!f.endsWith(".json")) return false;
+      const nonce = f.slice(0, -5);
+      return Board.INBOX_NONCE.test(nonce) && nonce !== "." && nonce !== "..";
+    }).sort(), []);
   }
 
   /** Consumes the inbox: validates each request, applies section 8, acts, and answers in inbox/done/<nonce>.json. One at a time. */
@@ -12482,7 +13068,7 @@ export class Board implements vscode.Disposable {
             if (!fs.existsSync(file)) { fs.rmSync(mark, { force: true }); continue; }
             // Not handled until its start is on disk: on a failed append the request waits for the next pass, which reads the journal again (RT-12).
             try { this.requests.record({ nonce, hash, state: "started", at: Date.now() }); } catch (e) { console.error("Entomatical: request journal", e); fs.rmSync(mark, { force: true }); stopped = true; break; }
-            try { result = await this.handleRequest(raw, nonce); } catch (e) { result = { error: e instanceof Error ? e.message : String(e) }; }
+            try { result = await this.handleRequest(raw, nonce); } catch (e) { result = { error: errMsg(e) }; }
             if (!this.owned || this.disposed || !this.isOwner()) { stopped = true; break; }
           }
           let wrote = true;
@@ -12501,11 +13087,10 @@ export class Board implements vscode.Disposable {
 
   /** inbox/done keeps the last 200 answers (5.2). */
   private pruneDone() {
-    try {
-      const dir = path.join(this.inboxDir, "done");
-      const files = fs.readdirSync(dir).filter((f) => f.endsWith(".json")).sort();
+    tryOr(() => {
+      const dir = path.join(this.inboxDir, "done"), files = fs.readdirSync(dir).filter((f) => f.endsWith(".json")).sort();
       for (const f of files.slice(0, Math.max(0, files.length - 200))) fs.rmSync(path.join(dir, f), { force: true });
-    } catch { /* none */ }
+    }, undefined);
   }
 
   /** Section 8 for one request, with this board's state. Tests call it directly. */
@@ -12535,7 +13120,7 @@ export class Board implements vscode.Disposable {
 
   rightsContext(req: Request, ignoreRate = false): RightsContext {
     const account = this.resolveAccount(req.account, req.model, req.runtime);
-    const acp = account?.provider === "grok" || account?.provider === "antigravity";
+    const acp = isAcp(account?.provider);
     // Grok and Antigravity: the account's last advertised ids; before any, the requested value is queued and checked at session open.
     const seen = acp ? this.acpCatalog(account!)?.options : undefined;
     const acpIds = (category: string, value?: string | null) => seen ? seen.find((o) => o.category === category)?.values.map((v) => v.value) ?? [] : value ? [value] : [];
@@ -12552,7 +13137,7 @@ export class Board implements vscode.Disposable {
       accountUsage: (name) => {
         const selected = this.resolveAccount(name ?? this.get(req.by)?.account, req.model, req.runtime) ?? (!name ? account : undefined);
         if (!selected || (selected.provider && selected.provider !== "codex")) return undefined;
-        const usage = sessionsMod().readUsage(selected.provider === "codex" ? codexMod().CODEX_DIR : selected.configDir ?? "");
+        const usage = sessionsMod().readUsage(selected.provider === "codex" ? codexHome(selected.configDir) : selected.configDir ?? "");
         if (!usage?.windows) return usage;
         return { ...usage, fiveHour: usage.windows.find(w => w.minutes === 300)?.pct, week: usage.windows.find(w => w.minutes === 10080)?.pct };
       },
@@ -12567,27 +13152,6 @@ export class Board implements vscode.Disposable {
           ? acpMod().antigravityEffortsFor(req.model)
         : acp ? acpIds("thought_level", req.effort) : EFFORTS,
       permissions: Object.keys(account?.provider === "codex" ? codexMod().CODEX_PERMISSIONS : acp ? ACP_PERMISSIONS : PERMISSIONS),
-      metaLord: this.get(req.by)?.metaLord ? {
-        ...this.metaLordConfig(),
-        closingQuestion: (t) => this.metaLordClosingQuestion(t),
-        instructionRefusal: (text, target) => {
-          const { attributedApprovalRefusal, reservedActionRefusal } = metalordAuthorityMod();
-          const attribution = attributedApprovalRefusal(text, quote => {
-            const hash = crypto.createHash("sha256").update(quote).digest("hex");
-            return !!target && this.metaLordLog().some(row => row.event === "user-instruction" && row.instructionHash === hash
-              && ((row.instructionSource === "operator-send" && row.cardId === target.id)
-                || (row.instructionSource === "monitor-chat" && row.cardId === req.by && quote.toLowerCase().includes(target.title.toLowerCase()))));
-          });
-          if (attribution || !target) return attribution;
-          // Transcript text can preserve a restriction. Only the independently recorded user messages above can attest a quotation.
-          const instructions = [target.reviewPromptText ?? target.prompt, ...(target.reviewScope?.additions ?? []), ...this.reviewFollowUps(target, 0)];
-          return reservedActionRefusal(instructions, this.metaLordClosingQuestion(target), text, this.finalReply(target));
-        },
-        waitingForApproval: (t) => {
-          const waits = this.approvalWaits(t);
-          return waits.session || waits.children.length > 0;
-        },
-      } : undefined,
     };
   }
 
@@ -12616,7 +13180,7 @@ export class Board implements vscode.Disposable {
     const base = req.base ? await gitMod().git(wt, ["rev-parse", "--verify", "--quiet", `${req.base}^{commit}`]).catch(() => "")
       : parent?.branch ? await gitMod().git(wt, ["merge-base", head, parent.branch]).catch(() => "") : "";
     if (!base) return { error: "submit: the base is unknown; pass --base <commit> (the commit your work started from)." };
-    if (!await gitMod().git(wt, ["merge-base", "--is-ancestor", base, head]).then(() => true, () => false)) return { error: `submit: base ${base.slice(0, 12)} is not an ancestor of ${head.slice(0, 12)}.` };
+    if (!await gitAnc(wt, base, head)) return { error: `submit: base ${base.slice(0, 12)} is not an ancestor of ${head.slice(0, 12)}.` };
     // The files always come from where the work left the opener's branch, so a later --base cannot hide earlier commits.
     const from = parent?.branch ? await gitMod().git(wt, ["merge-base", head, parent.branch]).catch(() => base) : base;
     const files = (await gitMod().gitRaw(wt, ["-c", "core.quotePath=false", "diff", "--name-only", "-z", `${from}..${head}`])).split("\0").filter(Boolean);
@@ -12630,7 +13194,7 @@ export class Board implements vscode.Disposable {
     this.submissionCurrent.set(by.id, true);
     const root = orchestratorMod().governedRootOf(by, this.tasks)!.root!;
     this.governedEvent(root, by.id, "submission", `${by.assignment?.key ?? by.id}: ${head.slice(0, 12)} on ${from.slice(0, 12)}, ${files.length} file${files.length === 1 ? "" : "s"}, checks ${by.submission.checks}`);
-    try { this.appendEvent(by.id, JSON.stringify({ t: Date.now(), hook_event_name: "Submission", head, base: from, files: files.length }) + "\n"); } catch { /* no events folder yet */ }
+    this.appendHookEvent(by.id, "Submission", { head, base: from, files: files.length }, true);
     this.save();
     if (parent) {
       this.queueNotice(parent.id, `submission:${by.id}`, `Submission from ${by.id} (${by.title}): ${req.summary!.slice(0, 600)}\nHead ${head.slice(0, 12)}, base ${from.slice(0, 12)}${from !== base ? ` (it named ${base.slice(0, 12)})` : ""}, ${files.length} changed file${files.length === 1 ? "" : "s"}; board checks at submit: ${by.submission.checks}${by.completion?.commands.length ? " (the board runs them when the turn ends; Done needs them passed)" : ""}${req.claimedChecks?.length ? `; claimed, not verified: ${req.claimedChecks.join("; ")}` : ""}${unclaimed.length ? `; changed but not listed: ${unclaimed.slice(0, 10).join(", ")}` : ""}${req.decisions?.length ? `\nDecisions needed: ${req.decisions.join("; ")}` : ""}`);
@@ -12640,71 +13204,256 @@ export class Board implements vscode.Disposable {
   }
 
   /** One request: validation, the refusal, then the verb (5.3). The answer goes to inbox/done. */
+  private async handleAddRequest(req: Request, by: Task, pendingRoot: ReturnType<Board["orchestrateOnUse"]> & object | undefined, addHash: string, refusal: (ignoreRate?: boolean) => string | undefined): Promise<Record<string, unknown>> {
+    const root = orchestratorMod().runRoot(by, this.tasks) ?? by, onDemand = !!pendingRoot || orchestratorMod().adHocRun(root);
+    const selected = this.resolveAccount(req.account, req.model, req.runtime), childAcp = isAcp(selected?.provider);
+    const grant = () => {
+      const parent = (pendingRoot || by.orchestrator?.adHoc) && !by.permission ? { ...by, permission: "ask" } : by;
+      if (onDemand && (parent.permission === "plan" || parent.permission === "dontAsk"))
+        return { error: `Claude's ${parent.permission} permission cannot be inherited by a board child. Use a native subagent under the same session permissions.` };
+      return childPermission(parent, childAcp, req.permission);
+    };
+    const granted = grant();
+    if ("error" in granted) return { error: granted.error };
+    if (granted.permission === "ask" && childAcp) { const why = this.acpAskRefusal(selected); if (why) return { error: why }; }
+    const agyOrchestrator = acpMod().normalizeAgyOrchestrator({ planner: req.planner, plannerEffort: req.plannerEffort, executor: req.executor, executorEffort: req.executorEffort });
+    if (agyOrchestrator) {
+      if (selected?.provider !== "antigravity") return { error: "Antigravity Orchestrator planner/executor settings apply only to Antigravity cards." };
+      if (req.effort) return { error: "Antigravity Orchestrator models take planner/executor settings instead of a raw effort level." };
+      if (granted.permission === "ask") return { error: "Unattended Antigravity Orchestrator cards with custom planner/executor effort require Bypass permissions." };
+      if (req.role === "judge" || req.role === "research") return { error: "Read-only judge/research cards cannot use custom Antigravity Orchestrator settings." };
+      try { acpMod().antigravityOrchestratorSettings(req.model ?? "", agyOrchestrator); } catch (e) { return { error: errMsg(e) }; }
+    }
+    await this.preflightHeadless(selected?.provider, selected?.configDir);
+    this.mustOwnActive();
+    const afterPreflight = refusal(true);
+    if (afterPreflight) return { error: afterPreflight };
+    const roleBrief = req.watch ? `Supervise only these assigned cards: ${req.watch.join(", ")}. Do not open another coordinator; report their outcomes and request ready only when they are Done or cancelled.`
+      : req.role === "judge" ? "Review only an assigned change; do not modify files. Return the requested verdict format."
+      : req.role === "scribe" ? "Update only the documents explicitly named in the assignment. Commit on your branch; do not push or make decisions."
+      : req.role === "research" ? "Answer the assigned question from evidence. Do not modify files." : "";
+    const gov = orchestratorMod().governedRootOf(by, this.tasks);
+    let governedStep: Pick<Task, "profile" | "governedBy" | "assignment" | "delegation"> = {};
+    if (gov?.root) {
+      const p = orchestratorMod().childProfile(orchestratorMod().allowanceOf(by), gov.root.governed!, req.profile), d = orchestratorMod().narrowDelegation(orchestratorMod().allowanceOf(by), req.delegate, !!req.mayOpen);
+      if ("error" in p) return { error: p.error };
+      if ("error" in d) return { error: d.error };
+      governedStep = { profile: JSON.parse(JSON.stringify(p.selection)), governedBy: gov.root.id, assignment: req.assignment, ...(d.delegation ? { delegation: d.delegation } : {}) };
+    }
+    let prompt = orchestratorMod().prefixPrompt(by.title, by.id, [roleBrief, req.prompt!].filter(Boolean).join("\n\n")), completion = req.completion ?? undefined;
+    if (req.autoRule && this.ruleWriter) {
+      const r = await this.ruleWriter(prompt, req.account ?? by.account);
+      prompt = r.prompt; completion = r.completion;
+      this.mustOwnActive();
+      if (this.get(by.id) !== by || this.get(root.id) !== root || (orchestratorMod().runRoot(by, this.tasks) ?? by) !== root)
+        return { error: "The card or run changed while writing the completion rule. Retry." };
+    }
+    this.mustOwnActive();
+    const beforeAdd = refusal(true);
+    if (beforeAdd) return { error: beforeAdd };
+    if (completion) {
+      const cat = checksMod().readCatalogue(this.repo), checks = checksMod().limitToCatalogue(completion.commands, cat);
+      if (checks.refused.length) return { error: `Check not in workflows/checks.json: ${checks.refused.join(", ")}` };
+      completion = { ...completion, commands: checks.kept };
+      const unnamed = (completion.conditions ?? []).filter((c) => c.check?.trim() && !checksMod().checkCommand(c.check, cat)).map((c) => c.check);
+      if (unnamed.length) return { error: `Check not in workflows/checks.json: ${unnamed.join(", ")}` };
+      if (completion.conditions?.length) {
+        try { completion = { ...completion, doneWhen: doneReviewMod().numberedDoneWhen(completion.conditions.map((c) => c.text)) }; }
+        catch (e) { return { error: errMsg(e) }; }
+      }
+      if (completion.doneWhen && (!req.autoRule || !this.ruleWriter)) prompt += `\n\nDone when: ${completion.doneWhen}`;
+    }
+    const caps = pendingRoot?.caps ?? root.orchestrator?.caps ?? this.capsOf(), finalGrant = grant();
+    if ("error" in finalGrant || finalGrant.permission !== granted.permission) return { error: "The parent permissions changed during setup. Retry." };
+    const childAccount = onDemand ? this.resolveAccount(req.account, req.model, req.runtime) : undefined;
+    if (onDemand && !childAccount) return { error: "On-demand delegation requires a signed-in account." };
+    const child = this.add(req.title!, prompt, childAccount ?? req.account ?? by.account, by.id, req.model ?? undefined, req.effort ?? undefined, completion,
+      { headless: true, openedBy: by.id, watchedBy: by.id, permission: granted.permission, ...(req.role ? { role: req.role } : req.watch ? { role: "sub" as const } : {}),
+        ...(req.judge ? { judge: true } : {}), ...(req.after?.length ? { dependsOn: req.after } : {}), ...(req.mayOpen ? { orchestrator: { caps, opened: 0, root: root.id } } : {}),
+        ...(agyOrchestrator ? { agyOrchestrator } : {}), ...governedStep }, pendingRoot ? this.tasks : undefined);
+    if (pendingRoot) by.orchestrator = pendingRoot;
+    child.runPolicy = root.runPolicy;
+    if (child.orchestrator) child.approved = root.approved;
+    if (req.watch) { child.watches = [...req.watch]; this.transferWatchNotices(root.id, child.id, req.watch); }
+    by.deliveryReady = undefined; root.deliveryReady = undefined; root.reported = undefined;
+    root.orchestrator!.opened += 1;
+    if (gov?.root && req.assignment) {
+      (gov.root.governed!.keys ??= {})[`${req.by}:${req.assignment.key}`] = { card: child.id, hash: addHash };
+      this.governedEvent(gov.root, child.id, "assigned", `assignment ${req.assignment.key} to ${child.id} by ${by.id} (${orchestratorMod().profileRef(child.profile)}${child.delegation ? `, may delegate ${child.delegation.allowed.join(", ")} depth ${child.delegation.depth}` : ""})`);
+    }
+    this.save();
+    if (root.orchestrator!.opened === 1) this.runEvents.fire({ kind: "started", master: root });
+    const made = { id: child.id, created: true, permission: child.permission ?? null };
+    if (child.role === "judge" || child.role === "scribe") {
+      this.update(child, { status: "review" });
+      return { ...made, started: false, launchState: "waiting", note: "Standing role waits for a board message; it uses no model until then." };
+    }
+    if (req.start === "manual") return { ...made, started: false, launchState: "queued", note: "queued (start: manual)" };
+    const wait = this.startWait(child);
+    if (wait) { this.update(child, { held: true }); return { ...made, started: false, launchState: "waiting", note: wait }; }
+    try { await this.startManaged(child); } catch (e) {
+      const error = errMsg(e);
+      if (this.get(child.id) !== child || !this.ownsNow() || child.cancelled || child.status === "done" || child.openedBy !== by.id || child.watchedBy !== by.id)
+        return { ...made, started: false, launchState: statusLineMod().launchState(child, this.events(child.id)), note: error };
+      if (child.role === "sub") this.recoverPressureWatcher(child, "could not start");
+      this.update(child, { launchError: error, status: "review", interrupted: true, held: undefined }, undefined, true);
+      return { ...made, started: false, launchState: "failed", launchError: error, error: `Launch failed: ${error}. Retry or cancel ${child.id}; it has no completion credit.` };
+    }
+    return { ...made, started: true, launchState: this.isStarting(child.id) && !child.sessionId ? "requested" : statusLineMod().launchState(child, this.events(child.id)) };
+  }
+
+  private async handleDoneIntegrateRequest(req: Request, by: Task, target: Task): Promise<Record<string, unknown>> {
+    if (req.op === "integrate" && orchestratorMod().governedRootOf(by, this.tasks)) {
+      try { return await this.integrate(target, by.id); } catch (e) { return { error: errMsg(e) }; }
+    }
+    if (req.op === "integrate" && target.status === "done" && target.integrated?.into === by.id)
+      return { ok: true, integrated: target.integrated, note: `Already integrated ${target.integrated.head} into ${target.integrated.branch}.` };
+    if (target.planStep && (target.workflow?.outcome !== "accepted" || !target.integrated)) return { error: "A governed plan step needs an accepted result and governed integration before Done." };
+    const root = orchestratorMod().runRoot(by, this.tasks) ?? by;
+    const approval = JSON.stringify(root.approved ?? null), policy = JSON.stringify(root.runPolicy ?? null), paused = root.paused, callerRole = by.role, callerBranch = by.branch;
+    const acceptance = () => JSON.stringify({ checks: target.checks, completion: target.completion, branch: target.branch, worktree: target.worktree,
+      sessionId: target.sessionId, account: target.account, provider: target.provider, openedBy: target.openedBy, watchedBy: target.watchedBy,
+      lastEvent: this.events(target.id).at(-1), judge: target.judge, judged: target.judged, judgedRevision: target.judgedRevision, stepHold: target.stepHold });
+    const checked = acceptance();
+    if (!this.everReady(target)) return { error: "Not started: cancel this card instead of marking it Done." };
+    if (orchestratorMod().governedRootOf(target, this.tasks)) { const stale = await this.submissionStale(target); if (stale) return { error: stale }; }
+    if (target.judge && (!target.worktree || !await gitMod().isClean(target.worktree) || await gitMod().git(target.worktree, ["rev-parse", "HEAD"]) !== target.judgedRevision))
+      return { error: "The card changed after judgment; judge it again." };
+    if (target.orchestrator && !target.deliveryReady) return { error: "The coordinator must declare ready before Done." };
+    if (target.completion?.commands.length && target.checks?.status !== "complete") return { error: "Acceptance checks have not passed." };
+    const reviewerChild = this.isPlanStep(target, by) || (!!by.planRun?.mayOpen && target.openedBy === by.id && !target.role);
+    const openerMustVerifyLanding = !!target.openedBy && !!target.branch && !orchestratorMod().governedRootOf(target, this.tasks);
+    if (reviewerChild && (!root.approved || root.paused || root.cancelled || root.status === "done" || target.controller))
+      return { error: "Accept the step from its active, approved run after its controller is available." };
+    if ((reviewerChild || openerMustVerifyLanding || req.op === "integrate") && target.completion?.commands.length
+      && (target.stepHold || target.checks?.clean === false || !await this.matchesCheckedRevision(target)))
+      return { error: "The step no longer matches its checked revision. Review it and run the checks again before marking it Done." };
+    if (reviewerChild && target.stepHold) return { error: target.stepHold };
+    const verify = () => {
+      this.mustOwnActive();
+      if (this.get(by.id) !== by || this.get(target.id) !== target || this.get(root.id) !== root || (orchestratorMod().runRoot(by, this.tasks) ?? by) !== root
+        || root.paused !== paused || JSON.stringify(root.approved ?? null) !== approval || JSON.stringify(root.runPolicy ?? null) !== policy
+        || by.role !== callerRole || by.branch !== callerBranch || acceptance() !== checked)
+        return "The card or run changed while checking completion. Review it and try again.";
+      return this.refusalOf(req, true);
+    };
+    const changed = verify();
+    if (changed) return { error: changed };
+    let receipt: Task["integrated"];
+    if (req.op === "integrate" || openerMustVerifyLanding || (reviewerChild && !orchestratorMod().governedRootOf(target, this.tasks))) {
+      try { receipt = await this.acceptRunBranch(target, by, req, verify); } catch (e) { return { error: errMsg(e) }; }
+      const stale = verify();
+      if (stale) return { error: stale };
+    }
+    this.update(target, { status: "done", ...(receipt ? { integrated: receipt } : {}) });
+    const plan = orchestratorMod().masterOf(target, this.tasks);
+    if (plan?.planRun) this.queueScribeMilestone(plan);
+    if (target.openedBy === by.id || target.watchedBy === by.id) void this.closeAccepted(target, by).catch((e) => console.error("Entomatical: close accepted", e));
+    return receipt ? { ok: true, integrated: receipt, note: `Integrated ${receipt.head} into ${receipt.branch} at ${receipt.after}.` } : { ok: true };
+  }
+
+  private async handleReadyRequest(req: Request, by: Task): Promise<Record<string, unknown>> {
+    const root = orchestratorMod().runRoot(by, this.tasks) ?? by;
+    const approval = JSON.stringify(root.approved ?? null), policy = JSON.stringify(root.runPolicy ?? null);
+    const controller = JSON.stringify(by.controller ?? null), callerRole = by.role, callerBranch = by.branch;
+    const children = () => JSON.stringify(orchestratorMod().runCards(by.id, this.tasks).filter((t) => t.role !== "judge" && t.role !== "scribe").map((t) => ({
+      id: t.id, status: t.status, cancelled: t.cancelled, openedBy: t.openedBy, watchedBy: t.watchedBy, sessionId: t.sessionId,
+      branch: t.branch, worktree: t.worktree, checks: t.checks, completion: t.completion, judge: t.judge, judged: t.judged,
+      judgedRevision: t.judgedRevision, stepHold: t.stepHold, lastEvent: this.events(t.id).at(-1),
+    })));
+    const reviewed = children();
+    const authorized = () => this.get(by.id) === by && this.get(root.id) === root && (orchestratorMod().runRoot(by, this.tasks) ?? by) === root && !root.paused
+      && JSON.stringify(root.approved ?? null) === approval && JSON.stringify(root.runPolicy ?? null) === policy && JSON.stringify(by.controller ?? null) === controller
+      && by.role === callerRole && by.branch === callerBranch && children() === reviewed && !this.refusalOf(req, true)
+      && !orchestratorMod().runCards(by.id, this.tasks).some((t) => (t.role === "judge" || t.role === "scribe") && !t.cancelled && t.status !== "done" && (t.judging || t.scribe?.active || t.stepHold));
+    const standing = orchestratorMod().runCards(by.id, this.tasks);
+    if (standing.some((t) => t.role === "scribe" && !t.cancelled && t.status !== "done" && (t.scribe?.active || t.stepHold))) return { error: "The standing scribe has an unfinished milestone or needs review." };
+    if (standing.some((t) => t.role === "judge" && !t.cancelled && t.status !== "done" && (t.judging || t.stepHold))) return { error: "The standing judge has an unfinished assignment or needs review." };
+    if (!authorized()) return { error: "The run is paused or no longer authorized to finish." };
+    if (by.pressureWatchersBlocked?.length && !await this.resolvePressureWatchers(by)) return { error: "A stopped watcher may contain unmerged work. Reconcile its branch and worktree before declaring this run ready." };
+    if (!authorized()) return { error: "The card or run changed while checking readiness. Review it and try again." };
+    if (by.planRun) { const reason = await this.finishStandingRoles(by, authorized); if (reason) return { error: reason }; }
+    this.mustOwnActive();
+    if (!authorized() || by.pressureWatchersBlocked?.length || (by.planRun && orchestratorMod().runCards(by.id, this.tasks).some((t) => (t.role === "judge" || t.role === "scribe") && !t.cancelled && t.status !== "done")))
+      return { error: "The card or run changed while checking readiness. Review it and try again." };
+    const deliveryProblem = this.checks.deliveryProblem(by, true);
+    if (deliveryProblem) { if (by.deliveryReady) this.update(by, { deliveryReady: undefined, reported: undefined }); return { error: deliveryProblem }; }
+    this.update(by, { deliveryReady: true });
+    if (by.status === "review") this.checks.start(by);
+    this.maybeFinished(by);
+    return { ok: true, note: "Delivery ready; final acceptance runs when this turn ends." };
+  }
+
+  private transferWatchNotices(fromId: string, toId: string, cardIds: string[]) {
+    this.loadNotifications();
+    const source = this.pendingNotices.get(fromId);
+    for (const id of cardIds) {
+      const t = this.get(id);
+      if (!t) continue;
+      t.watchedBy = toId;
+      const notice = source?.get(id);
+      if (notice) { source!.delete(id); const box = this.pendingNotices.get(toId) ?? new Map<string, string>(); box.set(id, notice); this.pendingNotices.set(toId, box); }
+    }
+    if (source && !source.size) this.pendingNotices.delete(fromId);
+    this.saveNotifications();
+  }
+
   async handleRequest(raw: unknown, nonce: string): Promise<Record<string, unknown>> {
     this.mustOwnActive();
-    // F95 item 5: the user's terminal, signed with this machine's operator token. A bad signature reads exactly as no caller at all.
     if (raw && typeof raw === "object" && (raw as Record<string, unknown>).by === "operator") {
       if (!operatorMod().verifyOperator(raw as Record<string, unknown>, nonce, operatorMod().readOperatorToken(this.operatorTokenFile))) return { error: "Missing by: run this from a task session (ENTOMATICAL_TASK)" };
       return this.handleOperator(raw as Record<string, unknown>);
     }
     const v = orchestratorMod().validateRequest(raw, nonce);
     if ("error" in v) return { error: v.error };
-    const req = v.request;
-    const addPayloadRaw = req.op === "add" ? this.addPayload(req) : undefined;
-    const addHash = addPayloadRaw ? orchestratorMod().payloadHash(addPayloadRaw) : ""; // as asked, before the board fills in the account
+    const req = v.request, addPayloadRaw = req.op === "add" ? this.addPayload(req) : undefined;
+    const addHash = addPayloadRaw ? orchestratorMod().payloadHash(addPayloadRaw) : "";
     if (req.op === "add") {
       if (this.get(req.by)?.planRun?.approval) return { error: "This governed plan already has its fixed assignments. Preview and approve a new plan to add work." };
       if (req.model) req.model = orchestratorMod().normalizeModel(req.model);
       const caller = this.get(req.by);
-      // Phase 3 decides how a profile passes to children; until then a card with a profile opens none, so none runs broader than it.
-      // Phase 3: in a governed run the child's profile comes from the caller's allowance; elsewhere a profiled card still opens none.
-      if (caller?.profile && caller.profile.mode !== "provider-defaults" && !orchestratorMod().governedRootOf(caller, this.tasks)) return { error: "A card with a capability profile can open cards only in a governed run: children would otherwise run with the provider's defaults." };
-      // Idempotent add (phase 3): the same assignment key from the same card returns its card; another payload under that key is refused.
+      if (caller?.profile && caller.profile.mode !== "provider-defaults" && !orchestratorMod().governedRootOf(caller, this.tasks)) return { error: PROFILED_CHILD_REFUSAL };
       const gov = caller ? orchestratorMod().governedRootOf(caller, this.tasks) : undefined;
       if (gov?.root && req.assignment && req.session && req.session === orchestratorMod().boundSession(caller!) && (req.protocol ?? 1) >= orchestratorMod().GOVERNED_PROTOCOL && !gov.root.paused) {
         const was = gov.root.governed!.keys?.[`${req.by}:${req.assignment.key}`];
         if (was) {
           if (was.hash !== addHash && !(was.hash.startsWith("[") && was.hash === JSON.stringify(addPayloadRaw))) return { error: `Assignment key ${req.assignment.key} was already used for card ${was.card} with a different request; use a new key for new work.` };
           const existing = this.get(was.card);
-          return { id: was.card, created: false, duplicate: true, launchState: existing ? statusLineMod().launchState(existing, this.events(was.card)) : "unknown",
-            note: `Assignment ${req.assignment.key} already has card ${was.card}; nothing new was made or started.` };
+          return { id: was.card, created: false, duplicate: true, launchState: existing ? statusLineMod().launchState(existing, this.events(was.card)) : "unknown", note: `Assignment ${req.assignment.key} already has card ${was.card}; nothing new was made or started.` };
         }
       }
-      let found: Account | undefined;
       const requestedRuntime = req.runtime ?? (req.model ? this.runtimeOfModel(req.model) : undefined);
+      if (!requestedRuntime && !req.account && caller && !caller.provider && ((!caller.orchestrator && !caller.openedBy) || orchestratorMod().adHocRun(orchestratorMod().masterOf(caller, this.tasks)))) req.runtime = "claude";
       const sameProvider = !requestedRuntime || requestedRuntime === (caller?.provider ?? "claude");
-      if (req.account) {
-        found = this.resolveAccount(req.account, req.model, req.runtime);
-      } else if (caller?.account && sameProvider) {
+      let found: Account | undefined;
+      if (req.account) found = this.resolveAccount(req.account, req.model, req.runtime);
+      else if (caller?.account && sameProvider) {
         const callerAcct = this.resolveAccount(caller.account, req.model, req.runtime);
         if (!callerAcct) return { error: `Account not signed in: ${caller.account}. Valid accounts: ${this.accountList().map((a) => a.name).join(", ")}` };
-        found = !this.limitOfAccount(callerAcct, req.model ?? undefined)
-          ? callerAcct
-          : this.resolveAccount(undefined, req.model, req.runtime ?? caller.provider ?? "claude");
-      } else {
-        found = this.resolveAccount(undefined, req.model, req.runtime);
-      }
+        found = !this.limitOfAccount(callerAcct, req.model ?? undefined) ? callerAcct : this.resolveAccount(undefined, req.model, req.runtime ?? caller.provider ?? "claude");
+      } else found = this.resolveAccount(undefined, req.model, req.runtime);
       if (!found) return { error: `Account not signed in: ${req.account ?? req.runtime ?? caller?.account ?? "default"}. Valid accounts: ${this.accountList().map((a) => a.name).join(", ")}` };
       req.account = found.name;
     }
-    // F189: a card that is not an orchestrator becomes one on first use, or hears why it did not (orchestrateOnUse).
-    const notYet = this.orchestrateOnUse(req);
-    if (notYet) return { error: notYet };
-    let why = this.refusalOf(req);
-    // F187: where `finish <id>` refuses who is asking, it is the card's Finish button instead (orchestrator.ts finishAsButton).
-    if (why && orchestratorMod().finishAsButton(req, this.tasks)) {
-      req.op = "ui"; req.action = "finish"; delete req.testsSkipped;
-      why = this.refusalOf(req);
-    }
+    const caller = this.get(req.by), pendingRoot = this.orchestrateOnUse(req);
+    if (typeof pendingRoot === "string") return { error: pendingRoot };
+    const refusal = (ignoreRate = false) => {
+      if (req.op === "add" && caller?.profile && caller.profile.mode !== "provider-defaults" && !orchestratorMod().governedRootOf(caller, this.tasks)) return PROFILED_CHILD_REFUSAL;
+      if (!pendingRoot) return this.refusalOf(req, ignoreRate);
+      if (!caller || this.get(req.by) !== caller || caller.plan || this.makeOrchestratorRefusal(caller)) return "The card changed while preparing its first child. Retry.";
+      const why = orchestratorMod().refusal(req, this.tasks.map((t) => t === caller ? { ...t, orchestrator: pendingRoot } : t), this.rightsContext(req, ignoreRate));
+      return why && `Not an orchestrator: ${why}`;
+    };
+    let why = refusal();
+    if (why && orchestratorMod().finishAsButton(req, this.tasks)) { req.op = "ui"; req.action = "finish"; why = this.refusalOf(req); }
     if (why) return { error: why };
     this.lastRequestAt.set(req.by, performance.now());
     const by = this.get(req.by)!;
+    if (this.lifecycleLocks.get(by.id) === "Delete") return { error: "This card is being deleted." };
     if (by.controller && req.op !== "rebind") this.update(by, { controller: { ...by.controller, at: new Date().toISOString() } });
     const target = req.id ? this.get(req.id)! : undefined;
-    // F153: a card that does not hold the target acts as the user's own terminal does, and the target's holder is told who did it.
     if (target && orchestratorMod().ANY_CARD_OPS.includes(req.op) && !orchestratorMod().isOwn(by, target, this.tasks)) {
-      const result = await this.handleOperator({ op: req.op, id: target.id }, !by.metaLord);
-      const holder = target.watchedBy ?? target.openedBy;
+      const result = await this.handleOperator({ op: req.op, id: target.id }, true), holder = target.watchedBy ?? target.openedBy;
       if (!("error" in result) && holder && holder !== by.id) {
         const did = req.op === "stop" ? "stopped" : req.op === "resume" ? "started" : "cancelled";
         this.queueNotice(holder, `any-card:${req.nonce}`, `Card ${by.id} (${by.title}) ${did} your card ${target.id} (${target.title}).`);
@@ -12712,7 +13461,6 @@ export class Board implements vscode.Disposable {
       }
       return result;
     }
-    // F187: the card's Focus button or a menu item, run by the extension as the user's click is (handle()); the holder is told, as above.
     if (req.op === "ui") {
       if (!target) return { error: `No card ${req.id}` };
       if (!this.uiAction) return { error: "This window cannot run the card's buttons." };
@@ -12726,114 +13474,12 @@ export class Board implements vscode.Disposable {
       return result;
     }
     switch (req.op) {
-      case "add": {
-        const root = orchestratorMod().runRoot(by, this.tasks) ?? by;
-        const selected = this.resolveAccount(req.account, req.model, req.runtime);
-        const granted = childPermission(by, selected?.provider === "grok" || selected?.provider === "antigravity", req.permission);
-        if ("error" in granted) return { error: granted.error };
-        if (granted.permission === "ask" && (selected?.provider === "grok" || selected?.provider === "antigravity")) { const why = this.acpAskRefusal(selected); if (why) return { error: why }; }
-        const agyOrchestrator = acpMod().normalizeAgyOrchestrator({ planner: req.planner, plannerEffort: req.plannerEffort, executor: req.executor, executorEffort: req.executorEffort });
-        if (agyOrchestrator) {
-          if (selected?.provider !== "antigravity") return { error: "Antigravity Orchestrator planner/executor settings apply only to Antigravity cards." };
-          if (req.effort) return { error: "Antigravity Orchestrator models take planner/executor settings instead of a raw effort level." };
-          if (granted.permission === "ask") return { error: "Unattended Antigravity Orchestrator cards with custom planner/executor effort require Bypass permissions." };
-          if (req.role === "judge" || req.role === "research") return { error: "Read-only judge/research cards cannot use custom Antigravity Orchestrator settings." };
-          try { acpMod().antigravityOrchestratorSettings(req.model ?? "", agyOrchestrator); }
-          catch (e) { return { error: e instanceof Error ? e.message : String(e) }; }
-        }
-        await this.preflightHeadless(selected?.provider, selected?.configDir);
-        this.mustOwnActive();
-        const afterPreflight = this.refusalOf(req, true);
-        if (afterPreflight) return { error: afterPreflight };
-        const roleBrief = req.watch ? `Supervise only these assigned cards: ${req.watch.join(", ")}. Do not open another coordinator; report their outcomes and request ready only when they are Done or cancelled.` : req.role === "judge" ? "Review only an assigned change; do not modify files. Return the requested verdict format." : req.role === "scribe" ? "Update only the documents explicitly named in the assignment. Commit on your branch; do not push or make decisions." : req.role === "research" ? "Answer the assigned question from evidence. Do not modify files." : "";
-        // Phase 3: the governed child's profile, narrowed allowance and assignment (refusal() checked them; computed again here, after the awaits).
-        const gov = orchestratorMod().governedRootOf(by, this.tasks);
-        let governedStep: Pick<Task, "profile" | "governedBy" | "assignment" | "delegation"> = {};
-        if (gov?.root) {
-          const p = orchestratorMod().childProfile(orchestratorMod().allowanceOf(by), gov.root.governed!, req.profile), d = orchestratorMod().narrowDelegation(orchestratorMod().allowanceOf(by), req.delegate, !!req.mayOpen);
-          if ("error" in p) return { error: p.error };
-          if ("error" in d) return { error: d.error };
-          governedStep = { profile: JSON.parse(JSON.stringify(p.selection)), governedBy: gov.root.id, assignment: req.assignment, ...(d.delegation ? { delegation: d.delegation } : {}) };
-        }
-        let prompt = orchestratorMod().prefixPrompt(by.title, by.id, [roleBrief, req.prompt!].filter(Boolean).join("\n\n")), completion = req.completion ?? undefined;
-        if (req.autoRule && this.ruleWriter) {
-          const r = await this.ruleWriter(prompt, req.account ?? by.account);
-          prompt = r.prompt; completion = r.completion;
-          this.mustOwnActive();
-          if (this.get(by.id) !== by || this.get(root.id) !== root || (orchestratorMod().runRoot(by, this.tasks) ?? by) !== root) {
-            return { error: "The card or run changed while writing the completion rule. Retry." };
-          }
-        }
-        this.mustOwnActive();
-        const beforeAdd = this.refusalOf(req, true);
-        if (beforeAdd) return { error: beforeAdd };
-        if (completion) {
-          const checks = checksMod().limitToCatalogue(completion.commands, checksMod().readCatalogue(this.repo));
-          if (checks.refused.length) return { error: `Check not in workflows/checks.json: ${checks.refused.join(", ")}` };
-          completion = { ...completion, commands: checks.kept };
-          // Step 3: a condition's check is a catalogue name; one the catalogue lacks would leave its condition with no evidence for good.
-          const unnamed = (completion.conditions ?? []).filter((c) => c.check?.trim() && !checksMod().checkCommand(c.check, checksMod().readCatalogue(this.repo))).map((c) => c.check);
-          if (unnamed.length) return { error: `Check not in workflows/checks.json: ${unnamed.join(", ")}` };
-          if (completion.conditions?.length) {
-            try { completion = { ...completion, doneWhen: doneReviewMod().numberedDoneWhen(completion.conditions.map((c) => c.text)) }; }
-            catch (e) { return { error: e instanceof Error ? e.message : String(e) }; }
-          }
-          if (completion.doneWhen && (!req.autoRule || !this.ruleWriter)) prompt += `\n\nDone when: ${completion.doneWhen}`;
-        }
-        const caps = root.orchestrator?.caps ?? this.capsOf();
-        const permission = granted.permission;
-        const child = this.add(req.title!, prompt, req.account ?? by.account, by.metaLord ? undefined : by.id, req.model ?? undefined, req.effort ?? undefined, completion,
-          { headless: true,
-            openedBy: by.id, ...(by.metaLord ? {} : { watchedBy: by.id }), permission, ...(req.role ? { role: req.role } : req.watch ? { role: "sub" as const } : {}), ...(req.judge ? { judge: true } : {}), ...(req.after?.length ? { dependsOn: req.after } : {}),
-            ...(req.mayOpen ? { orchestrator: { caps, opened: 0, root: root.id } } : {}), ...(agyOrchestrator ? { agyOrchestrator } : {}), ...governedStep });
-        child.runPolicy = root.runPolicy;
-        if (child.orchestrator) child.approved = root.approved;
-        if (req.watch) {
-          this.loadNotifications();
-          child.watches = [...req.watch];
-          const source = this.pendingNotices.get(root.id);
-          for (const id of req.watch) { const t = this.get(id)!; t.watchedBy = child.id; const notice = source?.get(id); if (notice) { source!.delete(id); const box = this.pendingNotices.get(child.id) ?? new Map<string, string>(); box.set(id, notice); this.pendingNotices.set(child.id, box); } }
-          if (source && !source.size) this.pendingNotices.delete(root.id);
-          this.saveNotifications();
-        }
-        by.deliveryReady = undefined; root.deliveryReady = undefined; root.reported = undefined;
-        root.orchestrator!.opened += 1;
-        if (gov?.root && req.assignment) {
-          (gov.root.governed!.keys ??= {})[`${req.by}:${req.assignment.key}`] = { card: child.id, hash: addHash };
-          this.governedEvent(gov.root, child.id, "assigned", `assignment ${req.assignment.key} to ${child.id} by ${by.id} (${orchestratorMod().profileRef(child.profile)}${child.delegation ? `, may delegate ${child.delegation.allowed.join(", ")} depth ${child.delegation.depth}` : ""})`);
-        }
-        if (by.metaLord && req.clearDeferredTests) {
-          this.clearMetaLordDeferredTests();
-          metalordMod().appendMetaLordLog(this.dir, { at: new Date().toISOString(), cardId: child.id, cardTitle: child.title, kind: "action", summary: `Reset deferred test counter (started ${child.id})` });
-        }
-        this.save();
-        if (root.orchestrator!.opened === 1 && !root.metaLord) this.runEvents.fire({ kind: "started", master: root });
-        const made = { id: child.id, created: true, permission: child.permission ?? null };
-        if (child.role === "judge" || child.role === "scribe") {
-          this.update(child, { status: "review" });
-          return { ...made, started: false, launchState: "waiting", note: "Standing role waits for a board message; it uses no model until then." };
-        }
-        if (req.start === "manual") return { ...made, started: false, launchState: "queued", note: "queued (start: manual)" };
-        const wait = this.startWait(child);
-        if (wait) { this.update(child, { held: true }); return { ...made, started: false, launchState: "waiting", note: wait }; }
-        try { await this.startManaged(child); } catch (e) {
-          const error = e instanceof Error ? e.message : String(e);
-          if (this.get(child.id) !== child || !this.ownsNow() || child.cancelled || child.status === "done" || child.openedBy !== by.id || child.watchedBy !== by.id)
-            return { ...made, started: false, launchState: statusLineMod().launchState(child, this.events(child.id)), note: error };
-          if (child.role === "sub") this.recoverPressureWatcher(child, "could not start");
-          this.update(child, { launchError: error, status: "review", interrupted: true, held: undefined }, undefined, true);
-          return { ...made, started: false, launchState: "failed", launchError: error, error: `Launch failed: ${error}. Retry or cancel ${child.id}; it has no completion credit.` };
-        }
-        return { ...made, started: true, launchState: this.isStarting(child.id) && !child.sessionId ? "requested" : statusLineMod().launchState(child, this.events(child.id)) };
-      }
+      case "new-task": return this.newTask(req, by);
+      case "run-plan": return this.runPlanRequest(req, by);
+      case "add": return this.handleAddRequest(req, by, pendingRoot, addHash, refusal);
+      case "integrate": case "done": return this.handleDoneIntegrateRequest(req, by, target!);
+      case "ready": return this.handleReadyRequest(req, by);
       case "send": {
-        if (by.metaLord) {
-          if (this.completing.has(target!.id) || this.metaLordFinishing.has(target!.id)) {
-            return { error: `send: Finish is already running on ${target!.id}; wait for it to complete.` };
-          }
-          return this.queueMetaLordContinuation(target!, req.text!, req.nonce, by.id, req.session);
-        }
-        // CORE-GOV-01: only the target's holder reopens it; anyone else's message waits in its inbox and leaves Done and delivery as they are.
         if (orchestratorMod().isOwn(by, target!, this.tasks)) {
           this.invalidateDelivery(target!);
           this.update(target!, { followUps: (target!.followUps ?? 0) + 1, deliveryReady: undefined, reported: undefined });
@@ -12843,96 +13489,28 @@ export class Board implements vscode.Disposable {
         return { ok: true, queued: true, note: `High-priority message queued for ${target!.id}. Its session can receive it during this turn.` };
       }
       case "receive": return { ok: true, messages: this.receiveMessages(by.id) };
+      case "chat-post": {
+        const { message, injected } = this.postChat({ from: by.id, fromTitle: by.title, targets: req.targets, priority: !!req.priority, text: req.text! });
+        return {
+          ok: true, id: message.id, injected,
+          note: injected.length
+            ? `Posted to chat board and priority-injected into ${injected.join(", ")}.`
+            : `Posted to chat board${Array.isArray(message.to) ? ` for ${message.to.join(", ")}` : " (all)"}.`,
+        };
+      }
       case "screen": {
         const shot = this.terminalScreen(by, target!, req.lines ?? 60);
-        if (!shot) return { error: `Card ${target!.id} has no card terminal${target!.cardTerminal || target!.provider === "grok" || target!.provider === "antigravity" ? " yet; start or resume it first" : " (it was not started with Card terminal)"}` };
-        return { ok: true, ...shot };
+        return shot ? { ok: true, ...shot } : { error: `Card ${target!.id} has no card terminal${target!.cardTerminal || isAcp(target!.provider) ? " yet; start or resume it first" : " (it was not started with Card terminal)"}` };
       }
-      case "type": {
-        const why = await this.terminalType(by, target!, { text: req.text, keys: req.keys, enter: req.enter, override: req.override });
-        return why ? { error: why } : { ok: true, note: `typed into ${target!.id}` };
-      }
+      case "type": { const err = await this.terminalType(by, target!, { text: req.text, keys: req.keys, enter: req.enter, override: req.override }); return err ? { error: err } : { ok: true, note: `typed into ${target!.id}` }; }
       case "stop": await this.stop(target!, true); return { ok: true };
       case "resume": return this.restartCard(target!);
-      case "integrate": case "done": {
-        if (by.metaLord && req.op === "done") {
-          if (target!.openedBy && target!.openedBy !== by.id) return { error: "The card's opener must accept its work. Park it as ready once its result is verified." };
-          if (this.completing.has(target!.id) || this.metaLordFinishing.has(target!.id)) {
-            return { error: `done: Finish is already running on ${target!.id}; wait for it to complete.` };
-          }
-          const problem = await this.metaLordCompletionProblem(target!, this.metaLordCompletionKey(target!), req);
-          if (problem) return { error: problem };
-        }
-        if (req.op === "integrate" && orchestratorMod().governedRootOf(by, this.tasks)) {
-          try { return await this.integrate(target!, by.id); } catch (e) { return { error: e instanceof Error ? e.message : String(e) }; }
-        }
-        if (req.op === "integrate" && target!.status === "done" && target!.integrated?.into === by.id)
-          return { ok: true, integrated: target!.integrated, note: `Already integrated ${target!.integrated.head} into ${target!.integrated.branch}.` };
-        if (target!.planStep && (target!.workflow?.outcome !== "accepted" || !target!.integrated)) return { error: "A governed plan step needs an accepted result and governed integration before Done." };
-        // Git checks below yield. Capture their subject before the first await, then reauthorize immediately before Done.
-        const root = orchestratorMod().runRoot(by, this.tasks) ?? by;
-        const approval = JSON.stringify(root.approved ?? null), policy = JSON.stringify(root.runPolicy ?? null), paused = root.paused, callerRole = by.role, callerBranch = by.branch;
-        const acceptance = () => JSON.stringify({ checks: target!.checks, completion: target!.completion, branch: target!.branch,
-          worktree: target!.worktree, sessionId: target!.sessionId, account: target!.account, provider: target!.provider,
-          openedBy: target!.openedBy, watchedBy: target!.watchedBy, lastEvent: this.events(target!.id).at(-1),
-          judge: target!.judge, judged: target!.judged, judgedRevision: target!.judgedRevision, stepHold: target!.stepHold });
-        const checked = acceptance();
-        if (!by.metaLord && !this.everReady(target!)) return { error: "Not started: cancel this card instead of marking it Done." };
-        // Phase 3: a governed card is accepted against its submission, which must still be its worktree's clean HEAD.
-        if (orchestratorMod().governedRootOf(target!, this.tasks)) { const stale = await this.submissionStale(target!); if (stale) return { error: stale }; }
-        if (target!.judge && (!target!.worktree || !await gitMod().isClean(target!.worktree) || await gitMod().git(target!.worktree, ["rev-parse", "HEAD"]) !== target!.judgedRevision)) return { error: "The card changed after judgment; judge it again." };
-        if (target!.orchestrator && !target!.deliveryReady) return { error: "The coordinator must declare ready before Done." };
-        if (target!.completion?.commands.length && target!.checks?.status !== "complete") return { error: "Acceptance checks have not passed." };
-        const reviewerChild = this.isPlanStep(target!, by) || (!!by.planRun?.mayOpen && target!.openedBy === by.id && !target!.role);
-        const openerMustVerifyLanding = !!target!.openedBy && !!target!.branch && !orchestratorMod().governedRootOf(target!, this.tasks);
-        if (reviewerChild && (!root.approved || root.paused || root.cancelled || root.status === "done" || target!.controller))
-          return { error: "Accept the step from its active, approved run after its controller is available." };
-        if ((reviewerChild || openerMustVerifyLanding || req.op === "integrate") && target!.completion?.commands.length &&
-            (target!.stepHold || target!.checks?.clean === false || !await this.matchesCheckedRevision(target!)))
-          return { error: "The step no longer matches its checked revision. Review it and run the checks again before marking it Done." };
-        if (reviewerChild && target!.stepHold) return { error: target!.stepHold };
-        const verify = () => {
-          this.mustOwnActive();
-          if (this.get(by.id) !== by || this.get(target!.id) !== target || this.get(root.id) !== root || (orchestratorMod().runRoot(by, this.tasks) ?? by) !== root ||
-            root.paused !== paused || JSON.stringify(root.approved ?? null) !== approval || JSON.stringify(root.runPolicy ?? null) !== policy ||
-            by.role !== callerRole || by.branch !== callerBranch || acceptance() !== checked)
-            return "The card or run changed while checking completion. Review it and try again.";
-          return this.refusalOf(req, true);
-        };
-        const changed = verify();
-        if (changed) return { error: changed };
-        let receipt: Task["integrated"];
-        if (req.op === "integrate" || openerMustVerifyLanding || (reviewerChild && !orchestratorMod().governedRootOf(target!, this.tasks))) {
-          try { receipt = await this.acceptRunBranch(target!, by, req, verify); }
-          catch (e) { return { error: e instanceof Error ? e.message : String(e) }; }
-          const stale = verify();
-          if (stale) return { error: stale };
-        }
-        this.update(target!, { status: "done", ...(receipt ? { integrated: receipt } : {}) });
-        if (by.metaLord) {
-          this.clearQueuedMetaLordWatch(target!.id);
-          metalordMod().appendMetaLordLog(this.dir, { at: new Date().toISOString(), cardId: target!.id, cardTitle: target!.title, kind: "action", summary: "Marked Done after checking completion", detail: this.metaLordOutcomeReceipt(target!, req) });
-        }
-        { const plan = orchestratorMod().masterOf(target!, this.tasks); if (plan?.planRun) this.queueScribeMilestone(plan); }
-        if (target!.openedBy === by.id || target!.watchedBy === by.id) void this.closeAccepted(target!, by).catch((e) => console.error("Entomatical: close accepted", e));
-        return receipt ? { ok: true, integrated: receipt, note: `Integrated ${receipt.head} into ${receipt.branch} at ${receipt.after}.` } : { ok: true };
-      }
-      case "cancel": {
-        await this.cancelCard(target!);
-        if (by.metaLord) {
-          this.clearQueuedMetaLordWatch(target!.id);
-          metalordMod().appendMetaLordLog(this.dir, { at: new Date().toISOString(), cardId: target!.id, cardTitle: target!.title, kind: "action", summary: `Cancelled ${target!.id}` });
-        }
-        return { ok: true, note: "Cancelled; preserved without completion credit." };
-      }
+      case "cancel": await this.cancelCard(target!); return { ok: true, note: "Cancelled; preserved without completion credit." + this.openSubtaskNote(target!) };
       case "adopt": {
         const { live } = this.moveCards(by, [target!], { via: "adopt", by: by.id, countOpened: true, continueWork: true });
         return { ok: true, note: `Adopted ${target!.id} under ${by.id}; existing work and session preserved.${live ? " Live sessions keep their current permission mode until restarted." : ""}` };
       }
-      case "claim": {
-        this.moveCards(by, [target!], { via: "claim", by: by.id, reason: req.reason });
-        return { ok: true, note: `Claimed ${target!.id}: you control it now (stop, resume, done, cancel, send, show). Its branch, worktree and checks are unchanged; review and merge it as your brief says, or cancel it.` };
-      }
+      case "claim": this.moveCards(by, [target!], { via: "claim", by: by.id, reason: req.reason }); return { ok: true, note: `Claimed ${target!.id}: you control it now (stop, resume, done, cancel, send, show). Its branch, worktree and checks are unchanged; review and merge it as your brief says, or cancel it.` };
       case "claim-tree": {
         const plan = orchestratorMod().claimTree(by, target!, this.tasks, this.rightsContext(req));
         if ("error" in plan) return { error: plan.error };
@@ -12941,81 +13519,34 @@ export class Board implements vscode.Disposable {
           note: `Claimed ${plan.moved.length} card${plan.moved.length === 1 ? "" : "s"} of ${target!.id}'s run: ${plan.moved.join(", ")}.${plan.live.length ? ` Live, left alone: ${plan.live.join(", ")}.` : ""}${plan.waiting.length ? ` Left with a live card or held: ${plan.waiting.join(", ")}.` : ""} ${target!.id} itself stays with the user.` };
       }
       case "request-takeover": return this.requestTakeover(by, target!, req.reason!);
-      case "transfer": case "handoff": { // validateRequest reads the old name "handoff" as transfer
-        const to = this.get(req.to)!;
-        const cards = req.self ? orchestratorMod().heldBy(by, this.tasks).filter((t) => t.id !== to.id) : [target!];
+      case "transfer": case "handoff": {
+        const to = this.get(req.to)!, cards = req.self ? orchestratorMod().heldBy(by, this.tasks).filter((t) => t.id !== to.id) : [target!];
         this.moveCards(to, cards, { via: "transfer", by: by.id, reason: req.reason, op: "transfer" });
         this.queueNotice(to.id, `transfer:${by.id}:${req.nonce}`, `Transfer: card ${by.id} (${by.title}) gave you ${cards.map((c) => `${c.id} (${c.title})`).join(", ")}${req.reason ? `: ${req.reason}` : ""}. You control ${cards.length === 1 ? "it" : "them"} now: review, merge or cancel as your brief says.`);
         this.deliverNotices(to.id);
         return { ok: true, note: `Handed ${cards.map((c) => c.id).join(", ")} to ${to.id}.` };
       }
       case "rebind": {
-        const session = req.session!;
-        const bind = (card: Task) => {
-          this.unconfirmedHeadless.delete(card.id); // an explicit external controller wins over a launch still reporting in
-          this.update(card, { controller: { sessionId: session, at: new Date().toISOString(), mode: "external" } });
-        };
-        const previous = orchestratorMod().boundSession(by);
-        const own = orchestratorMod().ownRuntimeSession(by);
+        const session = req.session!, previous = orchestratorMod().boundSession(by), own = orchestratorMod().ownRuntimeSession(by);
+        const bind = (card: Task) => { this.unconfirmedHeadless.delete(card.id); this.update(card, { controller: { sessionId: session, at: new Date().toISOString(), mode: "external" } }); };
         if (session === previous) {
-          if (by.openedBy && session === own) {
-            this.unconfirmedHeadless.delete(by.id);
-            return { ok: true, note: "Already bound to this card's own session." };
-          }
+          if (by.openedBy && session === own) { this.unconfirmedHeadless.delete(by.id); return { ok: true, note: "Already bound to this card's own session." }; }
           bind(by);
           return { ok: true, note: "External controller bound. Use receive or wait to collect notices; the original runtime session was preserved." };
         }
-        // Security audit 2026-11-22 lead 1: ENTOMATICAL_TASK alone must not hand a card to any session; the user allows it on the board.
         const waiting = { error: "Waiting for the user to allow this on the board. Once they allow it this session is bound; do not run rebind again." };
-        const key = by.id;
-        if (this.pendingRebinds.has(key)) return waiting;
-        this.pendingRebinds.add(key);
-        void this.confirmRebind(by, session).then((ok) => {
-          const card = this.get(by.id);
-          if (ok && card === by && this.isOwner() && orchestratorMod().boundSession(card) === previous && !this.refusalOf(req, true)) bind(card);
-        }, () => undefined).finally(() => this.pendingRebinds.delete(key)).catch((e) => console.error("Entomatical: rebind", e));
+        if (!this.pendingRebinds.has(by.id)) {
+          this.pendingRebinds.add(by.id);
+          void this.confirmRebind(by, session).then((ok) => {
+            const card = this.get(by.id);
+            if (ok && card === by && this.isOwner() && orchestratorMod().boundSession(card) === previous && !this.refusalOf(req, true)) bind(card);
+          }, () => undefined).finally(() => this.pendingRebinds.delete(by.id)).catch((e) => console.error("Entomatical: rebind", e));
+        }
         return waiting;
       }
-      case "ready": {
-        const root = orchestratorMod().runRoot(by, this.tasks) ?? by;
-        const approval = JSON.stringify(root.approved ?? null), policy = JSON.stringify(root.runPolicy ?? null);
-        const controller = JSON.stringify(by.controller ?? null), callerRole = by.role, callerBranch = by.branch;
-        const children = () => JSON.stringify(orchestratorMod().runCards(by.id, this.tasks).filter((t) => t.role !== "judge" && t.role !== "scribe").map((t) => ({
-          id: t.id, status: t.status, cancelled: t.cancelled, openedBy: t.openedBy, watchedBy: t.watchedBy, sessionId: t.sessionId,
-          branch: t.branch, worktree: t.worktree, checks: t.checks, completion: t.completion, judge: t.judge, judged: t.judged,
-          judgedRevision: t.judgedRevision, stepHold: t.stepHold, lastEvent: this.events(t.id).at(-1),
-        })));
-        const reviewed = children();
-        const authorized = () => this.get(by.id) === by && this.get(root.id) === root && (orchestratorMod().runRoot(by, this.tasks) ?? by) === root && !root.paused &&
-          JSON.stringify(root.approved ?? null) === approval && JSON.stringify(root.runPolicy ?? null) === policy && JSON.stringify(by.controller ?? null) === controller &&
-          by.role === callerRole && by.branch === callerBranch && children() === reviewed && !this.refusalOf(req, true) &&
-          !orchestratorMod().runCards(by.id, this.tasks).some((t) => (t.role === "judge" || t.role === "scribe") && !t.cancelled && t.status !== "done" &&
-            (t.judging || t.scribe?.active || t.stepHold));
-        const standing = orchestratorMod().runCards(by.id, this.tasks);
-        if (standing.some((t) => t.role === "scribe" && !t.cancelled && t.status !== "done" && (t.scribe?.active || t.stepHold))) return { error: "The standing scribe has an unfinished milestone or needs review." };
-        if (standing.some((t) => t.role === "judge" && !t.cancelled && t.status !== "done" && (t.judging || t.stepHold))) return { error: "The standing judge has an unfinished assignment or needs review." };
-        if (!authorized()) return { error: "The run is paused or no longer authorized to finish." };
-        if (by.pressureWatchersBlocked?.length && !await this.resolvePressureWatchers(by)) return { error: "A stopped watcher may contain unmerged work. Reconcile its branch and worktree before declaring this run ready." };
-        if (!authorized()) return { error: "The card or run changed while checking readiness. Review it and try again." };
-        if (by.planRun) { const reason = await this.finishStandingRoles(by, authorized); if (reason) return { error: reason }; }
-        this.mustOwnActive();
-        if (!authorized() || by.pressureWatchersBlocked?.length || (by.planRun && orchestratorMod().runCards(by.id, this.tasks).some((t) => (t.role === "judge" || t.role === "scribe") && !t.cancelled && t.status !== "done")))
-          return { error: "The card or run changed while checking readiness. Review it and try again." };
-        const deliveryProblem = this.checks.deliveryProblem(by, true);
-        if (deliveryProblem) {
-          if (by.deliveryReady) this.update(by, { deliveryReady: undefined, reported: undefined });
-          return { error: deliveryProblem };
-        }
-        this.update(by, { deliveryReady: true });
-        if (by.status === "review") this.checks.start(by);
-        this.maybeFinished(by);
-        return { ok: true, note: "Delivery ready; final acceptance runs when this turn ends." };
-      }
       case "note": this.runEvents.fire({ kind: "note", master: orchestratorMod().masterOf(by, this.tasks) ?? by, task: by, text: req.text }); return { ok: true };
-      // F87: a finished turn, as a Claude card's Stop: Review, not Interrupted. Enter typed in the terminal moves it back (turnTyped).
       case "turn-done": this.update(by, { status: "review" }); return { ok: true, note: `Card ${by.id} is in Review until the next prompt.` };
       case "submit": return this.submit(by, req);
-      // Phase 4: a coordinator or root integrates a child it opened into its own branch; readiness is the same one the board shows the user.
       case "council": return this.councilRequest(by, req);
       case "readiness": { const t = target ?? by; return { ok: true, readiness: await this.readiness(t, t.governed || !orchestratorMod().governedRootOf(t, this.tasks) ? "target" : "integrate", undefined, by.id) }; }
       case "plan": {
@@ -13033,29 +13564,14 @@ export class Board implements vscode.Disposable {
           this.update(by, { plan: { at: new Date().toISOString(), ...summary }, approved: root.approved, deliveryReady: undefined });
           return { ok: true, note: `${summary.steps} steps; covered by root ${root.id}'s approval.` };
         }
-        const plan = { at: new Date().toISOString(), ...summary, digest: crypto.createHash("sha256").update(bytes).digest("hex"), text,
+        const plan = { at: new Date().toISOString(), ...summary, digest: sha256(bytes), text,
           caps: orchestratorMod().capsFrom({ ...by.orchestrator!.caps, ...req.caps }), policy: req.policy ?? by.runPolicy ?? { allow: [], deny: [], noSync: true } };
         this.update(by, { plan: { ...plan, preview: this.planPreviewId(plan) }, approved: undefined, deliveryReady: undefined, ...(by.status === "review" ? { status: "needs-input" as Status } : {}) });
         return { ok: true, note: `${summary.steps} steps, about ${summary.points} pp; waiting for the user's approval` };
       }
-      case "discard":
-        if (by.metaLord) {
-          if (this.completing.has(target!.id) || this.metaLordFinishing.has(target!.id)) {
-            return { error: `discard: Finish is already running on ${target!.id}; wait for it to complete.` };
-          }
-          if (!this.uiAction) return { error: "Open the card to confirm discarding its worktree and branch." };
-          const result = await this.uiAction({ type: "discard", id: target!.id, askedBy: { id: by.id, title: by.title } });
-          if ("ok" in result) metalordMod().appendMetaLordLog(this.dir, { at: new Date().toISOString(), cardId: target!.id, cardTitle: target!.title, kind: "action", summary: "Requested confirmation to discard the worktree and branch" });
-          return result;
-        }
-        // A separate process can write after any cleanliness check; preserve the worktree for the user's review.
-        return { error: "Automatic discard is unavailable. Ask the user to review this task and use Discard manually." };
+      case "discard": return { error: "Automatic discard is unavailable. Ask the user to review this task and use Discard manually." };
       case "switch": {
-        // The F41 path (switchAccount), then the card's next run: a resume of the same conversation, or a new session in the same worktree.
-        const had = !!target!.sessionId;
-        // F41: only the user's Switch account on the board ends a card's background sessions, after its confirmation. This request ends
-        // no session (it is refused while the card runs), so they stay on the old account, and the caller is told how many.
-        const stay = this.backgroundToMove(target!, req.account!, false).length;
+        const had = !!target!.sessionId, stay = this.backgroundToMove(target!, req.account!, false).length;
         const left = stay ? `; ${stay} background session${stay === 1 ? "" : "s"} it started stayed on ${target!.account ?? "the old account"} (Switch account on the board moves them)` : "";
         const next = this.switchAccount(target!, req.account!);
         this.update(target!, { switchedTo: target!.account, waitsForReset: undefined });
@@ -13064,120 +13580,31 @@ export class Board implements vscode.Disposable {
         return { ok: true, note: `moved to ${target!.account} and ${next === "start" ? "started in a new session in the same worktree" : "resumed"}${left}` };
       }
       case "finish": {
-        // `finish <id>`: another card, and only when its work has landed (finishLanded).
-        if (target) {
-          if (by.metaLord) {
-            const cfg = this.metaLordConfig();
-            if (!cfg.autoFinish) return { error: "Auto-Finish is disabled in Meta Lord Parameters." };
-            if (this.completing.has(target.id) || this.lifecycleLocks.has(target.id) || this.metaLordFinishing.has(target.id)) return { error: `Finish is already running on ${target.id}.` };
-            if (orchestratorMod().governedRootOf(target, this.tasks) && !cfg.includeGoverned) {
-              return { error: `Card ${target.id} belongs to a governed run and Include Governed is off.` };
-            }
-            const key = this.metaLordCompletionKey(target);
-            const problem = await this.metaLordCompletionProblem(target, key, req);
-            if (problem) return { error: problem };
-            if (this.completing.has(target.id) || this.lifecycleLocks.has(target.id) || this.metaLordFinishing.has(target.id)) return { error: "Another card operation started while checking completion." };
-            this.enqueueMetaLordFinish(target, req, key);
-            return { ok: true, note: `Queued Finish for ${target.title}. Its turn and permissions are checked again before closing it.` };
-          }
-          try { return await this.finishLanded(target, req); } catch (e) { return { error: e instanceof Error ? e.message : String(e) }; }
-        }
-        // "Try fixing it" (the user, 4 December 2026): the card fixed what stopped his Finish; at its Stop his Finish runs again (finishRetry).
-        if (by.finishFix && !by.finishFix.auto) {
-          this.update(by, { finishFix: { ...by.finishFix, asked: new Date().toISOString() } });
-          if (by.status === "review") this.runEvents.fire({ kind: "finishRetry", master: by, task: by }); // no Stop is coming: the turn already ended
+        if (target) { try { return await this.finishLanded(target, req); } catch (e) { return { error: errMsg(e) }; } }
+        if (by.finishFix && !by.finishFix.auto && !by.finishFix.manual) {
+          this.update(by, { finishFix: { ...by.finishFix, asked: new Date().toISOString(), settled: undefined } });
+          if (by.status === "review") this.runEvents.fire({ kind: "finishRetry", master: by, task: by });
           return { ok: true, note: "When this turn ends the board runs the user's Finish again, with no dialog: it commits what is left, merges, pushes and removes this worktree. If it stops again, the user is told. End your turn now." };
         }
-        // At the master's Stop, autoFinish commits/merges all settled child cards and the master, runs any checks, pushes and cleans up.
         const problem = this.checks.deliveryProblem(by);
         if (problem) return { error: problem };
         this.update(by, { finishAsked: { at: new Date().toISOString() }, deliveryReady: true });
-        if (by.status === "review") this.finishAtStop(by); // no Stop is coming: the turn already ended (an external controller)
+        if (by.status === "review") this.finishAtStop(by);
         return { ok: true, note: "When this turn ends the board commits and merges all settled child cards into your branch, runs any acceptance checks, pushes and cleans up the run." };
       }
-      case "read": {
-        const { packet, text } = await this.buildCardReadPacket(target!, req.turns);
-        return { ok: true, packet, text };
-      }
-      case "elrond": {
-        const cfg = this.metaLordConfig();
-        if (cfg.councilEnabled === false) return { error: "Council consultation is off in Meta Lord settings." };
-        const members = this.resolveElrondMembers(cfg);
-        const { text } = await this.buildCardReadPacket(target!, 6);
-        const elrond = await metalordMod().conveneElrond({
-          boardDir: this.dir,
-          cardId: target!.id,
-          cardTitle: target!.title,
-          question: req.question!,
-          draft: req.draft,
-          packetText: text,
-          members,
-          resolveAccount: (m) => {
-            const acct = this.resolveAccount(m.account, m.model, m.provider);
-            return acct ? { name: acct.name, provider: acct.provider, configDir: acct.configDir } : undefined;
-          },
-          resolvedSeat: (m) => this.resolveElrondSeat(m),
-        });
-        return { ok: true, elrond };
-      }
-      case "park": {
-        if (this.completing.has(target!.id) || this.metaLordFinishing.has(target!.id)) {
-          return { error: `park: Finish is already running on ${target!.id}; wait for it to complete.` };
-        }
-        const note = req.note?.trim();
-        if (!note) return { error: "park needs a note naming the completed work, decision or provider problem." };
-        if (!req.parkReason && this.metaLordClosingQuestion(target!)) return { error: "The worker ended with a question. Answer in-scope work first, or specify the park reason and what requires it." };
-        const reason = req.parkReason ?? (target!.merged || /^verified\s+complete\b/i.test(note) ? "ready" : "needs-human");
-        if (reason === "ready") {
-          const problem = await this.metaLordCompletionProblem(target!, this.metaLordCompletionKey(target!), req);
-          if (problem) return { error: problem };
-        }
-        if (target!.status !== "review" && target!.status !== "needs-input") return { error: "Only a settled card can be parked." };
-        if (target!.finishFix?.raised) this.endFinishFix(target!);
-        const key = orchestratorMod().settleKey(this.statusOf(target!));
-        const prev = target!.metaLordState ?? { rounds: 0 };
-        const wasWaiting = !!prev.parkedKey && (!prev.parkReason || prev.parkReason === "needs-human");
-        this.clearQueuedMetaLordWatch(target!.id);
-        this.update(target!, { metaLordState: { ...prev, parkedKey: key, parkReason: reason, parkProgress: reason === "provider-blocked" ? this.metaLordRetryKey(target!) : undefined, outcomeEvidence: reason === "ready" ? req.outcomeEvidence : undefined, lastNote: note, lastAt: new Date().toISOString() } });
-        if (req.testsSkipped) this.noteMetaLordDeferredTest(target!, req.testsSkipped);
-        metalordMod().appendMetaLordLog(this.dir, {
-          at: new Date().toISOString(),
-          cardId: target!.id,
-          cardTitle: target!.title,
-          kind: "park",
-          parkReason: reason,
-          detail: req.outcomeEvidence,
-          round: prev.rounds,
-          summary: req.testsSkipped ? `${note} (tests skipped: ${req.testsSkipped})` : note,
-        });
-        // the user, 8 December 2026: a parked card waits on him, so say so in a popup with a way to open it.
-        // Only toast on the first park transition (not when re-parking during active user chat or already-complete cards).
-        if (!wasWaiting && reason === "needs-human") {
-          const parkedId = target!.id;
-          void vscode.window.showInformationMessage(`Meta Lord: "${target!.title}" is waiting on you. ${note}`, "Open card")
-            .then((pick) => { if (pick) this.cardFocus.fire({ id: parkedId, focus: false }); });
-        }
-        return { ok: true, note: `Parked ${target!.id}: ${note}` };
-      }
-      // F188: a card that is not Meta Lord answers as itself (refusal() checked its rights) and writes no Meta Lord log line.
+      case "read": { const { packet, text } = await this.buildCardReadPacket(target!, req.turns); return { ok: true, packet, text }; }
       case "approve": {
-        const card = by.metaLord ? undefined : `Card ${by.id} (${by.title})`;
+        const card = `Card ${by.id} (${by.title})`;
         if (target!.plan && !target!.approved && target!.plan.preview) {
-          await this.approvePlan(target!, { preview: target!.plan.preview, ...(card ? { by: card } : {}) });
-          if (card) { try { this.noteEvent(target!.id, "PlanApproved", `Plan approved by ${card}`); } catch { /* the event is a record, never a blocker */ } }
-          else metalordMod().appendMetaLordLog(this.dir, { at: new Date().toISOString(), cardId: target!.id, cardTitle: target!.title, kind: "action", summary: `Approved plan for ${target!.id}` });
+          const fromMetaLord = metalordAnswerMod().metaLordTurnRefusal("approve", this.prompts(by, 0).map((p) => p.text));
+          if (fromMetaLord) return { error: fromMetaLord };
+          await this.approvePlan(target!, { preview: target!.plan.preview, by: card });
+          try { this.noteEvent(target!.id, "PlanApproved", `Plan approved by ${card}`); } catch { /* the event is a record */ }
           return { ok: true, note: `Approved plan for ${target!.id}.` };
         }
-        const note = this.approveTakeover(target!.id, target!.takeoverAsk, card ?? "Meta Lord");
-        if (!card) metalordMod().appendMetaLordLog(this.dir, { at: new Date().toISOString(), cardId: target!.id, cardTitle: target!.title, kind: "action", summary: note });
-        return { ok: true, note };
+        return { ok: true, note: this.approveTakeover(target!.id, target!.takeoverAsk, card) };
       }
-      case "deny": {
-        const card = by.metaLord ? undefined : `Card ${by.id} (${by.title})`;
-        const note = this.denyTakeover(target!.id, target!.takeoverAsk, card ?? "Meta Lord");
-        if (!card) metalordMod().appendMetaLordLog(this.dir, { at: new Date().toISOString(), cardId: target!.id, cardTitle: target!.title, kind: "action", summary: note });
-        return { ok: true, note };
-      }
+      case "deny": return { ok: true, note: this.denyTakeover(target!.id, target!.takeoverAsk, `Card ${by.id} (${by.title})`) };
     }
   }
 
@@ -13231,7 +13658,7 @@ export class Board implements vscode.Disposable {
         if (live.has(t.id)) anyLive = true;
         Object.assign(t, { runPolicy: root.runPolicy, updatedAt: at,
           // the user, 8 December 2026: a Claude or Codex card continues in its card terminal (managedRoute), a Grok or Antigravity one headless.
-          ...((granted) => !live.has(t.id) ? { ...managedRoute(t.provider), permission: granted, pendingPermission: undefined } : { pendingPermission: granted })(inheritedPermission(to, t.provider === "grok" || t.provider === "antigravity")),
+          ...((granted) => !live.has(t.id) ? { ...managedRoute(t.provider), permission: granted, pendingPermission: undefined } : { pendingPermission: granted })(inheritedPermission(to, isAcp(t.provider))),
           ...(t.orchestrator ? { orchestrator: { ...t.orchestrator, root: root.id, caps: root.orchestrator?.caps ?? t.orchestrator.caps }, approved: root.approved } : {}) });
       }
       if (watcher && watcher !== to.id) pendingMoves.push({ watcher, deleteKey: top.id, to: to.id, key: top.id, text: "" });
@@ -13254,23 +13681,20 @@ export class Board implements vscode.Disposable {
     if (pendingMoves.length) {
       this.loadNotifications();
       let notifChanged = false;
+      const putNotice = (toId: string, k: string, txt: string) => {
+        const dst = this.pendingNotices.get(toId) ?? new Map<string, string>();
+        dst.set(k, txt);
+        this.pendingNotices.set(toId, dst);
+        notifChanged = true;
+      };
       for (const m of pendingMoves) {
         if (m.watcher && m.deleteKey) {
           const box = this.pendingNotices.get(m.watcher), held = box?.get(m.deleteKey);
-          if (held) {
-            box!.delete(m.deleteKey);
-            if (!box!.size) this.pendingNotices.delete(m.watcher);
-            const dst = this.pendingNotices.get(m.to) ?? new Map<string, string>();
-            dst.set(m.key, held);
-            this.pendingNotices.set(m.to, dst);
-            notifChanged = true;
-          }
-        } else {
-          const dst = this.pendingNotices.get(m.to) ?? new Map<string, string>();
-          dst.set(m.key, m.text);
-          this.pendingNotices.set(m.to, dst);
-          notifChanged = true;
-        }
+          if (!held) continue;
+          box!.delete(m.deleteKey);
+          if (!box!.size) this.pendingNotices.delete(m.watcher);
+          putNotice(m.to, m.key, held);
+        } else putNotice(m.to, m.key, m.text);
       }
       if (notifChanged) this.saveNotifications();
     }
@@ -13350,14 +13774,13 @@ export class Board implements vscode.Disposable {
     try {
       if (!task.sessionId && hidden) await this.startManaged(task);
       else if (hidden) await this.followUpManaged(task, orchestratorMod().INTERRUPTED_NUDGE);
-      else if ((task.provider === "antigravity" || task.provider === "grok") && task.cardTerminalStarted) await this.startCardTerminal(task, true);
-      else if ((task.provider === "antigravity" || task.provider === "grok") && task.providerPanel) await this.openProviderPanel(task);
-      // F153: board.js start on a card that never started starts it in a terminal, as Start does where there is no panel.
-      else if (operator && !task.sessionId && task.provider !== "grok" && task.provider !== "antigravity") await this.start(task);
-      else await this.resume(task, operator ? "Resume." : undefined);
+      else if (isAcp(task.provider) && task.cardTerminalStarted) await this.startCardTerminal(task, true, undefined, undefined, this.shouldPreserveFocus());
+      else if (isAcp(task.provider) && task.providerPanel) await this.openProviderPanel(task);
+      else if (operator && !task.sessionId && !isAcp(task.provider)) await this.start(task);
+      else await this.resume(task, operator ? "Resume." : undefined, undefined, this.shouldPreserveFocus());
       return { ok: true };
     } catch (e) {
-      const error = e instanceof Error ? e.message : String(e);
+      const error = errMsg(e);
       if (this.isOwner() && this.get(task.id) === task && !task.cancelled && !task.discarded && task.status === status && task.sessionId === sessionId &&
           task.terminalLaunch === terminalLaunch && !this.hasProcess(task) && this.headlessStartedAt.get(task.id) === dispatchedAt && this.events(task.id).length === events &&
           task.stepHold === stepHold && task.openedBy === openedBy && task.watchedBy === watchedBy && task.transfers === transfers && task.controller === controller)
@@ -13387,7 +13810,13 @@ export class Board implements vscode.Disposable {
           await this.promptIdlePanel(task, this.queuedMetaLordMessages(task.id).texts.length ? undefined : "Resume.");
           return { ok: true, note: `Resumed ${id} in its Claude panel tab.` };
         }
-        if (live()) return { error: "busy: it is running" };
+        if (this.idleBackground(task)) {
+          try { await this.endBackgroundToResume(task); } catch (e) { return { error: errMsg(e) }; }
+        } else {
+          const bgRefusal = this.backgroundRefusal(task);
+          if (bgRefusal) return { error: bgRefusal };
+          if (live()) return { error: "busy: it is running" };
+        }
         const result = await this.restartCard(task, true);
         return "error" in result ? result : { ...result, note: `Resumed ${id}.` };
       }
@@ -13400,14 +13829,17 @@ export class Board implements vscode.Disposable {
       case "cancel":
         if (live()) return { error: "Stop the card before cancelling it." };
         await this.cancelCard(task);
-        return { ok: true, note: "Cancelled; preserved without completion credit." };
+        return { ok: true, note: "Cancelled; preserved without completion credit." + this.openSubtaskNote(task) };
       case "send":
         if (task.providerPanel && !task.cardTerminalStarted) await this.sendToProviderPanel(task, text!);
-        else if (task.provider === "grok" || task.provider === "antigravity") await this.followUpManaged(task, text!);
+        else if (this.terminal(task) || this.panelControlsCard(task)) await this.send(task, text!);
+        else if (isAcp(task.provider) && this.isManaged(task)) await this.followUpManaged(task, text!);
+        else if (isAcp(task.provider) && await this.pasteCardTerminal(task, text!, { requireTakesInput: true })) {
+          this.appendHookEvent(task.id, "UserPromptSubmit", { source: "card-terminal", prompt: text! }, true);
+          this.update(task, { status: "running", interrupted: undefined, repeatStop: undefined });
+        } else if (isAcp(task.provider) && task.cardTerminalStarted && !this.live().includes(task.id)) await this.startCardTerminal(task, true, text!);
         else await this.send(task, text!);
         this.recordDeveloperFollowUp(task, text!);
-        if (task.metaLord || ((task.metaLordDelivery || task.metaLordState) && this.metaLordConfig().enabled))
-          this.recordMetaLordUserInstruction(task, text!, "operator-send");
         return { ok: true, note: `Sent to ${id}.` };
       case "transfer": { // validateOperatorRequest reads the old name "handoff" as transfer
         const dest = this.get(to);
@@ -13490,7 +13922,6 @@ export class Board implements vscode.Disposable {
   private async deliver(task: Task, text: string, newWork = false, legacyIncluded = false): Promise<boolean> {
     if (!this.canDeliver(task)) return false;
     text = this.codexAttachments(task, text);
-    if (task.metaLord && this.taskLimit(task)) this.failoverMetaLordBrain(task);
     if (this.idlePanelSession(task) && this.metaLordDeliverClosed) {
       if (await this.promptIdlePanel(task, text, legacyIncluded)) return true;
     }
@@ -13498,25 +13929,13 @@ export class Board implements vscode.Disposable {
       await this.send(task, text, newWork);
       return true;
     }
-    if (this.cardTerminals.has(task.id)) {
-      const clean = text.replace(/\u001b/g, "");
-      this.cardTerminals.write(task.id, clean.includes("\n") ? `\u001b[200~${clean}\u001b[201~` : clean);
-      await sleep(200);
-      if (!this.cardTerminals.has(task.id)) return false;
-      this.cardTerminals.write(task.id, "\r");
-      this.turnTyped(task);
-      return true;
-    }
+    if (await this.pasteCardTerminal(task, text)) return true;
     // F132: no terminal to type into, and its session listens (board.js listen under Monitor): the same text, as a file that
     // listener prints. The gate and the new-work rule are send's.
     if (this.panelListening(task)) {
       this.gate(task);
       if (newWork) this.invalidateDelivery(task);
       this.writePanelNotice(task, text);
-      return true;
-    }
-    if (task.metaLord && !task.sessionId) {
-      await this.ensureMetaLordSessionRunning(task, text);
       return true;
     }
     if (this.isManaged(task)) {
@@ -13536,13 +13955,6 @@ export class Board implements vscode.Disposable {
     return !orchestratorMod().governedRootOf(task, this.tasks) || !this.governedWait(task);
   }
   private canDeliverIgnoringLease(task: Task): boolean {
-    if (task.metaLord) {
-      if (task.cancelled || task.status === "done") return false;
-      if (task.status !== "review" && !(!task.sessionId && task.status === "queued")) return false;
-      if (this.terminal(task) || this.cardTerminals.has(task.id) || this.panelListening(task) || this.panelControlsCard(task) || this.idlePanelSession(task)) return true;
-      if (!task.sessionId) return !this.terminal(task) && !this.codexRuns.has(task.id) && !this.isStarting(task.id);
-      return !this.terminal(task) && !this.codexRuns.has(task.id) && !this.isStarting(task.id) && (!!task.worktree || !task.adopted) && !this.external.has(task.sessionId);
-    }
     if (task.status !== "review" || task.cancelled || task.controller || task.orchestrator?.session || task.deliveryReady || task.checks?.status === "running") return false;
     if (this._cardTerminals?.has(task.id)) return this._cardTerminals.takesInput(task.id);
     if (this.terminal(task) || this.panelListening(task) || this.panelControlsCard(task)) return true;
@@ -13557,7 +13969,6 @@ export class Board implements vscode.Disposable {
   private noteSettle(t: Task, r: StatusRecord): boolean {
     const watcher = t.watchedBy ?? t.openedBy;
     if (!watcher || !orchestratorMod().isSettled(r)) return false;
-    if (this.get(watcher)?.metaLord) return false;
     if ((t.role === "judge" || t.role === "scribe") && !t.sessionId) return false;
     // The turn a recovery hold doubted has ended (it outlived the reload; seen on linux, 6 November 2026): handle its result as usual.
     if (t.stepHold === ROLE_RECOVERY_HOLD) {
@@ -13602,7 +14013,7 @@ export class Board implements vscode.Disposable {
     if (!caps || !pending || !root.approved?.pressureWatchers || root.paused || root.pressureError || root.status !== "running" || !this.orchestratorEnabled()) return [];
     const request: Request = { v: 1, op: "add", by: root.id, session: orchestratorMod().boundSession(root) ?? null, at: new Date().toISOString(), nonce: "pressure", title: "Pressure watcher", prompt: "Supervise assigned cards", account: root.account, ...orchestratorMod().watcherModel(root), permission: root.permission, mayOpen: true };
     if (this.refusalOf(request)) return [];
-    const acpRoot = root.provider === "grok" || root.provider === "antigravity", account = acpRoot ? this.resolveAccount(root.account) : undefined;
+    const acpRoot = isAcp(root.provider), account = acpRoot ? this.resolveAccount(root.account) : undefined;
     if (account && inheritedPermission(root, true) === "ask" && this.acpAskRefusal(account)) return []; // its watcher could not ask
     const cards = orchestratorMod().runCards(root.id, this.tasks);
     if (!caps.pending || !caps.perWatcher || !caps.watchers || caps.depth < 2 || cards.filter((t) => t.status !== "done" && !t.cancelled).length >= caps.open || root.orchestrator!.opened >= caps.total || cards.filter((t) => t.orchestrator && t.status !== "done" && !t.cancelled).length >= caps.watchers) return [];
@@ -13628,17 +14039,10 @@ export class Board implements vscode.Disposable {
     try { brief = fs.readFileSync(this.watcherPath, "utf8"); } catch { /* watcherPrompt falls back to the one-paragraph prompt */ }
     const prompt = orchestratorMod().watcherPrompt(brief, ids, root.id, root.runPolicy, caps.followUps), { model, effort } = orchestratorMod().watcherModel(root); // F73
     const watcher = this.add(`Watch ${ids.length} cards`, prompt, root.account, root.id, model, effort, undefined,
-      { headless: true, role: "sub", openedBy: root.id, watchedBy: root.id, permission: inheritedPermission(root, root.provider === "grok" || root.provider === "antigravity"), orchestrator: { caps, opened: 0, root: root.id } });
+      { headless: true, role: "sub", openedBy: root.id, watchedBy: root.id, permission: inheritedPermission(root, isAcp(root.provider)), orchestrator: { caps, opened: 0, root: root.id } });
     watcher.approved = root.approved; watcher.runPolicy = root.runPolicy; watcher.watches = ids;
     root.orchestrator!.opened++; root.deliveryReady = undefined; root.reported = undefined;
-    this.loadNotifications();
-    const source = this.pendingNotices.get(root.id);
-    for (const t of group) {
-      t.watchedBy = watcher.id;
-      const notice = source?.get(t.id);
-      if (notice) { source!.delete(t.id); const box = this.pendingNotices.get(watcher.id) ?? new Map<string, string>(); box.set(t.id, notice); this.pendingNotices.set(watcher.id, box); }
-    }
-    if (source && !source.size) this.pendingNotices.delete(root.id);
+    this.transferWatchNotices(root.id, watcher.id, ids);
     this.queueNotice(root.id, `watcher:${watcher.id}`, `Sub-orchestrator ${watcher.id} opened, watching ${ids.join(" ")}.`);
     this.saveNotifications(); this.save();
     try {
@@ -13646,8 +14050,8 @@ export class Board implements vscode.Disposable {
       if (wait) this.update(watcher, { held: true });
       else await this.startManaged(watcher);
     } catch (e) {
-      this.recoverPressureWatcher(watcher, `could not start: ${e instanceof Error ? e.message : String(e)}`);
-      this.update(watcher, { cancelled: true, launchError: e instanceof Error ? e.message : String(e), status: "review" }, undefined, true);
+      this.recoverPressureWatcher(watcher, `could not start: ${errMsg(e)}`);
+      this.update(watcher, { cancelled: true, launchError: errMsg(e), status: "review" }, undefined, true);
     }
   }
 
@@ -13679,16 +14083,16 @@ export class Board implements vscode.Disposable {
   private async resolvePressureWatchers(root: Task): Promise<boolean> {
     for (const id of root.pressureWatchersBlocked ?? []) {
       const watcher = this.get(id);
-      if (!watcher) return false;
+      if (!watcher) continue; // the card was deleted, and its worktree and branch with it: nothing of it is left to wait for
       if (!watcher.branch && !watcher.worktree && !watcher.sessionId) continue; // preflight failed before allocating anything
       if (!watcher.branch || !root.branch || (watcher.worktree && !fs.existsSync(watcher.worktree)) || await this.hasUncommitted(watcher)) return false;
-      if (!await gitMod().git(this.repo, ["merge-base", "--is-ancestor", watcher.branch, root.branch]).then(() => true, () => false)) return false;
+      if (!await gitAnc(this.repo, watcher.branch, root.branch)) return false;
       for (const childId of watcher.watches ?? []) {
         const child = this.get(childId);
         if (!child) return false;
         if (child.status === "done" && !child.cancelled) {
           const ref = child.branch ?? child.integrated?.head;
-          if (!ref || !await gitMod().git(this.repo, ["merge-base", "--is-ancestor", ref, root.branch]).then(() => true, () => false)) return false;
+          if (!ref || !await gitAnc(this.repo, ref, root.branch)) return false;
         }
       }
     }
@@ -13702,50 +14106,22 @@ export class Board implements vscode.Disposable {
     this.loadNotifications();
     const watcher = this.get(watcherId), inbox = this.pendingNotices.get(watcherId);
     if (!watcher || !inbox?.size) return;
-    const supervision = watcher.metaLord ? this.metaLordConfig() : undefined;
-    // Keep automatic notices parked until monitoring resumes. the user may still speak directly to the supervisor.
-    const box = supervision && (!supervision.enabled || supervision.paused)
-      ? new Map([...inbox].filter(([key]) => key.startsWith("metalord-msg:")))
-      : inbox;
-    if (!box.size || (watcher.metaLord && box.size === 1 && box.has("metalord-policy"))) return;
-    if (!watcher.metaLord && this.idlePanelSession(watcher) && !this.delivering.has(watcherId) && this.queuedMetaLordMessages(watcherId).texts.length > 0) {
+    // F179 (experimental, 10 December 2026): the notices of the retired Meta Lord session card are dropped unread.
+    const retired = [...inbox.keys()].filter((k) => /^metalord(?:-reopen|-finish)?:|^metalord-(?:e2e|policy)$/.test(k));
+    if (retired.length) {
+      for (const k of retired) inbox.delete(k);
+      if (!inbox.size) this.pendingNotices.delete(watcherId);
+      this.saveNotifications();
+      if (!inbox.size) return;
+    }
+    const box = inbox;
+    if (this.idlePanelSession(watcher) && !this.delivering.has(watcherId) && this.queuedMetaLordMessages(watcherId).texts.length > 0) {
       if ((this.noticeRetry.get(watcherId)?.at ?? 0) <= Date.now()) {
         this.delivering.set(watcherId, new Map());
         void this.promptIdlePanel(watcher).then(() => { this.noticeRetry.delete(watcherId); }, (e) => { this.noticeFailed(watcher, e); console.error("Entomatical: idle panel deliver", e); })
           .finally(() => this.delivering.delete(watcherId));
       }
       return;
-    }
-    if (watcher.metaLord) {
-      let pruned = false;
-      for (const k of [...box.keys()]) {
-        if (k.startsWith("metalord-reopen:")) {
-          const t = this.get(k.slice("metalord-reopen:".length));
-          if (!t?.metaLordReopenedAt || t.status !== "review" || t.cancelled || t.metaLordMuted || t.metaLordUserStopped
-              || (!supervision?.includeGoverned && (orchestratorMod().governedRootOf(t, this.tasks) || orchestratorMod().governedBelow(t, this.tasks)))) {
-            box.delete(k);
-            pruned = true;
-          }
-          continue;
-        }
-        if (!k.startsWith("metalord:")) continue;
-        const cid = k.slice("metalord:".length);
-        const cur = this.get(cid);
-        if (!cur || cur.metaLord || cur.metaLordMuted || cur.cancelled || cur.status === "done"
-          || (cur.status !== "review" && cur.status !== "needs-input")
-          || (cur.merged && !cur.worktree)
-          || this.completing.has(cid) || this.metaLordFinishing.has(cid)
-          || this.isAgyActivelyRunning(cur)
-          || this.metaLordWatchOnHold(cur) || this.metaLordParkStillApplies(cur, orchestratorMod().settleKey(this.statusOf(cur)))) {
-          box.delete(k);
-          pruned = true;
-        }
-      }
-      if (pruned) {
-        if (!box.size) this.pendingNotices.delete(watcherId);
-        this.saveNotifications();
-      }
-      if (!box.size) return;
     }
     const master = orchestratorMod().masterOf(watcher, this.tasks) ?? watcher;
     const urgent = [...box.keys()].find(k => k.startsWith("message:"));
@@ -13764,21 +14140,20 @@ export class Board implements vscode.Disposable {
     const { watchPriority } = metalordQuestionMod();
     const sent = new Map([...box].sort(([a, aText], [b, bText]) => watchPriority(b, bText) - watchPriority(a, aText)));
     // "undelivered:" is a whole notice a gone panel listener never printed (reclaimPanelNotices): sent again as it was, first.
-    const isDirect = (k: string, text: string) => k === "plan" || k === "orchestrator" || k === "budget" || k.startsWith("message:") || k.startsWith("transfer:") || k.startsWith("handoff:") || k.startsWith("terminal-input:") || k.startsWith("undelivered:") || k.startsWith("cannot-start:") || k.startsWith("metalord:") || k.startsWith("metalord-finish:") || k === "metalord-e2e" || k === "metalord-policy" || text.startsWith("Child needs input:");
+    const isDirect = (k: string, text: string) => k === "plan" || k === "orchestrator" || k === "budget" || k.startsWith("message:") || k.startsWith("transfer:") || k.startsWith("handoff:") || k.startsWith("terminal-input:") || k.startsWith("undelivered:") || k.startsWith("cannot-start:") || text.startsWith("Child needs input:");
     const regular = [...sent.entries()].filter(([k]) => !k.startsWith("metalord-msg:"));
     const direct = regular.filter(([k, text]) => isDirect(k, text)).map(([, text]) => text);
     const legacy = [...new Set([...sent.entries()].filter(([k]) => k.startsWith("metalord-msg:")).map(([, text]) => text))].join("\n\n");
-    if (legacy) direct.push(watcher.metaLord ? legacy : metaLordWorkerPrompt(legacy));
+    if (legacy) direct.push(metaLordWorkerPrompt(legacy));
     const lines = regular.filter(([k, text]) => !isDirect(k, text)).map(([, text]) => text);
     const text = [...direct, lines.length ? orchestratorMod().noticeText(lines) : undefined].filter(Boolean).join("\n\n");
     this.delivering.set(watcherId, sent);
-    const assignment = watcher.role === "judge" ? watcher.judging : watcher.role === "scribe" ? watcher.scribe?.active : undefined;
-    const markedDispatching = assignment?.phase === "pending";
+    const roleOf = (w: Task) => w.role === "judge" ? w.judging : w.role === "scribe" ? w.scribe?.active : undefined;
+    const assignment = roleOf(watcher), markedDispatching = assignment?.phase === "pending";
     if (markedDispatching) { assignment!.phase = "dispatching"; this.save(); }
     const resetPhase = () => {
-      if (!markedDispatching) return;
-      if (this.disposed || !this.owned || this.get(watcherId) !== watcher || !this.isOwner()) return;
-      const current = watcher.role === "judge" ? watcher.judging : watcher.role === "scribe" ? watcher.scribe?.active : undefined;
+      if (!markedDispatching || this.disposed || !this.owned || this.get(watcherId) !== watcher || !this.isOwner()) return;
+      const current = roleOf(watcher);
       if (current !== assignment || current.phase !== "dispatching") return;
       if (this.terminal(watcher) || this.codexRuns.has(watcherId) || this.cardTerminals.has(watcherId)) return;
       if (this.readEvents(watcherId).some((e) => e.t >= current.at)) return;
@@ -13815,7 +14190,7 @@ export class Board implements vscode.Disposable {
     this.noticeRetry.set(watcher.id, { failures, at: Date.now() + wait });
     // Once, at the third failure in a row: by then it is not a session that was still ending.
     if (failures === 3 && this.get(watcher.id) === watcher && this.isOwner())
-      void vscode.window.showWarningMessage(`Entomatical: "${watcher.title}" did not take its board notices three times in a row (${e instanceof Error ? e.message : String(e)}). The board tries again in ${Math.round(wait / 60_000)} min, then less often, up to every 10 min. Resume on the card tries now.`);
+      void vscode.window.showWarningMessage(`Entomatical: "${watcher.title}" did not take its board notices three times in a row (${errMsg(e)}). The board tries again in ${Math.round(wait / 60_000)} min, then less often, up to every 10 min. Resume on the card tries now.`);
   }
 
   /** Every child is Done: the run is finished, once (13.2 item 7). */
@@ -13857,7 +14232,7 @@ export class Board implements vscode.Disposable {
       return r.committed ? `plan archived to ${r.to} (committed ${r.committed}, not pushed)` : r.skipped ? `plan archived to ${r.to}, not committed: ${r.skipped}` : `plan archived to ${r.to}`;
     } catch (e) {
       console.error("Entomatical: archive plan", e);
-      return `the plan file ${run.file} was not archived: ${e instanceof Error ? e.message : String(e)}`;
+      return `the plan file ${run.file} was not archived: ${errMsg(e)}`;
     }
   }
   /**
@@ -13874,11 +14249,71 @@ export class Board implements vscode.Disposable {
       if (r) this.noteEvent(task.id, "HandoffArchive", r.committed ? `Handoff archived to ${r.to} (committed ${r.committed}, not pushed)` : r.skipped ? `Handoff archived to ${r.to}, not committed: ${r.skipped}` : `Handoff archived to ${r.to}`);
     } catch (e) {
       console.error("Entomatical: archive handoff", e);
-      this.noteEvent(task.id, "HandoffArchive", `The handoff ${file} was not archived: ${e instanceof Error ? e.message : String(e)}`);
+      this.noteEvent(task.id, "HandoffArchive", `The handoff ${file} was not archived: ${errMsg(e)}`);
     }
   }
 
   /** F117: why Make orchestrator is not offered for this card, or undefined. The card's menu asks the same question (media/board.js). */
+  /**
+   * F193 (11 December 2026): "any agent should be able to start a separate card just like if they were creating a new task". The card
+   * is an ordinary one, not a child: any runtime, model, effort and account, run in its card terminal where it can be watched. Its
+   * permission is never wider than the maker's own, and a card may have at most caps.open unfinished cards it made.
+   */
+  private async newTask(req: Request, by: Task): Promise<Record<string, unknown>> {
+    const account = this.resolveAccount(req.account ?? (req.runtime || req.model ? undefined : by.account), req.model ?? undefined, req.runtime);
+    if (!account) return { error: `Account not signed in: ${req.account ?? req.runtime ?? by.account ?? "default"}. Valid accounts: ${this.accountList().map((a) => a.name).join(", ")}` };
+    const acp = isAcp(account.provider);
+    const granted = childPermission(by.permission ? by : { ...by, permission: "ask" }, acp, req.permission);
+    if ("error" in granted) return { error: granted.error.replace("this coordinator's own", "this card's own").replace("than its parent", "than the card that makes it") };
+    if (granted.permission === "ask" && acp) { const why = this.acpAskRefusal(account); if (why) return { error: why }; }
+    // A chain of new-task cards counts against the card that started it, so each made card cannot make caps.open more.
+    const origin = (t: Task) => { const seen = new Set<string>(); while (t.madeBy && !seen.has(t.id)) { seen.add(t.id); const up = this.get(t.madeBy); if (!up) break; t = up; } return t.id; };
+    const start = origin(by), cap = this.capsOf().open;
+    const made = () => this.tasks.filter((t) => t.madeBy && t.status !== "done" && !t.cancelled && origin(t) === start).length;
+    if (made() >= cap) return { error: `new-task: card ${start}'s cards made with new-task already number ${made()} unfinished (open cap ${cap}, setting entomatical.orchestrator.caps)` };
+    // As the form: Load handoff puts the handoff's text in the prompt, Attach adds the files' paths.
+    let prompt = req.prompt ?? "";
+    try {
+      if (req.handoff) { const file = path.resolve(this.repo, req.handoff); prompt = [handoffsMod().handoffPrompt(file, fs.readFileSync(file, "utf8")), prompt].filter((x) => x.trim()).join("\n\n"); }
+      if (req.attach?.length) {
+        const files = req.attach.map((f) => path.resolve(this.repo, f)), missing = files.filter((f) => !fs.existsSync(f));
+        if (missing.length) return { error: `new-task: no such file: ${missing.join(", ")}` };
+        const text = attachmentsMod().attachmentText(files);
+        prompt = [prompt, account.provider === "codex" ? attachmentsMod().translateAttachmentText(text, (p) => codexMod().toCodexPath(p)) : text].filter((x) => x.trim()).join("\n\n");
+      }
+    } catch (e) { return { error: `new-task: ${errMsg(e)}` }; }
+    prompt = `Made by card "${by.title}" (${by.id}) on ${new Date().toISOString().slice(0, 10)}.\n\n${prompt}`;
+    this.mustOwnActive();
+    if (this.get(by.id) !== by || made() >= cap) return { error: "new-task: the card changed while preparing; retry." };
+    let card: Task | undefined;
+    try {
+      if (this.createTask) {
+        // The form's own path: a card as if the user had added it (named when untitled, Plan first, started as Auto start says).
+        const id = await this.createTask({ type: "create", title: req.title ?? "", prompt, account: account.name, model: req.model ?? "", effort: req.effort ?? "",
+          permission: granted.permission, ...(req.planFirst ? { planFirst: true } : {}), autoTitle: true, byCard: by.id });
+        card = this.get(id);
+        if (card) this.update(card, { madeBy: by.id });
+      } else {
+        card = this.add(req.title || prompt.split("\n").find((l) => l.trim() && !l.startsWith("Made by card"))?.slice(0, 80) || "New task", prompt, account, undefined, req.model ?? undefined, req.effort ?? undefined, undefined, { headless: true, permission: granted.permission, madeBy: by.id });
+        this.save();
+        if (req.start !== "manual") await this.startManaged(card).catch((e) => this.update(card!, { launchError: errMsg(e), status: "review", interrupted: true }, undefined, true));
+      }
+    } catch (e) { return { error: errMsg(e) }; }
+    if (!card) return { error: "new-task: the card was not made." };
+    return { id: card.id, created: true, permission: card.permission ?? null, note: card.planFirst ? "added with Plan first: its planner writes a plan; it does not start" : card.launchError ? `not started: ${card.launchError}` : "" };
+  }
+  /** F193: Run a plan… for a card, with the plan file's own settings; the plan's cards are the run's, as when the user presses Run. */
+  private async runPlanRequest(req: Request, by: Task): Promise<Record<string, unknown>> {
+    if (!this.runPlanFile) return { error: "This window cannot run plans." };
+    const fromMetaLord = req.preview ? undefined : metalordAnswerMod().metaLordTurnRefusal("run-plan", this.prompts(by, 0).map((p) => p.text));
+    if (fromMetaLord) return { error: fromMetaLord };
+    try {
+      const r = await this.runPlanFile(path.resolve(this.repo, req.file!), req.setup, req.preview);
+      if (r.preview) return { ok: true, note: `preview only, nothing ran (${r.steps} step card${r.steps === 1 ? "" : "s"}):\n${r.preview.filter(Boolean).join("\n")}` };
+      return { id: r.id, note: r.reused ? `using existing plan card ${r.id}` : `${r.steps} step card${r.steps === 1 ? "" : "s"}` };
+    }
+    catch (e) { return { error: errMsg(e) }; }
+  }
   makeOrchestratorRefusal(task: Task): string | undefined {
     if (!this.orchestratorEnabled()) return "The orchestrator is off (entomatical.orchestrator.enabled).";
     if (task.orchestrator) return "This card is an orchestrator already.";
@@ -13911,18 +14346,21 @@ export class Board implements vscode.Disposable {
    * F189 (the user, 8 December 2026): "every card should be capable of orchestrating its subcards or subagents". A card that is not an
    * orchestrator becomes one on first use, and only when the request it sends would then go ahead: a card of the user's own on `plan`,
    * as Make orchestrator makes it (its plan still waits for his approval), and a card another card opened on `add`, as a coordinator
-   * of its opener's approved ordinary run, as `add --may-open` would have made it. Returns the reply when the request stays refused
-   * (with the reason); undefined lets it go on to section 8 as before. With the orchestrator off nothing changes.
+   * of its opener's run, as `add --may-open` would have made it. For an ordinary Claude card's first add, return the proposed
+   * root for validation and save it together with the child. A string refuses the request; otherwise normal rights checks follow.
    */
-  private orchestrateOnUse(req: Request): string | undefined {
+  private orchestrateOnUse(req: Request): NonNullable<Task["orchestrator"]> | string | undefined {
     const by = this.get(req.by);
-    if (!by || by.orchestrator || by.metaLord || !this.orchestratorEnabled()) return undefined;
+    if (!by || by.orchestrator || !this.orchestratorEnabled()) return undefined;
     // Section 8's answer to this request if the card were in that state; nothing changes until it says yes.
     const as = (patch: Partial<Task>) => orchestratorMod().refusal(req, this.tasks.map((t) => t === by ? { ...t, ...patch } : t), this.rightsContext(req));
     if (!by.openedBy) {
       if (!["plan", "add", "adopt", "claim", "claim-tree", "request-takeover"].includes(req.op)) return undefined;
       const why = this.makeOrchestratorRefusal(by);
       if (why) return `Not an orchestrator: ${why}`;
+      if (req.op === "add" && !by.plan) {
+        return { caps: this.capsOf(), opened: 0, adHoc: true, ...(by.panel ? { panel: true } : {}) };
+      }
       if (req.op !== "plan") return `Not an orchestrator yet: propose your run with board.js plan (the user approves it once), then ${req.op}`;
       const after = as({ orchestrator: { caps: this.capsOf(), opened: 0 } });
       if (after) return `Not an orchestrator: ${after}`;
@@ -13936,7 +14374,7 @@ export class Board implements vscode.Disposable {
     const why = !root?.orchestrator ? `the card that opened this one (${by.openedBy}) runs no orchestrator run`
       : root.planRun ? `this card's run follows a plan file (${root.id}), which lists every step`
       : orchestratorMod().governedRootOf(by, this.tasks) ? "this card belongs to a governed run, whose approved plan says who delegates"
-      : !root.approved ? `run ${root.id}'s plan is not approved yet`
+      : !orchestratorMod().canRunChildren(root) ? `run ${root.id}'s plan is not approved yet`
       : root.paused ? `run ${root.id} is paused`
       : by.role ? `this card has a standing role (${by.role})`
       : by.status === "done" ? "this card is Done"
@@ -13948,7 +14386,7 @@ export class Board implements vscode.Disposable {
     const after = as(promoted);
     if (after) return `Not an orchestrator: ${after}`;
     this.update(by, promoted);
-    this.queueNotice(by.id, "orchestrator", `Your board.js add made you a coordinator in root ${root!.id}'s run, as add --may-open would have. Its approved plan covers your scoped work and descendants; do not wait for a separate approval.\n\n${this.coordinatorBrief(by)}`);
+    this.queueNotice(by.id, "orchestrator", `Your board.js add made you a coordinator in root ${root!.id}'s run, as add --may-open would have. ${root!.approved ? "Its approved plan covers your scoped work and descendants; do not wait for a separate approval." : "You can delegate within the same run limits."}\n\n${this.coordinatorBrief(by)}`);
     this.deliverNotices(by.id);
     return undefined;
   }
@@ -14081,24 +14519,17 @@ export class Board implements vscode.Disposable {
     fs.mkdirSync(this.archiveDir, { recursive: true });
     let file = path.join(this.archiveDir, `${master.id}.json`);
     if (fs.existsSync(file)) {
-      // Phase 6: a file whose cards are all still on the board is an archive cut off before its save (or a restore before its move): kept
-      // under restored/ as a duplicate, never listed as a second run. Otherwise it was archived before and restored: keep both.
-      let prior: { tasks?: Task[] } | undefined;
-      try { prior = JSON.parse(fs.readFileSync(file, "utf8")); } catch { prior = undefined; }
+      const prior = readJson<{ tasks?: Task[] } | undefined>(file, undefined);
       if (Array.isArray(prior?.tasks) && prior.tasks.length && prior.tasks.every((t) => workspaceMod().isCardRow(t) && this.get(t.id))) this.setAside(file, "dup");
       else file = path.join(this.archiveDir, `${master.id}-${Date.now()}.json`);
     }
-    // Phase 6: the evidence the run refers to is copied beside the archive (hashed) and listed in a manifest; missing evidence is a gap in it.
     const at = new Date().toISOString(), evidenceDir = file.slice(0, -5) + ".evidence";
-    // Left by an archive cut off before its save, or by a set-aside cut off between its renames: moved aside, never deleted (it may hold the only copies).
     if (fs.existsSync(evidenceDir)) { const restored = path.join(this.archiveDir, "restored"); fs.mkdirSync(restored, { recursive: true }); fs.renameSync(evidenceDir, path.join(restored, `${path.basename(evidenceDir, ".evidence")}-orphan-${Date.now()}.evidence`)); }
     const evidence = runRecordMod().retain(runRecordMod().evidenceOf(this.dir, cards, this.operations.list(), (id) => this.eventsFile(id)), evidenceDir);
     const record = { v: 2, master: master.id, title: master.title, archivedAt: at, plan: this.planFile(master),
       finalReply: this.finalReply(master) ?? null, summary: this.runSummaryOf(master) ?? null, tasks: cards, manifest: runRecordMod().manifestOf(master, cards, evidence, at) };
     sessionsMod().writeFileAtomic(file, JSON.stringify(record, null, 2));
-    // The cards leave the board only once their records read back from the file.
-    let back: { tasks?: unknown[] } | undefined;
-    try { back = JSON.parse(fs.readFileSync(file, "utf8")); } catch { back = undefined; }
+    const back = readJson<{ tasks?: unknown[] } | undefined>(file, undefined);
     if (!Array.isArray(back?.tasks) || back!.tasks!.length !== cards.length) throw new Error(`The archive file ${file} did not read back, so nothing left the board.`);
     const ids = new Set(cards.map((t) => t.id));
     this.save(this.tasks.filter((t) => !ids.has(t.id)));
@@ -14185,13 +14616,7 @@ export class Board implements vscode.Disposable {
     movedMod().rerootTasks(back, this.dir); // F118: an archive made before the workspace folder was renamed
     const insideBoard = (p: unknown) => typeof p === "string" && path.isAbsolute(p) && runRecordMod().within(this.dir, path.resolve(p));
     for (const t of back) {
-      delete t.held;
-      delete t.permission;
-      delete t.pendingPermission;
-      if (typeof t.worktree !== "string" || !gitMod().inWorktreeRoot(this.repo, t.worktree)) {
-        delete t.worktree;
-        delete t.branch;
-      }
+      if (typeof t.worktree !== "string" || !gitMod().inWorktreeRoot(this.repo, t.worktree)) { delete t.worktree; delete t.branch; }
       if (t.doneReview) {
         const badFile = !!t.doneReview.file && !insideBoard(t.doneReview.file);
         const badReceipt = !!t.doneReview.receipt && !insideBoard(t.doneReview.receipt);
@@ -14226,8 +14651,8 @@ export class Board implements vscode.Disposable {
    */
   exportRun(key: string, from: "auto" | "archive" = "auto") {
     const harness = runRecordMod().cliHarness;
-    let extension: string | undefined;
-    try { extension = `entomatical ${JSON.parse(fs.readFileSync(path.join(__dirname, "..", "package.json"), "utf8")).version}`; } catch { /* unknown */ }
+    const ver = readJson<{ version?: string } | undefined>(path.join(__dirname, "..", "package.json"), undefined)?.version;
+    const extension = ver ? `entomatical ${ver}` : undefined;
     const live = from === "auto" ? this.get(key) : undefined;
     if (live) {
       const master = orchestratorMod().masterOf(live, this.tasks) ?? live;
@@ -14257,7 +14682,7 @@ export class Board implements vscode.Disposable {
 
   /** A line the board itself adds to a card's events: the card's Timeline shows its desc (F89's "Waiting at:", FolderFreed, HandoffArchive). */
   noteEvent(id: string, name: string, desc: string) {
-    this.appendEvent(id, JSON.stringify({ t: Date.now(), hook_event_name: name, source: "board", desc }) + "\n");
+    this.appendHookEvent(id, name, { source: "board", desc });
   }
   /**
    * Retries removing merged worktree folders that Finish could not delete (cleanupPending), marking each card Done once removed.
@@ -14269,6 +14694,7 @@ export class Board implements vscode.Disposable {
     for (const task of this.tasks.filter((t) => t.cleanupPending && t.merged && t.worktree && t.branch && !live.has(t.id))) {
       if (this.completing.has(task.id) || this.lifecycleLocks.has(task.id)) continue;
       this.completing.set(task.id, "Finish");
+      this.refresh();
       try {
         this.mustOwn();
         if (this.get(task.id) !== task) continue;
@@ -14280,8 +14706,8 @@ export class Board implements vscode.Disposable {
         await this.withRepoMutationLock(() => this.removeWorktree(task)); // M-02: once what the card's Stop ended has really gone (releaseWriters)
         this.update(task, { status: "done", transcript: this.transcriptOf(task), ...ranIn(task), worktree: undefined, branch: undefined, cleanupPending: undefined, cleanup: undefined });
         out.removed++;
-      } catch (e) { out.failed.push(`the folder of "${task.title}" (${task.worktree}): ${e instanceof Error ? e.message : String(e)}`); }
-      finally { this.completing.delete(task.id); }
+      } catch (e) { out.failed.push(`the folder of "${task.title}" (${task.worktree}): ${errMsg(e)}`); }
+      finally { this.completing.delete(task.id); this.refresh(); }
     }
     return out;
   }
@@ -14396,7 +14822,7 @@ export class Board implements vscode.Disposable {
     const accounts = this.accountList();
     const profiles: PlanProfile[] = accounts.map((a) => {
       if (a.provider === "codex") return { name: a.name, provider: "codex", models: codexMod().codexModels().map((m) => ({ id: m.model, efforts: m.efforts })), permissions: Object.keys(codexMod().CODEX_PERMISSIONS) };
-      if (a.provider === "grok" || a.provider === "antigravity") {
+      if (isAcp(a.provider)) {
         const seen = this.acpCatalog(a)?.options, seenEfforts = seen?.find((o) => o.category === "thought_level")?.values.map((v) => v.value) ?? [];
         const seenModels = seen?.find((o) => o.category === "model")?.values ?? [];
         if (a.provider === "antigravity") {
@@ -14432,7 +14858,7 @@ export class Board implements vscode.Disposable {
     const checkAsk = (name: string | undefined, model: string | undefined, permission: string | undefined, label: string) => {
       if (permission !== "ask") return;
       const account = this.resolveAccount(name, model);
-      if (account && (account.provider === "grok" || account.provider === "antigravity")) {
+      if (account && isAcp(account.provider)) {
         const why = this.acpAskRefusal(account); if (why) errors.push(`${label}: ${why}`);
       }
     };
@@ -14493,30 +14919,22 @@ export class Board implements vscode.Disposable {
     const step = task.planStep && a.manifest.cards.find(c => c.key === task.planStep!.key)?.step;
     if (step && planContractMod().digest(task.completion?.commands ?? []) !== planContractMod().digest(planMod().stepCommands(step, a.manifest.checks))) return "The step’s check commands differ from the approved plan.";
     try { planContractMod().retainPlanInputs(this.repo, this.planInputDirectory(a), a.manifest); }
-    catch (e) { return e instanceof Error ? e.message : String(e); }
+    catch (e) { return errMsg(e); }
     return undefined;
   }
   private readonly artifactHashCache = new Map<string, string>();
   private static readonly ARTIFACT_HASH_CACHE_MAX = 256;
-  private cacheArtifactHash(key: string, digest: string) {
-    this.artifactHashCache.delete(key);
-    this.artifactHashCache.set(key, digest);
-    while (this.artifactHashCache.size > Board.ARTIFACT_HASH_CACHE_MAX) {
-      const oldest = this.artifactHashCache.keys().next().value;
-      if (oldest !== undefined) this.artifactHashCache.delete(oldest); else break;
-    }
+  private putArtifactHash(key: string, bytes: Buffer): string {
+    const d = sha256(bytes);
+    lruPut(this.artifactHashCache, key, d, Board.ARTIFACT_HASH_CACHE_MAX);
+    return d;
   }
   private planEvidenceProblem(task: Task, receipt: RunReceipt): string | undefined {
     if (!task.planStep || !receipt.revision || receipt.revision !== task.submission?.head || !receipt.evidence) return "Missing or stale submitted revision in the result receipt";
     try {
       for (const f of task.planStep.contract.artifacts) {
         const key = `${receipt.revision}\0${f}`;
-        let digest = this.artifactHashCache.get(key);
-        if (!digest) {
-          const bytes = execFileSync(programMod().programPath("git"), ["show", `${receipt.revision}:${f}`], { cwd: this.repo, windowsHide: true, maxBuffer: 16 * 1024 * 1024 });
-          digest = crypto.createHash("sha256").update(bytes).digest("hex");
-          this.cacheArtifactHash(key, digest);
-        }
+        const digest = this.artifactHashCache.get(key) ?? this.putArtifactHash(key, execFileSync(programMod().programPath("git"), ["show", `${receipt.revision}:${f}`], { cwd: this.repo, windowsHide: true, maxBuffer: 16 * 1024 * 1024 }));
         if (digest !== receipt.evidence[f]) return `Missing or stale artifact evidence: ${f}`;
       }
     } catch { return "Accepted artifact evidence is no longer readable at its recorded commit"; }
@@ -14530,8 +14948,7 @@ export class Board implements vscode.Disposable {
         let digest = this.artifactHashCache.get(key);
         if (!digest) {
           const bytes = await new Promise<Buffer>((resolve, reject) => execFile(programMod().programPath("git"), ["show", `${receipt.revision}:${f}`], { cwd: this.repo, encoding: "buffer", windowsHide: true, maxBuffer: 16 * 1024 * 1024 }, (err, stdout) => err ? reject(err) : resolve(stdout)));
-          digest = crypto.createHash("sha256").update(bytes).digest("hex");
-          this.cacheArtifactHash(key, digest);
+          digest = this.putArtifactHash(key, bytes);
         }
         if (digest !== receipt.evidence[f]) return `Missing or stale artifact evidence: ${f}`;
       }
@@ -14545,7 +14962,7 @@ export class Board implements vscode.Disposable {
   private planPermission(account: string, permission?: string) {
     if (permission) return permission;
     const p = this.resolveAccount(account)?.provider;
-    return p === "grok" || p === "antigravity" ? "bypass" : undefined;
+    return isAcp(p) ? "bypass" : undefined;
   }
 
   /**
@@ -14582,6 +14999,9 @@ export class Board implements vscode.Disposable {
       };
       const existingReplay = checkV2Replay();
       if (existingReplay) return existingReplay;
+      await planContractMod().retainPlanInputsAsync(this.repo, this.planInputDirectory(approval), approval.manifest);
+      this.mustOwn();
+      if (approval.hash !== planContractMod().digest(approval.manifest)) throw new Error("The approved effective manifest changed while retaining its inputs.");
       if (!previous) {
         const drift = planContractMod().manifestProblem(this.repo, approval.manifest, catalogue);
         if (drift) throw new Error(drift);
@@ -14598,8 +15018,7 @@ export class Board implements vscode.Disposable {
     if (this.capsOf().open < minimumOpen) throw new Error(`This plan needs at least ${minimumOpen} open slots for its standing roles and a worker; raise the run open cap before starting.`);
     const account = v.account;
     if (!account) throw new Error("A plan requires a signed-in Claude, Codex, Grok or Antigravity account.");
-    let sourceHash = "";
-    try { sourceHash = crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex"); } catch { /* moved meanwhile */ }
+    const sourceHash = tryOr(() => sha256(fs.readFileSync(file)), "");
     const hash = sourceHash.slice(0, 12);
     if (receipt && sourceHash !== receipt.sourceHash) throw new Error("The plan file changed or disappeared. Choose it again before running.");
     if (plan.v === 1 && sourceHash) {
@@ -14628,7 +15047,6 @@ export class Board implements vscode.Disposable {
     const deliveryRule = planMod().finalCheckRule(plan, planCards, approvedChecks), deliveryCommands = deliveryRule?.commands.slice();
     if (plan.v === 2 && !deliveryRule) throw new Error('The governed plan needs a final check. Choose "deliveryChecks" or a step check and approve again.');
     const inputDirectory = plan.v === 2 ? this.planInputDirectory(approval!) : undefined;
-    if (inputDirectory) planContractMod().retainPlanInputs(this.repo, inputDirectory, approval!.manifest);
     const card = this.add(`Plan: ${plan.name}`, "", reviewerAccount, undefined, model ? plan.reviewer?.model : undefined, model ? plan.reviewer?.effort : undefined, deliveryRule, {
       orchestrator: { caps: this.capsOf(), opened: planCards.length + Number(!!plan.judge) + Number(!!plan.scribe) }, planRun: { name: plan.name, file: rel, review: plan.review, ...(deliveryCommands ? { deliveryCommands } : {}), ...(plan.mayOpen ? { mayOpen: true } : {}), ...(plan.v === 2 ? { approval, reusable: plan.reusable } : {}), ...(receipt ? { ...receipt, vars: { ...vars } } : {}), setupState: "creating" }, approved: { at: new Date().toISOString(), hash: approval?.hash ?? hash },
       ...(model ? { headless: true, permission: this.planPermission(reviewerAccount, plan.reviewer?.permission) } : {}) }, batch);
@@ -14675,8 +15093,7 @@ export class Board implements vscode.Disposable {
       scribe.scribe = { documents: plan.scribe.documents, milestones: plan.scribe.after.map((name) => ({ name, cards: planCards.flatMap((c, i) => c.step.id === name ? [steps[i].id] : []) })) };
       Object.assign(scribe, { status: "review", runPolicy: card.runPolicy });
     }
-    let brief = "";
-    if (model) try { brief = fs.readFileSync(this.reviewerBriefPath, "utf8"); } catch { brief = "# Plan reviewer brief\n\n(docs/orchestrator/REVIEWER.md could not be read.) Merge each step whose checks passed and whose diff matches its goal (board.js integrate <id>); otherwise board.js send <id> with the one thing to fix."; }
+    const brief = model ? tryOr(() => fs.readFileSync(this.reviewerBriefPath, "utf8"), "# Plan reviewer brief\n\n(docs/orchestrator/REVIEWER.md could not be read.) Merge each step whose checks passed and whose diff matches its goal (board.js integrate <id>); otherwise board.js send <id> with the one thing to fix.") : "";
     card.prompt = model ? planMod().reviewerPrompt(brief, plan, rel, cards, this.repo) : planMod().planCardText(plan, rel, cards);
     if (plan.v === 2) card.prompt = `Governed plan "${plan.name}". Approved effective manifest ${approval!.hash}. Approved input copies are under ${inputDirectory}.\n${planMod().stepTable(cards)}\nReview submitted changes and evidence. Never use shell git to merge. A step needs the user's accepted result receipt before board.js integrate <id>. Integration checks exact commits, checks, evidence and allowed writes. Report holds without waiving them. Finish of this root belongs to the user. Do not open extra children: the approved plan already defines every assignment. ${model ? 'This first turn: reply "Ready." and end your turn.' : "This card runs no session."}`;
     if (!model) Object.assign(card, { status: "review", statusAt: new Date().toISOString() }); // no session: it waits for Finish
@@ -14708,7 +15125,7 @@ export class Board implements vscode.Disposable {
       else await this.ensureWorktree(card);
       validate();
     } catch (e) {
-      if (this.owned && this.isOwner() && this.get(card.id) === card) this.update(card, { launchError: `Plan setup: ${e instanceof Error ? e.message : String(e)}. Run this plan again with the same settings to retry this card.` });
+      if (this.owned && this.isOwner() && this.get(card.id) === card) this.update(card, { launchError: `Plan setup: ${errMsg(e)}. Run this plan again with the same settings to retry this card.` });
       throw e;
     }
     // Persist the root and its entire queue together. A host that exits here can start any remaining held steps after reloading.
@@ -14735,7 +15152,7 @@ export class Board implements vscode.Disposable {
         if (!this.planCanProceed(plan)) { if (plan.paused) this.pausedSteps.add(task.id); return; }
         this.checks.start(task);
       } catch (e) {
-        if (this.owned && this.isOwner() && this.get(task.id) === task) this.holdStep(task, plan, `Could not prepare the workflow revision for checks: ${e instanceof Error ? e.message : String(e)}`);
+        if (this.owned && this.isOwner() && this.get(task.id) === task) this.holdStep(task, plan, `Could not prepare the workflow revision for checks: ${errMsg(e)}`);
       }
     })();
     this.preparingPlanChecks.set(task.id, prep);
@@ -14744,7 +15161,7 @@ export class Board implements vscode.Disposable {
 
   /** Restore a durable assignment without repeating a possibly delivered model turn. */
   private recoverRoleNotices(root: Task) {
-    if (!root.approved || root.paused) return;
+    if (!orchestratorMod().canRunChildren(root) || root.paused) return;
     for (const role of orchestratorMod().runCards(root.id, this.tasks)) {
       if (role.cancelled || role.stepHold || this.starting.has(role.id) || this.delivering.has(role.id)) continue;
       const assignment = role.role === "judge" ? role.judging : role.role === "scribe" ? role.scribe?.active : undefined;
@@ -14768,14 +15185,14 @@ export class Board implements vscode.Disposable {
 
   /** Retry a waiting judgment when a judge becomes idle, including after a window reload. */
   private scheduleJudgments(root: Task) {
-    if (!root.approved || root.paused) return;
+    if (!orchestratorMod().canRunChildren(root) || root.paused) return;
     const candidate = orchestratorMod().runCards(root.id, this.tasks).find((t) => t.judge && !t.judged && !t.stepHold && t.status === "review" && !t.interrupted && t.checks?.status === "complete" && (!root.planRun || t.judgeReady));
     if (candidate) void this.requestJudgment(candidate, root).catch((e) => console.error("Entomatical: judge", e));
   }
   /** One event-driven judge assignment at a time; the verdict is bound to the exact reviewed commit. */
   private readonly judgingStarts = new Set<string>();
   private async requestJudgment(t: Task, root: Task) {
-    if (!t.judge || t.judged || t.interrupted || t.stepHold || t.status !== "review" || t.checks?.status !== "complete" || (root.planRun && !t.judgeReady) || !root.approved || root.paused) return;
+    if (!t.judge || t.judged || t.interrupted || t.stepHold || t.status !== "review" || t.checks?.status !== "complete" || (root.planRun && !t.judgeReady) || !orchestratorMod().canRunChildren(root) || root.paused) return;
     const judge = orchestratorMod().runCards(root.id, this.tasks).find((c) => c.role === "judge" && c.status !== "done" && !c.cancelled);
     if (!judge || judge.judging || this.judgingStarts.has(judge.id) || this.terminal(judge) || this.codexRuns.has(judge.id)) return;
     this.judgingStarts.add(judge.id);
@@ -14795,7 +15212,7 @@ Done when: ${t.completion?.doneWhen ?? "the listed acceptance checks pass"}`;
       this.queueNotice(judge.id, `judge:${t.id}`, prompt);
       this.deliverNotices(judge.id);
     } catch (e) {
-      this.queueNotice(root.id, `judge-error:${t.id}`, `Judgment of ${t.id} could not start: ${e instanceof Error ? e.message : String(e)}`);
+      this.queueNotice(root.id, `judge-error:${t.id}`, `Judgment of ${t.id} could not start: ${errMsg(e)}`);
       this.holdStep(t, root, "Judgment could not start. Review its worktree and checks.");
     } finally { this.judgingStarts.delete(judge.id); }
   }
@@ -14882,7 +15299,7 @@ Done when: ${t.completion?.doneWhen ?? "the listed acceptance checks pass"}`;
   /** A plan step settled: commit what it left uncommitted, then judge it by its checks (a checks-only plan) or tell the reviewer. */
   private async stepSettled(t: Task, plan: Task) {
     if (t.planStep) {
-      this.runEvents.fire({ kind: "needsYou", master: plan, task: t });
+      if (!t.cancelled) this.runEvents.fire({ kind: "needsYou", master: plan, task: t }); // a cancelled step needs no one (cancelOpenSubtasks)
       return; // v2 uses recorded results and governed integration, never the legacy automatic merge.
     }
     await new Promise((r) => setImmediate(r)); // the status change's own listeners first: a Review starts the step's checks
@@ -14906,7 +15323,7 @@ Done when: ${t.completion?.doneWhen ?? "the listed acceptance checks pass"}`;
     }
     if (step.status === "review" && !step.interrupted && (!step.completion?.commands.length || step.checks?.status === "complete")) {
       if (!step.completion?.commands.length && plan.planRun?.review === "model") {
-        try { await this.commitLeftovers(step); } catch (e) { return this.holdStep(step, plan, `Could not commit step changes: ${e instanceof Error ? e.message : String(e)}`); }
+        try { await this.commitLeftovers(step); } catch (e) { return this.holdStep(step, plan, `Could not commit step changes: ${errMsg(e)}`); }
       }
       if (step.completion?.commands.length && !await this.matchesCheckedRevision(step)) return this.holdStep(step, plan, "The step changed during or after its checks, or the checked revision is unavailable. Review its changes and resume the step to run checks again.");
       if (!this.owned || !this.isOwner() || this.get(plan.id) !== plan || this.get(step.id) !== step) return;
@@ -14927,8 +15344,9 @@ Done when: ${t.completion?.doneWhen ?? "the listed acceptance checks pass"}`;
 
   /** The worktree's HEAD and cleanliness now, read from git (undefined fields when git cannot say). */
   private async workNow(task: Task): Promise<WorkState> {
-    if (!task.worktree || !fs.existsSync(task.worktree)) return {};
-    return { head: await gitMod().git(task.worktree, ["rev-parse", "HEAD"]).catch(() => undefined), clean: await gitMod().isClean(task.worktree).catch(() => undefined) };
+    if (!task.worktree) return {};
+    const state = await gitMod().gitWorktreeState(task.worktree, { untracked: "normal", ignoreSubmodules: "none" }).catch(() => undefined);
+    return state ? { head: state.head || undefined, clean: state.clean } : {};
   }
   /**
    * Plan "Redesign Done when", step 3: the gate where a card whose Done when names checks is accepted without the user (a controller's
@@ -14943,44 +15361,7 @@ Done when: ${t.completion?.doneWhen ?? "the listed acceptance checks pass"}`;
   }
   /** For the board's drawing only: each card's HEAD and cleanliness, read on the tick (refreshWork); a stale reading only delays Stale. */
   private readonly workCache = new Map<string, WorkState>();
-  private workAt = 0;
-  private refreshingWork?: Promise<void>;
-  private workQueued?: Promise<void>;
-  refreshWork(): Promise<void> {
-    if (this.disposed) return Promise.resolve();
-    if (this.refreshingWork) {
-      const next = () => { this.workQueued = undefined; return this.refreshWork(); };
-      return (this.workQueued ??= this.refreshingWork.then(next, next));
-    }
-    const run = this.runRefreshWork().finally(() => {
-      if (this.refreshingWork === run) this.refreshingWork = undefined;
-    });
-    this.refreshingWork = run;
-    return run;
-  }
-  private async runRefreshWork() {
-    try {
-      let changed = false;
-      const snapshot = [...this.tasks];
-      const liveIds = new Set<string>();
-      for (const t of snapshot) {
-        if (this.disposed) return;
-        if (t.status === "done" || !t.completion || !t.worktree) { changed = this.workCache.delete(t.id) || changed; continue; }
-        liveIds.add(t.id);
-        const w = await this.workNow(t);
-        if (this.disposed) return;
-        if (this.get(t.id) !== t) { changed = this.workCache.delete(t.id) || changed; continue; }
-        const was = this.workCache.get(t.id);
-        if (was?.head !== w.head || was?.clean !== w.clean) { this.workCache.set(t.id, w); changed = true; }
-      }
-      for (const id of [...this.workCache.keys()]) {
-        if (!liveIds.has(id)) { this.workCache.delete(id); changed = true; }
-      }
-      if (changed && !this.disposed) this.changed.fire();
-    } finally {
-      this.workAt = Date.now();
-    }
-  }
+
   /** Each Done when condition with its evidence, for the card (checks.ts conditionEvidence). */
   evidenceOf(t: Task): ConditionEvidence[] | undefined {
     const e = t.completion ? checksMod().conditionEvidence(t, this.workCache.get(t.id) ?? {}) : [];
@@ -15012,7 +15393,7 @@ Done when: ${t.completion?.doneWhen ?? "the listed acceptance checks pass"}`;
       this.checks.stop(task);
       this.update(task, { completion: next, checks: undefined, deliveryReady: undefined, reported: undefined });
     } else this.update(task, { completion: next });
-    try { this.appendEvent(task.id, JSON.stringify({ t: Date.now(), hook_event_name: "DoneWhenEdited", conditions: conditions.length }) + "\n"); } catch { /* no events folder yet */ }
+    this.appendHookEvent(task.id, "DoneWhenEdited", { conditions: conditions.length }, true);
   }
   /** the user's Confirm (or Attach) on one condition: the evidence he gives, on the revision the worktree is at now. */
   async confirmCondition(task: Task, text: string, note: string) {
@@ -15071,7 +15452,7 @@ Done when: ${t.completion?.doneWhen ?? "the listed acceptance checks pass"}`;
     try {
       if (!await this.ended(t)) throw new Error("its last run is still ending");
       await this.followUpManaged(t, text);
-    } catch (e) { this.holdStep(t, plan, `The board could not send it a follow-up: ${e instanceof Error ? e.message : String(e)}`); }
+    } catch (e) { this.holdStep(t, plan, `The board could not send it a follow-up: ${errMsg(e)}`); }
   }
 
   /** Merges a finished step into the plan card's branch and marks it Done, which starts the steps waiting for it. A conflict merges nothing. */
@@ -15085,7 +15466,7 @@ Done when: ${t.completion?.doneWhen ?? "the listed acceptance checks pass"}`;
     let receipt;
     try { receipt = await this.mergePlanBranch(plan, revision, authorized); if (!receipt) { if (plan.paused) this.pausedSteps.add(t.id); return; } } catch (e) {
       if (!this.planCanProceed(plan) || !authorized()) { if (plan.paused) this.pausedSteps.add(t.id); return; }
-      const said = e instanceof Error ? e.message : String(e), conflicts = said.match(/CONFLICT[^\n]*/g);
+      const said = errMsg(e), conflicts = said.match(/CONFLICT[^\n]*/g);
       return this.holdStep(t, plan, `It could not be merged into the plan's branch, so nothing was merged: ${conflicts ? conflicts.join("; ") : said.split("\n")[0]}`);
     }
     if (!this.planCanProceed(plan)) { if (plan.paused) this.pausedSteps.add(t.id); return; }
@@ -15109,14 +15490,14 @@ Done when: ${t.completion?.doneWhen ?? "the listed acceptance checks pass"}`;
     let text: string;
     try {
       if (!await finishMod().isAncestor(this.repo, child.branch, into)) return; // not in the parent's branch: nothing to finish
-      await this.removeWorktree(child, { landed: (rev) => finishMod().isAncestor(this.repo, rev, into) });
+      await this.withRepoMutationLock(() => this.removeWorktree(child, { landed: (rev) => finishMod().isAncestor(this.repo, rev, into) })); // as every other removal: not beside a Finish
       if (this.disposed || !this.owned || !this.isOwner() || this.get(child.id) !== child) return;
       const prevBranch = child.branch;
       this.update(child, { transcript: this.transcriptOf(child), ...ranIn(child), worktree: undefined, branch: undefined, cleanupPending: undefined, cleanup: undefined });
       this.indexDone(child, prevBranch);
       text = `Finished ${child.id} "${child.title}": its work is in ${into}, and its worktree and branch were removed. Prompt or start any card that waits on it.`;
     } catch (e) {
-      text = `Done ${child.id} "${child.title}", but its worktree was kept: ${e instanceof Error ? e.message : String(e)}`;
+      text = `Done ${child.id} "${child.title}", but its worktree was kept: ${errMsg(e)}`;
     }
     if (parent.planRun?.review === "checks") return; // no session to tell: the board itself starts the steps that wait on it
     if (this.disposed || !this.owned || !this.isOwner() || this.get(parent.id) !== parent) return; // disposed or ownership lost during the awaits above: notifications.json is no longer this board's to write
@@ -15146,12 +15527,12 @@ Done when: ${t.completion?.doneWhen ?? "the listed acceptance checks pass"}`;
       if (!child.integrated || child.workflow?.outcome !== "accepted" || !receipt || await this.planEvidenceProblemAsync(child, receipt)) return `${child.id} lacks accepted, integrated evidence; this plan is not ready.`;
     }
     for (const child of cards.filter((t) => t.judge && t.judged !== "pass" && t.branch && plan.branch)) {
-      if (await gitMod().git(this.repo, ["merge-base", "--is-ancestor", child.branch!, plan.branch!]).then(() => true, () => false)) return `Judged card ${child.id} has no passing verdict but its branch is already in the plan. Review the merge before declaring ready.`;
+      if (await gitAnc(this.repo, child.branch!, plan.branch!)) return `Judged card ${child.id} has no passing verdict but its branch is already in the plan. Review the merge before declaring ready.`;
     }
     for (const child of cards.filter((t) => t.judge && t.judged === "pass" && !t.cancelled)) {
       if (!child.branch || !child.judgedRevision || !plan.branch ||
           await gitMod().git(this.repo, ["rev-parse", child.branch]).catch(() => "") !== child.judgedRevision ||
-          !await gitMod().git(this.repo, ["merge-base", "--is-ancestor", child.judgedRevision, plan.branch]).then(() => true, () => false))
+          !await gitAnc(this.repo, child.judgedRevision, plan.branch))
         return `Judged card ${child.id} no longer matches the reviewed revision included in the plan. Review it before declaring ready.`;
     }
     if (!allowed()) return "The run is paused or its board owner changed.";
@@ -15174,7 +15555,7 @@ Done when: ${t.completion?.doneWhen ?? "the listed acceptance checks pass"}`;
         if (role.role === "scribe" && (await this.outsideScribeHistory(role, plan, revision)).length) return "The scribe changed files outside its approved document list.";
         if (role.role === "scribe" && commits) {
           if (!plan.worktree) await this.ensureWorktree(plan);
-          try { if (!await this.mergePlanBranch(plan, revision, authorized)) return "The run is paused or its board owner changed."; } catch (e) { return `Scribe changes could not be merged: ${e instanceof Error ? e.message : String(e)}`; }
+          try { if (!await this.mergePlanBranch(plan, revision, authorized)) return "The run is paused or its board owner changed."; } catch (e) { return `Scribe changes could not be merged: ${errMsg(e)}`; }
           if (!await gitMod().isClean(role.worktree) || await gitMod().git(role.worktree, ["rev-parse", role.branch]) !== revision) return "The scribe branch changed during merge; review it before closing the role.";
         }
         if (!allowed()) return "The run is paused or its board owner changed.";
@@ -15220,17 +15601,21 @@ Done when: ${t.completion?.doneWhen ?? "the listed acceptance checks pass"}`;
     limitedOn: Record<string, number>,
     snapshot?: { accounts: import("./limits").LimitAccount[]; knownDirs: string[] },
   ): string | undefined {
+    const wantProvider = task.provider ?? undefined;
+    if (task.adopted && wantProvider) return undefined; // found non-Claude sessions cannot switch accounts
     let here: string | undefined;
-    try { here = this.configDirOf(task); } catch { here = undefined; }
+    try { here = wantProvider === "codex" ? codexHome(task.configDir) : this.configDirOf(task); } catch { here = undefined; }
     const login = (name: string) => name.replace(/ \(.*\)$/, "").toLowerCase();
     const now = Date.now(), full = (pct: number | undefined, resets: number | undefined, at: number) =>
       (pct ?? 0) >= 95 && (resets ? resets * 1000 > now : now - at < 5 * 3_600_000);
     const accounts = this.accountList();
     const snap = snapshot ?? this.limitSnapshot(accounts);
     return accounts.find((a) => {
-      if (a.provider || Object.hasOwn(limitedOn, a.name) || login(a.name) === login(task.account ?? "")) return false;
-      if (here !== undefined && sessionsMod().sameFolder(a.configDir ?? "", here)) return false;
+      if ((a.provider ?? undefined) !== wantProvider || Object.hasOwn(limitedOn, a.name) || login(a.name) === login(task.account ?? "")) return false;
+      const candDir = wantProvider === "codex" ? codexHome(a.configDir) : (a.configDir ?? "");
+      if (here !== undefined && sessionsMod().sameFolder(candDir, here)) return false;
       if (this.limitOfAccount(a, task.model, snap)) return false;
+      if (wantProvider) return true;
       const u = sessionsMod().readUsage(a.configDir ?? "");
       // An incomplete reading (its sources disagree; no decision is made on it, 23 November 2026) is a reading, not the lack of one:
       // skipped for 5 hours, as a full window with no known reset (F76, Windows parity, 4 December 2026).
@@ -15245,30 +15630,35 @@ Done when: ${t.completion?.doneWhen ?? "the listed acceptance checks pass"}`;
    * With no account left a headless run is parked until the reset and any other card waits for Resume. Codex, Grok and Antigravity
    * children wait an hour on their account.
    */
-  private async limitFallback(task: Task, failure: HookEvent, prompt?: string) {
+  private async limitFallback(task: Task, failure: HookEvent, prompt?: string, muteTok?: symbol) {
     const seen = `${task.id}:${failure.t}`;
     if (this.fableSeen.has(seen)) return; // this limit is being handled already
     // Audit, 10 November 2026: an exit that neither moves nor parks the card ends the silence and holds it, so it is never left mute.
     const hold = (why: string) => this.limitHold(task, why);
     if (Date.now() - failure.t > 120_000) {
       // Old news after a reload: a card the user runs himself just stays Interrupted, as it did before 4 December 2026.
-      if (!task.openedBy) return void this.muted.delete(task.id);
+      if (!task.openedBy) return void this.unmuteCard(task.id, muteTok);
       return hold("It hit a usage limit more than 2 minutes ago, so the board did not move it to another account. Resume it when ready.");
     }
     this.fableSeen.add(seen);
     const now = Date.now();
-    // Codex, Grok, Antigravity: no account to compare and no reset time known, so it waits an hour on the same account.
-    if (task.provider) { this.update(task, { waitsForReset: { account: task.account ?? "", at: now + 3_600_000 } }); return; }
+    // Antigravity: single account per machine, so it waits an hour on the same account. Codex and Grok walk priority order (F201).
+    if (task.provider && task.provider !== "codex" && task.provider !== "grok") { this.update(task, { waitsForReset: { account: task.account ?? "", at: now + 3_600_000 } }); return; }
+    const allowFailover = this.autoAccountFailover();
+    if (!allowFailover && !this.unattended(task)) {
+      return hold("It hit a usage limit, and automatic cross-account failover is disabled in settings. Resume it after the reset, or use Switch account.");
+    }
     // Never back to an account it hit a limit on in the last 5 hours: two limited accounts would hand it to each other without end.
     const limitedOn = { ...Object.fromEntries(Object.entries(task.limitedOn ?? {}).filter(([, t]) => now - t < 5 * 3_600_000)), [task.account ?? ""]: now };
     this.update(task, { limitedOn });
     const snap = this.limitSnapshot();
-    const best = this.nextAccount(task, limitedOn, snap);
+    const best = allowFailover ? this.nextAccount(task, limitedOn, snap) : undefined;
     if (!best) {
-      if (!this.unattended(task)) return hold("It hit a usage limit, and every other Claude account is at its limit too. Resume it after the reset, or use Switch account.");
+      const providerLabel = task.provider === "codex" ? "Codex" : task.provider === "grok" ? "Grok" : "Claude";
+      if (!this.unattended(task)) return hold(`It hit a usage limit, and every other ${providerLabel} account is at its limit too. Resume it after the reset, or use Switch account.`);
       const rec = this.limitOfAccount(task.account, undefined, snap);
       let u: ReturnType<typeof readUsage>;
-      try { u = sessionsMod().readUsage(this.configDirOf(task)); } catch { u = undefined; }
+      if (!task.provider) u = tryOr(() => sessionsMod().readUsage(this.configDirOf(task)), undefined);
       let fallbackResetSec: number | undefined;
       if (u) {
         const exhausted: number[] = [];
@@ -15289,18 +15679,18 @@ Done when: ${t.completion?.doneWhen ?? "the listed acceptance checks pass"}`;
       this.update(task, { waitsForReset: { account: task.account ?? "", at } });
       return;
     }
-    const current = () => !this.disposed && this.owned && this.isOwner() && this.get(task.id) === task && !task.cancelled && task.status !== "done";
-    if (!current()) { this.muted.delete(task.id); return; }
+    const current = () => this.ownCard(task) && !task.cancelled && task.status !== "done";
+    if (!current()) { this.unmuteCard(task.id, muteTok); return; }
     // F41: the card's background sessions stay where they are. Nobody confirmed this move, and the board ends no session here.
     const from = task.account;
     try {
-      await this.continueAfterLimit(task, prompt, best);
+      await this.continueAfterLimit(task, prompt, best, muteTok);
     } catch (e) {
       console.error("Entomatical: limit fallback", e);
-      if (!this.disposed && this.owned && this.isOwner() && this.get(task.id) === task) {
-        hold(`It hit a usage limit, and moving it to ${best} failed: ${e instanceof Error ? e.message : String(e)}`);
+      if (this.ownCard(task)) {
+        hold(`It hit a usage limit, and moving it to ${best} failed: ${errMsg(e)}`);
       } else {
-        this.muted.delete(task.id);
+        this.unmuteCard(task.id, muteTok);
       }
       return;
     }
@@ -15327,45 +15717,32 @@ Done when: ${t.completion?.doneWhen ?? "the listed acceptance checks pass"}`;
   private checkResets() {
     for (const t of this.tasks) {
       if (!t.waitsForReset) continue;
-      // CORE-GOV-03: the card is checked when the reset comes, not trusted from when it was parked (a wait saved before the fix, a restored card).
       if (t.status === "done" || t.cancelled) { this.update(t, { waitsForReset: undefined }); continue; }
       if (Date.now() < t.waitsForReset.at || this.resetting.has(t.id)) continue;
-      if (t.waitsForReset.scheduled) {
+      const sched = t.waitsForReset.scheduled;
+      if (sched) {
         if (t.status !== "queued" || t.sessionId || this.isStarting(t.id)) {
           if (t.status !== "queued" || t.sessionId) this.update(t, { waitsForReset: undefined });
           continue;
         }
-        const root = orchestratorMod().masterOf(t, this.tasks);
-        if (root?.paused || (t.openedBy && !root?.approved)) continue;
-        const wait = t.waitsForReset;
-        const current = () => this.owned && this.get(t.id) === t && this.isOwner() && t.waitsForReset === wait;
-        this.resetting.add(t.id);
-        this.update(t, { waitsForReset: undefined });
-        const launch = this.unattended(t) ? () => this.startManaged(t)
-          : (t.provider === "grok" || t.provider === "antigravity")
-            ? (this.startsInProviderPanel(t) ? () => this.startInProviderPanel(t) : () => this.startCardTerminal(t))
-            : () => this.start(t);
-        void launch().catch((e) => {
-          if (this.owned && this.get(t.id) === t && this.isOwner()) {
-            this.limitHold(t, `Scheduled start after reset failed: ${e instanceof Error ? e.message : String(e)}. Start it manually when ready.`);
-          }
-        }).finally(() => {
-          if (current()) this.update(t, { waitsForReset: undefined });
-          this.resetting.delete(t.id);
-        });
-        continue;
-      }
-      if (!this.unattended(t) || this.codexRuns.has(t.id) || this.isStarting(t.id)) continue; // followUpManaged types into a live terminal
+      } else if (!this.unattended(t) || this.codexRuns.has(t.id) || this.isStarting(t.id)) continue;
       const root = orchestratorMod().masterOf(t, this.tasks);
-      if (root?.paused || (t.openedBy && !root?.approved)) continue;
+      if (root?.paused || (t.openedBy && !this.isCouncilMember(t, root) && !orchestratorMod().canRunChildren(root))) continue;
       const wait = t.waitsForReset;
       const current = () => this.owned && this.get(t.id) === t && this.isOwner() && t.waitsForReset === wait;
       this.resetting.add(t.id);
-      void this.followUpManaged(t, "Continue.").then(() => {
-        if (current()) this.update(t, { waitsForReset: undefined });
-      }, e => {
-        if (current()) this.limitHold(t, `It was parked on a usage limit and could not be resumed: ${e instanceof Error ? e.message : String(e)}. Resume it when ready.`);
-      }).finally(() => this.resetting.delete(t.id)).catch((e) => console.error("Entomatical: check resets", e));
+      if (sched) {
+        this.update(t, { waitsForReset: undefined });
+        const launch = this.unattended(t) ? () => this.startManaged(t)
+          : isAcp(t.provider) ? (this.startsInProviderPanel(t) ? () => this.startInProviderPanel(t) : () => this.startCardTerminal(t)) : () => this.start(t);
+        void launch().catch((e) => {
+          if (this.owned && this.get(t.id) === t && this.isOwner()) this.limitHold(t, `Scheduled start after reset failed: ${errMsg(e)}. Start it manually when ready.`);
+        }).finally(() => { if (current()) this.update(t, { waitsForReset: undefined }); this.resetting.delete(t.id); }).catch((e) => console.error("Entomatical: check resets", e));
+      } else {
+        void this.followUpManaged(t, "Continue.").then(() => { if (current()) this.update(t, { waitsForReset: undefined }); },
+          (e) => { if (current()) this.limitHold(t, `It was parked on a usage limit and could not be resumed: ${errMsg(e)}. Resume it when ready.`); }
+        ).finally(() => this.resetting.delete(t.id)).catch((e) => console.error("Entomatical: check resets", e));
+      }
     }
   }
   /** A limited card the board stops handling: unmuted, and held with the reason (audit, 10 November 2026); its run, or else the user, is told. */
@@ -15396,6 +15773,20 @@ Done when: ${t.completion?.doneWhen ?? "the listed acceptance checks pass"}`;
    * (without killing shared backends or external sessions owned by other windows), persists any still-unconfirmed
    * closingProcesses / cleanupPending records so the next window sees them after reload, then disposes the board.
    */
+  /** Await in-flight background git tasks (deliveries, worktree ops, spare warming) up to timeoutMs so shutdown/disposal does not leave git holding files. */
+  async awaitBackgroundGit(timeoutMs = 3_000): Promise<void> {
+    this.spareAbort?.abort();
+    const pending: Promise<unknown>[] = [this.deliveries, ...this.worktreeRuns.values(), ...this.removingRefusedWorktrees.values()];
+    if (this.spareWarming) pending.push(this.spareWarming);
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([
+        Promise.allSettled(pending),
+        new Promise<void>((resolve) => { timer = setTimeout(resolve, Math.max(50, timeoutMs)); timer.unref?.(); }),
+      ]);
+    } finally { if (timer) clearTimeout(timer); }
+  }
+
   shutdown(timeoutMs = 3_000): Promise<void> {
     if (this.disposed) return Promise.resolve();
     if (this.shuttingDown) return this.shuttingDown;
@@ -15409,6 +15800,7 @@ Done when: ${t.completion?.doneWhen ?? "the listed acceptance checks pass"}`;
       await Promise.allSettled(targets.map((t) =>
         this.releaseCardHelpers(t, { reason: "shutdown", stopChecks: true, force: true, releaseHolders: false, limits: { closeMs: budget, pollMs: 50 } })
       ));
+      await this.awaitBackgroundGit(budget);
       this.dispose();
     })();
     return this.shuttingDown;
@@ -15416,8 +15808,7 @@ Done when: ${t.completion?.doneWhen ?? "the listed acceptance checks pass"}`;
 
   dispose() {
     if (this.disposed) return;
-    this.owned = false;
-    this.ownerAt = 0;
+    this.owned = false; this.ownerAt = 0;
     for (const retire of [...this.pendingExits]) this.guard(retire);
     this.pendingExits.clear();
     for (const close of [...this.catalogProbes]) this.guard(() => close(true));
@@ -15428,125 +15819,50 @@ Done when: ${t.completion?.doneWhen ?? "the listed acceptance checks pass"}`;
     this.codexPanelStarts.clear();
     this.codexLaunchIds.clear();
     this.disposed = true;
+    if (this.spareTimer) { clearTimeout(this.spareTimer); this.spareTimer = undefined; }
+    this.spareAbort?.abort();
+    this.wakeEventWaiters();
     for (const tab of this.cliTabs.values()) tab.dispose();
     this.cliTabs.clear();
     this._cardTerminals?.dispose();
+    this.checks.dispose();
+    this._ops?.clearCache();
     clearInterval(this.poll);
-    clearTimeout(this.redrawTimer);
-    for (const timer of this.nudges) clearTimeout(timer);
-    this.nudges.clear();
-    for (const timer of this.heldRetries) clearTimeout(timer);
-    this.heldRetries.clear();
-    for (const timer of this.typingTimers.values()) clearTimeout(timer);
+    for (const t of [this.redrawTimer, this.watchTimer, this.providerTerminalSyncTimer]) if (t) clearTimeout(t);
+    this.watchTimer = undefined; this.providerTerminalSyncTimer = undefined;
+    for (const set of [this.nudges, this.heldRetries, this.pendingTimers]) { for (const t of set) clearTimeout(t); set.clear(); }
+    for (const t of this.typingTimers.values()) clearTimeout(t);
     this.typingTimers.clear();
-    for (const timer of this.pendingTimers) clearTimeout(timer);
-    this.pendingTimers.clear();
-    this.watcher?.close();
-    if (this.watchTimer) clearTimeout(this.watchTimer);
-    this.watchTimer = undefined;
-    this.watchedIds.clear();
-    if (this.providerTerminalSyncTimer) clearTimeout(this.providerTerminalSyncTimer);
-    this.providerTerminalSyncTimer = undefined;
-    if (this.livePanelWatchTimer) clearTimeout(this.livePanelWatchTimer);
-    this.livePanelWatchTimer = undefined;
-    if (this.livePanelPollTimer) clearInterval(this.livePanelPollTimer);
-    this.livePanelPollTimer = undefined;
-    for (const w of this.liveProviderWatchers.values()) { try { w.close(); } catch { /* closed */ } }
-    this.liveProviderWatchers.clear();
-    this.terminalPromptWaiting.clear();
-    this.codexPanelWaiting.clear();
+    this.watcher?.close(); this.watchedIds.clear();
+    this.closeLiveProviderWatchers();
     this.inboxWatcher?.close();
-    this.closeSub.dispose();
-    this.cardFocus.dispose();
-    this.changed.dispose();
-    this.status.dispose();
-    this.runEvents.dispose();
-    this.metaLordEvents.dispose();
-    this.eventCache.clear();
-    this.eventCacheBytes = 0;
-    this.cardSummaryCache.clear();
-    this.settledAgents.clear();
-    this.settledRollouts.clear();
-    this.sigSeen.clear();
-    this.published.clear();
-    this.projected.clear();
-    this.governedText.clear();
-    this.submissionCurrent.clear();
-    this.workCache.clear();
-    this.notInMainCount.clear();
-    this.archiveRows.clear();
-    this.located.clear();
-    this.applied.clear();
-    this.held.clear();
-    this.commandsSeen.clear();
-    this.namedThreads.clear();
-    this.fableSeen.clear();
-    this.recordedLimitEvents.clear();
-    this.continuations.clear();
-    this.promptMessages.clear();
-    this.startContext.clear();
-    this.noteStartContext.clear();
-    this.unconfirmed.clear();
-    this.launched.clear();
-    this.ending.clear();
-    this.stoppedSessions.clear();
-    this.vaultVerifying.clear();
-    this.lastRequestAt.clear();
-    this.muted.clear();
-    this.headlessStartedAt.clear();
-    this.unconfirmedHeadless.clear();
-    this.noticeRetry.clear();
-    this.pausedSteps.clear();
-    this.stepRuns.clear();
-    this.codexPanelRuns.clear();
-    this.panelTurns.clear();
-    this.terminalUser.clear();
-    this.terminalSeen.clear();
-    this.linkFailed.clear();
-    this.hooksChecked.clear();
-    this.heardAt.clear();
-    this.codexConfigured.clear();
-    this.freedAt.clear();
-    this.mailSignals.clear();
-    this.pendingNotices.clear();
-    this.notified.clear();
-    this.notificationsLoaded = false;
-    this.packageCache.clear();
-    this.commitTreeCache.clear();
-    this.ancestorCache.clear();
-    this.artifactHashCache.clear();
-    this.inboxByCache.clear();
-    this.doneSettled.clear();
-    this.dirtyEventIds.clear();
-    this.closing.clear();
+    for (const d of [this.closeSub, this.cardFocus, this.changed, this.status, this.runEvents]) d.dispose();
+    for (const c of [...this.cardKeyedCaches, this.eventCache, this.cardSummaryCache, this.sigSeen, this.archiveRows, this.namedThreads,
+      this.fableSeen, this.recordedLimitEvents, this.ending, this.stoppedSessions, this.vaultVerifying, this.panelTurns,
+      this.terminalSeen, this.terminalInputNoticed, this.terminalPromptWaiting, this.codexPanelWaiting, this.pendingNotices, this.notified,
+      this.packageCache, this.commitTreeCache, this.ancestorCache, this.artifactHashCache, this.inboxByCache] as Array<{ clear(): void }>) c.clear();
+    this.eventCacheBytes = 0; this.notificationsLoaded = false;
     this.clearMetaLordTimers();
   }
 
-  // ---- Meta Lord: workspace-wide supervision + invisible Council of Elrond ----
+  // ---- Meta Lord (experimental): answers an idle card's plain offer with a yes ----
 
+  /**
+   * F179: Meta Lord is experimental (10 December 2026). The extension sets this from entomatical.metaLord.experimental; while it is
+   * false Meta Lord neither watches nor answers, whatever the workspace's saved switch says.
+   */
+  metaLordAllowed = false;
   private readonly metaLordTimers = new Map<string, NodeJS.Timeout>();
-  private readonly metaLordFinishing = new Set<string>();
-  private metaLordFinishChain: Promise<void> = Promise.resolve();
-  private metaLordConfigApply: Promise<void> = Promise.resolve();
 
   private clearMetaLordTimers() {
     for (const t of this.metaLordTimers.values()) clearTimeout(t);
     this.metaLordTimers.clear();
   }
 
-  /** Cancels any pending debounce timer and removes any queued watch notice for `cardId` from Meta Lord's inbox. */
+  /** Cancels the pending look at `cardId`. */
   private clearQueuedMetaLordWatch(cardId: string) {
     const timer = this.metaLordTimers.get(cardId);
     if (timer) { clearTimeout(timer); this.metaLordTimers.delete(cardId); }
-    const ml = this.metaLordCard();
-    if (!ml) return;
-    this.loadNotifications();
-    const box = this.pendingNotices.get(ml.id);
-    const key = `metalord:${cardId}`;
-    if (!box?.delete(key)) return;
-    this.notified.delete(key); // an undelivered watch may be re-armed by Resume or Unmute
-    if (!box.size) this.pendingNotices.delete(ml.id);
-    this.saveNotifications();
   }
 
   /** Resolves an Antigravity card's conversation id and store, falling back to `last_conversations.json` for its worktree. */
@@ -15572,243 +15888,25 @@ Done when: ${t.completion?.doneWhen ?? "the listed acceptance checks pass"}`;
     return metalordMod().readMetaLordConfig(this.dir);
   }
 
+  /** F179 (experimental): saves the workspace's Meta Lord switch. No supervising session starts: Meta Lord answers idle cards itself. */
   saveMetaLordConfig(patch: Partial<import("./metalord").MetaLordConfig>): import("./metalord").MetaLordConfig {
     this.mustOwn();
     const cur = this.metaLordConfig();
-    const normalized = metalordMod().normalizeMetaLordConfig(patch, cur);
-    if (patch.enabled === true || ["provider", "account", "model", "effort"].some((field) => Object.hasOwn(patch, field))) {
-      this.metaLordBrainAccount(normalized);
-    }
-    const next = metalordMod().writeMetaLordConfig(this.dir, normalized);
-    const watchChanged = cur.answerClosingQuestions !== next.answerClosingQuestions || cur.continueUnfinished !== next.continueUnfinished
-      || cur.autoFinish !== next.autoFinish || cur.includeGoverned !== next.includeGoverned || cur.maxRoundsPerCard !== next.maxRoundsPerCard
-      || cur.debounceMs !== next.debounceMs || cur.directives !== next.directives;
-    const card = this.metaLordCard();
-    if (card) this.update(card, { prompt: metalordMod().metaLordBrief(this.boardCli, next, this.repo) });
-    if (watchChanged || next.paused || !next.enabled) {
-      this.clearMetaLordTimers();
-      if (card) {
-        this.loadNotifications();
-        const box = this.pendingNotices.get(card.id);
-        if (box) {
-          let changed = false;
-          for (const key of box.keys()) {
-            if (key.startsWith("metalord:") || key === "metalord-policy") {
-              box.delete(key);
-              this.notified.delete(key);
-              changed = true;
-            }
-          }
-          if (!box.size) this.pendingNotices.delete(card.id);
-          if (changed) this.saveNotifications();
-        }
-      }
-      if (watchChanged && next.enabled && !next.paused) this.sweepWaitingCardsForMetaLord();
-    }
+    const next = metalordMod().writeMetaLordConfig(this.dir, metalordMod().normalizeMetaLordConfig(patch, cur));
+    if (next.paused || !next.enabled) this.clearMetaLordTimers();
+    else if (!cur.enabled || cur.paused || cur.maxRoundsPerCard !== next.maxRoundsPerCard || cur.debounceMs !== next.debounceMs) this.sweepWaitingCardsForMetaLord();
     this.changed.fire();
     return next;
-  }
-
-  /** Persist a partial UI edit immediately. Serialize model changes so a slower restart cannot win over a newer edit. */
-  async applyMetaLordSettings(patch: Partial<import("./metalord").MetaLordConfig>): Promise<import("./metalord").MetaLordConfig> {
-    const before = this.metaLordConfig();
-    const saved = this.saveMetaLordConfig(patch);
-    if (!saved.enabled || saved.paused) return saved;
-    const brainChanged = before.account !== saved.account || before.provider !== saved.provider || before.model !== saved.model || before.effort !== saved.effort;
-    const apply = this.metaLordConfigApply.then(async () => {
-      const cfg = this.metaLordConfig();
-      const card = this.metaLordCard();
-      if (this.disposed || !this.isOwner() || !card || !cfg.enabled || cfg.paused) return;
-      if (brainChanged) {
-        await this.syncMetaLordCardToConfig(card, cfg);
-        await this.ensureMetaLordSessionRunning(card, "Meta Lord model settings changed. Continue with the current workspace settings.");
-      }
-      const current = this.metaLordConfig();
-      if (!current.enabled || current.paused || this.disposed || !this.isOwner()) return;
-      this.queueNotice(card.id, "metalord-policy", "The workspace settings and standing directives have changed. Apply the following current settings.\n" + this.runContext(card));
-      this.deliverNotices(card.id);
-    });
-    this.metaLordConfigApply = apply.catch(() => {});
-    await apply;
-    return this.metaLordConfig();
-  }
-
-  metaLordCard(): Task | undefined {
-    return this.tasks.find((t) => t.metaLord === true && !t.cancelled && !t.discarded && t.status !== "done");
   }
 
   metaLordLog(limit = 30): import("./metalord").MetaLordLogEntry[] {
     return metalordMod().readMetaLordLog(this.dir, limit);
   }
 
-  metaLordDeferredTests(): import("./metalord").DeferredTestState {
-    return metalordMod().readDeferredTests(this.dir);
-  }
-
-  clearMetaLordDeferredTests(reviewed?: readonly import("./metalord").DeferredTestEntry[]): import("./metalord").DeferredTestState {
-    const res = metalordMod().clearDeferredTests(this.dir, reviewed);
-    const ml = this.metaLordCard();
-    if (ml && !res.entries.length) {
-      this.loadNotifications();
-      const box = this.pendingNotices.get(ml.id);
-      if (box?.delete("metalord-e2e")) {
-        if (!box.size) this.pendingNotices.delete(ml.id);
-        this.saveNotifications();
-      }
-    }
-    this.changed.fire();
-    return res;
-  }
-
-  private noteMetaLordDeferredTest(target: Task, reason: string): void {
-    const state = metalordMod().recordDeferredTest(this.dir, {
-      cardId: target.id,
-      cardTitle: target.title,
-      at: new Date().toISOString(),
-      reason: reason.trim(),
-    });
-    const cfg = this.metaLordConfig();
-    if (state.entries.length >= cfg.deferredTestThreshold && !state.notifiedAt) {
-      metalordMod().markDeferredTestsNotified(this.dir, state.entries.length);
-      const ml = cfg.enabled && !cfg.paused ? this.metaLordCard() : undefined;
-      if (ml) {
-        metalordMod().appendMetaLordLog(this.dir, {
-          at: new Date().toISOString(),
-          cardId: target.id,
-          cardTitle: target.title,
-          kind: "action",
-          summary: `${state.entries.length} cards have outstanding verification. Batch ready for review.`,
-        });
-        this.queueNotice(ml.id, "metalord-e2e", [
-          `[Meta Lord verification gaps] ${state.entries.length} cards have outstanding verification. Review the listed gaps under each card's project rules. Only pursue checks the task authorizes.`,
-          ...state.entries.map((e) => `- ${e.cardTitle} (${e.cardId}): ${e.reason}`),
-        ].join("\n"));
-        this.deliverNotices(ml.id);
-      } else {
-        metalordMod().appendMetaLordLog(this.dir, {
-          at: new Date().toISOString(),
-          cardId: target.id,
-          cardTitle: target.title,
-          kind: "action",
-          summary: `${state.entries.length} cards have outstanding verification. Batch ready for review.`,
-        });
-        this.metaLordEvents.fire({
-          kind: "e2eSuggested",
-          count: state.entries.length,
-          threshold: cfg.deferredTestThreshold,
-          entries: state.entries,
-        });
-      }
-    }
-    if (!this.disposed) this.changed.fire();
-  }
-
-  acceptPendingDiffs(task: Task, background = false): Promise<boolean> {
-    if (task.provider !== "antigravity" || !task.providerPanel) return Promise.resolve(false);
-    const panel = this.panelOf(task);
-    if (!panel?.acceptAll) return Promise.resolve(false);
-    const run = this.providerPanelRuns.then(async () => {
-      try {
-        return await panel.acceptAll!(task.providerPanel!.conversation, { background });
-      } catch {
-        return false;
-      }
-    });
-    this.providerPanelRuns = run.catch(() => {});
-    return run;
-  }
-
-  /** Switches Meta Lord's brain to a non-limited signed-in account (Claude first, then Codex) when its current account hits a usage limit. */
-  private failoverMetaLordBrain(card: Task): boolean {
-    if (!card.metaLord || !this.taskLimit(card)) return false;
-    const accts = this.accountList();
-    const candidates = [
-      ...accts.filter((a) => !a.provider && a.name !== card.account),
-      ...accts.filter((a) => a.provider === "codex" && a.name !== card.account),
-    ];
-    const picked = candidates.find((a) => !this.limitOfAccount(a.name, a.provider === card.provider ? card.model : undefined));
-    if (!picked) return false;
-    const prevAcct = card.account ?? "default";
-    try {
-      this.switchAccount(card, picked.name);
-    } catch (e) {
-      metalordMod().appendMetaLordLog(this.dir, { at: new Date().toISOString(), cardId: card.id, cardTitle: card.title,
-        kind: "error", summary: `Supervisor account switch failed: ${e instanceof Error ? e.message : String(e)}` });
-      return false;
-    }
-    this.update(card, { cardTerminal: true, headless: undefined });
-    metalordMod().appendMetaLordLog(this.dir, {
-      at: new Date().toISOString(),
-      cardId: card.id,
-      cardTitle: card.title,
-      kind: "action",
-      summary: `Switched Meta Lord brain from ${prevAcct} to ${picked.name} (usage limit)`,
-    });
-    return true;
-  }
-
-  private metaLordBrainAccount(cfg: import("./metalord").MetaLordConfig): Account | undefined {
-    const acct = this.resolveAccount(cfg.account, cfg.model, cfg.provider);
-    if (!acct && (cfg.account || cfg.provider)) throw new Error("The selected supervisor account is unavailable. Choose a signed-in account in Metalord settings.");
-    if (acct?.provider === "antigravity") {
-      if (!cfg.model) throw new Error("Choose an Antigravity model for the supervisor card terminal.");
-      acpMod().antigravityArgs({ model: cfg.model, effort: cfg.effort, permission: "bypass" });
-    }
-    return acct;
-  }
-
-  /** Aligns the Meta Lord card's account/provider/model/effort/brief with saved config; stops any live session when switching or restarting. */
-  private async syncMetaLordCardToConfig(card: Task, cfg: import("./metalord").MetaLordConfig, forceRestart = false): Promise<void> {
-    const acct = this.metaLordBrainAccount(cfg);
-    const providerChanged = !!acct && (acct.provider ?? undefined) !== (card.provider ?? undefined);
-    const accountChanged = !!acct && acct.name !== card.account;
-    const modelChanged = (cfg.model || undefined) !== (card.model || undefined);
-    const effortChanged = (cfg.effort || undefined) !== (card.effort || undefined);
-    const brief = metalordMod().metaLordBrief(this.boardCli, cfg, this.repo);
-    this.update(card, { prompt: brief });
-    if (forceRestart || providerChanged || accountChanged || modelChanged || effortChanged || card.headless || !card.cardTerminal) {
-      if (this.live().includes(card.id) || this.isStarting(card.id)) {
-        await this.stop(card, true);
-        const terminalClosed = !this._cardTerminals?.has(card.id) || await this._cardTerminals.stopAndWait(card.id);
-        if (!terminalClosed || !await this.ended(card)) throw new Error("The previous supervisor is still closing. Retry its restart after the session ends.");
-      }
-      if (acct && (providerChanged || accountChanged)) {
-        this.switchAccount(card, acct.name);
-      }
-      this.update(card, {
-        ...(card.headless && providerTerminalSupervisor(card) ? this.sessionResetPatch() : {}),
-        model: cfg.model || undefined,
-        effort: cfg.effort || undefined,
-        cardTerminal: true,
-        headless: undefined,
-        launchError: undefined,
-        repeatStop: undefined,
-        interrupted: undefined,
-      });
-    }
-  }
-
-  private async ensureMetaLordSessionRunning(card: Task, resumeNote: string): Promise<void> {
-    const cfg = this.metaLordConfig();
-    if (this.disposed || !cfg.enabled || cfg.paused) return;
-    const isLive = this.live().includes(card.id) || this.isStarting(card.id);
-    if (isLive) return;
-    if (card.repeatStop || card.launchError) this.update(card, { repeatStop: undefined, launchError: undefined });
-    if (this.taskLimit(card)) this.failoverMetaLordBrain(card);
-    if (providerTerminalSupervisor(card)) {
-      await this.startCardTerminal(card, !!card.cardTerminalStarted, resumeNote);
-    } else if (!card.sessionId) {
-      await this.start(card);
-    } else {
-      await this.resume(card, resumeNote);
-    }
-  }
-
   sweepWaitingCardsForMetaLord(): number {
-    if (!this.isOwner()) return 0;
+    if (!this.isOwner() || !this.metaLordAllowed) return 0;
     const cfg = this.metaLordConfig();
     if (!cfg.enabled || cfg.paused) return 0;
-    if (!this.metaLordCard()) return 0;
     let count = 0;
     for (const t of this.tasks) {
       if (t.status !== "review" && t.status !== "needs-input") continue;
@@ -15818,97 +15916,24 @@ Done when: ${t.completion?.doneWhen ?? "the listed acceptance checks pass"}`;
     return count;
   }
 
-  async restartMetaLordBrain(): Promise<void> {
-    this.mustOwn();
-    const next = this.saveMetaLordConfig({ enabled: true, paused: false });
-    this.clearMetaLordTimers();
-    let card = this.metaLordCard();
-    if (!card) {
-      await this.toggleMetaLord(true);
-      return;
-    }
-    await this.syncMetaLordCardToConfig(card, next, true);
-    await this.ensureMetaLordSessionRunning(card, "Meta Lord brain restarted. Review any waiting cards on the board and continue monitoring.");
-    metalordMod().appendMetaLordLog(this.dir, {
-      at: new Date().toISOString(),
-      cardId: card.id,
-      cardTitle: card.title,
-      kind: "action",
-      summary: "Restarted Meta Lord brain session",
-    });
-    this.sweepWaitingCardsForMetaLord();
-    this.changed.fire();
-  }
-
+  /** After a reload: look at the cards already idle. A turn Meta Lord already handled is not answered again (handledTurn). */
   async bootMetaLordOnStartup(): Promise<void> {
-    if (this.disposed || !this.owned || !this.isOwner()) return;
+    if (this.disposed || !this.owned || !this.isOwner() || !this.metaLordAllowed) return;
     const cfg = this.metaLordConfig();
     if (!cfg.enabled || cfg.paused) return;
-    const card = this.metaLordCard();
-    if (!card) {
-      await this.toggleMetaLord(true);
-      return;
-    }
-    await this.syncMetaLordCardToConfig(card, cfg, false);
-    const latest = this.metaLordConfig();
-    if (!latest.enabled || latest.paused || this.disposed) return;
-    const isLive = this.live().includes(card.id) || this.isStarting(card.id);
-    if (!isLive) {
-      await this.ensureMetaLordSessionRunning(card, "Window reloaded. Read your pending notices and act only on the current turn each one identifies. A reload itself does not mean a worker stopped.");
-      metalordMod().appendMetaLordLog(this.dir, {
-        at: new Date().toISOString(),
-        cardId: card.id,
-        cardTitle: card.title,
-        kind: "action",
-        summary: "Auto-resumed Meta Lord after window reload",
-      });
-    }
-    if (!cfg.paused) {
-      this.sweepWaitingCardsForMetaLord();
-      this.deliverNotices(card.id);
-    }
+    this.sweepWaitingCardsForMetaLord();
     this.changed.fire();
   }
 
+  /** F179 (experimental): turns Meta Lord on or off for this workspace. On, it looks at every card already idle. */
   async toggleMetaLord(enabled: boolean): Promise<{ config: import("./metalord").MetaLordConfig; card: Task | undefined }> {
     this.mustOwn();
+    if (enabled && !this.metaLordAllowed) throw new Error("Meta Lord is experimental. Turn on Entomatical › Meta Lord: Experimental in Settings first.");
     const next = this.saveMetaLordConfig({ enabled, ...(enabled ? { paused: false } : {}) });
-    if (!enabled) {
-      this.clearMetaLordTimers();
-      return { config: next, card: this.metaLordCard() };
-    }
-    let card = this.metaLordCard();
-    const brief = metalordMod().metaLordBrief(this.boardCli, next, this.repo);
-    if (!card) {
-      const acct = this.metaLordBrainAccount(next);
-      card = this.add(
-        "Meta Lord",
-        brief,
-        acct?.name,
-        undefined,
-        next.model,
-        next.effort,
-        undefined,
-        {
-          metaLord: true,
-          cardTerminal: true,
-          permission: "bypass",
-          orchestrator: { caps: { open: 20, total: 600, depth: 4, followUps: 999, pending: 20, watchers: 5, perWatcher: 10 }, opened: 0 },
-          approved: { at: new Date().toISOString(), hash: "metalord" },
-        },
-      );
-    } else {
-      await this.syncMetaLordCardToConfig(card, next, false);
-      this.queueNotice(card.id, "metalord-policy", this.runContext(card));
-    }
-    await this.ensureMetaLordSessionRunning(card, "Meta Lord activated. Review any waiting cards on the board and continue monitoring.");
-    this.sweepWaitingCardsForMetaLord();
-    this.changed.fire();
-    return { config: next, card };
+    return { config: next, card: undefined };
   }
 
   async setMetaLordPaused(paused: boolean): Promise<import("./metalord").MetaLordConfig> {
-    if (!paused && this.metaLordConfig().enabled) return (await this.toggleMetaLord(true)).config;
     return this.saveMetaLordConfig({ paused });
   }
 
@@ -15929,79 +15954,6 @@ Done when: ${t.completion?.doneWhen ?? "the listed acceptance checks pass"}`;
     const outstanding = pendingMetaLordDelivery(task.metaLordDelivery) ? task.metaLordDelivery : undefined;
     this.update(task, { metaLordState: undefined, metaLordRetry: undefined, metaLordUserStopped: undefined, metaLordDelivery: outstanding });
     this.scheduleMetaLord(task, this.statusOf(task));
-    if (task.metaLordReopenedAt && !task.metaLordMuted && !task.cancelled && task.status === "review") {
-      const cfg = this.metaLordConfig(), ml = this.metaLordCard();
-      if (!ml || !cfg.enabled || cfg.paused || (!cfg.includeGoverned && (orchestratorMod().governedRootOf(task, this.tasks) || orchestratorMod().governedBelow(task, this.tasks)))) return;
-      this.queueNotice(ml.id, `metalord-reopen:${task.id}`, `the user requested a read-only review of reopened card ${task.id} ("${task.title}"). Read the card and report what is needed to resume it. Its old turn is already finished. Wait for a fresh instruction before acting.`);
-      this.saveNotifications();
-      this.deliverNotices(ml.id);
-    }
-  }
-
-  /** Only UI-authored or signed operator input reaches this audit trail. Worker output and monitor assertions never enter it. */
-  private recordMetaLordUserInstruction(task: Task, text: string, source: "monitor-chat" | "operator-send") {
-    metalordMod().appendMetaLordLog(this.dir, {
-      at: new Date().toISOString(), cardId: task.id, cardTitle: task.title,
-      kind: "action", event: "user-instruction", instructionSource: source,
-      instructionHash: crypto.createHash("sha256").update(text).digest("hex"),
-      summary: source === "monitor-chat" ? "the user wrote in Meta Lord chat" : "Operator sent an instruction to this card",
-      detail: text.length <= 320 ? text : text.slice(0, 320) + "…",
-    });
-  }
-
-  async sendToMetaLord(text: string, typed = false): Promise<void> {
-    this.mustOwn();
-    const trimmed = text.trim();
-    if (!trimmed) throw new Error("Message cannot be empty.");
-    const cfg = this.metaLordConfig();
-    const card = this.metaLordCard();
-    if (!card) throw new Error("Meta Lord is not active yet. Turn Meta Lord on first.");
-    if (typed) this.recordMetaLordUserInstruction(card, trimmed, "monitor-chat");
-    if (cfg.enabled && !cfg.paused && !this.live().includes(card.id) && !this.isStarting(card.id)) {
-      await this.ensureMetaLordSessionRunning(card, trimmed);
-      return;
-    }
-    await this.deliverMetaLordMessage(card, trimmed);
-  }
-
-  private resolveElrondMembers(cfg: import("./metalord").MetaLordConfig): import("./metalord").ElrondMember[] {
-    if (cfg.council.length) return cfg.council;
-    return metalordMod().DEFAULT_ELROND_COUNCIL.map((m) => ({ ...m }));
-  }
-
-  /** Resolves one Council of Elrond seat against signed-in accounts, model catalogs, efforts, and Claude fallback accounts. */
-  private resolveElrondSeat(m: import("./metalord").ElrondMember): import("./metalord").ResolvedElrondSeat {
-    const acct = this.resolveAccount(m.account, m.model, m.provider);
-    const provider: import("./metalord").MetaLordProvider = m.provider ?? acct?.provider ?? "claude";
-    let offeredModels: string[] | undefined;
-    let offeredEfforts: string[] | undefined;
-    if (provider === "codex") {
-      offeredModels = this.codexModelIds();
-      const lower = m.model.trim().toLowerCase();
-      const resolvedId = offeredModels.length
-        ? (modelsMod().tryResolve("codex", lower, offeredModels, this.codexHiddenIds()) ?? modelsMod().tryResolve("codex", m.model.trim(), offeredModels, this.codexHiddenIds()))
-        : undefined;
-      offeredEfforts = (resolvedId ? codexMod().codexModels().find((cm) => cm.model === resolvedId)?.efforts : undefined) ?? ["low", "medium", "high", "xhigh"];
-    } else if (provider === "antigravity") {
-      const prelim = metalordMod().normalizeElrondSeatModel("antigravity", m.model).model;
-      const agyEfforts = acpMod().antigravityEffortsFor(prelim);
-      offeredEfforts = agyEfforts.length ? agyEfforts : (/opus/i.test(prelim) ? ["low", "medium", "high"] : ["low", "medium", "high", "xhigh"]);
-    } else if (provider === "grok") {
-      const cat = acct ? this.acpCatalog(acct) : undefined;
-      const effOpt = cat?.options?.find((o) => o.category === "thought_level");
-      if (effOpt?.values?.length) offeredEfforts = effOpt.values.map((v) => v.value);
-    }
-    const normalized = metalordMod().normalizeElrondSeatModel(provider, m.model, m.effort, offeredModels, offeredEfforts);
-    const fallbackConfigDirs = provider === "claude"
-      ? this.accountList().filter((a) => !a.provider && (a.configDir ?? "") !== (acct?.configDir ?? "")).map((a) => a.configDir ?? "")
-      : undefined;
-    return {
-      account: acct ? { name: acct.name, provider: acct.provider, configDir: acct.configDir } : undefined,
-      provider,
-      model: normalized.model,
-      ...(normalized.effort ? { effort: normalized.effort } : {}),
-      ...(fallbackConfigDirs?.length ? { fallbackConfigDirs } : {}),
-    };
   }
 
   /**
@@ -16063,12 +16015,10 @@ Done when: ${t.completion?.doneWhen ?? "the listed acceptance checks pass"}`;
   private setMetaLordDelivery(task: Task, state: MetaLordDelivery["state"], reason: string, extra: Partial<MetaLordDelivery> = {}) {
     const prev = task.metaLordDelivery!;
     const acknowledged = state === "acknowledged";
-    const supervisor = acknowledged ? this.metaLordCard() : undefined;
     const supervision = task.metaLordState ?? { rounds: 0 };
     this.runBatchedSaves(() => {
       this.update(task, { metaLordDelivery: { ...prev, state, reason, ...extra },
-        ...(supervisor && orchestratorMod().isOwn(supervisor, task, this.tasks) ? { followUps: (task.followUps ?? 0) + 1, deliveryReady: undefined, reported: undefined } : {}),
-        ...(acknowledged ? { metaLordState: { ...supervision, rounds: supervision.rounds + 1, parkedKey: undefined, lastNote: prev.text.slice(0, 200), lastAt: new Date().toISOString() } } : {}) });
+        ...(acknowledged ? { metaLordState: { ...supervision, rounds: supervision.rounds + 1, lastNote: prev.text.slice(0, 200), lastAt: new Date().toISOString() } } : {}) });
       if (acknowledged) this.acknowledgeMetaLordRetry(task, prev.obstacle);
     });
     metalordMod().appendMetaLordLog(this.dir, { at: new Date().toISOString(), cardId: task.id, cardTitle: task.title,
@@ -16120,24 +16070,27 @@ Done when: ${t.completion?.doneWhen ?? "the listed acceptance checks pass"}`;
     const workerPrompt = metaLordWorkerPrompt(d.text);
     const forget = this.recordBoardPrompt(task, workerPrompt);
     try {
-      const sent = await this.deliverMetaLordMessage(task, workerPrompt, true);
+      const sent = await this.deliverMetaLordMessage(task, workerPrompt);
       if (this.disposed || !this.isOwner() || task.metaLordDelivery?.id !== d.id || task.metaLordDelivery.state !== "sending") return;
       if (!sent) throw new Error("Worker has no available input route.");
       this.setMetaLordDelivery(task, "sent", "Waiting for the worker to start this turn.");
     } catch (error) {
       if (this.disposed || !this.isOwner() || task.metaLordDelivery?.id !== d.id || task.metaLordDelivery.state !== "sending") return;
       forget();
-      const reason = error instanceof Error ? error.message : String(error);
+      const reason = errMsg(error);
       if (d.attempts >= 2) this.setMetaLordDelivery(task, "failed", reason);
       else this.setMetaLordDelivery(task, "queued", reason, { retryAt: Date.now() + 30_000 * (d.attempts + 1) });
     }
   }
 
+  /** Why an answer must not be sent now. A continuation from the retired Meta Lord session (another sender) is never sent. */
   private metaLordDispatchRefusal(task: Task, d: MetaLordDelivery): string | undefined {
-    if (task.metaLordDelivery?.id !== d.id || this.metaLordCard()?.id !== d.sender || this.completing.has(task.id) || this.metaLordFinishing.has(task.id))
-      return "The supervisor, continuation, or card changed.";
-    return this.refusalOf({ v: 1, op: "send", by: d.sender, session: d.senderSession, id: task.id, nonce: d.id, text: d.text, at: new Date(d.at).toISOString() }, true)
-      ?? this.metaLordRetryRefusal(task);
+    if (d.sender !== METALORD_ANSWER_SENDER || task.metaLordDelivery?.id !== d.id || this.completing.has(task.id)) return "The answer or the card changed.";
+    const cfg = this.metaLordConfig();
+    if (!this.metaLordAllowed || !cfg.enabled || cfg.paused) return "Meta Lord is off.";
+    if (task.metaLordMuted || task.metaLordUserStopped || task.cancelled) return "Meta Lord is muted on this card.";
+    if (task.status !== "review") return "The card is no longer waiting.";
+    return this.metaLordRetryRefusal(task);
   }
 
   /** Meta Lord messages still in a card's legacy inbox, taken out with `take` once they reach it. */
@@ -16161,21 +16114,16 @@ Done when: ${t.completion?.doneWhen ?? "the listed acceptance checks pass"}`;
     if (!this.metaLordDeliverClosed || !this.idlePanelSession(target)) return false;
     const queued = this.queuedMetaLordMessages(target.id);
     const prior = legacyIncluded ? "" : [...new Set(queued.texts)].join("\n\n");
-    const prompt = [prior && !target.metaLord ? metaLordWorkerPrompt(prior) : prior, text].filter(Boolean).join("\n\n");
+    const prompt = [prior && metaLordWorkerPrompt(prior), text].filter(Boolean).join("\n\n");
     if (!prompt) return false;
     await this.metaLordDeliverClosed(target, prompt);
     if (!legacyIncluded) queued.take(); // the caller acknowledges exactly the keys it delivered
     return true;
   }
 
-  /** True when the text reached the card's session; false when it waits in the card's inbox. */
-  private async deliverMetaLordMessage(target: Task, text: string, tracked = false): Promise<boolean> {
-    // New continuations carry one instruction and a matching receipt. Old inbox entries drain through their existing route.
-    const queued = tracked ? { texts: [], take() {} } : this.queuedMetaLordMessages(target.id);
-    const combinedRaw = [...new Set([...queued.texts, text].filter((s) => !!s?.trim()))].join("\n\n");
-    const combined = this.codexAttachments(target, tracked || target.metaLord ? combinedRaw : metaLordWorkerPrompt(combinedRaw));
-    const single = this.codexAttachments(target, text);
-    const receipt = tracked ? target.metaLordDelivery : undefined;
+  /** Sends Meta Lord's answer by the card's usual route. True when it reached the session; throws when the answer was withdrawn. */
+  private async deliverMetaLordMessage(target: Task, text: string): Promise<boolean> {
+    const combined = this.codexAttachments(target, text), receipt = target.metaLordDelivery;
     const stillAuthorized = receipt ? (wirePrompt?: string) => {
       if (target.metaLordDelivery?.id !== receipt.id || target.metaLordDelivery.state !== "sending") throw new Error("Continuation was withdrawn.");
       this.reconcileMetaLordDelivery(target);
@@ -16183,113 +16131,29 @@ Done when: ${t.completion?.doneWhen ?? "the listed acceptance checks pass"}`;
       if (reason) throw new Error(reason);
       if (wirePrompt && wirePrompt !== combined) {
         const wireHash = councilMod().sha(wirePrompt.replace(/\r\n/g, "\n").trim());
-        const generated = target.boardPrompts?.findLast(p => !p.wrapped && p.hash === councilMod().sha(sessionsMod().typedText(combined).trim()));
+        const generated = target.boardPrompts?.findLast((p) => !p.wrapped && p.hash === councilMod().sha(sessionsMod().typedText(combined).trim()));
         this.update(target, { metaLordDelivery: { ...target.metaLordDelivery!, wireHash },
-          ...(generated ? { boardPrompts: target.boardPrompts!.map(p => p === generated ? { ...p, wrapped: councilMod().sha(sessionsMod().typedText(wirePrompt).trim()) } : p) } : {}) });
+          ...(generated ? { boardPrompts: target.boardPrompts!.map((p) => p === generated ? { ...p, wrapped: councilMod().sha(sessionsMod().typedText(wirePrompt).trim()) } : p) } : {}) });
       }
     } : undefined;
-    if (target.providerPanel && !target.cardTerminalStarted) {
-      try {
-        await this.sendToProviderPanel(target, combined, stillAuthorized);
-        queued.take();
-        return true;
-      } catch (error) {
-        if (tracked) throw error;
-        this.queueNotice(target.id, `metalord-msg:${Date.now()}:${crypto.randomUUID()}`, single);
-        return false;
-      }
-    }
-    if (this.idlePanelSession(target)) {
-      try {
-        if (this.metaLordDeliverClosed) { await this.metaLordDeliverClosed(target, combined, stillAuthorized); queued.take(); return true; }
-      } catch (error) { if (tracked) throw error; }
-    }
-    if (this.cardTerminals.has(target.id) && !this.terminal(target) && this.cardTerminals.takesInput(target.id)) {
-      const clean = combined.replace(/\u001b/g, "");
-      stillAuthorized?.();
-      this.cardTerminals.write(target.id, clean.includes("\n") ? `\u001b[200~${clean}\u001b[201~` : clean);
-      await sleep(200);
-      stillAuthorized?.();
-      if (this.cardTerminals.has(target.id) && this.cardTerminals.takesInput(target.id)) {
-        this.cardTerminals.write(target.id, "\r");
-        this.turnTyped(target);
-        queued.take();
-        return true;
-      }
-    } else if (this.panelControlsCard(target) || this.terminal(target)) {
-      try {
-        await this.send(target, combined, true, undefined, stillAuthorized);
-        queued.take();
-        return true;
-      } catch (error) {
-        if (tracked) throw error;
-        // Terminal busy or waiting on prompt: queue notice so deliverNotices retries as soon as idle.
-      }
-    } else if ((target.provider === "antigravity" || target.provider === "grok") && target.cardTerminalStarted && !this.live().includes(target.id)) {
-      try {
-        await this.startCardTerminal(target, true, combined, stillAuthorized);
-        queued.take();
-        return true;
-      } catch (error) {
-        if (tracked) throw error;
-        // Fall through to managed follow-up or durable inbox notice.
-      }
-    } else if (target.sessionId && (target.headless || target.openedBy || target.watchedBy || target.orchestrator || target.provider === "grok" || target.provider === "antigravity")) {
-      try {
-        await this.followUpManaged(target, combined, true, stillAuthorized);
-        queued.take();
-        return true;
-      } catch (error) {
-        if (tracked) throw error;
-        // Fall through to closed-card resume or queued delivery.
-      }
-    }
+    if (target.providerPanel && !target.cardTerminalStarted) { await this.sendToProviderPanel(target, combined, stillAuthorized); return true; }
+    if (this.idlePanelSession(target) && this.metaLordDeliverClosed) { await this.metaLordDeliverClosed(target, combined, stillAuthorized); return true; }
+    if (!this.terminal(target) && await this.pasteCardTerminal(target, combined, { requireTakesInput: true, beforeSend: () => stillAuthorized?.(), afterSleep: () => stillAuthorized?.() })) return true;
+    if (this.panelControlsCard(target) || this.terminal(target)) { await this.send(target, combined, true, undefined, stillAuthorized); return true; }
+    if (isAcp(target.provider) && target.cardTerminalStarted && !this.live().includes(target.id)) { await this.startCardTerminal(target, true, combined, stillAuthorized); return true; }
+    if (target.sessionId && (target.headless || target.openedBy || target.watchedBy || target.orchestrator || isAcp(target.provider))) { await this.followUpManaged(target, combined, true, stillAuthorized); return true; }
     if (!this.live().includes(target.id) && target.sessionId) {
-      try {
-        if (this.metaLordDeliverClosed) {
-          await this.metaLordDeliverClosed(target, combined, stillAuthorized);
-          queued.take();
-          return true;
-        }
-        if (!target.providerPanel) {
-          (await this.resume(target, combined, stillAuthorized))?.show(false);
-          queued.take();
-          return true;
-        }
-      } catch (error) {
-        if (tracked) throw error;
-        // Fall through to durable inbox notice if reopening/resuming fails.
-      }
+      if (this.metaLordDeliverClosed) { await this.metaLordDeliverClosed(target, combined, stillAuthorized); return true; }
+      if (!target.providerPanel) { (await this.resume(target, combined, stillAuthorized))?.show(false); return true; }
     }
-    if (target.status === "queued" && !target.sessionId && !target.providerPanel && !target.cardTerminalStarted && !this.live().includes(target.id)) {
-      if (tracked) throw new Error("The worker no longer has a settled turn.");
-      // promptFor includes the durable inbox once at launch. A failed launch leaves the same entry for the next attempt.
-      if (!queued.texts.includes(single)) this.queueNotice(target.id, `metalord-msg:${crypto.randomUUID()}`, single);
-      const startup = this.queuedMetaLordMessages(target.id);
-      try {
-        if (this.isManaged(target)) await this.startManaged(target);
-        else if (target.provider === "grok" || target.provider === "antigravity") await this.startCardTerminal(target, false);
-        else await this.start(target);
-        startup.take();
-        return true;
-      } catch {
-        return false;
-      }
-    }
-    if (tracked) return false;
-    this.queueNotice(target.id, `metalord-msg:${Date.now()}:${crypto.randomUUID().slice(0, 6)}`, single);
-    this.deliverNotices(target.id);
+    if (target.status === "queued" && !target.sessionId && !target.providerPanel && !target.cardTerminalStarted && !this.live().includes(target.id)) throw new Error("The worker no longer has a settled turn.");
     return false;
   }
 
   async buildCardReadPacket(target: Task, turns?: number): Promise<{ packet: Record<string, unknown>; text: string }> {
-    const cfg = this.metaLordConfig();
-    const expanded = turns !== undefined;
-    const exchanges = this.prompts(target, 12_000).slice(-Math.max(1, Math.min(20, turns ?? 1)));
-    let lastReply = this.finalReply(target);
+    const expanded = turns !== undefined, exchanges = this.prompts(target, 12_000).slice(-Math.max(1, Math.min(20, turns ?? 1)));
+    let lastReply = this.finalReply(target), agyRunning: boolean | undefined, agyArtifacts: string[] = [];
     let sinceLastPrompt: { prompt?: string; output: string; errors: string[]; waiting?: string; activity?: string } | undefined;
-    let agyRunning: boolean | undefined;
-    let agyArtifacts: string[] = [];
     if (target.provider === "antigravity") {
       const ref = this.agyConversationOf(target);
       if (ref) {
@@ -16303,367 +16167,58 @@ Done when: ${t.completion?.doneWhen ?? "the listed acceptance checks pass"}`;
       lastReply = acpSessionsMod().grokLastAssistantMessage(target.configDir, target.worktree, process.platform);
     }
     if (!sinceLastPrompt) {
-      const latestEx = exchanges.at(-1);
-      const out = (latestEx?.reply || lastReply || "").trim();
+      const latestEx = exchanges.at(-1), out = (latestEx?.reply || lastReply || "").trim();
       if (out) sinceLastPrompt = { ...(latestEx?.text ? { prompt: latestEx.text } : {}), output: out, errors: [] };
     }
     const screen = expanded ? this.cardTerminals.screen(target.id, 100)?.text : undefined;
-    let gitStatus = "";
-    let diffStat = "";
+    let gitStatus = "", diffStat = "";
     if (expanded && target.worktree && fs.existsSync(target.worktree)) {
-      gitStatus = await gitMod().git(target.worktree, ["status", "--short"]).catch(() => "(git status unavailable)");
-      diffStat = await gitMod().git(target.worktree, ["diff", "--stat"]).catch(() => "(git diff unavailable)");
+      [gitStatus, diffStat] = await Promise.all([
+        gitMod().git(target.worktree, ["status", "--short"]).catch(() => "(git status unavailable)"),
+        gitMod().git(target.worktree, ["diff", "--stat"]).catch(() => "(git diff unavailable)"),
+      ]);
     }
-    const dt = this.metaLordDeferredTests();
     const isLive = this.live().includes(target.id) || agyRunning === true;
     const lastActivityAt = target.status === "running" ? this.lastActivityAt(target) : undefined;
     const quietMinutes = lastActivityAt ? Math.max(0, Math.floor((Date.now() - lastActivityAt) / 60_000)) : undefined;
-    const closingOffer = this.metaLordClosingQuestion(target);
-    const latestPrompt = sinceLastPrompt?.prompt || exchanges.at(-1)?.text;
-    const finishing = this.completing.has(target.id) || this.metaLordFinishing.has(target.id);
+    const closingOffer = this.metaLordClosingQuestion(target), latestPrompt = sinceLastPrompt?.prompt || exchanges.at(-1)?.text, finishing = this.completing.has(target.id);
     const packet = {
-      id: target.id,
-      title: target.title,
-      status: target.cancelled ? "cancelled" : target.status,
-      live: isLive,
-      ...(lastActivityAt ? { lastActivityAt, quietMinutes } : {}),
-      finishing,
-      merged: !!target.merged,
-      agyRunning: agyRunning ?? null,
-      agyArtifacts,
-      provider: target.provider ?? "claude",
-      account: target.account ?? null,
-      model: target.sentModel ?? target.model ?? null,
-      asks: !!target.asks,
-      closingQuestion: closingOffer ?? null,
-      userStopped: !!target.metaLordUserStopped,
-      reopenedAt: target.metaLordReopenedAt ?? null,
+      id: target.id, title: target.title, status: target.cancelled ? "cancelled" : target.status, live: isLive,
+      ...(lastActivityAt ? { lastActivityAt, quietMinutes } : {}), finishing, merged: !!target.merged,
+      agyRunning: agyRunning ?? null, agyArtifacts, provider: target.provider ?? "claude", account: target.account ?? null,
+      model: target.sentModel ?? target.model ?? null, asks: !!target.asks, closingQuestion: closingOffer ?? null,
+      userStopped: !!target.metaLordUserStopped, reopenedAt: target.metaLordReopenedAt ?? null,
       delivery: target.metaLordDelivery ? { state: target.metaLordDelivery.state, reason: target.metaLordDelivery.reason, text: target.metaLordDelivery.text } : null,
-      interrupted: !!target.interrupted,
-      launchError: target.launchError ?? null,
-      acceptedDiffs: false,
+      interrupted: !!target.interrupted, launchError: target.launchError ?? null, acceptedDiffs: false,
       checks: target.checks ? { status: target.checks.status, error: target.checks.error ?? null, commands: target.completion?.commands ?? [] } : null,
-      metaLordState: target.metaLordState ?? { rounds: 0 },
-      deferredTests: { count: dt.entries.length, threshold: cfg.deferredTestThreshold, ...(expanded ? { entries: dt.entries } : {}) },
-      prompt: target.prompt,
-      turns: exchanges,
-      sinceLastPrompt: sinceLastPrompt ?? null,
-      lastReply: lastReply ?? null,
-      screen: screen ?? null,
-      gitStatus: gitStatus || null,
-      diffStat: diffStat || null,
+      metaLordState: target.metaLordState ?? { rounds: 0 }, prompt: target.prompt, turns: exchanges,
+      sinceLastPrompt: sinceLastPrompt ?? null, lastReply: lastReply ?? null, screen: screen ?? null,
+      gitStatus: gitStatus || null, diffStat: diffStat || null,
     };
-    const stateFlags = [
-      packet.status,
-      isLive ? "live" : "",
-      finishing ? "finishing" : "",
-      target.merged ? "merged" : "",
-      agyRunning === true ? "agy-running" : "",
-    ].filter(Boolean).join(", ");
+    const stateFlags = [packet.status, isLive ? "live" : "", finishing ? "finishing" : "", target.merged ? "merged" : "", agyRunning === true ? "agy-running" : ""].filter(Boolean).join(", ");
     const parts = [
       `Card ${target.id} "${target.title}" (${stateFlags}; ${packet.provider}${packet.model ? ` · ${packet.model}` : ""}${packet.account ? ` · ${packet.account}` : ""})`,
       closingOffer ? `Closing question from the settled worker turn:\n${closingOffer}` : "",
       packet.userStopped ? "the user stopped this card." : "",
-      target.status === "running" ? (quietMinutes === undefined ? "Running. Activity time is unavailable."
-        : `Running. Last observed activity ${quietMinutes} min ago. Inspect the live session for progress before intervening.`) : "",
+      target.status === "running" ? (quietMinutes === undefined ? "Running. Activity time is unavailable." : `Running. Last observed activity ${quietMinutes} min ago. Inspect the live session for progress before intervening.`) : "",
       packet.delivery ? `Continuation ${packet.delivery.state}: ${packet.delivery.text}${packet.delivery.reason ? ` (${packet.delivery.reason})` : ""}` : "",
       packet.launchError ? `Launch error: ${packet.launchError}` : "",
       packet.interrupted ? "Interrupted" : "",
       sinceLastPrompt?.waiting ? `Provider waiting: ${sinceLastPrompt.waiting}` : "",
       sinceLastPrompt?.errors.length ? `Provider errors: ${sinceLastPrompt.errors.join("\n")}` : "",
       `Original goal:\n${metalordMod().readExcerpt(target.prompt, expanded ? 12000 : 1200)}`,
-      latestPrompt && latestPrompt !== target.prompt
-        ? `Latest prompt:\n${metalordMod().readExcerpt(latestPrompt, expanded ? 4000 : 1000)}` : "",
+      latestPrompt && latestPrompt !== target.prompt ? `Latest prompt:\n${metalordMod().readExcerpt(latestPrompt, expanded ? 4000 : 1000)}` : "",
       `Latest reply:\n${metalordMod().readExcerpt(lastReply || sinceLastPrompt?.output || "(no recorded reply)", expanded ? 6000 : 1800)}`,
       target.metaLordState?.lastNote ? `Last supervision note: ${target.metaLordState.lastNote}` : "",
-      expanded && sinceLastPrompt?.output && sinceLastPrompt.output !== lastReply
-        ? `Output since last prompt:\n${metalordMod().readExcerpt(sinceLastPrompt.output, 12000)}` : "",
-      expanded && exchanges.length > 1
-        ? `Earlier turns:\n${exchanges.slice(0, -1).map(x => `Prompt: ${metalordMod().readExcerpt(x.text, 1200)}\nReply: ${metalordMod().readExcerpt(x.reply ?? "(no recorded reply)", 2400)}`).join("\n\n")}`
-        : "",
+      expanded && sinceLastPrompt?.output && sinceLastPrompt.output !== lastReply ? `Output since last prompt:\n${metalordMod().readExcerpt(sinceLastPrompt.output, 12000)}` : "",
+      expanded && exchanges.length > 1 ? `Earlier turns:\n${exchanges.slice(0, -1).map((x) => `Prompt: ${metalordMod().readExcerpt(x.text, 1200)}\nReply: ${metalordMod().readExcerpt(x.reply ?? "(no recorded reply)", 2400)}`).join("\n\n")}` : "",
       agyArtifacts.length ? `Antigravity brain files:\n${agyArtifacts.join("\n")}` : "",
       screen ? `Terminal screen tail:\n${screen}` : "",
       packet.checks ? `Checks (${packet.checks.commands.join(", ") || "none"}): ${packet.checks.status}${packet.checks.error ? ` — ${packet.checks.error}` : ""}` : "",
-      expanded && dt.entries.length ? `Deferred verification:\n${dt.entries.map(entry => `- ${entry.cardTitle}: ${entry.reason}`).join("\n")}` : "",
       gitStatus ? `Git status:\n${gitStatus}` : "",
       diffStat ? `Git diff --stat:\n${diffStat}` : "",
     ].filter(Boolean);
     return { packet, text: parts.join("\n\n") };
-  }
-
-  /** Pin the turn, the assignment and the evidence used to decide to close it. Finish progress may update updatedAt. */
-  private metaLordCompletionKey(t: Task): string {
-    const lastTurn = this.cardSummary(t).tailMainEvents.findLast(e => e.hook_event_name === "Stop" || e.hook_event_name === "UserPromptSubmit");
-    const followUps = this.reviewFollowUps(t, 0);
-    return JSON.stringify([t.sessionId, t.statusAt, t.prompt, lastTurn?.t, t.branch, t.worktree, t.openedBy, t.governedBy,
-      t.account, t.provider, t.reviewScope, followUps.length, followUps.at(-1), t.checks, t.completion, t.doneEvidence,
-      t.doneReview?.at, t.metaLordDelivery?.id, t.metaLordDelivery?.state, t.metaLordState?.parkedKey, t.metaLordState?.parkReason,
-      t.metaLordState?.lastNote, t.metaLordState?.outcomeEvidence]);
-  }
-
-  private metaLordOutcomeReceipt(target: Task, req: Request): string {
-    if (target.merged && target.cleanup) return `Cleaning up ${target.cleanup.sha} delivered to ${target.cleanup.into}.`;
-    if (req.outcomeEvidence) return req.outcomeEvidence;
-    if (target.metaLordState?.parkedKey && target.metaLordState.parkReason === "ready" && target.metaLordState.outcomeEvidence) return target.metaLordState.outcomeEvidence;
-    return target.doneReview?.verdict === "done" && !target.doneReview.workedAfter ? target.doneReview.explanation || target.doneReview.file : (target.completion?.doneWhen || "All recorded Done when conditions verified.");
-  }
-
-  private async metaLordCompletionProblem(target: Task, key: string, req: Request): Promise<string | undefined> {
-    const current = () => {
-      this.mustOwnActive();
-      if (target.metaLordReopenedAt) return "the user reopened this card. Wait for a fresh worker turn before finishing.";
-      if (this.get(target.id) !== target || this.metaLordCompletionKey(target) !== key) return "The card or its latest turn changed. Read it again.";
-      return this.refusalOf(req, true);
-    };
-    const stale = current();
-    if (stale) return stale;
-    const park = target.metaLordState;
-    const parked = !!park?.parkedKey && this.metaLordParkStillApplies(target, orchestratorMod().settleKey(this.statusOf(target)));
-    if (parked && park?.parkReason !== "ready")
-      return `The card is still parked: ${park?.lastNote || "the previous inspection recorded a blocker"}. Resolve the blocker before declaring it ready.`;
-    if (target.status !== "review" || target.cancelled || target.discarded) return "The card has no settled turn ready for completion.";
-    if (target.takeoverAsk || (target.plan?.preview && !target.approved)) return "Resolve the pending approval before closing the card.";
-    if (req.op !== "park" && this.metaLordClosingQuestion(target) &&
-        !(target.metaLordState?.parkReason === "ready" && target.metaLordState.parkedKey === orchestratorMod().settleKey(this.statusOf(target))))
-      return "Handle the worker's closing question first. If it only offers extra work, park as ready and name the completed deliverable.";
-    if (target.interrupted || target.launchError) return target.launchError || "The last turn was interrupted.";
-    const delivery = target.metaLordDelivery;
-    if (pendingMetaLordDelivery(delivery) || (delivery?.state === "failed" && delivery.obstacle === this.metaLordRetryKey(target))) return "The worker has not acknowledged its latest continuation.";
-    const busy = this.busyWith(target);
-    if (busy.length || this.isAgyActivelyRunning(target)) return `The card still has active work: ${busy.join(", ") || "provider turn running"}.`;
-    if (target.stepHold) return target.stepHold;
-    // A merged cleanup retry has no candidate left to validate. All scope and active-work checks still apply.
-    if (target.merged && target.cleanup) return current();
-    if (target.checks?.status === "error" || (target.completion?.commands.length && target.checks?.status !== "complete"))
-      return "The card's acceptance checks have not passed.";
-    if (target.completion?.commands.length && (target.checks?.clean === false || !await this.matchesCheckedRevision(target)))
-      return "The acceptance checks do not cover the current clean revision.";
-    const objective = this.checks.deliveryProblem(target) || await this.evidenceProblem(target);
-    if (objective) return objective;
-    if (target.orchestrator && !target.deliveryReady) return "The coordinator has not declared its result ready.";
-    if (target.planStep && (target.workflow?.outcome !== "accepted" || !target.integrated)) return "The step has not been accepted and integrated.";
-    const review = target.doneReview;
-    if (review && !review.workedAfter && review.verdict !== "done") return "The card's latest Done review has unresolved findings.";
-    const { packet } = await this.buildCardReadPacket(target);
-    const output = packet.sinceLastPrompt as { output?: string; waiting?: string; errors?: string[] } | null;
-    const exchange = (packet.turns as Exchange[] | undefined)?.at(-1);
-    if (exchange?.replyStatus === "partial") return "The worker's latest result is partial. Wait for a completed turn.";
-    if (output?.waiting) return "The provider is waiting for an answer.";
-    if (output?.errors?.length) return `The worker reported an unresolved error: ${output.errors[0]}`;
-    const reported = output?.output || String(packet.lastReply ?? "");
-    if (reported && target.prompt) {
-      const goals = [target.reviewPromptText ?? target.prompt, ...(target.reviewScope?.additions ?? []), ...this.reviewFollowUps(target, 0),
-        ...(target.reviewScope?.waivers ?? []).map(w => "Waive " + w.condition)];
-      const shortfall = metalordTargetMod().numericalOutcomeProblem(goals, reported);
-      if (shortfall) return shortfall;
-    }
-    if (!output?.output?.trim() && !packet.lastReply && !target.merged && !target.deliveryReady && target.checks?.status !== "complete" && !(review?.verdict === "done" && !review.workedAfter))
-      return "There is no worker result or current completion evidence. Check the provider before closing the card.";
-    const excerpt = req.outcomeEvidence || (parked && park?.parkReason === "ready" ? park.outcomeEvidence : undefined);
-    if (excerpt) {
-      const normalize = (value: string) => value.trim().replace(/\s+/g, " ");
-      if (!normalize(output?.output || String(packet.lastReply ?? "")).includes(normalize(excerpt)))
-        return "The cited outcome is absent from the latest worker turn. Read the latest result before closing.";
-    } else if (!(review?.verdict === "done" && !review.workedAfter)) {
-      const conditions = target.completion ? checksMod().conditionEvidence(target, await this.workNow(target)) : [];
-      if (!conditions.length || conditions.some(c => !["pass", "confirmed", "met"].includes(c.state) || c.unclean))
-        return "Cite the outcome meeting the original goal and latest instruction with --evidence \"exact excerpt from the latest worker result\". If the result is incomplete, continue the work.";
-    }
-    if (req.op === "done" && target.worktree && target.branch && !target.merged) {
-      const destination = this.destinationOf(target)?.branch || target.baseBranch || "HEAD";
-      const work = await this.workNow(target);
-      if (!work.clean || !work.head || !await finishMod().isAncestor(this.repo, work.head, destination))
-        return "The card still has undelivered changes. Finish its delivery before marking it Done.";
-    }
-    return current();
-  }
-
-  /** Serializes Meta Lord Finish runs on this repository so concurrent finishes never collide on git locks. */
-  private enqueueMetaLordFinish(target: Task, req: Request, key: string): void {
-    this.metaLordFinishing.add(target.id);
-    this.clearQueuedMetaLordWatch(target.id);
-    this.metaLordFinishChain = this.metaLordFinishChain.then(async () => {
-      let revisit: true | void = undefined;
-      try { revisit = await this.runMetaLordFinish(target, req, key); }
-      finally {
-        this.metaLordFinishing.delete(target.id);
-        const current = revisit === true && this.get(target.id);
-        if (current && !this.disposed) this.scheduleMetaLord(current, this.statusOf(current));
-      }
-    }).catch((e) => console.error("Entomatical: Meta Lord finish queue", e));
-  }
-
-  private async runMetaLordFinish(target: Task, req: Request, key: string): Promise<true | void> {
-    const metaLordId = req.by;
-    const problem = await this.metaLordCompletionProblem(target, key, req);
-    if (problem) {
-      metalordMod().appendMetaLordLog(this.dir, { at: new Date().toISOString(), cardId: target.id, cardTitle: target.title, kind: "action", summary: `Finish deferred: ${problem}` });
-      return true;
-    }
-    const receipt = this.metaLordOutcomeReceipt(target, req);
-    const cfg = this.metaLordConfig();
-    if (cfg.autoAcceptDiffs) {
-      const accepted = await this.acceptPendingDiffs(target);
-      if (accepted) {
-        metalordMod().appendMetaLordLog(this.dir, {
-          at: new Date().toISOString(),
-          cardId: target.id,
-          cardTitle: target.title,
-          kind: "action",
-          summary: "Auto-accepted pending Antigravity diffs before Finish",
-        });
-      }
-    }
-    let stage = "Starting Finish";
-    const startedAt = Date.now();
-    let stageStartedAt = startedAt;
-    let warned = false;
-    const onProgress = (next: string) => {
-      if (next === stage) return;
-      stage = next;
-      stageStartedAt = Date.now();
-      warned = false;
-    };
-    const notifyMl = (msg: string) => {
-      const ml = this.get(metaLordId) ?? this.metaLordCard();
-      if (!ml) return;
-      this.queueNotice(ml.id, `metalord-finish:${target.id}:${Date.now()}`, msg);
-      this.deliverNotices(ml.id);
-    };
-    const latencyIntervalMs = Math.min(60_000, cfg.finishLatencyWarnMs);
-    const latencyTimer = setInterval(() => {
-      if (this.disposed || warned) return;
-      const elapsedMs = Date.now() - stageStartedAt;
-      if (elapsedMs < cfg.finishLatencyWarnMs) return;
-      warned = true;
-      const secs = Math.round(elapsedMs / 1000);
-      metalordMod().appendMetaLordLog(this.dir, {
-        at: new Date().toISOString(),
-        cardId: target.id,
-        cardTitle: target.title,
-        kind: "action",
-        summary: `Finish is still at "${stage}" after ${secs}s`,
-      });
-      this.metaLordEvents.fire({ kind: "finishLatency", taskId: target.id, title: target.title, stage, elapsedMs });
-      notifyMl(`[Meta Lord Finish Monitor] Finish is active on "${target.title}" at "${stage}" (${secs}s in this stage). Inspect its last activity if recovery is needed.`);
-    }, Math.max(5_000, Math.min(30_000, latencyIntervalMs)));
-    latencyTimer.unref?.();
-
-    let changed: string | undefined;
-    const confirm = async () => !(changed = await this.metaLordCompletionProblem(target, key, req));
-    const runOnce = async () => {
-      if (!(await confirm())) throw new Error(changed);
-      const latest = target;
-      const notes = this.metaLordFinishRunner
-        ? await this.metaLordFinishRunner(latest, onProgress, confirm)
-        : await this.complete(latest, confirm, onProgress, undefined, undefined, { stopsWork: false });
-      if (notes === false) throw new Error("Finish was cancelled.");
-      return notes;
-    };
-
-    try {
-      let notes: string[];
-      try {
-        notes = await runOnce();
-      } catch (firstErr) {
-        const latestAfter = this.get(target.id);
-        const firstMsg = firstErr instanceof Error ? firstErr.message : String(firstErr);
-        const isMergedCleanup = !!latestAfter?.merged && (/could not be deleted|EBUSY|EPERM|folder .* locked/i.test(firstMsg) || firstErr instanceof CleanupBlocked);
-        if (!isMergedCleanup) throw firstErr;
-        // Work already merged/pushed; wait briefly for closing helpers to release the folder and retry cleanup once.
-        await sleep(2500);
-        notes = await runOnce();
-      }
-      const cur = this.get(target.id);
-      if (cur?.metaLordState?.finishFixAttempts) {
-        this.update(cur, { metaLordState: { ...cur.metaLordState, finishFixAttempts: 0 } });
-      }
-      this.clearQueuedMetaLordWatch(target.id);
-      const secs = Math.round((Date.now() - startedAt) / 1000);
-      const extra = Array.isArray(notes) && notes.length ? ` (${notes.join(" ")})` : "";
-      if (req.testsSkipped) this.noteMetaLordDeferredTest(target, req.testsSkipped);
-      metalordMod().appendMetaLordLog(this.dir, {
-        at: new Date().toISOString(),
-        cardId: target.id,
-        cardTitle: target.title,
-        kind: "action",
-        summary: `Finished card in ${secs}s${extra}`,
-        detail: receipt,
-        event: "finish-completed",
-      });
-    } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
-      const latest = this.get(target.id);
-      if (changed) {
-        metalordMod().appendMetaLordLog(this.dir, { at: new Date().toISOString(), cardId: target.id, cardTitle: target.title, kind: "action", summary: `Finish deferred: ${changed}` });
-        return true;
-      }
-      if (latest?.merged) {
-        metalordMod().appendMetaLordLog(this.dir, {
-          at: new Date().toISOString(),
-          cardId: target.id,
-          cardTitle: target.title,
-          kind: "error",
-          summary: `Finish needs you (folder locked after merge at "${stage}"): ${msg.slice(0, 220)}`,
-          detail: msg,
-        });
-        this.metaLordEvents.fire({ kind: "finishFailedNeedsHuman", taskId: target.id, title: target.title, error: `${stage}: ${msg}` });
-        notifyMl(`[Meta Lord Finish Needs You] Card ${target.id} ("${target.title}") already merged and only its leftover folder could not be deleted at "${stage}" after retry: ${msg}\nDo not prompt the worker in the merged folder; close the process holding it or leave cleanup to the user.`);
-        return;
-      }
-      const humanOnly = metalordMod().isMainCheckoutOrHumanFinishError(msg);
-      if (humanOnly) {
-        metalordMod().appendMetaLordLog(this.dir, {
-          at: new Date().toISOString(),
-          cardId: target.id,
-          cardTitle: target.title,
-          kind: "error",
-          summary: `Finish needs you (outside worktree at "${stage}"): ${msg.slice(0, 220)}`,
-          detail: msg,
-        });
-        this.metaLordEvents.fire({ kind: "finishFailedNeedsHuman", taskId: target.id, title: target.title, error: `${stage}: ${msg}` });
-        notifyMl(`[Meta Lord Finish Needs You] Card ${target.id} ("${target.title}") Finish hit a blocker outside the card's worktree at "${stage}": ${msg}\nA worker card cannot fix main-checkout, vault PIN, or git auth blockers from its worktree. the user has been alerted directly.`);
-        return;
-      }
-      metalordMod().appendMetaLordLog(this.dir, {
-        at: new Date().toISOString(),
-        cardId: target.id,
-        cardTitle: target.title,
-        kind: "error",
-        summary: `Finish failed at "${stage}": ${msg.slice(0, 240)}`,
-        detail: msg,
-      });
-      const cur = this.get(target.id);
-      const prev = cur?.metaLordState ?? { rounds: 0 };
-      const attempts = (prev.finishFixAttempts ?? 0) + 1;
-      if (cur && cur.status !== "done" && cur.worktree && attempts <= 2) {
-        this.update(cur, { metaLordState: { ...prev, finishFixAttempts: attempts, lastAt: new Date().toISOString(), lastNote: `Finish failed (${attempts}/2): ${msg.slice(0, 140)}` } });
-        this.startFinishFix(cur, "auto");
-        const fixPrompt = finishMod().finishFixPrompt({
-          title: cur.title,
-          id: cur.id,
-          branch: cur.branch ?? "",
-          error: e,
-          log: errorLogMod().logFile(this.dir),
-          logged: errorLogMod().logSettings().enabled,
-          cli: this.boardCli,
-          finish: "auto",
-        });
-        notifyMl([
-          `[Meta Lord Finish Error] Card ${cur.id} ("${cur.title}") Finish failed at stage "${stage}" (attempt ${attempts}/2): ${msg}`,
-          `Card permissions have been elevated to bypass for fixing. Help the card resolve the issue (send it the fix details below or inspect its worktree), then run \`node "${this.boardCli}" finish ${cur.id}\` again. If it cannot be resolved, park it and alert the user.`,
-          "",
-          "Suggested fix context:",
-          fixPrompt.slice(0, 2500),
-        ].join("\n"));
-      } else {
-        if (cur) this.update(cur, { metaLordState: { ...prev, finishFixAttempts: attempts, lastAt: new Date().toISOString() } });
-        this.metaLordEvents.fire({ kind: "finishFailedNeedsHuman", taskId: target.id, title: target.title, error: `${stage}: ${msg}` });
-        notifyMl(`[Meta Lord Finish Error] Card ${target.id} ("${target.title}") Finish failed at "${stage}" after ${attempts} attempt(s) and could not be auto-recovered (${msg}). the user has been prompted.`);
-      }
-    } finally {
-      clearInterval(latencyTimer);
-    }
   }
 
   /** Candidate closing prose only. Dialogs and interrupted or still-active turns have no such request. */
@@ -16785,12 +16340,6 @@ Done when: ${t.completion?.doneWhen ?? "the listed acceptance checks pass"}`;
       || (task.metaLordDelivery?.state === "failed" && task.metaLordDelivery.obstacle === this.metaLordRetryKey(task));
   }
 
-  private metaLordParkStillApplies(task: Task, settle: string): boolean {
-    const state = task.metaLordState;
-    if (!state?.parkedKey || state.parkedKey !== settle) return false;
-    return state.parkReason !== "provider-blocked" || !state.parkProgress || state.parkProgress === this.metaLordRetryKey(task);
-  }
-
   /** One durable watch receipt per worker. Changes that genuinely reopen a decision produce a new receipt. */
   private metaLordWatchTurn(task: Task, settle: string, cfg: import("./metalord").MetaLordConfig): string {
     const end = this.summarize(task, "metaLordTurnEnd", events => events.findLast(e =>
@@ -16802,126 +16351,94 @@ Done when: ${t.completion?.doneWhen ?? "the listed acceptance checks pass"}`;
     });
     return councilMod().sha(JSON.stringify([task.sessionId, task.providerPanel?.conversation, task.agyTerminal?.conversation,
       task.statusAt, end, settle, task.launchError, task.waitsForReset, task.account, dependencies, task.reviewScope,
-      cfg.answerClosingQuestions, cfg.continueUnfinished, cfg.autoFinish, cfg.maxRoundsPerCard, cfg.directives]));
+      cfg.maxRoundsPerCard]));
   }
 
+  /**
+   * F179 (experimental, 10 December 2026): a card that goes idle in Review or Needs you is looked at once per turn, a few seconds
+   * after it stops (debounceMs), so its final reply has arrived. answerIdleCard does the rest.
+   */
   private scheduleMetaLord(t: Task, r: StatusRecord) {
-    if (!this.isOwner() || t.metaLord || t.metaLordMuted || t.cancelled || t.status === "done") return;
+    if (!this.isOwner() || t.cancelled || t.status === "done") return;
     if (t.metaLordReopenedAt && this.freshInputAfterReopen(t, t.metaLordReopenedAt))
       this.update(t, { metaLordReopenedAt: undefined, metaLordReopenedGrokPrompt: undefined });
-    if ((r.status !== "review" && r.status !== "needs-input") || this.metaLordWatchOnHold(t)) {
+    if (r.status !== "review" && r.status !== "needs-input") {
       this.clearQueuedMetaLordWatch(t.id);
+      // Working again: the card's chip no longer describes its current turn.
+      if (t.metaLordState?.outcome) this.update(t, { metaLordState: { ...t.metaLordState, outcome: undefined } });
       return;
     }
-    if ((t.merged && !t.worktree) || this.completing.has(t.id) || this.metaLordFinishing.has(t.id) || this.isAgyActivelyRunning(t)) {
+    if (!this.metaLordAllowed || t.metaLordMuted || this.metaLordWatchOnHold(t)
+      || (t.merged && !t.worktree) || this.completing.has(t.id) || this.isAgyActivelyRunning(t)) {
       this.clearQueuedMetaLordWatch(t.id);
       return;
     }
     const cfg = this.metaLordConfig();
     if (!cfg.enabled || cfg.paused) return;
-    const ml = this.metaLordCard();
-    if (!ml || ml.id === t.id) return;
-    if (!cfg.includeGoverned && (orchestratorMod().governedRootOf(t, this.tasks) || orchestratorMod().governedBelow(t, this.tasks))) return;
-    const key = orchestratorMod().settleKey(r);
-    if (this.metaLordParkStillApplies(t, key)) return;
-    this.loadNotifications();
-    const guard = `metalord:${t.id}`;
-    if (this.notified.get(guard) === this.metaLordWatchTurn(t, key, cfg)) return;
-
+    if (t.metaLordState?.handledTurn === this.metaLordWatchTurn(t, orchestratorMod().settleKey(r), cfg)) return;
     const existing = this.metaLordTimers.get(t.id);
     if (existing) clearTimeout(existing);
     const timer = setTimeout(() => {
       this.metaLordTimers.delete(t.id);
-      void (async () => {
-        if (this.disposed || !this.owned || !this.isOwner()) return;
-        const firstCur = this.get(t.id);
-        const firstCfg = this.metaLordConfig();
-        if (!firstCur || !firstCfg.enabled || firstCfg.paused || firstCur.metaLordMuted || firstCur.cancelled || firstCur.status === "done" || this.metaLordWatchOnHold(firstCur)) return;
-        if ((firstCur.merged && !firstCur.worktree) || this.completing.has(firstCur.id) || this.metaLordFinishing.has(firstCur.id) || this.isAgyActivelyRunning(firstCur)) return;
-        let accepted = false;
-        if (firstCfg.autoAcceptDiffs && firstCur.provider === "antigravity" && firstCur.providerPanel) {
-          accepted = await this.acceptPendingDiffs(firstCur, true);
-          if (accepted) {
-            metalordMod().appendMetaLordLog(this.dir, {
-              at: new Date().toISOString(),
-              cardId: firstCur.id,
-              cardTitle: firstCur.title,
-              kind: "action",
-              summary: "Auto-accepted pending Antigravity diffs",
-            });
-          }
-        }
-        if (this.disposed || !this.owned || !this.isOwner()) return;
-        this.guard(() => {
-          const cur = this.get(t.id);
-          const curMl = this.metaLordCard();
-          const curCfg = this.metaLordConfig();
-          if (!cur || !curMl || !curCfg.enabled || curCfg.paused || cur.metaLordMuted || cur.cancelled || cur.status === "done" || this.metaLordWatchOnHold(cur)) return;
-          if (!curCfg.includeGoverned && (orchestratorMod().governedRootOf(cur, this.tasks) || orchestratorMod().governedBelow(cur, this.tasks))) return;
-          if (cur.status !== "review" && cur.status !== "needs-input") return;
-          if ((cur.merged && !cur.worktree) || this.completing.has(cur.id) || this.metaLordFinishing.has(cur.id) || this.isAgyActivelyRunning(cur)) return;
-          const latestRec = this.statusOf(cur);
-          const latestKey = orchestratorMod().settleKey(latestRec);
-          if (this.metaLordParkStillApplies(cur, latestKey)) return;
-          const turn = this.metaLordWatchTurn(cur, latestKey, curCfg);
-          if (this.notified.get(guard) === turn) return;
-          // Even the final permitted attempt can finish the work. Inspect the result, then enforce the cap on the next send.
-          this.metaLordRetryRefusal(cur, curCfg.maxRoundsPerCard);
-
-          const question = this.metaLordClosingQuestion(cur);
-          const priority = !!question && curCfg.answerClosingQuestions;
-          const rounds = cur.metaLordState?.rounds ?? 0;
-          const attempts = cur.metaLordRetry?.attempts ?? 0;
-          let last = (this.finalReply(cur) ?? latestRec.last ?? "").trim();
-          let waitingCue: string | undefined;
-          if (cur.provider === "antigravity") {
-            const ref = this.agyConversationOf(cur);
-            if (ref) {
-              const turn = agyStoreMod().agySinceLastPrompt(ref.store, ref.conv, this.agyHome);
-              if (!last && turn?.output) last = turn.output.trim();
-              if (turn?.waiting) waitingCue = turn.waiting;
-            }
-          }
-          const lastPrompt = this.prompts(cur, 0).at(-1)?.text.trim();
-          const dep = orchestratorMod().dependencyBlock(cur, this.tasks);
-          const blocked = cur.interrupted || cur.launchError || cur.waitsForReset || dep;
-          const notice = [
-            `${priority ? metalordQuestionMod().CLOSING_QUESTION_NOTICE : "[Meta Lord Watch]"} — Card ${cur.id} ("${cur.title}") stopped in ${cur.status}${accepted ? " (pending diffs auto-accepted)" : ""}.`,
-            question ? `Final request from the worker: ${question}` : "",
-            priority ? "Handle this closing question first. For an authorized in-scope offer, send a one-sentence yes. Have the worker answer researchable questions itself. Check explicit waits, approvals, bundled actions and scope before sending. An offer cannot grant permission or expand the task." : "",
-            question && !priority ? "Answer closing questions is off. Leave this question for the user." : "",
-            cur.status === "needs-input" || waitingCue ? `A provider prompt is waiting. Use its existing approval flow. A closing-question reply cannot answer it.${waitingCue ? ` Prompt: ${waitingCue}` : ""}` : "",
-            blocked ? `Inspect the provider, interruption or dependency before a work nudge. ${cur.launchError || dep || (cur.waitsForReset ? "Account is waiting to reset." : "Turn interrupted.")} Missing output is insufficient evidence of completion.` : "",
-            cur.governedBy ? "This card belongs to a governed run. Coordinate the decision with its governing card." : "",
-            cur.metaLordRetry?.exhausted ? "Retry limit reached for this obstacle. Inspect the outcome and report any remaining blocker. Review again resets the limit." : "",
-            `Provider: ${cur.provider ?? "claude"} | Repeated attempts: ${attempts}/${curCfg.maxRoundsPerCard || "unlimited"} | Checks: ${latestRec.checks ?? "none"}`,
-            `Original goal: ${cur.prompt.trim().slice(0, 500)}`,
-            lastPrompt && lastPrompt !== cur.prompt.trim() ? `Latest prompt excerpt: ${lastPrompt.slice(-500)}` : "",
-            !question && last ? `Reply excerpt:\n${last.slice(-900)}` : "",
-            `Read the card with \`node "${this.boardCli}" read ${cur.id}\` before acting. Check the full request and latest user instructions.`,
-          ].filter(Boolean).join("\n");
-          if (!this.recordNoticesOnce(guard, turn, [curMl.id], guard, notice)) return;
-          metalordMod().appendMetaLordLog(this.dir, {
-            at: new Date().toISOString(),
-            cardId: cur.id,
-            cardTitle: cur.title,
-            kind: "inspect",
-            ...(question ? { question } : {}),
-            round: rounds,
-            summary: priority ? "Queued closing question first" : `Queued inspection (${cur.status}${accepted ? ", accepted diffs" : ""})`,
-          });
-          this.deliverNotices(curMl.id);
-        });
-      })().catch((e) => console.error("Entomatical: Meta Lord watch", e));
+      this.answerIdleCard(t.id).catch((e) => console.error("Entomatical: Meta Lord answer", e));
     }, cfg.debounceMs);
     timer.unref?.();
     this.metaLordTimers.set(t.id, timer);
   }
+
+  /** Why Meta Lord leaves an idle card alone before reading its reply, or undefined when the reply decides. */
+  private metaLordLeaveReason(t: Task, cfg: import("./metalord").MetaLordConfig): string | undefined {
+    if (orchestratorMod().governedRootOf(t, this.tasks) || orchestratorMod().governedBelow(t, this.tasks)) return "its run's plan decides its next step";
+    if (t.status === "needs-input") return "it is waiting on a question or permission prompt in its session";
+    if (t.takeoverAsk || (t.plan?.preview && !t.approved)) return "it is waiting for your approval";
+    if (t.metaLordReopenedAt) return "you reopened it; it waits for your next instruction";
+    if (t.launchError) return "it did not start";
+    if (t.waitsForReset) return "it is waiting for a usage limit to reset";
+    if (t.interrupted) return "its turn was interrupted";
+    if (orchestratorMod().dependencyBlock(t, this.tasks)) return "it waits for another card";
+    const inARow = metalordAnswerMod().answersInARow(this.prompts(t, 0).map((p) => p.text));
+    if (cfg.maxRoundsPerCard > 0 && inARow >= cfg.maxRoundsPerCard) return `Meta Lord already answered it ${inARow} times in a row; your turn`;
+    return undefined;
+  }
+
+  /**
+   * F179 (experimental): if the idle card's reply ends with one plain offer ("Would you like me to X?") that deletes, sends, installs
+   * or spends nothing, send "Yes, please X." Otherwise leave it for the user and say why. Recorded on the card and in the report,
+   * once per turn.
+   */
+  private async answerIdleCard(id: string): Promise<void> {
+    const cur = this.get(id);
+    const cfg = this.metaLordConfig();
+    if (this.disposed || !this.owned || !this.isOwner() || !this.metaLordAllowed || !cfg.enabled || cfg.paused) return;
+    if (!cur || cur.metaLordMuted || cur.cancelled || (cur.status !== "review" && cur.status !== "needs-input") || this.metaLordWatchOnHold(cur)) return;
+    if ((cur.merged && !cur.worktree) || this.completing.has(cur.id) || this.isAgyActivelyRunning(cur)) return;
+    const turn = this.metaLordWatchTurn(cur, orchestratorMod().settleKey(this.statusOf(cur)), cfg);
+    if (cur.metaLordState?.handledTurn === turn) return;
+    const early = this.metaLordLeaveReason(cur, cfg);
+    const question = early ? undefined : this.metaLordClosingQuestion(cur);
+    const decision = early ? { leave: early } : metalordAnswerMod().decideIdleAnswer(question);
+    const note = "answer" in decision ? decision.answer : `Left for you: ${decision.leave}`;
+    const record = (outcome: "answered" | "left", lastNote: string, kind: "nudge" | "inspect" | "error", summary: string) => {
+      const card = this.get(id) ?? cur;
+      this.update(card, { metaLordState: { ...(card.metaLordState ?? { rounds: 0 }), handledTurn: turn, outcome, lastNote, lastAt: new Date().toISOString() } });
+      metalordMod().appendMetaLordLog(this.dir, { at: new Date().toISOString(), cardId: cur.id, cardTitle: cur.title, kind, ...(question ? { question } : {}), summary });
+    };
+    if (!("answer" in decision)) {
+      record("left", note, "inspect", note);
+    } else {
+      record("answered", note, "nudge", `Answered: ${decision.answer}`);
+      const sent = await this.queueMetaLordContinuation(cur, decision.answer, crypto.randomUUID(), METALORD_ANSWER_SENDER, null);
+      if ("error" in sent) {
+        const why = `Left for you: the answer could not be sent (${String(sent.error)})`;
+        record("left", why, "error", why);
+      }
+    }
+    this.changed.fire();
+  }
 }
 
-const providerTerminalSupervisor = (task: Task) => !!task.metaLord && (task.provider === "grok" || task.provider === "antigravity");
 const grokInTerminalPanel = (task: Task) => task.provider === "grok" && !task.cardTerminal && !task.headless && !task.orchestrator && !task.openedBy && !task.workflow;
-const agyInVsCodeTerminal = (task: Task) => task.provider === "antigravity" && !task.cardTerminal && !task.metaLord;
+const agyInVsCodeTerminal = (task: Task) => task.provider === "antigravity" && (!task.cardTerminal || !!task.vscodeTerminal);
 /** A card's terminal tab: "En <id>" (Entomatical) since 17 November 2026; "AB <id>" before the rename. */
 export const terminalName = (task: Pick<Task, "id">) => `En ${task.id}`;
 /** True for the card's terminal by its current name or the name it had before the rename, so a card still running is found. */
@@ -16929,26 +16446,10 @@ export const isCardTerminal = (name: string, task: Pick<Task, "id">) => name ===
 
 /** The main repository of a worktree (its common git dir's parent), else the folder itself. */
 function commonRoot(repo: string): string {
-  // Fast filesystem check avoids spawning `git.exe` synchronously in Board's constructor on startup/reload.
-  try {
-    const dotGit = path.join(repo, ".git");
-    const stat = fs.lstatSync(dotGit);
-    if (stat.isDirectory()) return repo;
-    if (stat.isFile()) {
-      const m = /^gitdir:\s*(.+)$/m.exec(fs.readFileSync(dotGit, "utf8"));
-      if (m) {
-        const gitDir = path.resolve(repo, m[1].trim());
-        try {
-          const common = fs.readFileSync(path.join(gitDir, "commondir"), "utf8").trim();
-          if (common) return path.resolve(gitDir, common, "..");
-        } catch {
-          return path.resolve(gitDir, "..");
-        }
-      }
-    }
-  } catch { /* fall back to git */ }
-  try { return path.resolve(repo, execFileSync(programMod().programPath("git"), ["rev-parse", "--git-common-dir"], { cwd: repo, encoding: "utf8", windowsHide: true, stdio: ["ignore", "pipe", "ignore"] }).trim(), ".."); } catch { return repo; }
+  const dirs = tryOr(() => resolveGitDirs(repo), undefined);
+  if (dirs) return dirs.hasCommondir ? path.resolve(dirs.commonDir, "..") : repo;
+  return tryOr(() => path.resolve(repo, execFileSync(programMod().programPath("git"), ["rev-parse", "--git-common-dir"], { cwd: repo, encoding: "utf8", windowsHide: true, stdio: ["ignore", "pipe", "ignore"] }).trim(), ".."), repo);
 }
 /** A found session's first prompt: from Claude's transcript, a Codex rollout's first user message, or Grok's or agy's files (acpSessions.ts). */
-const firstPrompt = (provider: Task["provider"], transcript: string) => provider === "grok" || provider === "antigravity" ? acpSessionsMod().acpFirstPrompt(provider, transcript)
+const firstPrompt = (provider: Task["provider"], transcript: string) => isAcp(provider) ? acpSessionsMod().acpFirstPrompt(provider, transcript)
   : (provider ? codexMod().readRollout(transcript)?.exchanges : sessionsMod().transcriptExchanges(transcript))?.[0]?.text;

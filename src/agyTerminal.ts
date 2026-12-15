@@ -3,8 +3,8 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import * as vscode from "vscode";
 import { ANTIGRAVITY_AUTH_ENV } from "./acp";
+import { tryOr } from "./util";
 
-// Only fixed text goes through the shell. Pass the prompt and model flags straight to agy's argv.
 // shortcut: "node" is looked up by the user's terminal shell, which Entomatical does not control (audit of 3 December 2026, finding 1).
 const launch = [
   `node -e "const fs = require('node:fs'), file = process.env.ENTOMATICAL_AGY_LAUNCH;`,
@@ -19,17 +19,15 @@ const launch = [
 const activeCleanups = new Set<() => void>();
 
 export function disposeAgyTerminals(): void {
-  for (const cleanup of [...activeCleanups]) {
-    try { cleanup(); } catch { /* ignore */ }
-  }
+  for (const cleanup of [...activeCleanups]) tryOr(cleanup, undefined);
   activeCleanups.clear();
 }
 
-export function launchAgyTerminal(o: { name: string; cwd: string; env: Record<string, string>; file: string; args: string[]; notice?: string }): vscode.Terminal {
+export function launchAgyTerminal(o: { name: string; cwd: string; env: Record<string, string>; file: string; args: string[]; notice?: string; preserveFocus?: boolean }): vscode.Terminal {
   const settings = vscode.workspace.getConfiguration("entomatical.antigravity.terminal");
   const shellPath = settings.get<string>("shellPath", "").trim();
-  const args = settings.get<string[]>("shellArgs", []);
-  const preserveFocus = settings.get<boolean>("preserveFocus", false);
+  const shellArgs = settings.get<string[]>("shellArgs", []);
+  const preserveFocus = o.preserveFocus === true || settings.get<boolean>("preserveFocus", false);
   const clear = [...ANTIGRAVITY_AUTH_ENV, "CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID"];
   const file = path.join(o.env.TMPDIR, `agy-${crypto.randomUUID()}.json`);
   fs.writeFileSync(file, JSON.stringify({ file: o.file, args: o.args, cwd: o.cwd, clear }), { mode: 0o600 });
@@ -38,14 +36,17 @@ export function launchAgyTerminal(o: { name: string; cwd: string; env: Record<st
     term = vscode.window.createTerminal({
       name: o.name, cwd: o.cwd, env: { ...o.env, ENTOMATICAL_AGY_LAUNCH: file },
       location: vscode.TerminalLocation.Panel, isTransient: true, iconPath: new vscode.ThemeIcon("robot"),
-      ...(shellPath ? { shellPath, shellArgs: args } : {}), ...(o.notice ? { message: o.notice } : {}),
+      ...(shellPath ? { shellPath, shellArgs } : {}), ...(o.notice ? { message: o.notice } : {}),
     });
-  } catch (error) {
-    fs.rmSync(file, { force: true });
-    throw error;
-  }
+  } catch (error) { fs.rmSync(file, { force: true }); throw error; }
 
-  let cleaned = false;
+  let cleaned = false, dirWatcher: fs.FSWatcher | undefined, usingWatchFile = false;
+  const finishedStat = (stat: fs.Stats) => { if (stat.nlink === 0) term.dispose(); };
+  const startWatchFile = () => {
+    if (usingWatchFile) return;
+    usingWatchFile = true;
+    fs.watchFile(file, { interval: 1000, persistent: false }, finishedStat);
+  };
   const send = () => {
     clearTimeout(fallback);
     ready.dispose();
@@ -55,10 +56,6 @@ export function launchAgyTerminal(o: { name: string; cwd: string; env: Record<st
   const ready = vscode.window.onDidChangeTerminalShellIntegration(({ terminal }) => { if (terminal === term) send(); });
   const fallback = setTimeout(send, 2000);
   fallback.unref?.();
-
-  let dirWatcher: fs.FSWatcher | undefined;
-  let usingWatchFile = false;
-  const finishedStat = (stat: fs.Stats) => { if (stat.nlink === 0) term.dispose(); };
   const cleanup = () => {
     if (cleaned) return;
     cleaned = true;
@@ -66,42 +63,25 @@ export function launchAgyTerminal(o: { name: string; cwd: string; env: Record<st
     closed.dispose();
     ready.dispose();
     clearTimeout(fallback);
-    if (dirWatcher) {
-      try { dirWatcher.close(); } catch { /* ignore */ }
-      dirWatcher = undefined;
-    }
-    if (usingWatchFile) {
-      fs.unwatchFile(file, finishedStat);
-      usingWatchFile = false;
-    }
-    try { fs.rmSync(file, { force: true }); } catch { /* ignore */ }
+    if (dirWatcher) { tryOr(() => dirWatcher!.close(), undefined); dirWatcher = undefined; }
+    if (usingWatchFile) { fs.unwatchFile(file, finishedStat); usingWatchFile = false; }
+    tryOr(() => fs.rmSync(file, { force: true }), undefined);
   };
-
-  const closed = vscode.window.onDidCloseTerminal(terminal => {
-    if (terminal !== term) return;
-    cleanup();
-  });
+  const closed = vscode.window.onDidCloseTerminal((terminal) => { if (terminal === term) cleanup(); });
   activeCleanups.add(cleanup);
 
   const base = path.basename(file);
   try {
     dirWatcher = fs.watch(path.dirname(file), { persistent: false }, (_event, name) => {
-      if (name && name !== base) return;
-      if (!fs.existsSync(file)) term.dispose();
+      if ((!name || name === base) && !fs.existsSync(file)) term.dispose();
     });
     dirWatcher.on("error", () => {
       if (cleaned) return;
-      try { dirWatcher?.close(); } catch { /* ignore */ }
+      tryOr(() => dirWatcher?.close(), undefined);
       dirWatcher = undefined;
-      if (!usingWatchFile) {
-        usingWatchFile = true;
-        fs.watchFile(file, { interval: 1000, persistent: false }, finishedStat);
-      }
+      startWatchFile();
     });
-  } catch {
-    usingWatchFile = true;
-    fs.watchFile(file, { interval: 1000, persistent: false }, finishedStat);
-  }
+  } catch { startWatchFile(); }
   if (!fs.existsSync(file)) term.dispose();
   if (term.shellIntegration) send();
   term.show(preserveFocus);

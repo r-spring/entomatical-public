@@ -1,4 +1,4 @@
-/** Local Markdown notes used as a context store for board cards. No Obsidian plugin or network service is needed. */
+/** Local Markdown notes used as a context store for board cards. */
 import * as fs from "fs";
 import * as path from "path";
 import { finishComment } from "./asana";
@@ -6,48 +6,37 @@ import { finishComment } from "./asana";
 const NOTES_CAP = 6000, MAX_NOTES = 500, MAX_DIRS = 1000;
 interface ObsidianLink { folder: string; note: string }
 const inside = (root: string, file: string) => {
-  const relative = path.relative(root, file);
-  return !!relative && relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+  const rel = path.relative(root, file);
+  return !!rel && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
 };
 
-/** List Markdown notes below the selected folder, ignoring hidden folders and symbolic links. */
 export async function listNotes(folder: string): Promise<{ notes: string[]; truncated: boolean }> {
-  const root = await fs.promises.realpath(folder);
-  const notes: string[] = [], pending = [""];
-  let visitedDirs = 0;
-  while (pending.length) {
-    if (visitedDirs >= MAX_DIRS) return { notes: notes.sort(), truncated: true };
+  const root = await fs.promises.realpath(folder), notes: string[] = [], pending = [""];
+  for (let visited = 0; pending.length; visited++) {
+    if (visited >= MAX_DIRS) return { notes: notes.sort(), truncated: true };
     const dir = pending.pop()!;
-    visitedDirs++;
     let entries: fs.Dirent[];
-    try {
-      entries = await fs.promises.readdir(path.join(root, dir), { withFileTypes: true });
-    } catch (e) {
-      if (dir === "") throw e;
-      continue; // isolate unreadable or vanished subdirectories
-    }
+    try { entries = await fs.promises.readdir(path.join(root, dir), { withFileTypes: true }); }
+    catch (e) { if (dir === "") throw e; continue; }
     entries.sort((a, b) => a.name.localeCompare(b.name));
     const subdirs: string[] = [];
     for (const entry of entries) {
       if (entry.name.startsWith(".")) continue;
-      const relative = path.join(dir, entry.name);
-      if (entry.isDirectory()) subdirs.push(relative);
+      const rel = path.join(dir, entry.name);
+      if (entry.isDirectory()) subdirs.push(rel);
       else if (entry.isFile() && /\.md$/i.test(entry.name)) {
         if (notes.length === MAX_NOTES) return { notes: notes.sort(), truncated: true };
-        notes.push(relative);
+        notes.push(rel);
       }
     }
-    // Push in reverse alphabetical order so stack pop visits subdirectories A→Z.
     for (let i = subdirs.length - 1; i >= 0; i--) pending.push(subdirs[i]);
   }
   return { notes: notes.sort(), truncated: false };
 }
 
-/** Resolve every read/write beneath its original folder, even if settings have since changed. */
 async function notePath(link: ObsidianLink): Promise<string> {
   if (!path.isAbsolute(link.folder) || path.isAbsolute(link.note) || !/\.md$/i.test(link.note)) throw new Error("Invalid Obsidian note path.");
-  const root = await fs.promises.realpath(link.folder);
-  const candidate = path.resolve(root, link.note);
+  const root = await fs.promises.realpath(link.folder), candidate = path.resolve(root, link.note);
   if (!inside(root, candidate)) throw new Error("The Obsidian note is outside its chosen folder.");
   const file = await fs.promises.realpath(candidate);
   if (!inside(root, file)) throw new Error("The Obsidian note is outside its chosen folder.");
@@ -55,10 +44,8 @@ async function notePath(link: ObsidianLink): Promise<string> {
   return file;
 }
 
-/** Read a bounded amount for the first prompt; a missing or moved note is an error, never a new file. */
 export async function noteContext(link: ObsidianLink): Promise<string> {
-  const file = await notePath(link);
-  const handle = await fs.promises.open(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
+  const handle = await fs.promises.open(await notePath(link), fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
   try {
     const stat = await handle.stat();
     if (!stat.isFile()) throw new Error("The linked Obsidian note is not a file.");
@@ -70,12 +57,10 @@ export async function noteContext(link: ObsidianLink): Promise<string> {
   } finally { await handle.close(); }
 }
 
-/** Create a new note without replacing an existing one, including on Windows. */
 export async function createNote(folder: string, title: string, prompt: string): Promise<ObsidianLink> {
   const root = await fs.promises.realpath(folder);
-  const clean = title.replace(/[\\/:*?"<>|\x00-\x1f]/g, " ").trim();
   let base = "";
-  for (const ch of clean) {
+  for (const ch of title.replace(/[\\/:*?"<>|\x00-\x1f]/g, " ").trim()) {
     if (base.length + ch.length > 100 || Buffer.byteLength(base + ch, "utf8") > 200) break;
     base += ch;
   }
@@ -93,10 +78,8 @@ export async function createNote(folder: string, title: string, prompt: string):
   throw new Error("Could not find an unused name for the new Obsidian note.");
 }
 
-/** Append to an existing file only: never recreate a deleted note or replace its contents. */
 export async function appendResult(link: ObsidianLink, title: string, id: string, branch?: string, reply?: string): Promise<void> {
-  const file = await notePath(link);
-  const handle = await fs.promises.open(file, fs.constants.O_WRONLY | fs.constants.O_APPEND | (fs.constants.O_NOFOLLOW || 0));
+  const handle = await fs.promises.open(await notePath(link), fs.constants.O_WRONLY | fs.constants.O_APPEND | (fs.constants.O_NOFOLLOW || 0));
   try {
     if (!(await handle.stat()).isFile()) throw new Error("The linked Obsidian note is not a file.");
     await handle.writeFile(`\n\n## Entomatical result — ${new Date().toISOString()}\n\n${finishComment(title, id, branch, reply)}\n`, "utf8");

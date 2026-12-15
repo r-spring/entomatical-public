@@ -4,10 +4,10 @@
 // Each fact is read in its own try: a failing command leaves "unknown" on that line only. Other agent types get nothing.
 // Prints nothing when it has no brief; on any error it prints nothing and exits 0, so the sub-agent starts as it would without the hook.
 const fs = require("fs");
+const { readStdin, isEntomaticalAgent, parseJsonSafe } = require("./common.js");
 let _path, _cp;
 const getPath = () => (_path ??= require("path"));
 const getCp = () => (_cp ??= require("child_process"));
-const AB_SAFE_RE = /^ab-[a-z0-9-]+$/;
 const FEATURE_ID_RE = /^F\d+$/;
 const CONFLICT_RE = /^(<<<<<<<|>>>>>>>|\|\|\|\|\|\|\|) |^=======$/;
 const FEATURE_HEADING_RE = /^## (F\d{2,3}) .+$/;
@@ -22,14 +22,6 @@ const RULES = [
   "Bound every grep: -m N or | head; no variable-length regex over a minified file.",
   "Reply in the format your agent definition names, within its line cap.",
 ];
-
-/** Finding 15 guard: only brief ab-* sub-agents inside a repo with docs/parity/FEATURES.md and .claude/agents/<type>.md. */
-function isEntomaticalAgent(cwd, type) {
-  if (!AB_SAFE_RE.test(type)) return false;
-  const path = getPath();
-  return fs.existsSync(path.join(cwd, "docs", "parity", "FEATURES.md"))
-    && fs.existsSync(path.join(cwd, ".claude", "agents", `${type}.md`));
-}
 
 /** The IDs whose side column starts with "todo", from the `node tools/parity.js --status` table. Throws when the header lacks side. */
 function todoFeatures(statusTable, side) {
@@ -159,27 +151,6 @@ async function briefAsync(event, side = process.platform === "win32" ? "windows"
   return formatBrief(cwd, branch, todo, side);
 }
 
-function readStdin(cb) {
-  const chunks = [], buf = Buffer.allocUnsafe(8192);
-  try {
-    for (;;) {
-      let n = 0;
-      try { n = fs.readSync(0, buf, 0, buf.length, null); } catch (e) { if (e && e.code === "EOF") break; throw e; }
-      if (n === 0) break;
-      chunks.push(Buffer.from(buf.subarray(0, n)));
-    }
-  } catch (e) {
-    if (e && e.code === "EAGAIN") {
-      process.stdin.on("error", () => {}).on("data", (c) => chunks.push(typeof c === "string" ? Buffer.from(c) : c))
-        .on("end", () => cb(Buffer.concat(chunks).toString("utf8")));
-      return;
-    }
-    cb("");
-    return;
-  }
-  cb(Buffer.concat(chunks).toString("utf8"));
-}
-
 if (require.main === module) {
   // Windows: Node looks for a program named without a folder ("git", "node") in the working folder first, here the sub-agent's
   // folder, so a git.exe left there would run. With this variable in the starting process it looks in PATH only (src/program.ts).
@@ -187,7 +158,7 @@ if (require.main === module) {
   readStdin(async (data) => {
     try {
       if (!data || !data.includes("ab-")) return;
-      const event = JSON.parse(data) ?? {};
+      const event = parseJsonSafe(data);
       const additionalContext = await briefAsync(event, process.platform === "win32" ? "windows" : "linux");
       if (additionalContext) process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: "SubagentStart", additionalContext } }));
     } catch { /* fail open: the sub-agent starts without a brief */ }

@@ -83,6 +83,145 @@ export function timeline(events: readonly HookEvent[], n = 20): { t: number; tex
   return picked.map((e) => ({ t: e.t, text: `${time(e.t)} ${eventLabel(e)}` }));
 }
 
+const TIMELINE_TEST_CMD_RE = /\b(npm\s+(test|run\s+(test|lint|typecheck|check|parity))|node\s+(--test|test\/)|pytest|vitest|jest|mocha|cargo\s+test|go\s+test|tsc\b|eslint\b)/i;
+const TIMELINE_READ_CMD_RE = /^(git\s+(status|diff|log|show|branch|rev-parse)|cat|type|head|tail|ls|dir|rg|grep|find|fd|pwd|get-content|get-childitem|select-string)\b/i;
+
+export interface PlainEventInfo {
+  text: string;
+  foldKey?: string;
+  foldLabel?: string;
+}
+
+/** Deterministic plain-word label and fold key for a single timeline event (zero-LLM). */
+export function plainEventLabel(e: HookEvent): PlainEventInfo {
+  const hook = String(e.hook_event_name ?? "");
+  if (hook === "UserPromptSubmit") return { text: clip(`Prompt: ${first(e.prompt)}`, 80) };
+  if (hook === "Stop") {
+    const msg = first(e.last_assistant_message);
+    return { text: msg ? clip(`Finished turn: ${msg}`, 80) : "Finished turn" };
+  }
+  if (hook === "StopFailure" || hook === "RefusalStop") {
+    return { text: clip(`Stopped with error: ${e.error ?? "API error"}`, 80) };
+  }
+  if (hook === "PermissionRequest") {
+    return { text: clip(`Waiting for permission: ${e.tool_name ?? ""}`, 80) };
+  }
+  if (hook === "SessionStart") {
+    const src = typeof e.source === "string" ? e.source : "";
+    if (src === "compact") return { text: "Compacted context", foldKey: "life:Compact", foldLabel: "Compacted context" };
+    if (src === "resume") return { text: "Resumed session" };
+    return { text: src ? `Started session (${src})` : "Started session" };
+  }
+  if (hook === "PreCompact" || hook === "Compact") {
+    return { text: "Compacting context", foldKey: "life:Compact", foldLabel: "Compacted context" };
+  }
+
+  const desc = typeof e.desc === "string" ? e.desc.trim() : "";
+  const rawTool = typeof e.tool_name === "string" && e.tool_name.trim()
+    ? e.tool_name.trim()
+    : (desc.match(/^([A-Za-z0-9_.-]+)/)?.[1] ?? "");
+  const lower = rawTool.toLowerCase();
+  let arg = desc;
+  if (rawTool && desc.toLowerCase().startsWith(lower)) {
+    const rest = desc.slice(rawTool.length).trim();
+    if (rest) arg = rest;
+  }
+  const failed = e.failed === true || (typeof e.error === "string" && e.error.trim().length > 0);
+  const outcome = failed ? "fail" : hook === "PostToolUse" ? "pass" : "";
+
+  if (lower === "read" || lower === "read_file" || lower === "view") {
+    return { text: clip(arg && arg !== desc ? `Reading ${arg}` : "Reading file", 80), foldKey: "tool:Read", foldLabel: "Read" };
+  }
+  if (lower === "grep" || lower === "glob" || lower === "find") {
+    return { text: clip(arg && arg !== desc ? `Searching ${arg}` : "Searching files", 80), foldKey: "tool:Search", foldLabel: "Search" };
+  }
+  if (lower === "ls" || lower === "list") {
+    return { text: clip(arg && arg !== desc ? `Listing ${arg}` : "Listing files", 80), foldKey: "tool:List", foldLabel: "List" };
+  }
+  if (lower === "edit" || lower === "write" || lower === "multiedit" || lower === "notebookedit" || lower === "apply_patch" || lower === "edit_file" || lower === "write_file") {
+    return { text: clip(arg && arg !== desc ? `Editing ${arg}` : "Editing file", 80), foldKey: "tool:Edit", foldLabel: "Edit" };
+  }
+  if (lower === "webfetch" || lower === "websearch" || lower === "fetch" || lower === "search_web" || lower === "searchweb") {
+    return { text: clip(arg && arg !== desc ? `Checking web: ${arg}` : "Checking web", 80), foldKey: "tool:Web", foldLabel: "Web" };
+  }
+  if (lower === "agent" || lower === "task" || lower === "dispatch" || lower.includes("subagent")) {
+    return { text: clip(arg && arg !== desc ? `Delegated: ${arg}` : "Delegated subagent", 80), foldKey: "tool:Agent", foldLabel: "Subagent" };
+  }
+  if (lower === "bash" || lower === "powershell" || lower === "shell" || lower === "terminal" || lower === "exec" || lower === "run" || lower === "run_command" || e.kind === "execute") {
+    const cmdText = arg === desc && !rawTool ? desc : arg;
+    if (TIMELINE_TEST_CMD_RE.test(cmdText) || TIMELINE_TEST_CMD_RE.test(desc)) {
+      const label = outcome ? `running tests (${outcome})` : "running tests";
+      return { text: label, foldKey: `tool:Test:${outcome}`, foldLabel: label };
+    }
+    if (TIMELINE_READ_CMD_RE.test(cmdText)) {
+      return { text: clip(`Checking ${cmdText}`, 80), foldKey: "tool:Read", foldLabel: "Read" };
+    }
+    if (/^git\s+/i.test(cmdText)) {
+      return { text: clip(`Running ${cmdText}${failed ? " (fail)" : ""}`, 80), foldKey: "tool:Git", foldLabel: "Git" };
+    }
+    const token = (cmdText.split(/\s+/)[0] || "shell").toLowerCase();
+    return { text: clip(`Running ${cmdText}${failed ? " (fail)" : ""}`, 80), foldKey: `tool:Shell:${token}`, foldLabel: "Shell" };
+  }
+
+  return { text: clip(desc || rawTool || hook || "event", 80) };
+}
+
+/** Last `n` folded plain-word timeline entries for main-session events (consecutive identical kinds collapse to `×N`). */
+export function plainTimeline(events: readonly HookEvent[], n = 20): { t: number; text: string; count?: number }[] {
+  if (n <= 0) return [];
+  const main = events.filter((e) => e && e.agent_id === undefined);
+  const runs: { t: number; text: string; count: number; foldKey?: string; foldLabel?: string }[] = [];
+  for (const e of main) {
+    const info = plainEventLabel(e);
+    const prev = runs.at(-1);
+    if (info.foldKey && prev && prev.foldKey === info.foldKey) {
+      prev.count++;
+      prev.t = e.t;
+      const label = info.foldLabel ?? prev.foldLabel ?? info.text;
+      prev.text = `${label} ×${prev.count}`;
+    } else {
+      runs.push({ t: e.t, text: info.text, count: 1, foldKey: info.foldKey, foldLabel: info.foldLabel });
+    }
+  }
+  return runs.slice(-n).map((r) => (r.count > 1 ? { t: r.t, text: `${time(r.t)} ${r.text}`, count: r.count } : { t: r.t, text: `${time(r.t)} ${r.text}` }));
+}
+
+export interface LiveHeartbeat {
+  cmdStartedAt?: number;
+  lastOutputAt?: number;
+  subagentsDone?: number;
+  subagentsTotal?: number;
+}
+
+/** Compact duration format (`42s`, `4m12s`, `1h5m`) for live heartbeat counters. */
+export function formatCompactDuration(ms: number): string {
+  const totalSec = Math.max(0, Math.floor(ms / 1000));
+  if (totalSec < 60) return `${totalSec}s`;
+  const totalMin = Math.floor(totalSec / 60);
+  const sec = totalSec % 60;
+  if (totalMin < 60) return sec ? `${totalMin}m${sec}s` : `${totalMin}m`;
+  const hr = Math.floor(totalMin / 60);
+  const min = totalMin % 60;
+  return min ? `${hr}h${min}m` : `${hr}h`;
+}
+
+/** Compact live-line heartbeat string (`cmd 4m12s · output 3s ago · 12/30 subagents`). */
+export function formatLiveHeartbeat(hb?: LiveHeartbeat, now = Date.now()): string {
+  if (!hb) return "";
+  const parts: string[] = [];
+  if (typeof hb.cmdStartedAt === "number" && Number.isFinite(hb.cmdStartedAt)) {
+    parts.push(`cmd ${formatCompactDuration(now - hb.cmdStartedAt)}`);
+    if (typeof hb.lastOutputAt === "number" && Number.isFinite(hb.lastOutputAt)) {
+      parts.push(`output ${formatCompactDuration(now - hb.lastOutputAt)} ago`);
+    }
+  }
+  if (typeof hb.subagentsTotal === "number" && hb.subagentsTotal > 0) {
+    const done = Math.max(0, Math.min(hb.subagentsTotal, hb.subagentsDone ?? 0));
+    parts.push(`${done}/${hb.subagentsTotal} subagents`);
+  }
+  return parts.join(" · ");
+}
+
 /** Minutes since the card's last event, or null before any. */
 export const quietMinutes = (events: HookEvent[], now = Date.now()) => (events.length ? Math.max(0, Math.floor((now - events[events.length - 1].t) / 60_000)) : null);
 

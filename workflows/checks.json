@@ -11,12 +11,7 @@
   },
   "package": {
     "run": "npm run package",
-    "what": "Build and inspect the host platform VSIX.",
-    "minutes": 3
-  },
-  "package-linux": {
-    "run": "npm run package:linux",
-    "what": "Build and inspect the Linux x64 VSIX.",
+    "what": "Build and inspect the universal VSIX for Windows and Linux (dist/entomatical.vsix; the two Windows .exe files are built on Windows).",
     "minutes": 3
   }
 }

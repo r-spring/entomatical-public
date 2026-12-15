@@ -56,18 +56,14 @@ const BUILTIN = new Set(["install", "i", "ci", "add", "remove", "uninstall", "up
 
 /** Findings on any text going to a helper or a session: references to missing files or scripts, and context that leaks from helper runs. */
 export function lintText(text: string, inventory?: Inventory): LintFinding[] {
-  const out: LintFinding[] = [];
-  const seen = new Set<string>();
-  const add = (f: LintFinding) => { const k = `${f.kind}:${f.text}`; if (!seen.has(k)) { seen.add(k); out.push(f); } };
-  // Helper folders and git status leaked into drafts (b3f41ee9 wrote its own cwd; 4b72f847 carried it on). The user may mean them.
-  // HELPER's spaced folders cost time on long lines, so it runs only when a helper folder is named at all.
+  const out: LintFinding[] = [], seen = new Set<string>();
+  const add = (kind: LintKind, t: string, message: string) => { const k = `${kind}:${t}`; if (!seen.has(k)) { seen.add(k); out.push({ kind, text: t, message }); } };
   if (/\.entomatical[\\/]helpers[\\/]/i.test(text)) for (const m of text.matchAll(HELPER))
-    add({ kind: "helper-path", text: m[0], message: "Names an Entomatical helper folder, likely copied from a helper run. Keep it only if the task is about that folder." });
+    add("helper-path", m[0], "Names an Entomatical helper folder, likely copied from a helper run. Keep it only if the task is about that folder.");
   for (const m of text.matchAll(/\b(?:on |at )?branch [\w./-]+,? (?:with )?(?:a )?clean (?:working )?tree\b|\bclean working tree\b|\bworking tree (?:is )?clean\b/gi))
-    add({ kind: "git-status", text: m[0], message: "Reads like a git status line, possibly from a helper's own folder rather than from you." });
+    add("git-status", m[0], "Reads like a git status line, possibly from a helper's own folder rather than from you.");
   if (!inventory) return out;
-  const tracked = new Set<string>();
-  for (const f of inventory.files) tracked.add(f.replace(/\\/g, "/"));
+  const tracked = new Set(inventory.files.map((f) => f.replace(/\\/g, "/")));
   let byBase: Map<string, string[]> | undefined;
   const suffixMatch = (ref: string) => {
     if (!byBase) {
@@ -76,28 +72,21 @@ export function lintText(text: string, inventory?: Inventory): LintFinding[] {
         const slash = f.lastIndexOf("/");
         if (slash < 0) continue;
         const base = f.slice(slash + 1);
-        let list = byBase.get(base);
-        if (!list) { list = []; byBase.set(base, list); }
-        list.push(f);
+        (byBase.get(base) ?? byBase.set(base, []).get(base)!).push(f);
       }
     }
-    const base = ref.slice(ref.lastIndexOf("/") + 1);
-    const candidates = byBase.get(base);
-    if (!candidates) return false;
-    const suffix = `/${ref}`;
-    return candidates.some((f) => f.endsWith(suffix));
+    return byBase.get(ref.slice(ref.lastIndexOf("/") + 1))?.some((f) => f.endsWith(`/${ref}`)) ?? false;
   };
   for (const m of text.replace(ABS_PATH, " ").matchAll(FILE_REF)) {
     const ref = m[0].replace(/^\.\//, "").replace(/\\/g, "/");
-    if (!isPathLike(m[0]) || ref.startsWith("../")) continue;
-    const known = tracked.has(ref) || suffixMatch(ref);
-    if (!known) add({ kind: "not-tracked", text: m[0], message: "Not found in tracked files. Fine if the task creates it." });
+    if (isPathLike(m[0]) && !ref.startsWith("../") && !tracked.has(ref) && !suffixMatch(ref))
+      add("not-tracked", m[0], "Not found in tracked files. Fine if the task creates it.");
   }
   const scripts = new Set(inventory.scripts);
   for (const m of text.matchAll(SCRIPT_REF)) {
     const name = m[1], explicitRun = /\srun\s/.test(m[0]);
-    if (!explicitRun && BUILTIN.has(name)) { if (name === "test" && !scripts.has("test")) add({ kind: "not-script", text: m[0], message: "Not a declared package script." }); continue; }
-    if (!scripts.has(name)) add({ kind: "not-script", text: m[0], message: "Not a declared package script." });
+    if (!explicitRun && BUILTIN.has(name)) { if (name === "test" && !scripts.has("test")) add("not-script", m[0], "Not a declared package script."); continue; }
+    if (!scripts.has(name)) add("not-script", m[0], "Not a declared package script.");
   }
   return out;
 }
@@ -105,7 +94,6 @@ export function lintText(text: string, inventory?: Inventory): LintFinding[] {
 /** Findings on a proposal: lintText on it, and how much longer it is than the draft. */
 export function lintProposal(draft: string, proposal: string, inventory?: Inventory): LintFinding[] {
   const out = lintText(proposal, inventory);
-  // Advisory only, no fixed ratio is right (consensus item 11): flag a proposal three times the draft and over 1,500 characters.
   if (draft.trim() && proposal.length > 1500 && proposal.length >= 3 * draft.length)
     out.push({ kind: "expansion", text: `${draft.length} → ${proposal.length} characters`, message: `The proposal is ${(proposal.length / draft.length).toFixed(1)} times as long as the draft.` });
   return out;
@@ -113,9 +101,5 @@ export function lintProposal(draft: string, proposal: string, inventory?: Invent
 
 /** Advisory size warnings for root CLAUDE.md and AGENTS.md instruction files exceeding warnBytes (default 24 KB). */
 export function lintInstructionFiles(repo: string, warnBytes?: number): LintFinding[] {
-  return checkInstructionFileSizes(repo, warnBytes).map((w) => ({
-    kind: "instruction-size",
-    text: w.file,
-    message: w.message,
-  }));
+  return checkInstructionFileSizes(repo, warnBytes).map((w) => ({ kind: "instruction-size", text: w.file, message: w.message }));
 }

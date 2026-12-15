@@ -3,7 +3,7 @@
 // ENTOMATICAL_OPERATOR_TOKEN (or --operator, which reads the file) and no ENTOMATICAL_TASK signs its request with an HMAC of the token,
 // so the token itself never lands in the inbox or its answers. This keeps honest agents out, not a hostile process running as the user:
 // such a process can read the file. Briefs never mention it. Pure apart from the token file.
-import { execFileSync } from "child_process";
+import { execFile, execFileSync } from "child_process";
 import * as crypto from "crypto";
 import * as fs from "fs";
 import * as os from "os";
@@ -28,57 +28,52 @@ const hardenedTokenPaths = new Set<string>();
 /** Clears the in-memory operator nonce replay cache (for tests). */
 export function resetOperatorNonces(): void { seenNonces.clear(); }
 
+function winHardeningArgs(file: string): string[] | undefined {
+  const user = os.userInfo().username;
+  if (!user || /[\r\n\0]/.test(user)) return undefined;
+  const principal = process.env.USERDOMAIN ? `${process.env.USERDOMAIN}\\${user}` : user;
+  return [file, "/inheritance:r", "/grant:r", `${principal}:(F)`];
+}
+
 function hardenTokenPermissions(file: string, force = false): void {
-  if (process.platform !== "win32") {
-    try { fs.chmodSync(file, 0o600); } catch { /* not ours to fix */ }
-    return;
-  }
+  if (process.platform !== "win32") { try { fs.chmodSync(file, 0o600); } catch {} return; }
   const key = path.resolve(file).toLowerCase();
   if (!force && hardenedTokenPaths.has(key)) return;
   try {
-    const user = os.userInfo().username;
-    if (!user || /[\r\n\0]/.test(user)) return;
-    const principal = process.env.USERDOMAIN ? `${process.env.USERDOMAIN}\\${user}` : user;
-    execFileSync(programPath("icacls.exe"), [file, "/inheritance:r", "/grant:r", `${principal}:(F)`], {
-      windowsHide: true,
-      stdio: "ignore",
-      timeout: 5_000,
-    });
+    const args = winHardeningArgs(file);
+    if (!args) return;
+    execFileSync(programPath("icacls.exe"), args, { windowsHide: true, stdio: "ignore", timeout: 5_000 });
     hardenedTokenPaths.add(key);
-  } catch { /* best effort on Windows */ }
+  } catch {}
+}
+
+function hardenTokenPermissionsAsync(file: string): void {
+  if (process.platform !== "win32") { void fs.promises.chmod(file, 0o600).catch(() => undefined); return; }
+  const key = path.resolve(file).toLowerCase();
+  if (hardenedTokenPaths.has(key)) return;
+  hardenedTokenPaths.add(key);
+  try {
+    const args = winHardeningArgs(file);
+    if (!args) return;
+    const child = execFile(programPath("icacls.exe"), args, { windowsHide: true, timeout: 5_000 }, (err) => {
+      if (err) hardenedTokenPaths.delete(key);
+    });
+    child?.unref?.();
+  } catch { hardenedTokenPaths.delete(key); }
 }
 
 /** Makes the token once; a token already there is kept (two windows starting together: the first write wins). */
 export function ensureOperatorToken(file = OPERATOR_TOKEN_FILE()): void {
-  if (readOperatorToken(file)) { hardenTokenPermissions(file); return; }
+  if (readOperatorToken(file)) { hardenTokenPermissionsAsync(file); return; }
   fs.mkdirSync(path.dirname(file), { recursive: true });
   withLock(file, () => {
     const token = crypto.randomBytes(32).toString("hex") + "\n";
-    try {
-      fs.writeFileSync(file, token, { mode: 0o600, flag: "wx" });
-      hardenTokenPermissions(file, true);
-      return;
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
-    }
+    const writeNew = () => { fs.writeFileSync(file, token, { mode: 0o600, flag: "wx" }); hardenTokenPermissions(file, true); };
+    try { writeNew(); return; } catch (e) { if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e; }
     let raw: string;
-    try {
-      raw = fs.readFileSync(file, "utf8");
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code === "ENOENT") {
-        try {
-          fs.writeFileSync(file, token, { mode: 0o600, flag: "wx" });
-          hardenTokenPermissions(file, true);
-        } catch (we) { if ((we as NodeJS.ErrnoException).code !== "EEXIST") throw we; }
-      }
-      // On transient read failures (e.g. Windows EBUSY/EPERM), never delete a potentially valid token.
-      return;
-    }
-    if (/^[0-9a-f]{64}$/.test(raw.trim())) {
-      hardenTokenPermissions(file);
-      return;
-    }
-    // Confirmed readable and malformed: replace atomically while holding the lock.
+    try { raw = fs.readFileSync(file, "utf8"); }
+    catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") try { writeNew(); } catch (we) { if ((we as NodeJS.ErrnoException).code !== "EEXIST") throw we; } return; }
+    if (/^[0-9a-f]{64}$/.test(raw.trim())) { hardenTokenPermissions(file); return; }
     const tmp = `${file}.${process.pid}.${++tokenTmpSeq}.tmp`;
     let renamed = false;
     try {
@@ -91,9 +86,7 @@ export function ensureOperatorToken(file = OPERATOR_TOKEN_FILE()): void {
         }
       }
       hardenTokenPermissions(file, true);
-    } finally {
-      if (!renamed) try { fs.rmSync(tmp, { force: true }); } catch { /* best effort */ }
-    }
+    } finally { if (!renamed) try { fs.rmSync(tmp, { force: true }); } catch {} }
   });
 }
 export function readOperatorToken(file = OPERATOR_TOKEN_FILE()): string | undefined {

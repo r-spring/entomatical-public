@@ -15,10 +15,23 @@
 //   node ~/.entomatical/board.js search "<words>" [--n 5] [--files a,b] [--json]   Done cards related to the words, best first: what each was asked, the files it changed,
 //                               its last commit and how it ended. Read from the Done-card index (no model); ids such as F89 or FR-06 and shared files count most
 //   node ~/.entomatical/board.js index [--rebuild]             write the Done-card index if it is missing (--rebuild: again from the cards, their events and git)
+//   node ~/.entomatical/board.js features [<file>] [--json]   the features still to build, from docs/FEATURE-FILE.md of the checkout you are in, and what is wrong with the
+//                               file's format by line (exit 1). The format: ~/.entomatical/FEATURE-FILE-GUIDE.md. The commit that builds a feature deletes its section
 //   node ~/.entomatical/board.js add --title T --prompt-file F [--parent <id>] [--account A] [--model M] [--effort E]
 //                               [--planner P --planner-effort E --executor X --executor-effort E]
 //                               [--runtime claude|codex|grok|antigravity] [--permission bypass] [--rule-file F.json | --autoRule] [--after a,b] [--start auto|manual] [--json] [--may-open|--orchestrator] [--role judge|scribe|research] [--judge] [--watch id,id]
+//                               Any card may add, on any runtime; a child's permission is never wider than its parent's, and the run's caps hold (entomatical.orchestrator.caps).
 //                               governed run: [--profile REF] --assignment-file F.json {key, outcome, owns?, acceptance?, evidence?, returns?} [--delegate-file F.json {allowed?, defaultChild?, depth?}]
+//   node ~/.entomatical/board.js new-task [--title T] --prompt-file F [--handoff F] [--attach a,b] [--plan-first] [--runtime claude|codex|grok|antigravity] [--account A] [--model M] [--effort E] [--permission P]
+//                               the Add task form: a separate card that stands on its own (no title: the board names it; --handoff: Load handoff; --attach: Attach);
+//                               permission no wider than the caller's; one card's new-task chain has at most caps.open unfinished
+//   node ~/.entomatical/board.js run-plan <plan.json> [--setup F.json] [--preview]   Run a plan…, prepared as its setup screen is:
+//                               1. read the plan file: its step ids, and the vars (v1) or inputs (v2) it declares; `accounts` and `models` list what may be named
+//                               2. F.json, every field optional (left out keeps the file's value; null or "" removes an override): defaults {account, model, effort,
+//                                  permission}; steps {"<step id>": {same four}}; vars {"<name>": "text"} or inputs {"<name>": "text" | ["item"]}; order [every step id
+//                                  once]; dependencies {"<step id>": ["<step or card id>"]} (replaces its after); reviewer {account, model, effort}; judge "<model>";
+//                                  scribe {model, documents, after}
+//                               3. --preview: nothing runs; fix every error it prints and read what Run would make. 4. the same command without --preview runs it
 //   node ~/.entomatical/board.js submit --head <commit> --summary-file F [--base <commit>] [--files a,b] [--check "<claimed check>"] [--covers A-01,A-02] [--limitations T] [--decision T]
 //                               governed child: hand off a clean committed revision to the card that opened you
 //   node ~/.entomatical/board.js integrate <child>            accept the clean revision of a child you opened into your own card branch; governed runs require the validated submission
@@ -30,14 +43,17 @@
 //   node ~/.entomatical/board.js capabilities --profile REF   governed run: the full pinned manifest of one profile you may delegate
 //   Models: Claude opus, sonnet, haiku, fable each run the fixed full id in src/models.ts CLAUDE_MODEL_IDS; another version the claude binary lists runs by its full id (`models` lists them), and any other Claude full id runs its family's current one. For Codex sol, terra, luna, astra; Grok grok, build; and Antigravity's from models, a short name always runs the newest version of that model, and a full id of any version runs the newest too. `models` lists each name with the id it runs now (--effort: Codex efforts, or the agent's thought levels).
 //   node ~/.entomatical/board.js send <id> --text-file F | --text T
-//   node ~/.entomatical/board.js mcp                           stdio MCP tools board_send and board_receive for this card
+//   node ~/.entomatical/board.js chat read [--n 20] [--since ID|ISO] [--for <id|self>] [--json]
+//   node ~/.entomatical/board.js chat post [--to <parent-id[,id...]>] [--priority] --text-file F | --text T
+//   node ~/.entomatical/board.js mcp                           stdio MCP tools board_send, board_receive, chat_post and chat_read for this card
 //   node ~/.entomatical/board.js stop|start|resume|done|cancel|cancel-card|adopt <id>
 //                               stop, start (= resume; starts a card that never ran), cancel (= cancel-card) and send work on ANY card on the board when you are told to;
-//                               done and adopt only on cards you hold. A card you do not hold: its holder is told
+//                               done and adopt only on cards you hold. A card you do not hold: its holder is told. Another card's subtask only by the cards above it,
+//                               unless every one of them is cancelled or Done: then stop and cancel work on it too. Cancel also cancels the cards below it that are not running
 //   node ~/.entomatical/board.js focus <id>                    the card's Focus button, on ANY card of the board (as the verbs below)
 //   node ~/.entomatical/board.js rename <id> --title "<name>"  |  switch-account <id> [--account A]   the card menu's Rename and Switch account
 //   node ~/.entomatical/board.js mark-done|reopen|finish|merge|delete-task|discard-worktree|write-handoff|generate-title|new-subtask|asana-task|obsidian-note <id>
-//   node ~/.entomatical/board.js create-pull-request|pause-run|resume-run|stop-run|archive-run|allow-delegation <id>
+//   node ~/.entomatical/board.js create-pull-request|pause-run|resume-run|stop-run|archive-run <id>
 //                               the card menu's items, as the user's click: Finish, Merge, Delete task, Discard worktree, Stop run, Archive run,
 //                               Create Pull Request, New subtask and the pickers ask the user; the holder is told. Refused when the menu would
 //                               not offer it, in a governed run, and for ending your own card or one you hold (done, integrate, cancel, finish self)
@@ -87,29 +103,137 @@ const SLOT_RE = /^(\d+)(?:\.ack)?$/;
 const NONCE_RE = /^[a-z0-9]+-[0-9a-f]{8}$/;
 const SETTLED_STATUSES = new Set(["review", "needs-input", "done"]);
 const PROTOCOL_VERSION = 3;
+const readJson = (file) => JSON.parse(fs.readFileSync(file, "utf8"));
+const tryReadJson = (file, fallback) => { try { return readJson(file); } catch { return fallback; } };
+function atomicWriteSync(dest, data, retries = 5, backoff = false) {
+  const tmp = `${dest}.${process.pid}.${getCrypto().randomBytes(4).toString("hex")}.tmp`;
+  let renamed = false;
+  try {
+    fs.writeFileSync(tmp, data);
+    for (let attempt = 1; ; attempt++) {
+      try { fs.renameSync(tmp, dest); renamed = true; break; } catch (e) {
+        if (attempt >= retries || (e.code !== "EPERM" && e.code !== "EBUSY" && e.code !== "EACCES")) throw e;
+        waitMs(backoff ? 25 * attempt : 25);
+      }
+    }
+  } finally {
+    if (!renamed) try { fs.rmSync(tmp, { force: true }); } catch { /* gone */ }
+  }
+}
+function watchDir(dir, onChange, onError) {
+  try { const w = fs.watch(dir, onChange); w.on("error", onError ?? (() => {})); return w; } catch { return undefined; }
+}
+function scanLines(fd, from, size, onLine) {
+  const buf = Buffer.alloc(Math.min(64 * 1024, size - from));
+  let pos = from, offset = from, carry = Buffer.alloc(0);
+  while (pos < size) {
+    const bytesRead = fs.readSync(fd, buf, 0, Math.min(buf.length, size - pos), pos);
+    if (bytesRead <= 0) break;
+    pos += bytesRead;
+    let start = 0;
+    for (let nl; (nl = buf.indexOf(10, start)) >= 0 && nl < bytesRead; start = nl + 1) {
+      const part = buf.subarray(start, nl);
+      const lineBuf = carry.length ? Buffer.concat([carry, part]) : part;
+      offset += lineBuf.length + 1;
+      carry = Buffer.alloc(0);
+      if (lineBuf.length) onLine(lineBuf);
+    }
+    if (start < bytesRead) {
+      const rem = Buffer.from(buf.subarray(start, bytesRead));
+      carry = carry.length ? Buffer.concat([carry, rem]) : rem;
+    }
+  }
+  return { offset, carry };
+}
+function usageKeyFor(configDir, provider, home) {
+  const defaultDir = path.join(home, ".claude"), trimmed = (configDir || "").replace(/[\\/]+$/, "");
+  const norm = (p) => { const r = path.resolve(p); return process.platform === "win32" ? r.toLowerCase() : r; };
+  const resolved = norm(trimmed || defaultDir);
+  const prov = (provider || (trimmed && path.basename(resolved) === ".codex" ? "codex" : "claude")).toLowerCase().replace(/[^a-z0-9_-]/g, "_");
+  const label = prov === "claude" && (!trimmed || resolved === norm(defaultDir)) ? "main" : (path.basename(resolved).replace(/[^\w.@-]/g, "_") || "account");
+  return `${prov}-${label}-${getCrypto().createHash("sha256").update(`${prov}:${resolved}`).digest("hex").slice(0, 12)}`;
+}
+function accountConfigDir(r, home) {
+  if (typeof r.configDir === "string") return r.configDir;
+  const name = String(r.name || "");
+  if (r.runtime === "antigravity") return path.join(home, ".gemini", "antigravity-cli");
+  if (r.runtime === "codex") {
+    const folder = /^Codex · .+ \(([^)]+)\)$/.exec(name)?.[1];
+    if (folder) return folder === "~/.codex" ? path.join(home, ".codex") : path.join(home, ".codex-accounts", folder);
+    const sub = /^Codex · (.+)$/.exec(name)?.[1];
+    if (!sub || sub === "~/.codex" || sub === "API key" || sub.includes("@")) return path.join(home, ".codex");
+    return path.join(home, ".codex-accounts", sub);
+  }
+  if (r.runtime === "grok") {
+    const sub = /^Grok · (.+)$/.exec(name)?.[1];
+    return !sub || sub === "~/.grok" ? path.join(home, ".grok") : path.join(home, ".grok-accounts", sub);
+  }
+  const folder = /\(([^)]+)\)$/.exec(name)?.[1];
+  if (folder) return folder === "~/.claude" ? "" : path.join(home, ".claude-accounts", folder);
+  return undefined;
+}
+function formatFiveHourQuota(r, io, now) {
+  let u = r.fiveHourQuota || (r.usage && typeof r.usage === "object" ? r.usage : undefined);
+  if (!u) {
+    const home = io.home ?? require("os").homedir();
+    const usageDir = io.env?.ENTOMATICAL_USAGE_DIR || path.join(home, ".entomatical", "usage");
+    const cfg = accountConfigDir(r, home);
+    if (cfg === undefined) return "";
+    const keys = [usageKeyFor(cfg, r.runtime === "claude" ? undefined : r.runtime, home)];
+    if (r.runtime === "codex") keys.push(usageKeyFor(cfg, undefined, home));
+    for (const k of keys) { u = tryReadJson(path.join(usageDir, `${k}.json`)); if (u) break; }
+  }
+  if (!u || typeof u !== "object") return "";
+  const w300 = Array.isArray(u.windows) ? u.windows.find((w) => w && w.minutes === 300 && typeof w.pct === "number") : undefined;
+  const pct = typeof u.percentUsed === "number" ? u.percentUsed : typeof u.fiveHour === "number" ? u.fiveHour : w300?.pct;
+  if (typeof pct !== "number" || !Number.isFinite(pct)) return "";
+  const readAt = typeof u.readAt === "string" ? u.readAt : (typeof u.at === "number" && Number.isFinite(u.at) ? new Date(u.at).toISOString() : "");
+  const resetsAt = typeof u.resetsAt === "string" ? u.resetsAt
+    : (typeof u.fiveHourResets === "number" && u.fiveHourResets > 0 ? new Date(u.fiveHourResets * 1000).toISOString()
+      : typeof w300?.resets === "number" && w300.resets > 0 ? new Date(w300.resets * 1000).toISOString() : "");
+  if (resetsAt && Date.parse(resetsAt) <= now) return "  5-hour reset passed, refresh Accounts";
+  const meta = [readAt ? `read ${readAt}` : "", resetsAt ? `resets ${resetsAt}` : ""].filter(Boolean).join(", ");
+  return `  5-hour ${pct}% used${meta ? ` (${meta})` : ""}`;
+}
 function capabilities(repo) {
-  try { return JSON.parse(fs.readFileSync(path.join(repo, ".entomatical", "capabilities.json"), "utf8")); }
+  try { return readJson(path.join(repo, ".entomatical", "capabilities.json")); }
   catch { throw new Error("No capability snapshot. Open this repo with the updated Entomatical extension."); }
 }
 const freshCapabilities = (repo) => {
-  const c = capabilities(repo);
-  if (Date.now() - Date.parse(c.at) > 30000 || !Number.isFinite(Date.parse(c.at))) throw new Error("Board snapshot is stale; open the owning window to refresh live state.");
+  const c = capabilities(repo), t = Date.parse(c.at);
+  if (Date.now() - t > 30000 || !Number.isFinite(t)) throw new Error("Board snapshot is stale; open the owning window to refresh live state.");
   return c;
 };
-
 function findRepo(cwd, env = process.env) {
   const has = (d) => fs.existsSync(path.join(d, ".entomatical", "tasks.json"));
   if (env.ENTOMATICAL_REPO && has(env.ENTOMATICAL_REPO)) return path.resolve(env.ENTOMATICAL_REPO);
-  let found;
-  for (let d = path.resolve(cwd); ; d = path.dirname(d)) {
-    if (has(d)) found = d; // keep going: a worktree under <repo>/.entomatical/wt/<id> may carry a board of its own; the outermost is the repo's
-    // The workspace's .entomatical/tmp (src/workspace.ts): a test board made there is never mistaken for the real one above it.
+  for (let d = path.resolve(cwd), found; ; d = path.dirname(d)) {
+    if (has(d)) found = d; // outermost checkout wins; stop at TEMP-ROOT marker
     if (path.dirname(d) === d || fs.existsSync(path.join(d, "ENTOMATICAL-TEMP-ROOT"))) return found;
   }
 }
-const readTasks = (repo) => { try { return JSON.parse(fs.readFileSync(path.join(repo, ".entomatical", "tasks.json"), "utf8")); } catch { return []; } };
+function readTasks(repo, allowMissing = true) {
+  const file = path.join(repo, ".entomatical", "tasks.json");
+  let text;
+  try { text = fs.readFileSync(file, "utf8"); } catch (e) { if (allowMissing && e.code === "ENOENT") return []; throw e; }
+  let rows;
+  try { rows = JSON.parse(text); } catch { /* avoid logging private card text */ }
+  if (!Array.isArray(rows)) throw new Error(`Unreadable task list: ${file}`);
+  return rows;
+}
+/** Only list/show consume this owner-written projection. Commands always resolve against real tasks. */
+function readNativeCards(repo, tasks) {
+  let cards;
+  try { cards = readJson(path.join(repo, ".entomatical", "subagent-cards.json")); } catch (e) { if (e.code === "ENOENT") return []; throw e; }
+  if (!Array.isArray(cards)) throw new Error("Unreadable subagent card index.");
+  const owners = new Set(tasks.map(t => t.id));
+  return cards.filter(t => t && t.nativeSubagent && owners.has(t.ownerCardId));
+}
+function listCards(repo) {
+  const tasks = readTasks(repo);
+  return tasks.concat(readNativeCards(repo, tasks).map(t => ({ ...t, openedBy: t.parentId })));
+}
 // Opening a conversation URI carries the Codex thread across to the editor, but not the first app-server's task env.
-// The owner rechecks an inferred card against the caller's thread before consuming its mail.
 function messagingCardId(repo, env) {
   if (env.ENTOMATICAL_TASK !== undefined || !env.CODEX_THREAD_ID) return env.ENTOMATICAL_TASK ?? null;
   if (env.ENTOMATICAL_RUNTIME ? env.ENTOMATICAL_RUNTIME !== "codex" : env.CLAUDE_CODE_SESSION_ID) return null;
@@ -123,163 +247,87 @@ function messagingCardId(repo, env) {
 }
 const statusFile = (repo) => path.join(repo, ".entomatical", "status.jsonl");
 const eventsFile = (repo, id) => path.join(repo, ".entomatical", "events", `${id}.jsonl`);
-/**
- * Streams an events JSONL file in 64 KB chunks to extract everything `show` needs in O(lastCount) memory:
- * prompt count, tool call count, the last Stop reply (trimmed to 600 chars), and the last `lastCount` top-level events.
- */
 function summarizeEvents(repo, id, lastCount) {
   let fd;
   try { fd = fs.openSync(eventsFile(repo, id), "r"); } catch { return { prompts: 0, calls: 0, reply: undefined, last: [] }; }
   try {
     const size = fs.fstatSync(fd).size;
     if (size === 0) return { prompts: 0, calls: 0, reply: undefined, last: [] };
-    const CHUNK = 64 * 1024;
-    const buf = Buffer.alloc(Math.min(CHUNK, size));
-    let pos = 0, carry = Buffer.alloc(0);
-    let prompts = 0, calls = 0, reply;
+    let prompts = 0, calls = 0, reply, ringPos = 0, ringCount = 0;
     const ring = new Array(lastCount);
-    let ringPos = 0, ringCount = 0;
     const handleLine = (lineBuf) => {
       if (!lineBuf.length) return;
-      let e;
-      try { e = JSON.parse(lineBuf.toString("utf8")); } catch { return; }
-      if (!e || typeof e !== "object") return;
+      let e; try { e = JSON.parse(lineBuf.toString("utf8")); } catch { return; }
+      if (!e || typeof e !== "object" || e.agent_id !== undefined) return;
       const ev = e.hook_event_name;
-      if (e.agent_id !== undefined) return;
       if (ev === "Stop" && typeof e.last_assistant_message === "string") reply = e.last_assistant_message.trim().slice(0, 600);
       if (ev === "UserPromptSubmit") prompts++;
       else if (ev === "PostToolUse") calls++;
-      ring[ringPos] = {
-        t: e.t,
-        hook_event_name: ev,
-        desc: e.desc,
-        source: e.source,
-        error: e.error,
-        tool_name: e.tool_name,
+      ring[ringPos] = { t: e.t, hook_event_name: ev, desc: e.desc, source: e.source, error: e.error, tool_name: e.tool_name,
         prompt: typeof e.prompt === "string" ? e.prompt.slice(0, 256) : undefined,
-        last_assistant_message: typeof e.last_assistant_message === "string" ? e.last_assistant_message.slice(0, 256) : undefined,
-      };
+        last_assistant_message: typeof e.last_assistant_message === "string" ? e.last_assistant_message.slice(0, 256) : undefined };
       ringPos = (ringPos + 1) % lastCount;
       if (ringCount < lastCount) ringCount++;
     };
-    while (pos < size) {
-      const want = Math.min(buf.length, size - pos);
-      const bytesRead = fs.readSync(fd, buf, 0, want, pos);
-      if (bytesRead <= 0) break;
-      pos += bytesRead;
-      let start = 0;
-      for (let nl; (nl = buf.indexOf(10, start)) >= 0 && nl < bytesRead; start = nl + 1) {
-        const part = buf.subarray(start, nl);
-        const lineBuf = carry.length ? Buffer.concat([carry, part]) : part;
-        carry = Buffer.alloc(0);
-        handleLine(lineBuf);
-      }
-      if (start < bytesRead) {
-        const rem = Buffer.from(buf.subarray(start, bytesRead));
-        carry = carry.length ? Buffer.concat([carry, rem]) : rem;
-      }
-    }
+    const { carry } = scanLines(fd, 0, size, handleLine);
     if (carry.length) handleLine(carry);
-    const last = [];
-    const firstIdx = ringCount < lastCount ? 0 : ringPos;
+    const last = [], firstIdx = ringCount < lastCount ? 0 : ringPos;
     for (let i = 0; i < ringCount; i++) last.push(ring[(firstIdx + i) % lastCount]);
     return { prompts, calls, reply, last };
   } finally { fs.closeSync(fd); }
 }
-/** Reads the last `maxBytes` of a log file so `show` never loads megabytes just for the trailing 6 lines. */
 function readTail(file, maxBytes = 32 * 1024) {
   let fd;
   try {
     fd = fs.openSync(file, "r");
-    const size = fs.fstatSync(fd).size;
-    const len = Math.min(size, maxBytes);
-    const buf = Buffer.alloc(len);
-    const n = fs.readSync(fd, buf, 0, len, size - len);
-    return buf.toString("utf8", 0, n);
+    const size = fs.fstatSync(fd).size, len = Math.min(size, maxBytes), buf = Buffer.alloc(len);
+    return buf.toString("utf8", 0, fs.readSync(fd, buf, 0, len, size - len));
   } finally { if (fd !== undefined) fs.closeSync(fd); }
 }
-/**
- * Every complete record of status.jsonl from byte `from`, with the byte offset after the last complete line (an append in progress
- * is read next time). Bytes, not characters: the lines hold "·" and "…", so a character slice drifted off the file (seen live on
- * 4 November 2026: a master's `wait` missed its child's settle). The file is truncated when a window takes the board over.
- */
-function readStatus(repo, from = 0, { latestOnly = false } = {}) {
-  const empty = (offset) => (latestOnly ? { records: [], byId: new Map(), offset } : { records: [], offset });
+/** Every complete record of status.jsonl from byte `from` (bytes, not chars, because lines hold multi-byte glyphs). */
+function readStatus(repo, from = 0, { latestOnly = false, file: prev } = {}) {
+  const empty = (offset, file) => (latestOnly ? { records: [], byId: new Map(), offset, file } : { records: [], offset, file });
   let fd;
   try { fd = fs.openSync(statusFile(repo), "r"); } catch { return empty(0); }
   try {
-    const size = fs.fstatSync(fd).size;
-    if (size < from) from = 0;
-    if (size === from) return empty(from);
-    const CHUNK = 64 * 1024;
-    const buf = Buffer.alloc(Math.min(CHUNK, size - from));
-    const records = [];
-    const byId = latestOnly ? new Map() : null;
-    let pos = from;
-    let offset = from;
-    let carry = Buffer.alloc(0);
-    while (pos < size) {
-      const want = Math.min(buf.length, size - pos);
-      const bytesRead = fs.readSync(fd, buf, 0, want, pos);
-      if (bytesRead <= 0) break; // truncated mid-read
-      pos += bytesRead;
-      let start = 0;
-      for (let nl; (nl = buf.indexOf(10, start)) >= 0 && nl < bytesRead; start = nl + 1) {
-        const part = buf.subarray(start, nl);
-        const lineBuf = carry.length ? Buffer.concat([carry, part]) : part;
-        offset += lineBuf.length + 1;
-        carry = Buffer.alloc(0);
-        if (lineBuf.length) {
-          try {
-            const rec = JSON.parse(lineBuf.toString("utf8"));
-            if (byId) { if (rec && typeof rec.id === "string") byId.set(rec.id, rec); }
-            else records.push(rec);
-          } catch { /* skip malformed line */ }
-        }
-      }
-      if (start < bytesRead) {
-        const rem = Buffer.from(buf.subarray(start, bytesRead));
-        carry = carry.length ? Buffer.concat([carry, rem]) : rem;
-      }
-    }
-    if (byId) return { get records() { return [...byId.values()]; }, byId, offset };
-    return { records, offset };
+    const st = fs.fstatSync(fd), size = st.size, file = `${st.ino}:${st.birthtimeMs}`;
+    if (size < from || (prev && prev !== file)) from = 0;
+    if (size === from) return empty(from, file);
+    const records = [], byId = latestOnly ? new Map() : null;
+    const { offset } = scanLines(fd, from, size, (lineBuf) => {
+      try {
+        const rec = JSON.parse(lineBuf.toString("utf8"));
+        if (byId) { if (rec && typeof rec.id === "string") byId.set(rec.id, rec); } else records.push(rec);
+      } catch { /* skip malformed line */ }
+    });
+    return byId ? { get records() { return [...byId.values()]; }, byId, offset, file } : { records, offset, file };
   } finally { fs.closeSync(fd); }
 }
-/** Coalesced wake primitive shared by waitFor, listen and request: fs.watch triggers immediate wakeup with a timer/sleep fallback. */
+/** Coalesced wake primitive shared by waitFor, listen and request. */
 function createWaker(sleep) {
   let poke = false, wakeResolve;
   return {
     reset() { poke = false; },
-    trigger() {
-      poke = true;
-      if (wakeResolve) { const r = wakeResolve; wakeResolve = undefined; r(); }
-    },
+    trigger() { poke = true; if (wakeResolve) { const r = wakeResolve; wakeResolve = undefined; r(); } },
     wait(ms) {
       if (poke) return Promise.resolve();
       return new Promise((resolve) => {
         let settled = false, timer;
-        const done = () => {
-          if (settled) return;
-          settled = true;
-          if (timer) clearTimeout(timer);
-          if (wakeResolve === done) wakeResolve = undefined;
-          resolve();
-        };
+        const done = () => { if (settled) return; settled = true; if (timer) clearTimeout(timer); if (wakeResolve === done) wakeResolve = undefined; resolve(); };
         wakeResolve = done;
-        if (sleep) Promise.resolve(sleep(ms)).then(done, done);
-        else timer = setTimeout(done, ms);
+        if (sleep) Promise.resolve(sleep(ms)).then(done, done); else timer = setTimeout(done, ms);
       });
     },
   };
 }
-/** The latest record per card. */
 const latest = (records) => { const m = new Map(); for (const r of records) if (r && typeof r.id === "string") m.set(r.id, r); return m; };
 const ago = (ms, now = Date.now()) => { const m = Math.max(0, Math.round((now - ms) / 60000)); return m < 1 ? "just now" : m < 60 ? `${m} min ago` : m < 1440 ? `${Math.round(m / 60)} h ago` : `${Math.round(m / 1440)} d ago`; };
-const label = (e) => { if (typeof e.desc === "string") return e.desc; const first = (s) => (typeof s === "string" ? s.trim().split("\n")[0].slice(0, 70) : "");
-  switch (e.hook_event_name) { case "UserPromptSubmit": return `Prompt: ${first(e.prompt)}`; case "Stop": return `Stop: ${first(e.last_assistant_message)}`; case "StopFailure": return `StopFailure: ${e.error ?? "API error"}`;
-    case "PermissionRequest": return `Permission: ${e.tool_name ?? ""}`; case "SessionStart": return `SessionStart${e.source ? ` (${e.source})` : ""}`; default: return String(e.hook_event_name ?? "event"); } };
-
+const label = (e) => {
+  if (typeof e.desc === "string") return e.desc;
+  const first = (s) => (typeof s === "string" ? s.trim().split("\n")[0].slice(0, 70) : "");
+  return { UserPromptSubmit: `Prompt: ${first(e.prompt)}`, Stop: `Stop: ${first(e.last_assistant_message)}`, StopFailure: `StopFailure: ${e.error ?? "API error"}`,
+    PermissionRequest: `Permission: ${e.tool_name ?? ""}`, SessionStart: `SessionStart${e.source ? ` (${e.source})` : ""}` }[e.hook_event_name] ?? String(e.hook_event_name ?? "event");
+};
 function resolveId(arg, env) {
   const id = arg === "self" || arg === undefined ? env.ENTOMATICAL_TASK : arg;
   if (!id || !ID.test(id)) throw new Error(arg === "self" || arg === undefined ? "No ENTOMATICAL_TASK in this session's environment; give the card id." : `Not a card id: ${arg}`);
@@ -292,63 +340,61 @@ const opt = (argv, name) => {
     const arg = argv[i];
     if (arg === "--") break;
     if (arg.startsWith(prefix)) return arg.slice(prefix.length);
-    if (arg === name) {
-      if (i + 1 >= argv.length || argv[i + 1].startsWith("--")) throw new Error(`${name} requires a value.`);
-      return argv[i + 1];
-    }
+    if (arg === name) { if (i + 1 >= argv.length) throw new Error(`${name} requires a value.`); return argv[i + 1]; }
   }
   return undefined;
 };
-
-/** Which cards a list, wait or watch covers: --mine (opened by this task), --ids a,b, or every card but this one (--all includes it). */
+const csvOpt = (v) => (v ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+const jsonOpt = (argv, k) => { const f = opt(argv, k); return f ? readJson(f) : undefined; };
+const allOpt = (argv, k) => argv.flatMap((a, i) => a === k && argv[i + 1] ? [argv[i + 1]] : []);
+const intOpt = (raw, msg, min = 1) => {
+  if (raw === undefined) return undefined;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < min) throw new Error(msg);
+  return n;
+};
 function filterFor(argv, env, tasks = []) {
   const ids = opt(argv, "--ids");
-  if (ids) { const set = new Set(ids.split(",").map((s) => s.trim()).filter(Boolean)); return (r) => set.has(r.id); }
+  if (ids) { const set = new Set(csvOpt(ids)); return (r) => set.has(r.id); }
+  const me = env.ENTOMATICAL_TASK;
   if (flag(argv, "--mine")) {
-    const me = env.ENTOMATICAL_TASK;
     if (!me || !ID.test(me)) throw new Error("--mine needs ENTOMATICAL_TASK in this session's environment.");
     const descendants = new Set([me]);
     for (let grew = true; grew;) { grew = false; for (const t of tasks) if (descendants.has(t.openedBy) && !descendants.has(t.id)) { descendants.add(t.id); grew = true; } }
-    return (r) => {
-      if (descendants.has(r.openedBy)) descendants.add(r.id);
-      return r.id !== me && (descendants.has(r.id) || r.watchedBy === me);
-    };
+    return (r) => { if (descendants.has(r.openedBy)) descendants.add(r.id); return r.id !== me && (descendants.has(r.id) || r.watchedBy === me); };
   }
-  const me = env.ENTOMATICAL_TASK;
   return (r) => flag(argv, "--all") || r.id !== me;
 }
 
 function showText(repo, id, now = Date.now(), lastCount = 5) {
   const tasks = readTasks(repo), task = tasks.find((t) => t.id === id);
+  if (!task && id.startsWith("native-")) {
+    const card = readNativeCards(repo, tasks).find(t => t.id === id);
+    if (card) {
+      const a = card.nativeSubagent;
+      return [`${card.id}  ${card.status}  "${card.title}"`, `Claude subagent: ${a.type}  parent: ${card.parentId}  session card: ${card.ownerCardId}`,
+        `updated: ${card.updatedAt}`, card.model && `model: ${card.model}`, card.effort && `effort: ${card.effort}`,
+        a.known === false ? undefined : `steps: ${a.steps}`, a.doing && `last activity: ${a.doing}`].filter(Boolean).join("\n");
+    }
+  }
   if (!task) throw new Error(`No card ${id} on this board.`);
   let root = task;
-  for (let depth = 0; root.openedBy && depth < 10; depth++) {
-    const parent = tasks.find((t) => t.id === root.openedBy);
-    if (!parent) break;
-    root = parent;
-  }
+  for (let depth = 0; root.openedBy && depth < 10; depth++) { const p = tasks.find((t) => t.id === root.openedBy); if (!p) break; root = p; }
   const { prompts, calls, reply, last } = summarizeEvents(repo, id, lastCount);
-  const record = readStatus(repo, 0, { latestOnly: true }).byId.get(id);
-  const since = Date.parse(task.statusAt ?? task.updatedAt);
-  const out = [];
-  let snapshot = {}; try { snapshot = capabilities(repo); } catch { /* older owner: preserve ISO below */ }
+  const record = readStatus(repo, 0, { latestOnly: true }).byId.get(id), since = Date.parse(task.statusAt ?? task.updatedAt), out = [];
+  let snapshot = {}; try { snapshot = capabilities(repo); } catch { /* older owner */ }
   const zone = snapshot.hostTimezone;
-  // This CLI is also placed as a standalone file. Interpret the same offset pairs as the webview.
   const time = (at) => {
-    const date = new Date(at);
-    const offset = snapshot.hostTimeOffsets?.findLast(([from]) => from <= date.getTime())?.[1];
-    const timeZone = typeof offset === "number" ? "UTC" : zone;
-    if (typeof offset === "number") date.setTime(date.getTime() + offset * 1000);
-    return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false, timeZone });
+    const d = new Date(at), offset = snapshot.hostTimeOffsets?.findLast(([from]) => from <= d.getTime())?.[1];
+    if (typeof offset === "number") d.setTime(d.getTime() + offset * 1000);
+    return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false, timeZone: typeof offset === "number" ? "UTC" : zone });
   };
-  out.push(`${task.id}  ${task.cancelled ? "cancelled" : task.status}  since ${time(since)} (${ago(since, now)})  "${task.title}"`);
-  out.push(`time: ${new Date(since).toISOString()}${zone ? ` (${zone})` : " (owner timezone unavailable)"}`);
-  out.push(`runtime: ${task.provider || "claude"}  session: ${task.sessionId || "not started"}  parent: ${task.openedBy || "none"}  root: ${task.orchestrator?.root || root.id}  permission: ${task.permission === "bypass" ? "Bypass permissions" : task.permission || "account default"}`);
-  const assigned = task.takenOver ? (task.controller ? "external session" : "operator") : task.watchedBy || task.openedBy || "operator";
-  out.push(`assigned controller: ${assigned}  grouping parent: ${task.parentId || "none"}`);
-  out.push(`launch state: ${record?.launchState ?? "not recorded"}`);
+  out.push(`${task.id}  ${task.cancelled ? "cancelled" : task.status}  since ${time(since)} (${ago(since, now)})  "${task.title}"`,
+    `time: ${new Date(since).toISOString()}${zone ? ` (${zone})` : " (owner timezone unavailable)"}`,
+    `runtime: ${task.provider || "claude"}  session: ${task.sessionId || "not started"}  parent: ${task.openedBy || "none"}  root: ${task.orchestrator?.root || root.id}  permission: ${task.permission === "bypass" ? "Bypass permissions" : task.permission || "account default"}`,
+    `assigned controller: ${task.takenOver ? (task.controller ? "external session" : "operator") : task.watchedBy || task.openedBy || "operator"}  grouping parent: ${task.parentId || "none"}`,
+    `launch state: ${record?.launchState ?? "not recorded"}`);
   if (task.controller) out.push(`controller: ${task.controller.mode} ${task.controller.sessionId}, last request ${task.controller.at}`);
-  // F95: who controls it now and how it got there; the full record is in .entomatical/transfers.jsonl (`events <id>` prints it).
   for (const r of (task.transfers ?? []).slice(-3)) out.push(`${r.op === "takeover" ? "taken over" : "handed"}: ${r.from ?? "none"} -> ${r.to} by ${r.by} (${r.via}${r.approvedBy ? `, approved by ${r.approvedBy}` : ""}) at ${r.at}${r.reason ? `: ${r.reason}` : ""}`);
   if (task.takeoverAsk) out.push(`takeover asked: by ${task.takeoverAsk.by} at ${task.takeoverAsk.at}: ${task.takeoverAsk.reason} (the user decides)`);
   if (task.runPolicy) out.push(`run policy: ${JSON.stringify(task.runPolicy)}`);
@@ -359,105 +405,81 @@ function showText(repo, id, now = Date.now(), lastCount = 5) {
   if (reply) out.push(`last reply: ${reply.split("\n").slice(0, 8).join("\n            ")}`);
   const commands = task.completion?.commands ?? [];
   if (commands.length) {
-    const c = task.checks;
-    let line = `checks: ${c?.status === "complete" ? "passed" : c?.status === "error" ? "failed" : c?.status === "running" ? "running" : "pending (not run yet)"} (${commands.join(" · ")})`;
+    const c = task.checks, st = { complete: "passed", error: "failed", running: "running" }[c?.status] ?? "pending (not run yet)";
+    let line = `checks: ${st} (${commands.join(" · ")})`;
     if (c?.status === "error" && c.run) {
-      // The failing command's last lines, from the run folder the board keeps.
       try {
-        const n = fs.readdirSync(c.run).filter((f) => CHECK_JSON_RE.test(f)).map((f) => JSON.parse(fs.readFileSync(path.join(c.run, f), "utf8"))).find((j) => j.exitCode !== 0);
+        const n = fs.readdirSync(c.run).filter((f) => CHECK_JSON_RE.test(f)).map((f) => readJson(path.join(c.run, f))).find((j) => j.exitCode !== 0);
         const i = n ? commands.indexOf(n.command) : -1;
-        if (i >= 0) { const tail = readTail(path.join(c.run, `check-${i}.log`)).trim().split("\n").slice(-6); line += `\n  ${n.command} (exit ${n.exitCode}):\n  ` + tail.join("\n  "); }
+        if (i >= 0) line += `\n  ${n.command} (exit ${n.exitCode}):\n  ` + readTail(path.join(c.run, `check-${i}.log`)).trim().split("\n").slice(-6).join("\n  ");
       } catch { /* no log */ }
       if (c.error) line += `\n  ${c.error}`;
     }
     out.push(line);
   } else out.push("checks: none");
-  const chips = [];
-  if (task.status === "needs-input") chips.push("needs input");
-  if (task.interrupted && task.status === "review" && !task.cancelled) chips.push("interrupted");
-  if (task.headless) chips.push("headless");
-  if (task.takenOver) chips.push("taken over");
-  const moved = task.transfers?.at(-1);
-  if (moved && moved.to === task.openedBy) chips.push(`${moved.op === "takeover" ? "taken over by" : "handed to"} ${moved.to}`); // transfer, or handoff before 27 November 2026
-  if (task.takeoverAsk) chips.push(`takeover asked by ${task.takeoverAsk.by}`);
-  if (task.deliveryReady) chips.push("delivery ready");
-  if (task.cancelled) chips.push("cancelled");
-  if (task.paused) chips.push(task.paused === "budget" ? "paused (budget reached)" : "paused");
-  if (task.finishAsked && task.status !== "done") chips.push("asked to finish (the board reviews the run)");
-  if (task.waitsForReset) chips.push(`waits for reset ${time(task.waitsForReset.at)}`);
-  if (task.openedBy) chips.push(`opened by ${task.openedBy}`);
-  if (task.orchestrator) chips.push(`orchestrator (${task.orchestrator.opened ?? 0} of ${task.orchestrator.caps?.total ?? "?"} opened)`);
-  if (task.plan && !task.approved) chips.push("plan ready");
-  if (task.approved) chips.push("plan approved");
-  const bound = task.controller?.sessionId ?? task.orchestrator?.session;
-  if (bound) chips.push(`rebound to ${bound.slice(0, 8)}`);
-  const waiting = record?.chips?.find((x) => x.startsWith("notices waiting"));
-  if (waiting) chips.push(waiting);
+  const moved = task.transfers?.at(-1), bound = task.controller?.sessionId ?? task.orchestrator?.session, waiting = record?.chips?.find((x) => x.startsWith("notices waiting"));
+  const chips = [
+    task.status === "needs-input" && "needs input",
+    task.interrupted && task.status === "review" && !task.cancelled && "interrupted",
+    task.headless && "headless", task.takenOver && "taken over",
+    moved && moved.to === task.openedBy && `${moved.op === "takeover" ? "taken over by" : "handed to"} ${moved.to}`,
+    task.takeoverAsk && `takeover asked by ${task.takeoverAsk.by}`, task.deliveryReady && "delivery ready", task.cancelled && "cancelled",
+    task.paused && (task.paused === "budget" ? "paused (budget reached)" : "paused"),
+    task.finishAsked && task.status !== "done" && "asked to finish (the board reviews the run)",
+    task.waitsForReset && `waits for reset ${time(task.waitsForReset.at)}`,
+    task.openedBy && `opened by ${task.openedBy}`,
+    task.orchestrator && `orchestrator (${task.orchestrator.opened ?? 0} of ${task.orchestrator.caps?.total ?? "?"} opened)`,
+    task.plan && !task.approved && "plan ready", task.approved && "plan approved",
+    bound && `rebound to ${bound.slice(0, 8)}`, waiting,
+  ].filter(Boolean);
   out.push(`chips: ${chips.join(", ") || "none"}`);
-  // Cost: prompts from the events and the points the account moved during its runs.
-  const isAcp = task.provider === "grok" || task.provider === "antigravity";
-  const finished = (task.usageRuns ?? []).filter(r => r.endedAt);
-  const movement = (key, minutes, label) => {
+  const isAcp = task.provider === "grok" || task.provider === "antigravity", finished = (task.usageRuns ?? []).filter(r => r.endedAt);
+  const movement = (key, minutes, lbl) => {
     const meter = u => u?.windows ? u.windows.find(w => w.minutes === minutes) : { pct: u?.[key], resets: u?.[key + "Resets"] };
     let points = 0;
     for (const run of finished) {
       const a = meter(run.start), b = meter(run.end);
-      if (!Number.isFinite(a?.pct) || !Number.isFinite(b?.pct) || b.pct < a.pct ||
-        (typeof a.resets === "number" && a.resets * 1000 <= run.end.at)) return `${label} unknown`;
+      if (!Number.isFinite(a?.pct) || !Number.isFinite(b?.pct) || b.pct < a.pct || (typeof a.resets === "number" && a.resets * 1000 <= run.end.at)) return `${lbl} unknown`;
       points += b.pct - a.pct;
     }
-    return `+${Math.round(points * 10) / 10} pp ${label}`;
+    return `+${Math.round(points * 10) / 10} pp ${lbl}`;
   };
   out.push(`cost: ${prompts} prompt${prompts === 1 ? "" : "s"} · ${calls} tool call${calls === 1 ? "" : "s"}` + (isAcp ? " · Provider usage unavailable" : finished.length ? ` · account moved ${movement("week", 10080, "weekly")}, ${movement("fiveHour", 300, "5-hour")}` : ""));
-  const agyOrch = task.agyOrchestrator ? [task.agyOrchestrator.planner && `planner=${task.agyOrchestrator.planner}`, task.agyOrchestrator.plannerEffort && `plannerEffort=${task.agyOrchestrator.plannerEffort}`, task.agyOrchestrator.executor && `executor=${task.agyOrchestrator.executor}`, task.agyOrchestrator.executorEffort && `executorEffort=${task.agyOrchestrator.executorEffort}`].filter(Boolean).join(" ") : "";
+  const agyOrch = task.agyOrchestrator ? ["planner", "plannerEffort", "executor", "executorEffort"].map(k => task.agyOrchestrator[k] && `${k}=${task.agyOrchestrator[k]}`).filter(Boolean).join(" ") : "";
   out.push(`branch: ${task.branch ?? "none"}  worktree: ${task.worktree ?? "none"}${task.account ? `  account: ${task.account}` : ""}${task.model ? `  model: ${task.model}` : ""}${agyOrch ? `  orchestrator: ${agyOrch}` : ""}`);
   if (last.length) out.push("events:", ...last.map((e) => `  ${time(e.t)} ${label(e)}`));
   return out.join("\n");
 }
-
-/** Lines for `list`: the latest status line per card from status.jsonl, else a plain line built from tasks.json (no owner yet). */
-function listLines(repo, keep, all, tasks = readTasks(repo)) {
-  const records = readStatus(repo, 0, { latestOnly: true }).byId;
-  const lines = [];
+function listLines(repo, keep, all, tasks = listCards(repo)) {
+  const records = readStatus(repo, 0, { latestOnly: true }).byId, lines = [];
   for (const t of tasks) {
     if (!all && t.status === "done") continue;
+    if (t.nativeSubagent) { if (keep(t)) lines.push(`${t.id}  ${t.status.padEnd(11)}  "${t.title}"  (Claude subagent of ${t.parentId})`); continue; }
     const r = records.get(t.id);
-    const fake = { id: t.id, openedBy: t.openedBy ?? null, watchedBy: t.watchedBy ?? t.openedBy ?? null };
-    if (!keep(r ?? fake)) continue;
+    if (!keep(r ?? { id: t.id, openedBy: t.openedBy ?? null, watchedBy: t.watchedBy ?? t.openedBy ?? null })) continue;
     lines.push(r?.line ?? `${t.id}  ${t.status.padEnd(11)} ${ago(Date.parse(t.updatedAt)).padStart(8)}  "${t.title}"  (no status line yet: the board writes one once a window owns this repo)`);
   }
   return lines;
 }
-
 /** A card's waits share observed states, so completion between separate CLI calls cannot disappear into the next baseline. */
 async function waitFor(repo, keep, timeoutMs, once, write, sleep, observationFile, priority) {
   const waiting = priority?.();
   if (waiting) { write(waiting.hint + "\n"); return 0; }
   const initial = readStatus(repo, 0, { latestOnly: true });
-  let { offset } = initial;
+  let { offset, file } = initial;
   const settled = (r) => SETTLED_STATUSES.has(r.status);
   const stateKey = (r) => JSON.stringify([r.status, r.checks, r.chips?.filter((c) => WAIT_CHIP_RE.test(c)), settled(r) ? [r.last, r.since] : null, r.status === "needs-input" ? r.asks : null]);
-  let observed = {};
-  if (observationFile) try { observed = JSON.parse(fs.readFileSync(observationFile, "utf8")); } catch { /* first wait or damaged cursor: report settled cards again */ }
+  const observed = observationFile ? tryReadJson(observationFile, {}) : null;
   const states = new Map(observationFile ? Object.entries(observed && typeof observed === "object" ? observed : {}) : [...initial.byId].map(([id, r]) => [id, stateKey(r)]));
-  let dirty = false;
-  let lastPrune = Date.now();
+  let dirty = false, lastPrune = Date.now();
   const pruneStates = (recentIds) => {
     if (states.size <= 64) return;
     const tasks = readTasks(repo);
     if (Array.isArray(tasks) && tasks.length > 0) {
-      const live = new Set(tasks.map((t) => t?.id).filter(Boolean));
-      if (recentIds) for (const id of recentIds) live.add(id);
-      for (const id of [...states.keys()]) {
-        if (!live.has(id)) { states.delete(id); dirty = true; }
-      }
+      const live = new Set(tasks.map((t) => t?.id).filter(Boolean).concat(recentIds || []));
+      for (const id of [...states.keys()]) if (!live.has(id)) { states.delete(id); dirty = true; }
     }
-    while (states.size > 1000) {
-      const oldest = states.keys().next().value;
-      if (oldest === undefined) break;
-      states.delete(oldest);
-      dirty = true;
-    }
+    while (states.size > 1000) { const oldest = states.keys().next().value; if (oldest === undefined) break; states.delete(oldest); dirty = true; }
     lastPrune = Date.now();
   };
   const changedSinceSeen = (records, first = false) => records.filter((r) => {
@@ -470,48 +492,31 @@ async function waitFor(repo, keep, timeoutMs, once, write, sleep, observationFil
   const saveObserved = () => {
     if (!observationFile || !dirty) return;
     fs.mkdirSync(path.dirname(observationFile), { recursive: true });
-    const tmp = `${observationFile}.${process.pid}.${Date.now().toString(36)}.tmp`;
-    try {
-      fs.writeFileSync(tmp, JSON.stringify(Object.fromEntries(states)));
-      for (let attempt = 1; ; attempt++) {
-        try { fs.renameSync(tmp, observationFile); break; } catch (e) {
-          if (attempt >= 5 || (e.code !== "EPERM" && e.code !== "EBUSY")) throw e;
-          waitMs(25);
-        }
-      }
-      dirty = false;
-    } catch {
-      try { fs.rmSync(tmp, { force: true }); } catch { /* gone */ }
-    }
+    try { atomicWriteSync(observationFile, JSON.stringify(Object.fromEntries(states))); dirty = false; } catch { /* retry next poll */ }
   };
-  pruneStates(initial.byId.keys());
+  pruneStates([...initial.byId.keys()]);
   if (observationFile) {
     const unseen = changedSinceSeen([...initial.byId.values()], true);
     for (const r of unseen) write(`${r.line ?? JSON.stringify(r)}\n`);
     saveObserved();
     if (unseen.length && once) return 0;
   }
-  let seenAt = offset;
-  const dir = path.join(repo, ".entomatical");
   const waker = createWaker(sleep);
-  let watcher;
-  try { watcher = fs.watch(dir, (_e, f) => { if (f === "status.jsonl" || priority && f === "notifications.json") waker.trigger(); }); watcher.on("error", () => {}); } catch { /* the poll still runs */ }
+  const watcher = watchDir(path.join(repo, ".entomatical"), (_e, f) => { if (f === "status.jsonl" || (priority && f === "notifications.json")) waker.trigger(); });
   const end = Date.now() + timeoutMs;
   try {
     for (;;) {
       waker.reset();
       const mail = priority?.();
       if (mail) { write(mail.hint + "\n"); return 0; }
-      const { records, offset: next } = readStatus(repo, offset);
-      if (next < seenAt) { offset = 0; } // truncated by a new owner: its first lines are the whole board, not changes
+      const { records, offset: next, file: now } = readStatus(repo, offset, { file });
       const changed = changedSinceSeen(records);
-      offset = next; seenAt = next;
+      offset = next; file = now;
       if (states.size > 64 && Date.now() - lastPrune >= 60_000) pruneStates(records.map((r) => r.id));
       if (changed.length) { for (const r of changed) write(`${r.line ?? JSON.stringify(r)}\n`); saveObserved(); if (once) return 0; }
       saveObserved();
       if (once && Date.now() >= end) return 2;
-      const waitMs = once ? Math.min(WAIT_POLL_MS, Math.max(1, end - Date.now())) : WAIT_POLL_MS;
-      await waker.wait(waitMs);
+      await waker.wait(once ? Math.min(WAIT_POLL_MS, Math.max(1, end - Date.now())) : WAIT_POLL_MS);
     }
   } finally { watcher?.close(); }
 }
@@ -533,14 +538,14 @@ const OPERATOR_VERB_SET = new Set(OPERATOR_VERBS);
  */
 const UI_VERBS = { focus: "open", rename: "rename", "generate-title": "generateTitle", "write-handoff": "writeHandoff", "switch-account": "switchAccount",
   "asana-task": "asana", "obsidian-note": "obsidian", "new-subtask": "subtask", "mark-done": "done", reopen: "reopen", "create-pull-request": "createPr", merge: "merge",
-  "discard-worktree": "discard", "delete-task": "delete", "pause-run": "pauseRun", "resume-run": "resumeRun", "stop-run": "stopRun", "archive-run": "archiveRun", "allow-delegation": "makeOrchestrator" };
-const ID_VERBS = new Set(["send", "stop", "start", "resume", "done", "cancel", "cancel-card", "adopt", "discard", "switch", "claim", "claim-tree", "request-takeover", "approve", "deny", "integrate", "readiness", "read", "elrond", "park", ...Object.keys(UI_VERBS)]);
+  "discard-worktree": "discard", "delete-task": "delete", "pause-run": "pauseRun", "resume-run": "resumeRun", "stop-run": "stopRun", "archive-run": "archiveRun" };
+const ID_VERBS = new Set(["send", "stop", "start", "resume", "done", "cancel", "cancel-card", "adopt", "discard", "switch", "claim", "claim-tree", "request-takeover", "approve", "deny", "integrate", "readiness", "read", ...Object.keys(UI_VERBS)]);
 const COUNCIL_ACTIONS = new Set(["convene", "reconcile", "retry", "show"]);
-const READ_VERBS = new Set(["list", "show", "wait", "watch", "listen", "mcp", "events", "models", "accounts", "capabilities", "overview", "search", "index"]);
-const WRITE_VERBS = new Set(["add", "send", "receive", "stop", "start", "resume", "done", "cancel", "adopt", "rebind", "ready", "note", "plan", "discard", "switch", "finish", "screen", "type",
-  "claim", "claim-tree", "request-takeover", "transfer", "handoff", "turn-done", "submit", "integrate", "readiness", "council", "read", "elrond", "park", "approve", "deny",
+const READ_VERBS = new Set(["list", "show", "wait", "watch", "listen", "mcp", "events", "models", "accounts", "capabilities", "overview", "search", "index", "features", "chat"]);
+const WRITE_VERBS = new Set(["add", "new-task", "run-plan", "send", "receive", "stop", "start", "resume", "done", "cancel", "adopt", "rebind", "ready", "note", "plan", "discard", "switch", "finish", "screen", "type",
+  "claim", "claim-tree", "request-takeover", "transfer", "handoff", "turn-done", "submit", "integrate", "readiness", "council", "read", "approve", "deny",
   "cancel-card", "focus", "rename", "generate-title", "write-handoff", "switch-account", "asana-task", "obsidian-note", "new-subtask", "mark-done", "reopen",
-  "create-pull-request", "merge", "discard-worktree", "delete-task", "pause-run", "resume-run", "stop-run", "archive-run", "allow-delegation"]);
+  "create-pull-request", "merge", "discard-worktree", "delete-task", "pause-run", "resume-run", "stop-run", "archive-run"]);
 const LOG_LEVELS = new Map([["debug", 0], ["info", 1], ["notice", 2], ["warning", 3], ["error", 4], ["critical", 5], ["alert", 6], ["emergency", 7]]);
 /**
  * F95: the verb `transfer` was `handoff` until 27 November 2026; both are accepted. The request says "transfer" to a host that lists it
@@ -568,26 +573,10 @@ const sessionOf = (env) => env.ENTOMATICAL_RUNTIME === "claude" ? env.CLAUDE_COD
 
 function priorityMail(dir, session) {
   if (!session) return;
-  try {
-    const mail = JSON.parse(fs.readFileSync(path.join(dir, "priority.json"), "utf8"));
-    if (mail.session === (typeof session === "function" ? session() : session) && typeof mail.key === "string" && typeof mail.hint === "string") return mail;
-  } catch { /* no pending steer for this session */ }
+  const mail = tryReadJson(path.join(dir, "priority.json"));
+  if (mail && mail.session === (typeof session === "function" ? session() : session) && typeof mail.key === "string" && typeof mail.hint === "string") return mail;
 }
-
-/**
- * F132: this card's notices, for a session the board cannot type into (an orchestrator in the Claude Code panel). The session runs it
- * under Claude Code's Monitor tool, where every printed line is an event that wakes it. Each poll it says "listening" in
- * <repo>/.entomatical/notices/<card>/listening.json; while that is fresh the board leaves each notice it would have typed into a
- * terminal as a file beside it (src/board.ts deliver), and this prints the file and deletes it. A file is renamed before it is
- * printed and deleted only once the text has left this process, so the board never takes back one that was printed; when the
- * write fails (nobody reads this listener any more) the file goes back and the listener ends. One a killed listener held is printed
- * by the next. The newest listener is the card's: an older one may be printing into a Monitor that has gone, so it ends when it
- * sees the newer mark. Never exits otherwise; `stop` is for the tests.
- * Measured on card f69592 (27 November 2026): Monitor delivers one notice of several lines as one event, without its blank lines.
- */
-const LISTEN_FRESH_MS = 10_000;
-const LISTEN_BEAT_MS = 4_000;
-const NOTICE_FILE = /^\d{15}-\d{4}\.txt$/;
+const LISTEN_FRESH_MS = 10_000, LISTEN_BEAT_MS = 4_000, NOTICE_FILE = /^\d{15}-\d{4}\.txt$/;
 async function listen(repo, env, write, sleep, stop = () => false) {
   const delay = sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
   const me = env.ENTOMATICAL_TASK;
@@ -595,39 +584,32 @@ async function listen(repo, env, write, sleep, stop = () => false) {
   const dir = path.join(repo, ".entomatical", "notices", me), mark = path.join(dir, "listening.json"), started = Date.now();
   fs.mkdirSync(dir, { recursive: true });
   const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === "EPERM"; } };
-  const marked = () => { try { return JSON.parse(fs.readFileSync(mark, "utf8")); } catch { return undefined; } }; // none yet, or being written
-  const another = (m) => !!m && m.pid !== process.pid && alive(m.pid);
+  const marked = () => tryReadJson(mark), another = (m) => !!m && m.pid !== process.pid && alive(m.pid);
+  const names = () => { try { return fs.readdirSync(dir); } catch { return []; } };
   let lastBeat = 0;
-  // Written aside and renamed in, as saveObserved does: the board reading it halfway took it for no listener and took a notice back.
   const beat = async () => {
-    const tmp = `${mark}.${process.pid}.${getCrypto().randomBytes(4).toString("hex")}.tmp`;
-    const at = Date.now();
+    const tmp = `${mark}.${process.pid}.${getCrypto().randomBytes(4).toString("hex")}.tmp`, at = Date.now();
     let renamed = false;
     try {
       fs.writeFileSync(tmp, JSON.stringify({ session: sessionOf(env) || null, pid: process.pid, started, at }));
-      for (let attempt = 1; ; attempt++) { // as writeFileAtomic (src/sessions.ts): Windows refuses the rename while the board has the file open
+      for (let attempt = 1; ; attempt++) {
         try { fs.renameSync(tmp, mark); renamed = true; lastBeat = at; return; } catch (e) {
           if (attempt >= 3 || (e.code !== "EPERM" && e.code !== "EBUSY" && e.code !== "EACCES")) throw e;
           await delay(50 * attempt);
         }
       }
-    } catch { /* the board is reading it: the next poll writes it */ }
-    finally { if (!renamed) try { fs.rmSync(tmp, { force: true }); } catch { /* the next beat overwrites it */ } }
+    } catch { /* retry next poll */ } finally { if (!renamed) try { fs.rmSync(tmp, { force: true }); } catch { /* ignore */ } }
   };
-  const names = () => { try { return fs.readdirSync(dir); } catch { return []; } };
   const before = marked();
   await beat();
-  // An older listener that still runs may be printing a notice right now: it gets one poll to finish and to see this mark.
   if (another(before) && Date.now() - before.at < LISTEN_FRESH_MS) await delay(WAIT_POLL_MS + 500);
-  // What a killed listener had taken but perhaps not printed is printed again, in its place.
-  for (const f of names().filter((n) => n.endsWith(".txt.printing"))) try { fs.renameSync(path.join(dir, f), path.join(dir, f.slice(0, -9))); } catch { /* the board took it back to the inbox */ }
-  const waker = createWaker(sleep);
-  let watcher, lastPriority;
-  try { watcher = fs.watch(dir, (_e, f) => { if (f === "priority.json" || f && NOTICE_FILE.test(f)) waker.trigger(); }); watcher.on("error", () => {}); } catch { /* the poll still runs */ }
+  for (const f of names().filter((n) => n.endsWith(".txt.printing"))) try { fs.renameSync(path.join(dir, f), path.join(dir, f.slice(0, -9))); } catch { /* taken back */ }
+  const waker = createWaker(sleep), watcher = watchDir(dir, (_e, f) => { if (f === "priority.json" || (f && NOTICE_FILE.test(f))) waker.trigger(); });
+  let lastPriority;
   try {
     for (;;) {
       const now = marked();
-      if (another(now) && now.started > started) return 0; // a newer listener is the card's now
+      if (another(now) && now.started > started) return 0;
       if (Date.now() - lastBeat >= LISTEN_BEAT_MS) await beat();
       waker.reset();
       const mail = priorityMail(dir, sessionOf(env));
@@ -636,9 +618,8 @@ async function listen(repo, env, write, sleep, stop = () => false) {
       for (const f of names().filter((n) => NOTICE_FILE.test(n)).sort()) {
         const file = path.join(dir, f), taken = `${file}.printing`;
         let text;
-        try { fs.renameSync(file, taken); text = fs.readFileSync(taken, "utf8"); } catch { continue; } // the board took it back first
-        try { await write(`${text.trimEnd()}\n`); }
-        catch (e) { try { fs.renameSync(taken, file); } catch { /* the board has it */ } throw e; } // nobody reads this listener: the notice stays for the next one, or goes back to the inbox
+        try { fs.renameSync(file, taken); text = fs.readFileSync(taken, "utf8"); } catch { continue; }
+        try { await write(`${text.trimEnd()}\n`); } catch (e) { try { fs.renameSync(taken, file); } catch { /* taken back */ } throw e; }
         fs.rmSync(taken, { force: true });
       }
       if (stop()) return 0;
@@ -647,52 +628,34 @@ async function listen(repo, env, write, sleep, stop = () => false) {
   } finally { watcher?.close(); }
 }
 
-const PENDING_ADD_ACK_TTL_MS = 5 * 60_000;
-const PENDING_ADD_MAX_DIRS = 32;
+const PENDING_ADD_ACK_TTL_MS = 5 * 60_000, PENDING_ADD_MAX_DIRS = 32;
 function prunePendingAdds(rootDir, keepKey) {
-  let keys;
-  try { keys = fs.readdirSync(rootDir); } catch { return; }
-  const now = Date.now();
-  const ackedDirs = [];
+  let keys; try { keys = fs.readdirSync(rootDir); } catch { return; }
+  const now = Date.now(), ackedDirs = [];
   for (const k of keys) {
     if (k === keepKey) continue;
     const d = path.join(rootDir, k);
-    let files;
-    try { files = fs.readdirSync(d); } catch { continue; }
+    let files; try { files = fs.readdirSync(d); } catch { continue; }
     const acks = new Set(files.filter((f) => ACK_RE.test(f)).map((f) => f.slice(0, -4)));
-    let newestAck = 0;
-    let hasUnacked = false;
+    let newestAck = 0, hasUnacked = false;
     for (const f of files) {
       if (NUM_RE.test(f)) {
         if (acks.has(f)) {
           try {
             const mt = fs.statSync(path.join(d, `${f}.ack`)).mtimeMs;
             if (mt > newestAck) newestAck = mt;
-            if (now - mt >= PENDING_ADD_ACK_TTL_MS) {
-              fs.rmSync(path.join(d, f), { force: true });
-              fs.rmSync(path.join(d, `${f}.ack`), { force: true });
-            }
+            if (now - mt >= PENDING_ADD_ACK_TTL_MS) { fs.rmSync(path.join(d, f), { force: true }); fs.rmSync(path.join(d, `${f}.ack`), { force: true }); }
           } catch { /* racing */ }
-        } else {
-          hasUnacked = true;
-        }
+        } else hasUnacked = true;
       } else if (!ACK_RE.test(f)) {
-        try {
-          if (now - fs.statSync(path.join(d, f)).mtimeMs >= PENDING_ADD_ACK_TTL_MS) fs.rmSync(path.join(d, f), { force: true });
-        } catch { /* gone */ }
+        try { if (now - fs.statSync(path.join(d, f)).mtimeMs >= PENDING_ADD_ACK_TTL_MS) fs.rmSync(path.join(d, f), { force: true }); } catch { /* gone */ }
       }
     }
-    try {
-      const left = fs.readdirSync(d);
-      if (!left.length) fs.rmdirSync(d);
-      else if (!hasUnacked) ackedDirs.push({ d, newestAck });
-    } catch { /* racing or non-empty */ }
+    try { const left = fs.readdirSync(d); if (!left.length) fs.rmdirSync(d); else if (!hasUnacked) ackedDirs.push({ d, newestAck }); } catch { /* racing */ }
   }
   if (ackedDirs.length > PENDING_ADD_MAX_DIRS) {
     ackedDirs.sort((a, b) => a.newestAck - b.newestAck);
-    for (const entry of ackedDirs.slice(0, ackedDirs.length - PENDING_ADD_MAX_DIRS)) {
-      try { fs.rmSync(entry.d, { recursive: true, force: true }); } catch { /* racing */ }
-    }
+    for (const entry of ackedDirs.slice(0, ackedDirs.length - PENDING_ADD_MAX_DIRS)) try { fs.rmSync(entry.d, { recursive: true, force: true }); } catch { /* racing */ }
   }
 }
 
@@ -701,111 +664,64 @@ const STARTED_WAIT_MS = 600_000;
 
 /** Writes the request and waits for the owner window's answer. With none, the result has `noAnswer` and says whether the board had `started`. */
 async function request(repo, body, env, timeoutMs = 20_000, sleep, token, startedMs = STARTED_WAIT_MS) {
-  const crypto = getCrypto();
-  const inbox = path.join(repo, ".entomatical", "inbox");
-  const doneDir = path.join(inbox, "done");
+  const crypto = getCrypto(), inbox = path.join(repo, ".entomatical", "inbox"), doneDir = path.join(inbox, "done");
   fs.mkdirSync(doneDir, { recursive: true });
   let nonce = `${Date.now().toString(36)}-${crypto.randomBytes(4).toString("hex")}`;
   const session = sessionOf(env);
-  // Phase 3: a host that speaks protocol 3 gets it named, so a governed run can refuse older clients; an older host never sees the field.
-  let hostProtocol = 0; try { hostProtocol = Number(JSON.parse(fs.readFileSync(path.join(repo, ".entomatical", "capabilities.json"), "utf8")).protocolVersion) || 0; } catch { /* none yet */ }
+  const hostProtocol = Number(tryReadJson(path.join(repo, ".entomatical", "capabilities.json"))?.protocolVersion) || 0;
   let req = { v: 1, by: env.ENTOMATICAL_TASK ?? null, session: session || null, at: new Date().toISOString(), ...(hostProtocol >= 3 && !token ? { protocol: PROTOCOL_VERSION } : {}), ...body };
   if (token) { req = { v: 1, by: "operator", session: null, at: new Date().toISOString(), ...body }; req = { ...req, mac: operatorMac(token, nonce, req) }; }
-  // An add can outlive its sender. Keep the same journal nonce and envelope until that caller reads its answer.
   let pending, pendingDir, pendingGen;
   if (body.op === "add" && !token) {
     const key = crypto.createHash("sha256").update(JSON.stringify([req.by, req.session, body])).digest("hex");
-    const pendingRoot = path.join(inbox, "pending-adds");
-    const dir = path.join(pendingRoot, key);
-    pendingDir = dir;
+    const pendingRoot = path.join(inbox, "pending-adds"), dir = pendingDir = path.join(pendingRoot, key);
     fs.mkdirSync(dir, { recursive: true });
     prunePendingAdds(pendingRoot, key);
-    // One slot per acknowledged repetition. Concurrent retries share an immutable nonce and can acknowledge only their own slot.
-    const generation = fs.readdirSync(dir).reduce((n, file) => ACK_RE.test(file) ? Math.max(n, parseInt(file, 10) + 1) : n, 0);
-    pendingGen = generation;
-    const slot = path.join(dir, String(generation)), fresh = path.join(dir, nonce);
+    pendingGen = fs.readdirSync(dir).reduce((n, f) => ACK_RE.test(f) ? Math.max(n, parseInt(f, 10) + 1) : n, 0);
+    const slot = path.join(dir, String(pendingGen)), fresh = path.join(dir, nonce);
     pending = slot + ".ack";
     fs.writeFileSync(fresh, JSON.stringify({ nonce, at: req.at, protocol: req.protocol }), { flag: "wx", mode: 0o600 });
-    try { fs.linkSync(fresh, slot); }
-    catch (e) {
+    try { fs.linkSync(fresh, slot); } catch (e) {
       if (e.code !== "EEXIST") throw e;
-      const prior = JSON.parse(fs.readFileSync(slot, "utf8"));
+      const prior = readJson(slot);
       if (!NONCE_RE.test(prior.nonce) || !Number.isFinite(Date.parse(prior.at)))
         throw new Error("The unfinished add has an unreadable request record. Check board.js list --mine before retrying.");
       nonce = prior.nonce;
-      const priorDone = path.join(doneDir, `${prior.nonce}.json`);
-      // Refresh `at` if the prior attempt timed out past (or would wait past) the board's 2-minute staleness cutoff and has no done receipt.
-      // Keeping `prior.nonce` still lets the board's request journal reject duplicates if it was already handled.
       const priorAtMs = Date.parse(prior.at);
-      const at = !fs.existsSync(priorDone) && (!Number.isFinite(priorAtMs) || Date.now() - priorAtMs + timeoutMs >= 110_000) ? new Date().toISOString() : prior.at;
+      const at = !fs.existsSync(path.join(doneDir, `${prior.nonce}.json`)) && (!Number.isFinite(priorAtMs) || Date.now() - priorAtMs + timeoutMs >= 110_000) ? new Date().toISOString() : prior.at;
       req = { v: 1, by: req.by, session: req.session, at, ...(prior.protocol ? { protocol: prior.protocol } : {}), ...body };
     } finally { fs.rmSync(fresh, { force: true }); }
   }
-  const file = path.join(inbox, `${nonce}.json`), tmp = `${file}.${crypto.randomUUID()}.tmp`;
-  const doneName = `${nonce}.json`;
-  const done = path.join(doneDir, doneName);
-  const waker = createWaker(sleep);
-  let watcher;
-  try { watcher = fs.watch(doneDir, (_e, f) => { if (!f || f === doneName) waker.trigger(); }); watcher.on("error", () => {}); } catch { /* the poll still runs */ }
+  const file = path.join(inbox, `${nonce}.json`), doneName = `${nonce}.json`, done = path.join(doneDir, doneName), waker = createWaker(sleep);
+  const watcher = watchDir(doneDir, (_e, f) => { if (!f || f === doneName) waker.trigger(); });
   try {
-    if (!fs.existsSync(done)) {
-      try {
-        fs.writeFileSync(tmp, JSON.stringify(req, null, 2));
-        for (let attempt = 1; ; attempt++) {
-          try { fs.renameSync(tmp, file); break; } catch (e) {
-            if (attempt >= 5 || (e.code !== "EPERM" && e.code !== "EBUSY")) throw e;
-            waitMs(25);
-          }
-        }
-      } catch (e) {
-        try { fs.rmSync(tmp, { force: true }); } catch { /* gone */ }
-        throw e;
-      }
-    }
+    if (!fs.existsSync(done)) atomicWriteSync(file, JSON.stringify(req, null, 2));
     const read = () => {
       if (!fs.existsSync(done)) return undefined;
-      let answer;
-      try { answer = JSON.parse(fs.readFileSync(done, "utf8")); } catch { return undefined; } // mid-write: read again
+      const answer = tryReadJson(done);
+      if (!answer) return undefined;
       if (pending) {
         fs.closeSync(fs.openSync(pending, "a", 0o600));
-        // Clean up earlier acknowledged slots in this key directory (other key dirs were already pruned above).
-        try {
-          for (const f of fs.readdirSync(pendingDir)) {
-            const m = SLOT_RE.exec(f);
-            if (m && parseInt(m[1], 10) < pendingGen) fs.rmSync(path.join(pendingDir, f), { force: true });
-          }
-        } catch { /* best effort */ }
+        try { for (const f of fs.readdirSync(pendingDir)) { const m = SLOT_RE.exec(f); if (m && parseInt(m[1], 10) < pendingGen) fs.rmSync(path.join(pendingDir, f), { force: true }); } } catch { /* best effort */ }
       }
       return answer;
     };
-    // Audit of 4 December 2026, finding 6. The board writes inbox/started/<nonce> when it starts on a request and removes it with the
-    // answer (src/board.ts processInbox). While that mark is there the request is being carried out: this waits on, until the mark is
-    // startedMs old (a dead board must not hold a caller for ever), and never deletes the request. With no mark the short limit holds
-    // and the request is withdrawn: deleted first, then one more look, because the board writes its mark before it checks that the
-    // request is still there. So "withdrawn" is said only of a request the board did not carry out.
     const started = path.join(inbox, "started", nonce), begin = Date.now();
     let marked = false, withdrawn = false, pollMs = 20;
     for (;;) {
       waker.reset();
       const answer = read();
       if (answer) return answer;
-      let markedAt;
-      try { markedAt = fs.statSync(started, { throwIfNoEntry: false })?.mtimeMs; } catch { /* being removed */ }
+      let markedAt; try { markedAt = fs.statSync(started, { throwIfNoEntry: false })?.mtimeMs; } catch { /* being removed */ }
       marked = markedAt !== undefined;
       const now = Date.now();
-      if (marked) {
-        if (now - markedAt >= startedMs) break;
-      } else {
-        if (withdrawn) break;
-        if (now - begin >= timeoutMs) {
-          fs.rmSync(file, { force: true }); withdrawn = true; // nobody waits for it now: not started later (the board's 2-minute limit covers a killed client)
-        }
-      }
+      if (marked) { if (now - markedAt >= startedMs) break; }
+      else { if (withdrawn) break; if (now - begin >= timeoutMs) { fs.rmSync(file, { force: true }); withdrawn = true; } }
       const nextWait = marked || withdrawn ? pollMs : Math.min(pollMs, Math.max(1, timeoutMs - (now - begin)));
       pollMs = Math.min(200, Math.round(pollMs * 1.5));
       await waker.wait(nextWait);
     }
-    const late = read(); // written between the last two looks
+    const late = read();
     if (late) return late;
     const seconds = (ms) => Math.round(ms / 1000);
     return marked
@@ -813,9 +729,13 @@ async function request(repo, body, env, timeoutMs = 20_000, sleep, token, starte
       : { noAnswer: true, started: false, error: `The board did not start on this request in ${seconds(timeoutMs)} s. The request is withdrawn and nothing was done. The board may be busy with another request, or no VS Code window owns this repo's board. Send it again later.` };
   } finally { watcher?.close(); }
 }
+const pickOpts = (argv, map) => {
+  const out = {};
+  for (const [f, k] of Object.entries(map)) { const v = opt(argv, f); if (v) out[k] = v; }
+  return out;
+};
 async function writeVerb(argv, repo, env, timeoutMs, home) {
-  const verb = argv[0];
-  const token = operatorToken(argv, env, home);
+  const verb = argv[0], token = operatorToken(argv, env, home);
   if (token && !OPERATOR_VERB_SET.has(verb)) throw new Error(`From the user's terminal: ${OPERATOR_VERBS.filter((v) => v !== "handoff").join(", ")}. ${verb} needs a card's session (ENTOMATICAL_TASK).`);
   if (!token && (verb === "approve" || verb === "deny") && !env.ENTOMATICAL_TASK) throw new Error(`${verb} answers a takeover request and is the user's: use Approve or Deny on the notification.`);
   const id = ID_VERBS.has(verb) ? resolveId(argv[1], env) : undefined;
@@ -835,95 +755,79 @@ async function writeVerb(argv, repo, env, timeoutMs, home) {
     }
     case "approve": case "deny": body = { op: verb, id }; break;
     case "add": {
-      const prompt = readArgText(argv, "--prompt-file", "--prompt");
-      const title = opt(argv, "--title");
+      const prompt = readArgText(argv, "--prompt-file", "--prompt"), title = opt(argv, "--title");
       if (!title || !prompt) throw new Error("add needs --title and --prompt-file (or --prompt).");
-      const rule = opt(argv, "--rule-file");
+      const watch = csvOpt(opt(argv, "--watch")), assignment = jsonOpt(argv, "--assignment-file"), delegate = jsonOpt(argv, "--delegate-file");
       body = { op: "add", title, prompt, parent: opt(argv, "--parent") ?? env.ENTOMATICAL_TASK ?? null, account: opt(argv, "--account") ?? null, model: opt(argv, "--model") ?? null, effort: opt(argv, "--effort") ?? null,
-        ...(opt(argv, "--planner") ? { planner: opt(argv, "--planner") } : {}),
-        ...(opt(argv, "--planner-effort") ? { plannerEffort: opt(argv, "--planner-effort") } : {}),
-        ...(opt(argv, "--executor") ? { executor: opt(argv, "--executor") } : {}),
-        ...(opt(argv, "--executor-effort") ? { executorEffort: opt(argv, "--executor-effort") } : {}),
-        completion: rule ? JSON.parse(fs.readFileSync(rule, "utf8")) : null, autoRule: flag(argv, "--autoRule") || flag(argv, "--auto-rule"), after: (opt(argv, "--after") ?? "").split(",").map((s) => s.trim()).filter(Boolean),
+        ...pickOpts(argv, { "--planner": "planner", "--planner-effort": "plannerEffort", "--executor": "executor", "--executor-effort": "executorEffort", "--role": "role", "--runtime": "runtime", "--permission": "permission", "--profile": "profile" }),
+        completion: jsonOpt(argv, "--rule-file") ?? null, autoRule: flag(argv, "--autoRule") || flag(argv, "--auto-rule"), after: csvOpt(opt(argv, "--after")),
         start: opt(argv, "--start") ?? "auto", mayOpen: flag(argv, "--may-open") || flag(argv, "--orchestrator"),
-        ...(opt(argv, "--role") ? { role: opt(argv, "--role") } : {}), ...(flag(argv, "--judge") ? { judge: true } : {}), ...(opt(argv, "--watch") ? { watch: opt(argv, "--watch").split(",").map((s) => s.trim()).filter(Boolean) } : {}),
-        ...(opt(argv, "--runtime") ? { runtime: opt(argv, "--runtime") } : {}), ...(opt(argv, "--permission") ? { permission: opt(argv, "--permission") } : {}),
-        ...(opt(argv, "--profile") ? { profile: opt(argv, "--profile") } : {}),
-        ...(opt(argv, "--assignment-file") ? { assignment: JSON.parse(fs.readFileSync(opt(argv, "--assignment-file"), "utf8")) } : {}),
-        ...(opt(argv, "--delegate-file") ? { delegate: JSON.parse(fs.readFileSync(opt(argv, "--delegate-file"), "utf8")) } : {}),
-        ...(flag(argv, "--clear-deferred-tests") ? { clearDeferredTests: true } : {}) };
+        ...(flag(argv, "--judge") ? { judge: true } : {}), ...(watch.length ? { watch } : {}),
+        ...(assignment !== undefined ? { assignment } : {}), ...(delegate !== undefined ? { delegate } : {}) };
+      break;
+    }
+    case "new-task": {
+      const prompt = readArgText(argv, "--prompt-file", "--prompt"), handoff = opt(argv, "--handoff"), attach = csvOpt(opt(argv, "--attach"));
+      if (!prompt && !handoff) throw new Error("new-task needs --prompt-file (or --prompt), or --handoff F.");
+      body = { op: "new-task", ...(prompt ? { prompt } : {}), account: opt(argv, "--account") ?? null, model: opt(argv, "--model") ?? null, effort: opt(argv, "--effort") ?? null,
+        start: opt(argv, "--start") ?? "auto", ...pickOpts(argv, { "--title": "title", "--runtime": "runtime", "--permission": "permission" }),
+        ...(flag(argv, "--plan-first") ? { planFirst: true } : {}), ...(handoff ? { handoff: path.resolve(handoff) } : {}), ...(attach.length ? { attach: attach.map((f) => path.resolve(f)) } : {}) };
+      break;
+    }
+    case "run-plan": {
+      if (!argv[1]) throw new Error("run-plan needs a plan file (a .json path).");
+      const setup = jsonOpt(argv, "--setup");
+      body = { op: "run-plan", file: path.resolve(argv[1]), ...(setup !== undefined ? { setup } : {}), ...(flag(argv, "--preview") ? { preview: true } : {}) };
       break;
     }
     case "submit": {
       const head = opt(argv, "--head"), summary = readArgText(argv, "--summary-file", "--summary");
       if (!head || !summary) throw new Error("submit needs --head <commit> and --summary-file F (or --summary T).");
-      const csv = (k) => (opt(argv, k) ?? "").split(",").map((x) => x.trim()).filter(Boolean);
-      const all = (k) => argv.flatMap((a, i) => a === k && argv[i + 1] ? [argv[i + 1]] : []);
-      body = { op: "submit", head, summary, ...(opt(argv, "--base") ? { base: opt(argv, "--base") } : {}), ...(csv("--files").length ? { files: csv("--files") } : {}),
-        ...(all("--check").length ? { claimedChecks: all("--check") } : {}), ...(csv("--covers").length ? { covers: csv("--covers") } : {}),
-        ...(opt(argv, "--limitations") ? { limitations: opt(argv, "--limitations") } : {}), ...(all("--decision").length ? { decisions: all("--decision") } : {}) };
+      const files = csvOpt(opt(argv, "--files")), claimedChecks = allOpt(argv, "--check"), covers = csvOpt(opt(argv, "--covers")), decisions = allOpt(argv, "--decision");
+      body = { op: "submit", head, summary, ...pickOpts(argv, { "--base": "base", "--limitations": "limitations" }),
+        ...(files.length ? { files } : {}), ...(claimedChecks.length ? { claimedChecks } : {}), ...(covers.length ? { covers } : {}), ...(decisions.length ? { decisions } : {}) };
       break;
     }
     case "send": { const text = readArgText(argv.slice(2), "--text-file", "--text"); if (!text) throw new Error("send needs --text-file (or --text)."); body = { op: "send", id, text }; break; }
-    case "start": body = { op: "resume", id }; break; // F153: start is resume's other name
-    case "cancel-card": body = { op: "cancel", id }; break; // F187: the name the card's menu would give cancel
+    case "start": body = { op: "resume", id }; break;
+    case "cancel-card": body = { op: "cancel", id }; break;
     case "stop": case "resume": case "done": case "cancel": case "adopt": case "discard": case "integrate": case "readiness": body = { op: verb, id }; break;
     case "screen": {
-      const raw = opt(argv, "--lines"), lines = raw !== undefined ? Number(raw) : undefined;
-      if (lines !== undefined && (!Number.isInteger(lines) || lines < 1)) throw new Error("--lines must be a positive integer");
+      const lines = intOpt(opt(argv, "--lines"), "--lines must be a positive integer");
       body = { op: "screen", id: resolveId(argv[1], env), ...(lines !== undefined ? { lines } : {}) };
       break;
     }
     case "type": {
-      const text = readArgText(argv.slice(2), "--text-file", "--text");
-      const keys = argv.flatMap((a, i) => a === "--key" && argv[i + 1] ? [argv[i + 1]] : []);
+      const text = readArgText(argv.slice(2), "--text-file", "--text"), keys = allOpt(argv, "--key");
       body = { op: "type", id: resolveId(argv[1], env), ...(text ? { text } : {}), ...(keys.length ? { keys } : {}), ...(flag(argv, "--enter") ? { enter: true } : {}), ...(flag(argv, "--override") ? { override: true } : {}) };
       break;
     }
     case "switch": { const account = opt(argv, "--account"); if (!account) throw new Error("switch needs --account."); body = { op: "switch", id, account }; break; }
     case "finish": {
       if (!argv[1] || argv[1].startsWith("--")) throw new Error("finish needs `self` (the board reviews and finishes your own card's run) or the id of a card whose work has landed.");
-      const testsSkipped = opt(argv, "--tests-skipped");
-      body = argv[1] === "self" ? { op: "finish", self: true } : { op: "finish", id: resolveId(argv[1], env), ...(testsSkipped ? { testsSkipped } : {}) };
+      body = argv[1] === "self" ? { op: "finish", self: true } : { op: "finish", id: resolveId(argv[1], env) };
       break;
     }
-    case "ready": body = { op: verb }; break;
-    case "receive": body = { op: verb }; break;
+    case "ready": case "receive": body = { op: verb }; break;
     case "council": {
       const action = argv[1], cp = argv[2];
       if (!COUNCIL_ACTIONS.has(action)) throw new Error("council needs convene, reconcile, retry or show.");
       if (action !== "show" && !cp) throw new Error(`council ${action} needs a checkpoint (plan, milestone or final).`);
       if (action === "retry" && !argv[3]) throw new Error("council retry needs the member's key.");
       if (action === "reconcile" && !opt(argv, "--file")) throw new Error("council reconcile needs --file F.json (a list of dispositions).");
-      body = { op: "council", action, ...(cp ? { checkpoint: cp } : {}), ...(action === "retry" ? { member: argv[3] } : {}), ...(action === "reconcile" ? { dispositions: JSON.parse(fs.readFileSync(opt(argv, "--file"), "utf8")) } : {}) };
+      body = { op: "council", action, ...(cp ? { checkpoint: cp } : {}), ...(action === "retry" ? { member: argv[3] } : {}), ...(action === "reconcile" ? { dispositions: jsonOpt(argv, "--file") } : {}) };
       break;
     }
     case "turn-done": if (argv[1] !== undefined && argv[1] !== "self") throw new Error("turn-done takes no card: it reports your own card's turn."); body = { op: verb }; break;
-    case "rebind": body = { op: verb, ...(opt(argv, "--session") ? { session: opt(argv, "--session") } : {}) }; break;
+    case "rebind": body = { op: verb, ...pickOpts(argv, { "--session": "session" }) }; break;
     case "note": { const text = argv.slice(1).filter((a) => !a.startsWith("--")).join(" ").trim(); if (!text) throw new Error("note needs a text."); body = { op: "note", text }; break; }
-    case "plan": body = { op: "plan", ...(opt(argv, "--caps-file") ? { caps: JSON.parse(fs.readFileSync(opt(argv, "--caps-file"), "utf8")) } : {}), ...(opt(argv, "--policy-file") ? { policy: JSON.parse(fs.readFileSync(opt(argv, "--policy-file"), "utf8")) } : {}) }; break;
+    case "plan": { const caps = jsonOpt(argv, "--caps-file"), policy = jsonOpt(argv, "--policy-file"); body = { op: "plan", ...(caps !== undefined ? { caps } : {}), ...(policy !== undefined ? { policy } : {}) }; break; }
     case "read": {
-      const raw = opt(argv, "--turns"), turns = raw !== undefined ? Number(raw) : undefined;
-      if (turns !== undefined && (!Number.isInteger(turns) || turns < 1)) throw new Error("--turns must be a positive integer");
+      const turns = intOpt(opt(argv, "--turns"), "--turns must be a positive integer");
       body = { op: "read", id, ...(turns !== undefined ? { turns } : {}) };
       break;
     }
-    case "elrond": {
-      const question = readArgText(argv.slice(2), "--question-file", "--question");
-      if (!question || !question.trim()) throw new Error("elrond needs --question (or --question-file).");
-      const draft = readArgText(argv.slice(2), "--draft-file", "--draft");
-      body = { op: "elrond", id, question, ...(draft ? { draft } : {}) };
-      break;
-    }
-    case "park": {
-      const note = readArgText(argv.slice(2), "--note-file", "--note");
-      const parkReason = opt(argv, "--reason");
-      const testsSkipped = opt(argv, "--tests-skipped");
-      body = { op: "park", id, ...(note ? { note } : {}), ...(parkReason ? { parkReason } : {}), ...(testsSkipped ? { testsSkipped } : {}) };
-      break;
-    }
     default: {
-      // F187: a card's Focus button or menu item. Rename needs the new name; switch-account without --account asks the user to pick.
       const action = Object.prototype.hasOwnProperty.call(UI_VERBS, verb) ? UI_VERBS[verb] : undefined;
       if (!action) throw new Error(`Unknown verb ${verb}.`);
       const title = opt(argv, "--title"), account = opt(argv, "--account");
@@ -931,21 +835,14 @@ async function writeVerb(argv, repo, env, timeoutMs, home) {
       body = { op: "ui", id, action, ...(action === "rename" ? { title } : {}), ...(action === "switchAccount" && account ? { account } : {}) };
     }
   }
-  if (["done", "park", "finish"].includes(verb) && body.id) {
-    const evidence = readArgText(argv.slice(2), "--evidence-file", "--evidence");
-    if (evidence) body.outcomeEvidence = evidence;
-  }
-  return submitRequest(repo, body, env, timeoutMs ?? (verb === "elrond" ? 120_000 : undefined), token);
+  return submitRequest(repo, body, env, timeoutMs, token);
 }
-
 async function submitRequest(repo, body, env, timeoutMs, token) {
-  if (!token && (body.op === "send" || body.op === "receive") && env.ENTOMATICAL_TASK === undefined) {
+  if (!token && (body.op === "send" || body.op === "receive" || body.op === "chat-post") && env.ENTOMATICAL_TASK === undefined) {
     body.by = messagingCardId(repo, env);
     if (body.by) body.inferredEditor = true;
   }
-  // The host explicitly rejected a rate-limited request before acting, so it is safe to retry (up to 3 times, 1 to 1.5 s apart with
-  // jitter, so parallel callers do not collide again). Never retry a timeout or a launch error, which may already have allocated a card.
-  timeoutMs ??= body.op === "add" ? 90_000 : 20_000; // add waits for pre-flight, the rule writer and the launch
+  timeoutMs ??= body.op === "add" || body.op === "new-task" || body.op === "run-plan" ? 90_000 : 20_000;
   let result = await request(repo, body, env, timeoutMs, undefined, token);
   for (let n = 0; n < 3 && result.error === "Rate: at most one request per second"; n++) {
     await new Promise((resolve) => setTimeout(resolve, 1000 + Math.random() * 500));
@@ -953,8 +850,7 @@ async function submitRequest(repo, body, env, timeoutMs, token) {
   }
   return result;
 }
-
-/** Card-scoped MCP over stdio. Both tools use the CLI's owner-validated, journaled request path. */
+/** Card-scoped MCP over stdio. */
 async function messagingServer(repo, io) {
   const env = io.env, me = messagingCardId(repo, env), launch = env.ENTOMATICAL_MCP_LAUNCH;
   if (!ID.test(me ?? "") || !(launch || sessionOf(env))) throw new Error("Board messaging tools need a bound card session.");
@@ -963,11 +859,7 @@ async function messagingServer(repo, io) {
   const readTasksCached = () => {
     try {
       const st = fs.statSync(tasksFile);
-      if (st.mtimeMs !== cachedTasksMtime || st.size !== cachedTasksSize) {
-        cachedTasks = JSON.parse(fs.readFileSync(tasksFile, "utf8"));
-        cachedTasksMtime = st.mtimeMs;
-        cachedTasksSize = st.size;
-      }
+      if (st.mtimeMs !== cachedTasksMtime || st.size !== cachedTasksSize) { cachedTasks = readJson(tasksFile); cachedTasksMtime = st.mtimeMs; cachedTasksSize = st.size; }
       return cachedTasks;
     } catch { return []; }
   };
@@ -977,110 +869,94 @@ async function messagingServer(repo, io) {
     if (task?.provider === "codex" && task.codexMessaging?.launch === launch && task.codexMessaging.threadId === task.sessionId
       && !task.cancelled && task.status !== "done" && !task.controller && !task.orchestrator?.session && !task.council && task.profile?.mode !== "strict") return task.sessionId;
   };
-  const dir = path.join(repo, ".entomatical", "notices", me);
-  const lines = require("node:readline").createInterface({ input: io.input ?? process.stdin, crlfDelay: Infinity });
-  const send = msg => {
-    try { io.write(JSON.stringify({ jsonrpc: "2.0", ...msg }) + "\n"); }
-    catch { lines.close(); }
-  };
+  const dir = path.join(repo, ".entomatical", "notices", me), lines = require("node:readline").createInterface({ input: io.input ?? process.stdin, crlfDelay: Infinity });
+  const send = msg => { try { io.write(JSON.stringify({ jsonrpc: "2.0", ...msg }) + "\n"); } catch { lines.close(); } };
   const onStdoutError = () => lines.close();
   if (!io.input) process.stdout.on("error", onStdoutError);
   const schema = properties => ({ type: "object", properties, required: Object.keys(properties), additionalProperties: false });
   const tools = [
     { name: "board_send", description: "Send a high-priority message to a board card on any provider.", inputSchema: schema({ id: { type: "string", pattern: ID.source }, text: { type: "string", minLength: 1, maxLength: 24000 } }) },
     { name: "board_receive", description: "Read this card's inbox during work. Direct messages come first.", inputSchema: schema({}) },
+    { name: "chat_read", description: "Read shared board chat messages.", inputSchema: { type: "object", properties: { limit: { type: "integer", minimum: 1, maximum: 100 }, since: { type: "string", minLength: 1, maxLength: 100 } }, required: [], additionalProperties: false } },
+    { name: "chat_post", description: "Post a message to the board chat. Priority posts inject into specific parent card(s) only, never subtasks.", inputSchema: { type: "object", properties: { text: { type: "string", minLength: 1, maxLength: 8000 }, to: { type: "array", items: { type: "string", pattern: ID.source }, minItems: 1, maxItems: 10 }, priority: { type: "boolean" } }, required: ["text"], additionalProperties: false } },
   ];
-  let initialized = false, ready = false, lastKey, logPriority = true;
-  let watcher;
+  let initialized = false, ready = false, lastKey, logPriority = true, watcher, wake, closed = false;
+  const scheduleWake = () => { clearTimeout(wake); if (!closed) (wake = setTimeout(() => { checkPriority(); scheduleWake(); }, watcher ? 15_000 : 5_000)).unref(); };
   const watchNotices = () => {
-    if (watcher) return;
-    try {
-      watcher = fs.watch(dir, (_e, f) => { if (!f || f === "priority.json") checkPriority(); });
-      watcher.on("error", () => { try { watcher?.close(); } catch {} watcher = undefined; });
-    } catch { /* dir may not exist yet; fallback interval retries */ }
+    if (!watcher) watcher = watchDir(dir, (_e, f) => { if (!f || f === "priority.json") checkPriority(); }, () => { try { watcher?.close(); } catch {} watcher = undefined; scheduleWake(); });
   };
   const checkPriority = () => {
     if (!ready || !logPriority) return;
     watchNotices();
-    let raw;
-    try { raw = JSON.parse(fs.readFileSync(path.join(dir, "priority.json"), "utf8")); }
-    catch { lastKey = undefined; return; }
+    const raw = tryReadJson(path.join(dir, "priority.json"));
     if (!raw || typeof raw.key !== "string" || typeof raw.hint !== "string") { lastKey = undefined; return; }
-    if (raw.key === lastKey) return; // already notified: avoid re-reading tasks.json
+    if (raw.key === lastKey) return;
     const bound = session();
-    if (bound && raw.session === bound) {
-      lastKey = raw.key;
-      send({ method: "notifications/message", params: { level: "warning", logger: "entomatical", data: raw.hint } });
-    }
+    if (bound && raw.session === bound) { lastKey = raw.key; send({ method: "notifications/message", params: { level: "warning", logger: "entomatical", data: raw.hint } }); }
   };
   watchNotices();
-  let wake, closed = false;
-  const scheduleWake = () => {
-    if (closed) return;
-    wake = setTimeout(() => { checkPriority(); scheduleWake(); }, watcher ? 15_000 : 5_000);
-    wake.unref();
-  };
   scheduleWake();
-  const MAX_INFLIGHT = 16;
-  const inflight = new Set();
+  const MAX_INFLIGHT = 16, inflight = new Set();
   try {
     for await (const line of lines) {
       let msg;
       try { msg = JSON.parse(line); } catch { send({ id: null, error: { code: -32700, message: "Invalid JSON" } }); continue; }
-      const id = msg?.id, method = msg?.method, params = msg?.params;
-      const error = (code, message) => send({ id: id ?? null, error: { code, message } });
+      const id = msg?.id, method = msg?.method, params = msg?.params, error = (code, message) => send({ id: id ?? null, error: { code, message } });
       if (msg?.jsonrpc !== "2.0" || typeof method !== "string") { error(-32600, "Invalid request"); continue; }
       if (id === undefined) { if (method === "notifications/initialized" && initialized) { ready = true; checkPriority(); } continue; }
-      if (method === "initialize") {
-        initialized = true;
-        send({ id, result: { protocolVersion: "2025-06-18", capabilities: { tools: {}, logging: {} }, serverInfo: { name: "entomatical-board", version: "1" } } });
-      } else if (method === "ping") send({ id, result: {} });
+      if (method === "initialize") { initialized = true; send({ id, result: { protocolVersion: "2025-06-18", capabilities: { tools: {}, logging: {} }, serverInfo: { name: "entomatical-board", version: "1" } } }); }
+      else if (method === "ping") send({ id, result: {} });
       else if (!ready) error(-32600, "Initialize the messaging session first");
       else if (method === "tools/list") send({ id, result: { tools } });
       else if (method === "logging/setLevel") {
         const lvl = LOG_LEVELS.get(params?.level);
         if (lvl === undefined) { error(-32602, "Invalid log level"); continue; }
-        logPriority = lvl <= 3;
-        send({ id, result: {} });
-        if (logPriority) checkPriority();
+        logPriority = lvl <= 3; send({ id, result: {} }); if (logPriority) checkPriority();
       } else if (method === "tools/call") {
         const args = params?.arguments ?? {};
         if (typeof args !== "object" || Array.isArray(args)) { error(-32602, "Invalid tool arguments"); continue; }
-        const keys = Object.keys(args);
-        const sending = params?.name === "board_send";
-        if (sending ? keys.length !== 2 || typeof args.id !== "string" || !ID.test(args.id) || typeof args.text !== "string" || !args.text.trim() || args.text.length > 24000
-          : params?.name !== "board_receive" || keys.length) { error(-32602, "Unknown tool or invalid arguments"); continue; }
-        if (inflight.size >= MAX_INFLIGHT) {
-          send({ id, result: { isError: true, content: [{ type: "text", text: "Too many concurrent board requests in flight." }] } });
-          continue;
+        const name = params?.name, keys = Object.keys(args);
+        let valid = false;
+        if (name === "board_send") valid = keys.length === 2 && typeof args.id === "string" && ID.test(args.id) && typeof args.text === "string" && !!args.text.trim() && args.text.length <= 24000;
+        else if (name === "board_receive") valid = keys.length === 0;
+        else if (name === "chat_read") valid = keys.every(k => k === "limit" || k === "since") && (args.limit === undefined || (Number.isInteger(args.limit) && args.limit >= 1 && args.limit <= 100)) && (args.since === undefined || (typeof args.since === "string" && !!args.since.trim() && args.since.length <= 100));
+        else if (name === "chat_post") {
+          const toOk = args.to === undefined || (Array.isArray(args.to) && args.to.length >= 1 && args.to.length <= 10 && args.to.every(x => typeof x === "string" && ID.test(x)));
+          const prioOk = args.priority === undefined || typeof args.priority === "boolean";
+          valid = keys.every(k => k === "text" || k === "to" || k === "priority") && typeof args.text === "string" && !!args.text.trim() && args.text.length <= 8000 && toOk && prioOk && !(args.priority === true && !args.to?.length);
         }
+        if (!valid) { error(-32602, "Unknown tool or invalid arguments"); continue; }
+        if (inflight.size >= MAX_INFLIGHT) { send({ id, result: { isError: true, content: [{ type: "text", text: "Too many concurrent board requests in flight." }] } }); continue; }
         const run = (async () => {
           try {
-            const body = sending ? { op: "send", id: args.id, text: args.text } : { op: "receive" };
             const bound = session();
             if (!bound) throw new Error("This messaging server is no longer bound to the card's session.");
+            if (name === "chat_read") {
+              const msgs = readChatLog(repo, { limit: args.limit ?? 30, since: args.since });
+              send({ id, result: { isError: false, content: [{ type: "text", text: JSON.stringify(msgs) }] } });
+              return;
+            }
+            const body = name === "board_send" ? { op: "send", id: args.id, text: args.text }
+              : name === "board_receive" ? { op: "receive" }
+              : { op: "chat-post", text: args.text.trim(), ...(args.to?.length ? { targets: [...new Set(args.to)] } : {}), ...(args.priority ? { priority: true } : {}) };
             const caller = env.ENTOMATICAL_TASK ? { ...env, CLAUDE_CODE_SESSION_ID: undefined, CODEX_THREAD_ID: undefined, ENTOMATICAL_SESSION: bound } : env;
             const reply = await submitRequest(repo, body, caller, io.timeoutMs);
-            send({ id, result: { isError: !!(reply.error || reply.noAnswer || reply.uncertain), content: [{ type: "text", text: reply.noAnswer ? `no answer yet: ${reply.error}` : reply.uncertain ? `uncertain: ${reply.error ?? "whether the request took effect is uncertain"}` : reply.error ?? (sending ? reply.note : JSON.stringify(reply.messages ?? [])) }] } });
+            const okText = name === "board_receive" ? JSON.stringify(reply.messages ?? []) : reply.note;
+            send({ id, result: { isError: !!(reply.error || reply.noAnswer || reply.uncertain), content: [{ type: "text", text: reply.noAnswer ? `no answer yet: ${reply.error}` : reply.uncertain ? `uncertain: ${reply.error ?? "whether the request took effect is uncertain"}` : reply.error ?? okText }] } });
           } catch (e) { send({ id, result: { isError: true, content: [{ type: "text", text: e.message }] } }); }
         })();
-        inflight.add(run);
-        void run.finally(() => inflight.delete(run));
+        inflight.add(run); void run.finally(() => inflight.delete(run));
       } else error(-32601, "Unknown method");
     }
   } finally {
-    closed = true;
-    clearTimeout(wake);
-    try { watcher?.close(); } catch { /* closing */ }
-    lines.close();
-    await Promise.allSettled([...inflight]);
+    closed = true; clearTimeout(wake); try { watcher?.close(); } catch { /* closing */ }
+    lines.close(); await Promise.allSettled([...inflight]);
     if (!io.input) process.stdout.off("error", onStdoutError);
   }
   return 0;
 }
 
 // ---- Phase 3: governed runs (src/orchestrator.ts governedRootOf, allowanceOf; the host writes .entomatical/governed/<root>.json) ----
-/** The governed root of a card in tasks.json, as the host finds it: its own config, its marker, or up its opener and parent chain. */
 function governedRoot(tasks, id) {
   const seen = new Set();
   for (let t = tasks.find((x) => x.id === id), i = 0; t && i < 25 && !seen.has(t.id); i++) {
@@ -1092,35 +968,32 @@ function governedRoot(tasks, id) {
   }
   return undefined;
 }
-/** The caller's compact profile catalog: only what this card may delegate (the root's or its own narrowed allowance), with a summary each. */
-function profileCatalog(repo, env) {
+function governedCtx(repo, env) {
   const tasks = readTasks(repo), me = tasks.find((t) => t.id === env.ENTOMATICAL_TASK), root = me && governedRoot(tasks, me.id);
+  return { root, allowance: root && (me.governed ? me.governed.delegation : me.delegation) };
+}
+function profileCatalog(repo, env) {
+  const { root, allowance } = governedCtx(repo, env);
   if (!root) return {};
-  const allowance = me.governed ? me.governed.delegation : me.delegation;
   const summary = (ref) => { const s = root.governed.profiles[ref]; return !s ? { ref, missing: true } : s.mode === "provider-defaults" ? { ref, name: "Provider defaults", providers: "all", items: "inherited" }
     : { ref, name: s.snapshot.name, description: s.snapshot.description, providers: Object.keys(s.snapshot.variants), items: Object.fromEntries(Object.entries(s.snapshot.variants).map(([p, v]) => [p, v.items.length])) }; };
   return { governed: { root: root.id, limits: root.governed.limits, ...(allowance ? { delegate: allowance.allowed.map(summary), defaultChild: allowance.defaultChild ?? null, depth: allowance.depth } : { delegate: [], note: "a worker opens no cards" }) } };
 }
-/** One pinned profile's full manifest, only when the caller may delegate it. */
 function profileManifest(repo, env, ref) {
-  const tasks = readTasks(repo), me = tasks.find((t) => t.id === env.ENTOMATICAL_TASK), root = me && governedRoot(tasks, me.id);
+  const { root, allowance } = governedCtx(repo, env);
   if (!root) throw new Error("capabilities --profile: this card is not in a governed run.");
-  const allowance = me.governed ? me.governed.delegation : me.delegation;
   const hit = allowance && allowance.allowed.find((a) => a === ref || a.split("@")[0] === ref);
   if (!hit) throw new Error(`capabilities --profile: ${ref} is not one you may delegate.`);
   return { ref: hit, profile: root.governed.profiles[hit] };
 }
-/** The governed run's brief and overview (host snapshot) and the material events after `--since`; a compacted cursor reads expired. */
 function overview(repo, argv, io) {
   const tasks = readTasks(repo), arg = argv[1] && !argv[1].startsWith("--") ? argv[1] : "self";
-  const id = arg === "self" ? io.env.ENTOMATICAL_TASK : arg;
-  const root = id && governedRoot(tasks, id);
+  const id = arg === "self" ? io.env.ENTOMATICAL_TASK : arg, root = id && governedRoot(tasks, id);
   if (!root) throw new Error(`overview: ${id || "this session"} is not in a governed run.`);
-  let snap; try { snap = JSON.parse(fs.readFileSync(path.join(repo, ".entomatical", "governed", `${root.id}.json`), "utf8")); } catch { throw new Error("overview: no snapshot yet; open the owning window."); }
+  let snap; try { snap = readJson(path.join(repo, ".entomatical", "governed", `${root.id}.json`)); } catch { throw new Error("overview: no snapshot yet; open the owning window."); }
   const sinceArg = opt(argv, "--since");
   if (sinceArg === undefined) { io.write(JSON.stringify({ ...snap, cursor: snap.overview.seq }, null, 2) + "\n"); return 0; }
-  const since = Number(sinceArg);
-  if (!Number.isInteger(since) || since < 0) throw new Error("--since must be a whole number (the cursor of your last overview)");
+  const since = intOpt(sinceArg, "--since must be a whole number (the cursor of your last overview)", 0);
   let events = []; try { events = fs.readFileSync(path.join(repo, ".entomatical", "governed", `${root.id}.events.jsonl`), "utf8").split("\n").filter(Boolean).flatMap((l) => { try { return [JSON.parse(l)]; } catch { return []; } }); } catch { /* none yet */ }
   const first = events.length ? events[0].seq : snap.overview.seq + 1;
   if (since < first - 1) { io.write(JSON.stringify({ expired: true, note: "events before your cursor were compacted; rebuild from this snapshot", ...snap, cursor: snap.overview.seq }, null, 2) + "\n"); return 0; }
@@ -1128,8 +1001,6 @@ function overview(repo, argv, io) {
   io.write(JSON.stringify({ cursor: delta.length ? delta.at(-1).seq : since, events: delta, ...(delta.length ? { overview: snap.overview } : {}) }, null, 2) + "\n");
   return 0;
 }
-
-/** F84: every installed Entomatical window polls this file and reloads when the request is newer than its own start (src/reload-request.ts). */
 function reloadWindows(io) {
   const file = path.join(io.home ?? require("os").homedir(), ".entomatical", "reload-request.json");
   fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -1137,19 +1008,15 @@ function reloadWindows(io) {
   io.write("Asked every Entomatical window to reload (each one does within about 2 s). Sessions in those windows end; resume them afterwards.\n");
   return 0;
 }
-
-// ---- F181: the Done-card index (<board folder>/index/cards.jsonl) and `search` (8 December 2026) ----
-// One JSON line for each card that reached Done: what it was asked, the files it changed, the ids it names (F89, FR-06), a commit of
-// its own line and how its session ended. No model writes any of it. The board appends a line when a card is Done (src/board.ts
-// indexDone) and requires this file to do it, so the placed CLI (one file, no node_modules) and the board rank cards the same way.
-// A card that is Done twice has two lines; the later one is the card's.
+// ---- F181: Done-card index & search ----
 const INDEX_CAPS = { title: 200, prompt: 4000, last: 1500, files: 80, ids: 40 };
 const indexFile = (dir) => path.join(dir, "index", "cards.jsonl");
+const backfillFile = (dir) => path.join(dir, "index", "backfill.jsonl");
+const backfillReady = (dir) => fs.existsSync(backfillFile(dir));
 const STOP_WORDS = new Set(("a about after again all also am an and any are as at be because been before being both but by can could did do does done each "
   + "few for from get had has have he her here him his how i if in into is it its just kind let like make maybe me more most much my need no not now of "
   + "off ok okay on once only or other our out over own please same she should so some still such than that the their them then there these they thing "
   + "things this those to too uh um under until up us use very want was we were what when where which while who why will with would yeah yes you your").split(" "));
-/** A light stem, the same on both sides of a match: fixes and fixed meet fix, resuming and resumed meet resume. */
 function stem(w) {
   if (/^\d+$/.test(w)) return w;
   if (w.length > 5 && w.endsWith("ing")) w = w.slice(0, -3);
@@ -1158,44 +1025,30 @@ function stem(w) {
   else if (w.length > 3 && w.endsWith("s") && !w.endsWith("ss")) w = w.slice(0, -1);
   return w.length > 4 && w.endsWith("e") ? w.slice(0, -1) : w;
 }
-/** Each word of a text as [the stem it is matched by, the word as written in lower case], filler left out. cardTerminal.ts gives cardterminal, card, terminal and ts. */
 function wordPairs(text) {
   const out = [];
   for (const raw of String(text || "").match(/[A-Za-z0-9]+/g) || []) {
     const parts = raw.split(/(?<=[a-z0-9])(?=[A-Z])/);
-    for (const p of parts.length > 1 ? [raw, ...parts] : parts) {
-      const w = p.toLowerCase();
-      if (w.length > 1 && !STOP_WORDS.has(w)) out.push([stem(w), w]);
-    }
+    for (const p of parts.length > 1 ? [raw, ...parts] : parts) { const w = p.toLowerCase(); if (w.length > 1 && !STOP_WORDS.has(w)) out.push([stem(w), w]); }
   }
   return out;
 }
-/** The words a text is matched by: lower case, stemmed, no filler. */
 const indexWords = (text) => wordPairs(text).map((p) => p[0]);
-/** Ids a text names the way a backlog or a register does: F89, FR-06, BUG-01, UI-019. */
 const refsIn = (text) => [...new Set(String(text || "").match(/\b[A-Z]{1,5}-?\d{1,4}\b/g) || [])];
 const clipText = (s, n) => { s = typeof s === "string" ? s : ""; return s.length > n ? `${s.slice(0, n)}…` : s; };
-
 const EDIT_EVENT_RE = /"tool_name":\s*"(?:Edit|Write|MultiEdit|NotebookEdit|apply_patch|edit_file|write_file)"/;
-/**
- * What a card's own event file says: when its session began (ms), the files its edits named (repo-relative) and its last answer.
- * Only the lines that can hold one of these are parsed: an event file runs to megabytes.
- */
 function eventFacts(file) {
-  let text;
-  try { text = fs.readFileSync(file, "utf8"); } catch { return {}; }
-  const parse = (l) => { try { return JSON.parse(l); } catch { return undefined; } };
-  const lines = text.split("\n"), files = new Set();
+  let text; try { text = fs.readFileSync(file, "utf8"); } catch { return {}; }
+  const parse = (l) => { try { return JSON.parse(l); } catch { return undefined; } }, lines = text.split("\n"), files = new Set();
   let start, last;
   for (const l of lines) {
     if (start === undefined && l) { const t = parse(l)?.t; if (typeof t === "number") start = t; }
     if (!EDIT_EVENT_RE.test(l)) continue;
     const e = parse(l), m = typeof e?.desc === "string" ? /^[A-Za-z0-9_.-]+\s+(.+)$/.exec(e.desc.trim()) : null;
-    if (!m || m[1].endsWith("…")) continue; // a description cut short names no whole path
+    if (!m || m[1].endsWith("…")) continue;
     let p = m[1].trim().replace(/\\/g, "/");
     const cwd = typeof e.cwd === "string" ? e.cwd.replace(/\\/g, "/").replace(/\/+$/, "") : "";
     if (cwd && p.toLowerCase().startsWith(`${cwd.toLowerCase()}/`)) p = p.slice(cwd.length + 1);
-    // Not a path in the repository: absolute or outside it, a patch header ("*** Begin Patch"), a shell line, or the board's own folders.
     if (!p || p.length > 260 || /^(?:[A-Za-z]:|\/|~|-|\.\.\/)/.test(p) || /[*<>|"]/.test(p) || p.includes(" && ") || /^\.(?:entomatical|scratch)\//.test(p)) continue;
     files.add(p);
   }
@@ -1206,75 +1059,55 @@ function eventFacts(file) {
   }
   return { ...(start !== undefined ? { start } : {}), files: [...files], ...(last ? { last } : {}) };
 }
-
-/** A card's index line. facts: files, commit, last, doneAt, src ("backfill" when rebuilt from old cards, where files and commit are a best reading). */
 function cardRow(task, facts = {}) {
   const last = typeof facts.last === "string" ? facts.last.trim() : "";
   return {
     id: task.id, title: clipText(task.title, INDEX_CAPS.title), prompt: clipText(task.prompt, INDEX_CAPS.prompt),
     outcome: task.discarded ? "discarded" : task.merged ? "merged" : "done",
     doneAt: facts.doneAt || task.statusAt || task.updatedAt || new Date().toISOString(),
-    ...(task.provider ? { provider: task.provider } : {}),
-    ...(facts.commit ? { commit: facts.commit } : {}),
+    ...(task.provider ? { provider: task.provider } : {}), ...(facts.commit ? { commit: facts.commit } : {}),
     files: [...new Set(facts.files || [])].slice(0, INDEX_CAPS.files),
     ids: refsIn(`${task.title}\n${task.prompt}\n${last}`).slice(0, INDEX_CAPS.ids),
-    ...(last ? { last: clipText(last, INDEX_CAPS.last) } : {}),
-    ...(facts.src ? { src: facts.src } : {}),
+    ...(last ? { last: clipText(last, INDEX_CAPS.last) } : {}), ...(facts.src ? { src: facts.src } : {}),
   };
 }
-/** Every card's latest line, oldest first. A missing index or a damaged line reads as no line. */
-function readIndex(dir) {
-  let text;
-  try { text = fs.readFileSync(indexFile(dir), "utf8"); } catch { return []; }
+function readIndexLines(file) {
+  let text; try { text = fs.readFileSync(file, "utf8"); } catch (error) { if (error.code === "ENOENT") return undefined; throw error; }
   const rows = new Map();
   for (const l of text.split("\n")) {
     if (!l) continue;
-    try { const r = JSON.parse(l); if (r && typeof r.id === "string") { rows.delete(r.id); rows.set(r.id, r); } } catch { /* a line cut off by a crash */ }
+    try {
+      const r = JSON.parse(l);
+      if (typeof r?.id !== "string" || !Array.isArray(r.files)) continue;
+      if (r.ids === undefined) r.ids = refsIn([r.title, r.prompt, r.last].filter(Boolean).join("\n"));
+      if (!Array.isArray(r.ids)) continue;
+      rows.delete(r.id); rows.set(r.id, r);
+    } catch { /* torn line */ }
   }
-  return [...rows.values()];
+  return rows;
 }
-/**
- * The board's call when a card is Done. rec: the commit and files git.ts read from the card's branch before deleting it (exact), the
- * card's events file, and its last answer when the events hold none. Without a branch record the files are the ones its edits named.
- */
+function readIndex(dir) {
+  const rebuilt = readIndexLines(backfillFile(dir)), rows = rebuilt ?? new Map();
+  for (const [id, row] of readIndexLines(indexFile(dir)) || []) {
+    if (rebuilt && row.src === "backfill") continue;
+    rows.delete(id); rows.set(id, row);
+  }
+  return rebuilt ? [...rows.values()].sort((a, b) => String(a.doneAt).localeCompare(String(b.doneAt))) : [...rows.values()];
+}
 function indexCard(dir, task, rec = {}) {
   const facts = eventFacts(rec.events || path.join(dir, "events", `${task.id}.jsonl`));
-  const row = cardRow(task, { commit: rec.commit, files: rec.files?.length ? rec.files : facts.files, last: facts.last || rec.last, doneAt: new Date().toISOString() });
+  const row = cardRow(task, { commit: rec.commit, files: rec.files ?? facts.files, last: facts.last || rec.last, doneAt: new Date().toISOString() });
   fs.mkdirSync(path.dirname(indexFile(dir)), { recursive: true });
-  fs.appendFileSync(indexFile(dir), `${JSON.stringify(row)}\n`);
+  fs.appendFileSync(indexFile(dir), `\n${JSON.stringify(row)}\n`);
   return row;
 }
-
-/**
- * Done cards related to a query, best first. Words are ranked as BM25 does (a word few cards hold counts for more; the title counts
- * three times and file paths twice), and an id both name (F89), the card's own id in the query ("plan card d45d47") or a file both
- * changed (opts.files) counts for more than any word.
- * A card is kept only for such an id or file, or two matched words that say enough between them and a word score of at least
- * opts.near (half) of the best one: plain words alone match a tenth of a board (36 of 322 cards for "terminal resume focus" on
- * 8 December 2026). opts.floor also leaves out a word match worth less than that many of the board's rarest words.
- *
- * Measured on 8 December 2026 against this repository's Done cards (217 that changed files and have a related card): each was asked
- * for by its own first sentences, itself left out, and a pick counted as right when the two changed the same uncommon file, name
- * the same uncommon id or name each other. As first written, 47.1% of the picks were right (a random card: 6.6%) and the first
- * pick 54.8%; asked for by a card's title and whole prompt, as Review does, 43.4% and 48.4%. Three changes took that to 51.8% and
- * 58.5%, and to 51.8% and 60.8%: a card's file paths no longer count towards its length (a card that changed many files was held
- * back for it), a card the query names by its id is a match and comes first, and two words that stand together in both count
- * again by how rare the pair is. No gain, so not done: a fuller stemmer, the subjects of a card's commits as text, newer cards
- * first, other weights for the title, files and last answer, a cap on a long query's words, more filler words, and a second hop
- * over the files the best matches changed. The picks a floor of 2 removes were right 15 to 22% of the time, those it keeps 51 to 56%.
- */
 function searchCards(rows, query, opts = {}) {
-  // opts.lengthWeight: how much a long text is held back (BM25's b). Cards differ in length by what was said; a register's sections by how much was recorded.
   const n = opts.n ?? 5, near = opts.near ?? 0.5, K1 = 1.2, B = opts.lengthWeight ?? 0.75, REF_WEIGHT = 4, FILE_WEIGHT = 2, TITLE_WEIGHT = 1;
-  const written = new Map(); // a matched word is reported as the query wrote it, not as its stem
-  const asked = wordPairs(query);
+  const written = new Map(), asked = wordPairs(query), after = new Map();
   for (const [s, w] of asked) if (!written.has(s)) written.set(s, w);
-  const after = new Map(); // each word of the query, with the words the query writes right after it
   for (let i = 1; i < asked.length; i++) { const a = asked[i - 1][0], s = asked[i][0]; if (a !== s) after.set(a, (after.get(a) || new Set()).add(s)); }
   const docs = rows.filter((r) => r && typeof r.id === "string" && r.id !== opts.exclude).map((row) => {
     const tf = new Map(), pairs = new Set(); let len = 0;
-    // lengthy: the text counts towards the card's length (file paths do not). subject: the card's own words, title and prompt,
-    // where two words the query writes side by side are looked for (the last answer reports on the work; it is not the subject).
     const add = (text, weight, lengthy, subject) => {
       const ws = indexWords(text);
       ws.forEach((w, i) => { tf.set(w, (tf.get(w) || 0) + weight); if (lengthy) len += weight; if (subject && i && after.get(ws[i - 1])?.has(w)) pairs.add(`${ws[i - 1]} ${w}`); });
@@ -1287,13 +1120,12 @@ function searchCards(rows, query, opts = {}) {
   const N = docs.length;
   if (!N) return [];
   const avg = docs.reduce((s, d) => s + d.len, 0) / N || 1;
-  const count = (has) => docs.reduce((c, d) => c + (has(d) ? 1 : 0), 0);
-  const idf = (df) => Math.log(1 + (N - df + 0.5) / (df + 0.5));
-  const together = new Map(); // each pair of words the query writes side by side, with how rare that pair is among the cards
+  const count = (has) => docs.reduce((c, d) => c + (has(d) ? 1 : 0), 0), idf = (df) => Math.log(1 + (N - df + 0.5) / (df + 0.5));
+  const together = new Map();
   for (const [a, next] of after) for (const s of next) { const k = `${a} ${s}`; together.set(k, idf(count((d) => d.pairs.has(k)))); }
   const words = [...written.keys()].map((w) => { const df = count((d) => d.tf.has(w)); return { w, df, idf: idf(df) }; }).filter((x) => x.df);
   const refs = refsIn(query).map((r) => ({ r, idf: idf(count((d) => d.refs.has(r))) }));
-  const named = new Set(String(query || "").toLowerCase().match(/\b[0-9a-f]{6}\b/g) || []); // a card's id, as the board writes it
+  const named = new Set(String(query || "").toLowerCase().match(/\b[0-9a-f]{6}\b/g) || []);
   const files = [...new Set(opts.files || [])].map((f) => ({ f, idf: idf(count((d) => d.files.has(f))) }));
   const hits = [];
   for (const d of docs) {
@@ -1302,11 +1134,9 @@ function searchCards(rows, query, opts = {}) {
     for (const x of words) {
       const tf = d.tf.get(x.w);
       if (!tf) continue;
-      // BM25 levels off as a word repeats, so the title's three counts alone add little: a word of the title also counts once outright.
       score += x.idf * (tf * (K1 + 1)) / (tf + K1 * (1 - B + B * d.len / avg)) + (d.title.has(x.w) ? TITLE_WEIGHT * x.idf : 0);
       matched.push(written.get(x.w)); said += x.idf;
     }
-    // "card terminal" together says more than card here and terminal there. A pair every plan step repeats ("plan card") is common, and counts for little.
     for (const [k, rare] of together) if (d.pairs.has(k)) score += rare;
     const wordScore = score;
     for (const x of refs) if (d.refs.has(x.r)) { score += REF_WEIGHT * x.idf; sharedRefs.push(x.r); }
@@ -1315,34 +1145,21 @@ function searchCards(rows, query, opts = {}) {
     for (const x of files) if (d.files.has(x.f)) { score += FILE_WEIGHT * x.idf; sharedFiles.push(x.f); }
     if (score > 0) hits.push({ row: d.row, score, wordScore, said, byName, words: matched, ids: sharedRefs, files: sharedFiles });
   }
-  // What the matched words must say between them: as much as one word a single card holds, and on a large board no more than two
-  // words that a third of the cards hold. "card" and "board" together say far less. A query of two words or more needs two of them.
   const best = hits.reduce((m, h) => Math.max(m, h.wordScore), 0), need = Math.min(2, written.size), enough = Math.min(2, idf(1)), floor = (opts.floor || 0) * idf(1);
   return hits
     .filter((h) => h.ids.length || h.files.length || (h.said >= enough && h.words.length >= need && h.wordScore >= near * best && h.wordScore >= floor))
-    // A card the query names is no guess: it comes before every card found by words (on long queries, the first pick was right 59% of the time so, 52% by score).
     .sort((a, b) => b.byName - a.byName || b.score - a.score || String(b.row.doneAt).localeCompare(String(a.row.doneAt)))
     .slice(0, n)
     .map(({ wordScore, said, byName, ...h }) => ({ ...h, score: Math.round(h.score * 100) / 100 }));
 }
-
-/**
- * Writes the index again from every Done card on the board: its title and prompt, the files its edits named in its events, and its
- * last answer. A card whose events name no file (Codex, Grok, Antigravity) gets the files of its own commits from git where the
- * history still shows them: the newest "Merge … into task/<id>" is a commit of that card's line, and the first parents of its card
- * side that its target side does not hold, merges left out, are the card's own commits up to that merge (a card that never merged
- * its target leaves no such commit). A line the board wrote at Done is exact and is kept as it is.
- * opts.pause: awaited after each card, so the extension host is not held (the board's first start in a workspace).
- */
 async function rebuildIndex(repo, dir, opts = {}) {
   const { execFile } = require("child_process");
-  const git = (args) => new Promise((resolve) => execFile("git", ["-C", repo, ...args], { maxBuffer: 64 * 1024 * 1024, windowsHide: true }, (e, out) => resolve(e ? "" : String(out))));
-  const done = (opts.tasks || readTasks(repo)).filter((t) => t && typeof t.id === "string" && t.status === "done" && !(t.adopted && t.ended));
-  const counts = { cards: 0, fromEvents: 0, fromGit: 0, noFiles: 0, kept: 0 };
-  const rows = new Map();
+  const git = (args) => new Promise((resolve, reject) => execFile("git", ["-C", repo, ...args], { maxBuffer: 64 * 1024 * 1024, windowsHide: true }, (e, out) => e ? reject(e) : resolve(String(out))));
+  const tasks = opts.tasks ?? readTasks(repo, !backfillReady(dir) && !fs.existsSync(indexFile(dir)));
+  const done = tasks.filter((t) => t && typeof t.id === "string" && t.status === "done" && !(t.adopted && t.ended));
+  const counts = { cards: 0, fromEvents: 0, fromGit: 0, noFiles: 0, kept: 0 }, rows = new Map();
   for (const r of readIndex(dir)) if (r.src !== "backfill") { rows.set(r.id, r); counts.kept++; }
-  const needScan = done.filter((t) => !rows.has(t.id));
-  const merges = new Map();
+  const needScan = done.filter((t) => !rows.has(t.id)), merges = new Map();
   if (needScan.length) for (const line of (await git(["log", "--merges", "--format=%H%x09%s", "HEAD"])).split("\n")) {
     const m = /^([0-9a-f]{40})\t.*\binto task\/([A-Za-z0-9_-]+)\s*$/.exec(line.trim());
     if (m && !merges.has(m[2])) merges.set(m[2], m[1]);
@@ -1359,35 +1176,205 @@ async function rebuildIndex(repo, dir, opts = {}) {
     rows.set(task.id, cardRow(task, { commit, files, last: facts.last, doneAt: task.statusAt || task.updatedAt, src: "backfill" }));
     if (opts.pause) await opts.pause();
   }
-  const out = [...rows.values()].sort((a, b) => String(a.doneAt).localeCompare(String(b.doneAt)));
-  counts.cards = out.length;
+  const out = [...rows.values()].filter((r) => r.src === "backfill").sort((a, b) => String(a.doneAt).localeCompare(String(b.doneAt)));
   fs.mkdirSync(path.dirname(indexFile(dir)), { recursive: true });
-  const tmp = `${indexFile(dir)}.${process.pid}.${getCrypto().randomBytes(4).toString("hex")}.tmp`;
-  let renamed = false;
-  try {
-    fs.writeFileSync(tmp, out.map((r) => `${JSON.stringify(r)}\n`).join(""));
-    for (let attempt = 1; ; attempt++) {
-      try { fs.renameSync(tmp, indexFile(dir)); renamed = true; break; } catch (e) {
-        if (attempt >= 5 || (e.code !== "EPERM" && e.code !== "EBUSY" && e.code !== "EACCES")) throw e;
-        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25 * attempt);
-      }
-    }
-  } finally {
-    if (!renamed) try { fs.rmSync(tmp, { force: true }); } catch { /* ignore */ }
-  }
+  atomicWriteSync(backfillFile(dir), out.map((r) => `${JSON.stringify(r)}\n`).join(""), 5, true);
+  fs.closeSync(fs.openSync(indexFile(dir), "a"));
+  const current = readIndex(dir);
+  counts.cards = current.length; counts.kept = current.filter((r) => r.src !== "backfill").length;
   return counts;
 }
 const rebuiltText = (c) => `Indexed ${c.cards} Done cards: ${c.fromEvents} with files from their events, ${c.fromGit} with files from git, ${c.noFiles} with no files found${c.kept ? `, ${c.kept} lines written at Done kept as they were` : ""}.`;
-/** One search hit as the lines a session reads. */
+function handoffRows(repo) {
+  const dir = path.join(repo, "docs", "handoffs");
+  let entries; try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return []; }
+  const out = [];
+  for (const entry of entries.filter((e) => e.isFile() && /\.md$/i.test(e.name)).slice(0, 200)) {
+    const full = path.join(dir, entry.name);
+    let st, text; try { st = fs.statSync(full); if (st.size > 256 * 1024) continue; text = fs.readFileSync(full, "utf8"); } catch { continue; }
+    const rel = `docs/handoffs/${entry.name}`, stemName = entry.name.replace(/\.md$/i, ""), lines = text.split(/\r?\n/);
+    let fence = false, title = "", promptStart = -1, promptLevel = 0, promptEnd = lines.length;
+    for (let i = 0; i < lines.length; i++) {
+      const raw = lines[i];
+      if (/^\s*(?:```|~~~)/.test(raw)) { fence = !fence; continue; }
+      if (fence) continue;
+      const head = /^(#{1,6})\s+(.+?)\s*$/.exec(raw);
+      if (!head) continue;
+      const level = head[1].length;
+      if (!title && level === 1) title = head[2].trim();
+      if (promptStart < 0 && (level === 2 || level === 3) && /^handoff\s+prompt$/i.test(head[2].trim())) { promptLevel = level; promptStart = i + 1; }
+      else if (promptStart >= 0 && promptEnd === lines.length && level <= promptLevel) promptEnd = i;
+    }
+    let promptText = "";
+    if (promptStart >= 0) {
+      let block = lines.slice(promptStart, promptEnd);
+      while (block.length && !block[0].trim()) block.shift();
+      while (block.length && !block[block.length - 1].trim()) block.pop();
+      if (block.length >= 2 && /^\s*```/.test(block[0]) && /^\s*```\s*$/.test(block[block.length - 1])) block = block.slice(1, -1);
+      promptText = block.join("\n").trim();
+    }
+    const files = [rel], seen = new Set([rel]);
+    const pushPath = (raw) => {
+      const c = String(raw || "").trim().replace(/^<|>$/g, "").replace(/#.*$/, "").replace(/^\.\//, "");
+      if (!c || /^(?:https?:|mailto:|data:|file:|#)/i.test(raw) || seen.has(c)) return;
+      seen.add(c); files.push(c);
+    };
+    for (const m of text.matchAll(/\[[^\]]+\]\(([^)\s]+)\)/g)) pushPath(m[1]);
+    for (const m of text.matchAll(/`([A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)+\.[A-Za-z0-9]+)`/g)) pushPath(m[1]);
+    const summaryLine = lines.find((l) => l.trim() && !l.trim().startsWith("#") && !l.trim().startsWith("<!--") && !/^\s*(?:```|~~~)/.test(l)) || "";
+    const dateMatch = /^(\d{4}-\d{2}-\d{2})/.exec(entry.name);
+    out.push({ id: `handoff:${stemName}`, title: clipText(title || stemName.replace(/[-_]+/g, " "), INDEX_CAPS.title),
+      prompt: clipText(promptText || text, INDEX_CAPS.prompt), outcome: "handoff", doneAt: dateMatch ? `${dateMatch[1]}T00:00:00.000Z` : st.mtime.toISOString(),
+      files: files.slice(0, INDEX_CAPS.files), ids: refsIn(`${title}\n${text}`).slice(0, INDEX_CAPS.ids),
+      ...(summaryLine ? { last: clipText(summaryLine.trim(), 600) } : {}), kind: "handoff", path: rel });
+  }
+  return out;
+}
 function hitText(h, i) {
   const r = h.row, more = r.files.length > 6 ? ` (+${r.files.length - 6} more)` : "";
   const why = [...h.ids, ...h.files.map((f) => `shares ${f}`), ...h.words].slice(0, 8).join(", ");
-  return [`${i + 1}. "${r.title}" (card ${r.id}, ${r.outcome} ${String(r.doneAt).slice(0, 10)})${why ? `  matched: ${why}` : ""}`,
-    ...(r.files.length ? [`   changed: ${r.files.slice(0, 6).join(", ")}${more}`] : []),
-    ...(r.commit ? [`   commit: ${r.commit.slice(0, 10)}  (its own commits: git log --first-parent --no-merges -15 ${r.commit.slice(0, 10)})`] : []),
-    ...(r.last ? [`   ended: ${clipText(r.last.replace(/\s+/g, " "), 240)}`] : [])].join("\n");
+  const head = r.kind === "handoff" ? `(handoff ${r.path || r.id}, ${String(r.doneAt).slice(0, 10)})` : `(card ${r.id}, ${r.outcome} ${String(r.doneAt).slice(0, 10)})`;
+  return [
+    `${i + 1}. "${r.title}" ${head}${why ? `  matched: ${why}` : ""}`,
+    ...(r.files.length ? [`   ${r.kind === "handoff" ? "files" : "changed"}: ${r.files.slice(0, 6).join(", ")}${more}`] : []),
+    ...(r.kind !== "handoff" && r.commit ? [`   commit: ${r.commit.slice(0, 10)}  (its own commits: git log --first-parent --no-merges -15 ${r.commit.slice(0, 10)})`] : []),
+    ...(r.last ? [`   ${r.kind === "handoff" ? "summary" : "ended"}: ${clipText(r.last.replace(/\s+/g, " "), 240)}`] : []),
+  ].join("\n");
 }
-
+// ---- F198: feature file ----
+const FEATURE_FILES = ["docs/FEATURE-FILE.md", "FEATURE-FILE.md"], FEATURE_PHASES = ["Now", "Next", "Later"];
+const FEATURE_FIELDS = ["id", "result", "why", "asked", "scope", "leave out", "start at", "needs", "size", "questions", "done when"];
+const FEATURE_SIZES = ["one card", "several cards"], FEATURE_ID = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+const findFeatureFile = (dir) => FEATURE_FILES.find((f) => fs.existsSync(path.join(dir, f)));
+function parseFeatureFile(text) {
+  const sections = [], problems = [];
+  const say = (line, message, section) => { problems.push({ line, message }); section?.problems.push(message); };
+  let phase, cur, key, fenced = false;
+  String(text).replace(/<!--[\s\S]*?-->/g, (c) => c.replace(/[^\n]/g, "")).split(/\r?\n/).forEach((raw, i) => {
+    const line = i + 1;
+    if (/^\s*```/.test(raw)) { fenced = !fenced; return; }
+    if (fenced) return;
+    const head = /^(#{1,6})\s+(.+?)\s*$/.exec(raw);
+    if (head) {
+      cur = key = undefined;
+      if (head[1] === "##") { phase = FEATURE_PHASES.find((p) => p === head[2]); if (!phase) say(line, `"${head[2]}" is not a phase. The phases are ${FEATURE_PHASES.join(", ")}.`); }
+      else if (head[1] === "###") { sections.push(cur = { name: head[2], phase: phase ?? "", line, fields: {}, body: [], problems: [] }); if (!phase) say(line, `"${cur.name}" stands under no phase (${FEATURE_PHASES.join(", ")}).`, cur); }
+      return;
+    }
+    if (!cur || !raw.trim()) return;
+    cur.body.push(raw.trimEnd());
+    const field = /^- ([A-Za-z][A-Za-z ]*):(?:\s+(.*))?$/.exec(raw), item = /^\s+[-*] (.+)$/.exec(raw);
+    if (field) {
+      key = field[1].toLowerCase();
+      if (!FEATURE_FIELDS.includes(key)) { say(line, `"${cur.name}" has a field the format does not have: "${field[1]}".`, cur); key = undefined; return; }
+      if (cur.fields[key]) say(line, `"${cur.name}" has "${key}" twice.`, cur);
+      cur.fields[key] = field[2]?.trim() ? [field[2].trim()] : [];
+    } else if (key && item) cur.fields[key].push(item[1].trim());
+    else if (key && /^\s/.test(raw)) { const items = cur.fields[key]; if (items.length) items[items.length - 1] += ` ${raw.trim()}`; else items.push(raw.trim()); }
+    else if (!item) say(line, `"${cur.name}" has text outside its fields.`, cur);
+  });
+  const ids = new Set(sections.map((s) => s.fields.id?.[0]).filter(Boolean)), seen = new Set();
+  const features = sections.map((s) => {
+    const one = (k) => (s.fields[k] ?? []).join(" "), list = (k) => (s.fields[k] ?? []).filter((x) => !/^none\.?$/i.test(x));
+    const bad = (message) => say(s.line, `"${s.name}" ${message}`, s), missing = FEATURE_FIELDS.filter((k) => !one(k));
+    if (missing.length) bad(`is missing: ${missing.join(", ")}.`);
+    const id = one("id"), needs = list("needs").flatMap((x) => x.split(",")).map((x) => x.trim()).filter(Boolean);
+    if (id && !FEATURE_ID.test(id)) bad(`has the id "${id}". Use small letters, digits and hyphens.`);
+    if (id && seen.has(id)) bad(`has the id "${id}", which another feature has.`);
+    seen.add(id);
+    for (const n of needs) if (n === id || !ids.has(n)) bad(`needs "${n}", ${n === id ? "which is itself" : "which is not in this file. Take it out if that is built, or correct the id"}.`);
+    if (one("asked") && !/\b\d{4}\b/.test(one("asked"))) bad("does not say in \"asked\" who asked for it and on which date.");
+    if (one("size") && !FEATURE_SIZES.includes(one("size"))) bad(`has the size "${one("size")}". Use ${FEATURE_SIZES.join(" or ")}.`);
+    if (one("done when") && list("done when").length < 2) bad("needs at least two checks under \"done when\".");
+    return { id, name: s.name, phase: s.phase, line: s.line, result: one("result"), why: one("why"), asked: one("asked"), scope: list("scope"), leaveOut: list("leave out"),
+      startAt: one("start at"), needs: needs.filter((n) => n !== id && ids.has(n)), size: one("size"), questions: list("questions"), doneWhen: list("done when"),
+      text: s.body.join("\n"), problems: s.problems };
+  });
+  return { features, problems: problems.sort((a, b) => a.line - b.line) };
+}
+function featureState(f, features) {
+  if (f.problems.length) return "incomplete";
+  if (f.questions.length) return f.questions.length === 1 ? "1 question to answer" : `${f.questions.length} questions to answer`;
+  if (f.needs.length) return `after ${f.needs.map((n) => `"${features.find((x) => x.id === n)?.name ?? n}"`).join(" and ")}`;
+  return "ready";
+}
+function featuresVerb(argv, io) {
+  let file = argv[1] && !argv[1].startsWith("--") ? path.resolve(io.cwd, argv[1]) : undefined;
+  for (let dir = path.resolve(io.cwd); !file; dir = path.dirname(dir)) {
+    const found = findFeatureFile(dir);
+    if (found) file = path.join(dir, found);
+    else if (fs.existsSync(path.join(dir, ".git")) || path.dirname(dir) === dir) break;
+  }
+  if (!file || !fs.existsSync(file)) { io.write(`No feature file${file ? ` at ${file}` : ` in this checkout (${FEATURE_FILES[0]})`}. The format: ~/.entomatical/FEATURE-FILE-GUIDE.md\n`); return 1; }
+  const { features, problems } = parseFeatureFile(fs.readFileSync(file, "utf8"));
+  if (flag(argv, "--json")) { io.write(`${JSON.stringify({ file, features, problems }, null, 2)}\n`); return problems.length ? 1 : 0; }
+  const lines = [file];
+  for (const phase of [...FEATURE_PHASES, ""]) {
+    const rows = features.filter((f) => f.phase === phase);
+    if (rows.length) lines.push("", phase || "Under no phase", ...rows.map((f) => `  ${f.id || "(no id)"}  ${f.name}  [${featureState(f, features)}]`));
+  }
+  if (!features.length) lines.push("", "No features are waiting to be built.");
+  lines.push("", problems.length ? `${problems.length} to fix:` : "The format is right.", ...problems.map((p) => `  line ${p.line}: ${p.message}`));
+  io.write(`${lines.join("\n")}\n`);
+  return problems.length ? 1 : 0;
+}
+const DUP_STOPWORDS = new Set("about after before board build card cards change check checks create doing done each edit entomatical extension feature file files finish from have into investigate issue just keep list make more need needs next only open plan prompt really review running session should show some start stop task tasks test tests that their them then there these they this through update using want when where which while with work working workspace write".split(" "));
+function duplicateSignals(text) {
+  const s = String(text || ""), ids = new Set(), paths = new Set(), words = new Set();
+  for (const m of s.matchAll(/\b(?:F\d{2,4}|FR-\d+|BUG-\d+|GAP-\d+|M-\d+|ISSUE-\d+)\b/gi)) ids.add(m[0].toUpperCase());
+  for (const m of s.matchAll(/(?:`|\bid:\s*)([a-z0-9]+(?:-[a-z0-9]+)+)(?:`|\b)/g)) ids.add(m[1].toLowerCase());
+  for (const m of s.matchAll(/(?:^|[\s(`"'[])((?:docs|src|media|workflows|tools|hook|test)\/[A-Za-z0-9._/-]+\.[A-Za-z0-9]+|[A-Za-z0-9._-]+\.plan\.json)/g)) paths.add(m[1].replace(/\\/g, "/").toLowerCase());
+  for (const m of (s.split(/\r?\n/, 1)[0] || "").toLowerCase().matchAll(/\b[a-z0-9][a-z0-9_-]{3,}\b/g)) if (!DUP_STOPWORDS.has(m[0])) words.add(m[0]);
+  return { ids, paths, words };
+}
+function readChatLog(repo, opts = {}) {
+  const file = path.join(repo, ".entomatical", "chat.jsonl");
+  let raw;
+  try { raw = fs.readFileSync(file, "utf8"); } catch (e) { if (e.code === "ENOENT") return []; throw e; }
+  let list = [];
+  for (const line of raw.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    try {
+      const m = JSON.parse(line);
+      const toOk = m?.to === "all" || (Array.isArray(m?.to) && m.to.length > 0 && m.to.every((x) => typeof x === "string" && x.length > 0));
+      if (m && typeof m.id === "string" && typeof m.at === "string" && typeof m.from === "string" && typeof m.text === "string" && toOk) {
+        list.push({ ...m, fromTitle: typeof m.fromTitle === "string" && m.fromTitle ? m.fromTitle : m.from, priority: !!m.priority });
+      }
+    } catch { /* skip malformed line */ }
+  }
+  if (opts.since) {
+    const idx = list.findIndex((m) => m.id === opts.since);
+    if (idx >= 0) list = list.slice(idx + 1);
+    else {
+      const ts = Date.parse(opts.since);
+      if (Number.isFinite(ts)) list = list.filter((m) => Date.parse(m.at) > ts);
+    }
+  }
+  if (opts.targetId) {
+    const id = opts.targetId;
+    list = list.filter((m) => m.to === "all" || m.from === id || (Array.isArray(m.to) && m.to.includes(id)));
+  }
+  const limit = Math.min(Math.max(1, opts.limit ?? 100), 200);
+  return list.slice(-limit);
+}
+function findDuplicateCards(tasks, draft, opts = {}) {
+  const d = duplicateSignals([draft?.title, draft?.prompt, draft?.handoff].filter(Boolean).join("\n"));
+  if (!d.ids.size && !d.paths.size && d.words.size < 3) return [];
+  const hits = [];
+  for (const t of Array.isArray(tasks) ? tasks : []) {
+    if (!t || t.status === "done" || t.cancelled || t.discarded || t.nativeSubagent || (opts.excludeId && t.id === opts.excludeId)) continue;
+    const c = duplicateSignals([t.title, String(t.prompt || "").split(/\r?\n/, 1)[0], t.planFile].filter(Boolean).join("\n"));
+    const reasons = []; let score = 0;
+    const sharedIds = [...d.ids].filter((x) => c.ids.has(x));
+    if (sharedIds.length) { reasons.push(sharedIds.slice(0, 3).join(", ")); score += 10 * sharedIds.length; }
+    const sharedPaths = [...d.paths].filter((x) => c.paths.has(x));
+    if (sharedPaths.length) { reasons.push(sharedPaths.slice(0, 2).join(", ")); score += 8 * sharedPaths.length; }
+    const sharedWords = [...d.words].filter((x) => c.words.has(x)), minLen = Math.min(d.words.size, c.words.size);
+    if (sharedWords.length >= 3 && minLen > 0 && sharedWords.length / minLen >= 0.5) { reasons.push(`terms: ${sharedWords.slice(0, 4).join(", ")}`); score += sharedWords.length; }
+    if (score > 0) hits.push({ id: t.id, title: t.title || "(untitled)", status: t.status, score, reasons });
+  }
+  return hits.sort((a, b) => b.score - a.score).slice(0, 3);
+}
 async function main(argv, io = { cwd: process.cwd(), env: process.env, write: (s) => process.stdout.write(s), written: (s) => new Promise((done, fail) => process.stdout.write(s, (e) => (e ? fail(e) : done()))) }) {
   const verb = argv[0];
   if (verb === "reload-windows") return reloadWindows(io);
@@ -1395,6 +1382,7 @@ async function main(argv, io = { cwd: process.cwd(), env: process.env, write: (s
     io.write(fs.readFileSync(__filename, "utf8").split("\n").filter((l) => l.startsWith("//   ")).map((l) => l.slice(5)).join("\n") + "\n");
     return !verb || flag(argv, "--help") ? 0 : 1;
   }
+  if (verb === "features") return featuresVerb(argv, io);
   const repo = findRepo(io.cwd, io.env);
   if (!repo) throw new Error("No Entomatical here: set ENTOMATICAL_REPO or run inside a repo with .entomatical/tasks.json.");
   const now = Date.now();
@@ -1407,71 +1395,115 @@ async function main(argv, io = { cwd: process.cwd(), env: process.env, write: (s
       if (verb === "capabilities") { io.write(JSON.stringify({ ...c, cliProtocolVersion: PROTOCOL_VERSION, ...profileCatalog(repo, io.env) }, null, 2) + "\n"); return 0; }
       if (flag(argv, "--json")) io.write(JSON.stringify({ ...c, cliProtocolVersion: PROTOCOL_VERSION }, null, 2) + "\n");
       else io.write((rows || []).map((r) => {
-        const q = r.weeklyQuota;
-        const quota = verb !== "accounts" || !q ? "" : Date.parse(q.resetsAt) <= now
+        const q = r.weeklyQuota, quota = verb !== "accounts" || !q ? "" : Date.parse(q.resetsAt) <= now
           ? "  weekly reset passed, refresh Accounts" : `  weekly ${q.percentUsed}% used (read ${q.readAt}${q.resetsAt ? `, resets ${q.resetsAt}` : ""})`;
-        return `${r.runtime}  ${r.id || r.name}${r.newest ? ` → ${r.newest}` : ""}${r.hidden ? "  (hidden)" : ""}${r.aliases?.length ? `  aliases: ${r.aliases.join(", ")}` : ""}${r.lastSeen ? `  ${r.account}, last seen ${r.lastSeen}` : ""}${quota}`;
+        const fiveHour = verb === "accounts" ? formatFiveHourQuota(r, io, now) : "";
+        return `${r.runtime}  ${r.id || r.name}${r.newest ? ` → ${r.newest}` : ""}${r.hidden ? "  (hidden)" : ""}${r.aliases?.length ? `  aliases: ${r.aliases.join(", ")}` : ""}${r.lastSeen ? `  ${r.account}, last seen ${r.lastSeen}` : ""}${quota}${fiveHour}`;
       }).join("\n") + "\n");
       return 0;
     }
     case "list": {
-      const tasks = readTasks(repo);
-      const keep = filterFor(argv, io.env, tasks), live = flag(argv, "--live") ? new Set(freshCapabilities(repo).live) : null;
-      const lines = listLines(repo, (r) => keep(r) && (!live || live.has(r.id)), flag(argv, "--all"), tasks); io.write(lines.length ? lines.join("\n") + "\n" : "No cards.\n"); return 0;
+      const tasks = listCards(repo), keep = filterFor(argv, io.env, tasks), live = flag(argv, "--live") ? new Set(freshCapabilities(repo).live) : null;
+      const lines = listLines(repo, (r) => keep(r) && (!live || live.has(r.id) || (r.nativeSubagent && r.status === "running" && live.has(r.ownerCardId))), flag(argv, "--all"), tasks);
+      io.write(lines.length ? lines.join("\n") + "\n" : "No cards.\n"); return 0;
     }
     case "show": {
-      const n = Number(opt(argv, "--last") ?? 5); if (!Number.isInteger(n) || n < 1 || n > 1000) throw new Error("--last must be between 1 and 1000");
-      io.write(showText(repo, resolveId(argv[1], io.env), now, n) + "\n"); return 0;
+      const n = intOpt(opt(argv, "--last") ?? 5, "--last must be between 1 and 1000");
+      if (n > 1000) throw new Error("--last must be between 1 and 1000");
+      const id = argv[1]?.startsWith("native-") ? argv[1] : resolveId(argv[1], io.env);
+      io.write(showText(repo, id, now, n) + "\n"); return 0;
     }
     case "events": {
-      const id = resolveId(argv[1], io.env), rawFrom = opt(argv, "--from");
-      const from = rawFrom !== undefined ? Number(rawFrom) : 0;
-      if (!Number.isInteger(from) || from < 0) throw new Error("--from must be a non-negative integer");
-      let text = ""; try { text = fs.readFileSync(eventsFile(repo, id), "utf8"); } catch { /* none */ }
-      // F95: the card's transfer records follow its hook events (their own file; status.jsonl is rewritten by a new owner window).
-      let moves = ""; try { moves = fs.readFileSync(path.join(repo, ".entomatical", "transfers.jsonl"), "utf8"); } catch { /* none */ }
+      const id = resolveId(argv[1], io.env), from = intOpt(opt(argv, "--from") ?? 0, "--from must be a non-negative integer", 0);
+      let text = "", moves = "";
+      try { text = fs.readFileSync(eventsFile(repo, id), "utf8"); } catch { /* none */ }
+      try { moves = fs.readFileSync(path.join(repo, ".entomatical", "transfers.jsonl"), "utf8"); } catch { /* none */ }
       const transfers = moves ? moves.split("\n").filter((l) => { if (!l.includes(id)) return false; try { return JSON.parse(l).id === id; } catch { return false; } }) : [];
       const lines = [...text.split("\n").filter(Boolean), ...transfers].slice(from);
       io.write(lines.length ? lines.join("\n") + "\n" : "No events.\n"); return 0;
     }
     case "wait": {
-      const me = io.env.ENTOMATICAL_TASK;
-      const tasks = flag(argv, "--mine") ? readTasks(repo) : [];
-      const rawTimeout = opt(argv, "--timeout");
-      const sec = rawTimeout !== undefined ? Number(rawTimeout) : 600;
+      const me = io.env.ENTOMATICAL_TASK, rawTimeout = opt(argv, "--timeout"), sec = rawTimeout !== undefined ? Number(rawTimeout) : 600;
       if (!Number.isFinite(sec) || sec < 0) throw new Error("--timeout must be a non-negative number");
-      return waitFor(repo, filterFor(argv, io.env, tasks), sec * 1000, true, io.write, undefined,
+      return waitFor(repo, filterFor(argv, io.env, flag(argv, "--mine") ? readTasks(repo) : []), sec * 1000, true, io.write, undefined,
         ID.test(me || "") ? path.join(repo, ".entomatical", "wait", `${me}.json`) : undefined,
         ID.test(me || "") ? () => priorityMail(path.join(repo, ".entomatical", "notices", me), sessionOf(io.env)) : undefined);
     }
     case "index": case "search": {
-      const dir = path.join(repo, ".entomatical");
-      if (verb === "index" || !fs.existsSync(indexFile(dir))) {
-        if (verb === "index" && !flag(argv, "--rebuild") && fs.existsSync(indexFile(dir))) { io.write(`The index is there: ${readIndex(dir).length} cards in ${indexFile(dir)}. --rebuild writes it again.\n`); return 0; }
-        const text = rebuiltText(await rebuildIndex(repo, dir));
-        if (verb === "index") { io.write(`${text}\n`); return 0; }
-        process.stderr.write(`No card index yet, so it was written first. ${text}\n`);
+      const dir = path.join(repo, ".entomatical"), ready = backfillReady(dir);
+      if (verb === "index" || !ready) {
+        if (verb === "index" && !flag(argv, "--rebuild") && ready) { io.write(`The index is there: ${readIndex(dir).length} cards in ${path.dirname(indexFile(dir))}. --rebuild writes it again.\n`); return 0; }
+        try {
+          const text = rebuiltText(await rebuildIndex(repo, dir));
+          if (verb === "index") { io.write(`${text}\n`); return 0; }
+          process.stderr.write(`Indexed the board's historical Done cards before searching. ${text}\n`);
+        } catch (error) {
+          if (verb !== "search" || !fs.existsSync(indexFile(dir))) throw error;
+          process.stderr.write(`Historical refresh failed. Searching the saved index. ${error.message}\n`);
+        }
       }
-      const VALUE_FLAGS = new Set(["--n", "--files"]);
-      const query = argv.slice(1).filter((a, i, all) => !a.startsWith("--") && !VALUE_FLAGS.has(all[i - 1])).join(" ").trim();
-      const n = Number(opt(argv, "--n") ?? 5);
+      const VALUE_FLAGS = new Set(["--n", "--files"]), query = argv.slice(1).filter((a, i, all) => !a.startsWith("--") && !VALUE_FLAGS.has(all[i - 1])).join(" ").trim();
+      const n = intOpt(opt(argv, "--n") ?? 5, "--n must be between 1 and 50");
+      if (n > 50) throw new Error("--n must be between 1 and 50");
       if (!query && !opt(argv, "--files")) throw new Error('search needs words: search "card terminal loses focus"');
-      if (!Number.isInteger(n) || n < 1 || n > 50) throw new Error("--n must be between 1 and 50");
-      const hits = searchCards(readIndex(dir), query, { n, files: (opt(argv, "--files") || "").split(",").map((f) => f.trim().replace(/\\/g, "/")).filter(Boolean) });
+      const hits = searchCards([...readIndex(dir), ...handoffRows(repo)], query, { n, files: csvOpt(opt(argv, "--files")).map((f) => f.replace(/\\/g, "/")) });
       if (flag(argv, "--json")) io.write(`${JSON.stringify(hits, null, 2)}\n`);
       else io.write(hits.length ? `${hits.map(hitText).join("\n")}\n` : `No related Done cards for: ${query}\n`);
       return 0;
     }
     case "watch": return waitFor(repo, filterFor(argv, io.env, flag(argv, "--mine") ? readTasks(repo) : []), Infinity, false, io.write);
-    case "listen":
-      // `written` resolves once the text has left this process and rejects when it could not: a closed pipe is then that failed write,
-      // which puts the notice back, and not an uncaught error on the stream.
-      if (io.written) process.stdout.on("error", () => {});
-      return listen(repo, io.env, io.written ?? io.write);
+    case "listen": if (io.written) process.stdout.on("error", () => {}); return listen(repo, io.env, io.written ?? io.write);
+    case "chat": {
+      const sub = argv[1];
+      if (sub === "read") {
+        const limit = intOpt(opt(argv, "--n") ?? 20, "--n must be between 1 and 200");
+        if (limit > 200) throw new Error("--n must be between 1 and 200");
+        const forArg = opt(argv, "--for"), targetId = forArg ? resolveId(forArg, io.env) : undefined;
+        const msgs = readChatLog(repo, { limit, since: opt(argv, "--since"), targetId });
+        if (flag(argv, "--json")) io.write(JSON.stringify(msgs, null, 2) + "\n");
+        else if (!msgs.length) io.write("No chat messages.\n");
+        else {
+          io.write(msgs.map((m) => {
+            const toLabel = m.to === "all" ? "all" : m.to.map((id) => m.toTitles?.[id] ? `${m.toTitles[id]} (${id})` : id).join(", ");
+            return `[${m.at.slice(0, 19)}] ${m.fromTitle} (${m.from}) -> ${toLabel}${m.priority ? " [PRIORITY]" : ""}: ${m.text}`;
+          }).join("\n") + "\n");
+        }
+        return 0;
+      }
+      if (sub === "post") {
+        const text = readArgText(argv.slice(2), "--text-file", "--text");
+        if (!text || !text.trim()) throw new Error("chat post needs --text-file (or --text).");
+        const rawTo = opt(argv, "--to"), targets = [];
+        if (rawTo && rawTo !== "all") {
+          for (const part of csvOpt(rawTo)) {
+            if (!ID.test(part)) throw new Error(`Not a card id: ${part}`);
+            if (!targets.includes(part)) targets.push(part);
+          }
+        }
+        const priority = flag(argv, "--priority");
+        if (priority && !targets.length) throw new Error("chat post --priority requires --to <parent-card-id[,id...]> (never all).");
+        const token = operatorToken(argv, io.env, io.home);
+        if (token) throw new Error(`From the user's terminal: ${OPERATOR_VERBS.filter((v) => v !== "handoff").join(", ")}. chat post needs a card's session (ENTOMATICAL_TASK).`);
+        const result = await submitRequest(repo, { op: "chat-post", text: text.trim(), ...(targets.length ? { targets } : {}), ...(priority ? { priority: true } : {}) }, io.env, io.timeoutMs);
+        if (result.noAnswer) { io.write(`no answer yet: ${result.error}\n`); return 2; }
+        if (result.uncertain) { io.write(`uncertain: ${result.error ?? "whether the request took effect is uncertain"}\n`); return 2; }
+        if (result.error) { io.write(`refused: ${result.error}\n`); return 1; }
+        io.write(`${result.id ? result.id : "ok"}${result.note ? `  ${result.note}` : ""}\n`);
+        return 0;
+      }
+      throw new Error("chat needs `read` or `post`.");
+    }
     default: {
+      let dupHits = [];
+      if (verb === "add" || verb === "new-task") {
+        try { dupHits = findDuplicateCards(readTasks(repo), { title: opt(argv, "--title") || "", prompt: readArgText(argv, "--prompt-file", "--prompt") || "", handoff: opt(argv, "--handoff") || "" }); } catch { /* advisory */ }
+      }
       const result = await writeVerb(argv, repo, io.env, io.timeoutMs, io.home);
+      if (dupHits.length && !result.error) {
+        const errOut = io.err ?? ((s) => process.stderr.write(s));
+        for (const h of dupHits) errOut(`Warning: overlaps active card ${h.id} ("${h.title}", ${h.status}) on ${h.reasons.join("; ")}.\n`);
+      }
       if (verb === "add" && flag(argv, "--json")) { io.write(JSON.stringify(result) + "\n"); return result.noAnswer || result.uncertain ? 2 : result.error || result.launchError ? 1 : 0; }
-      // No answer or uncertain outcome is not a refusal (finding 6 of the audit of 4 December 2026): exit 2, never fall through to refused (exit 1).
       if (result.noAnswer) { io.write(`no answer yet: ${result.error}\n`); return 2; }
       if (result.uncertain) { io.write(`uncertain: ${result.error ?? "whether the request took effect is uncertain"}\n`); return 2; }
       if (result.error) { io.write(`refused: ${result.error}\n`); return 1; }
@@ -1480,21 +1512,11 @@ async function main(argv, io = { cwd: process.cwd(), env: process.env, write: (s
       if (verb === "readiness") { io.write(JSON.stringify(result.readiness, null, 2) + "\n"); return 0; }
       if (verb === "council") { io.write(JSON.stringify(result.council ?? result, null, 2) + "\n"); return 0; }
       if (verb === "read") { io.write((result.text ?? JSON.stringify(result.packet ?? result, null, 2)) + "\n"); return 0; }
-      if (verb === "elrond") {
-        const council = result.elrond;
-        if (!council) { io.write(JSON.stringify(result, null, 2) + "\n"); return 0; }
-        // Seats vote on a verdict. Their individual proposed worker instructions belong in the board report.
-        const split = {};
-        for (const vote of council.votes || []) split[vote.verdict] = (split[vote.verdict] || 0) + 1;
-        io.write(JSON.stringify({ decision: council.decision, summary: council.summary, votes: split,
-          failedSeats: council.failedSeats, evidence: "See the Council decision details in Metalord's Report." }, null, 2) + "\n");
-        return 0;
-      }
       io.write(`${result.id ? result.id : "ok"}${result.note ? `  ${result.note}` : ""}\n`); return result.launchError ? 1 : 0;
     }
   }
 }
-
 module.exports = { findRepo, readStatus, latest, listLines, showText, waitFor, listen, request, main,
-  indexFile, indexWords, refsIn, eventFacts, cardRow, readIndex, indexCard, searchCards, rebuildIndex };
+  indexFile, backfillReady, indexWords, refsIn, eventFacts, cardRow, readIndex, indexCard, searchCards, rebuildIndex, handoffRows,
+  findFeatureFile, parseFeatureFile, featureState, findDuplicateCards };
 if (require.main === module) main(process.argv.slice(2)).then((code) => { process.exitCode = code; }, (e) => { process.stderr.write(`${e.message}\n`); process.exitCode = 1; });

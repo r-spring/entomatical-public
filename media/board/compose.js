@@ -1,18 +1,17 @@
-// Entomatical board, the new task composer: the form, refused drafts, the draft block, plan setup and composerBox, which the looks place. Loaded after helpers.js.
+// Entomatical board, new task composer: form, refused drafts, draft block, plan setup, and composerBox. Loaded after helpers.js.
 const errorBox = el("p");
-// F180, declared first because saveDrafts (drafts.js) calls paintPromptNote from the moment this file's functions exist:
-// the prompt a button last put in the box (the board's builtPrompt message), with its parts and the draft it replaced, and its note.
 let builtPrompt;
-const promptNote = el("div", { className: "cmp-tpl cmp-built", role: "status", hidden: true });
-const taskButton =Object.assign(button("Add task", addTask, "Ctrl+Enter"), { className: "primary b b-pri task-btn", disabled: true });
-const addGroup = el("span", { className: "split add" }, taskButton, launchBox, openInBox);
+const promptNote = withFeatureSettings("promptButtons", el("div", { className: "cmp-tpl cmp-built", role: "status", hidden: true }), { keepDefaults: true });
+const taskButton = withFeatureSettings("autoStart", Object.assign(button("Add task", addTask, "Ctrl+Enter", "b-pri"), { disabled: true }));
+taskButton.classList.add("primary", "task-btn");
+const addGroup = el("span", { className: "split add" }, taskButton, launchBox);
 const newRefinement = el("div", {}, refinementControls("new"));
 const draftContextNote = el("p", { className: "cmp-warn", role: "alert", hidden: true });
 const instructionSizeNote = el("div", { className: "cmp-inst-warn", role: "status", hidden: true });
+const dupWorkNote = el("div", { className: "cmp-dup", role: "status", hidden: true });
 const refusedCreateBox = el("div", { className: "cmp-refused", hidden: true });
 function restoreCreate({ message, issue, refinement }) {
-  pendingTitle = message.title;
-  promptBox.value = message.prompt;
+  pendingTitle = message.title; promptBox.value = message.prompt;
   parentId = issue === "parent" ? null : message.parentId;
   draftAccount = issue === "account" ? null : message.account || undefined;
   draftProfile = issue === "profile" ? null : message.profile ? { ref: message.profile, revision: message.profileRevision } : undefined;
@@ -22,16 +21,12 @@ function restoreCreate({ message, issue, refinement }) {
     [asanaBox, message.asana || ""], [obsidianBox, message.obsidian || ""], [githubBox, message.githubIssue ? String(message.githubIssue) : ""],
     [agyPlannerBox, message.agyOrchestrator?.planner], [agyPlannerEffortBox, message.agyOrchestrator?.plannerEffort],
     [agyExecutorBox, message.agyOrchestrator?.executor], [agyExecutorEffortBox, message.agyOrchestrator?.executorEffort],
-  ]) {
-    box.dataset.want = value || ""; delete box.dataset.choices;
-  }
-  orchestrator.box.checked = (message.mayOpen ?? message.orchestrator) === true;
-  openInBox.value = message.openIn === "terminal" ? "terminal" : "panel";
-  planFirst.box.checked = message.planFirst;
-  cardTerminal.box.checked = !!message.cardTerminal;
+  ]) { box.dataset.want = value || ""; delete box.dataset.choices; }
+  if (typeof message.autoTitle === "boolean") autoTitle.box.checked = message.autoTitle;
+  planFirst.box.checked = message.planFirst; goalMode.box.checked = !!message.goalMode; cardTerminal.box.checked = !!message.cardTerminal;
   if (refinement && !refinements.has("new")) refinements.set("new", refinement);
   grow(promptBox); render();
-  if (message.launchIn && [...launchBox.options].some(o => o.value === message.launchIn)) launchBox.value = message.launchIn;
+  if (message.launchIn && [...launchBox.options].some((o) => o.value === message.launchIn)) launchBox.value = message.launchIn;
   saveDrafts(); refreshRefinement("new");
 }
 function paintRefusedCreates() {
@@ -44,10 +39,8 @@ function paintRefusedCreates() {
       Object.assign(button(`Restore refused draft: ${entry.message.prompt.split("\n")[0].slice(0, 80)}`, () => {
         if (selectedPlan || promptBox.value) return;
         refusedCreates.delete(id); restoreCreate(entry); promptBox.focus();
-      }), { className: "b b-sec", disabled: busy }),
-      Object.assign(button("Dismiss", () => {
-        refusedCreates.delete(id); saveDrafts();
-      }), { className: "b b-ghost" }))));
+      }, "", "b-sec"), { disabled: busy }),
+      button("Dismiss", () => { refusedCreates.delete(id); saveDrafts(); }, "", "b-ghost"))));
 }
 function syncDraftBlock() {
   const issues = [];
@@ -58,205 +51,473 @@ function syncDraftBlock() {
   const acctLim = accountBox.value && typeof accountLimit === "function" ? accountLimit(state, accountBox.value, now) : undefined;
   const modLim = !acctLim && accountBox.value && modelBox.value && typeof modelLimit === "function" ? modelLimit(state, accountBox.value, modelBox.value, modelBox.selectedOptions?.[0]?.textContent || "", now) : undefined;
   const message = issues.join(" ");
-  if (draftContextNote.textContent !== message) draftContextNote.textContent = message;
-  draftContextNote.hidden = !message;
-  const limitBlocked = !!(acctLim || modLim);
-  taskButton.disabled = !snapshotReady || !!message || limitBlocked;
-  taskButton.title = acctLim && typeof limitOptionText === "function"
-    ? limitOptionText(accountBox.value, acctLim, state, now)
-    : modLim && typeof limitModelOptionText === "function"
-    ? limitModelOptionText(modelBox.value, modLim, state, now)
-    : "Ctrl+Enter";
+  setText(draftContextNote, message); draftContextNote.hidden = !message;
+  taskButton.disabled = !snapshotReady || !!message || !!(acctLim || modLim);
+  taskButton.title = acctLim && typeof limitOptionText === "function" ? limitOptionText(accountBox.value, acctLim, state, now)
+    : modLim && typeof limitModelOptionText === "function" ? limitModelOptionText(modelBox.value, modLim, state, now) : "Ctrl+Enter";
 }
 function syncInstructionWarnings() {
   const list = Array.isArray(state.instructionWarnings) ? state.instructionWarnings : [];
   instructionSizeNote.hidden = !list.length;
-  if (!list.length) {
-    delete instructionSizeNote.dataset.key;
-    if (instructionSizeNote.childNodes.length) instructionSizeNote.replaceChildren();
-    return;
-  }
+  if (!list.length) { delete instructionSizeNote.dataset.key; if (instructionSizeNote.childNodes.length) instructionSizeNote.replaceChildren(); return; }
   const key = list.map((w) => `${w.file}:${w.bytes}`).join("|");
   if (instructionSizeNote.dataset.key === key) return;
   instructionSizeNote.dataset.key = key;
-  instructionSizeNote.replaceChildren(...list.map((w) =>
-    el("span", {
-      className: "chip warn",
-      textContent: `Large ${w.file} (${Math.round(w.bytes / 1024)} KB)`,
-      title: w.message,
-    })
-  ));
+  instructionSizeNote.replaceChildren(...list.map((w) => chipEl(`Large ${w.file} (${Math.round(w.bytes / 1024)} KB)`, "warn", w.message)));
+}
+const CMP_DUP_STOP = new Set(["about", "after", "before", "board", "build", "card", "cards", "change", "check", "checks", "create", "doing", "done", "each", "edit", "entomatical", "extension", "file", "files", "feature", "finish", "from", "have", "into", "investigate", "issue", "just", "keep", "list", "make", "more", "need", "needs", "next", "only", "open", "plan", "prompt", "really", "review", "running", "session", "should", "show", "some", "start", "stop", "task", "tasks", "test", "tests", "that", "their", "them", "then", "there", "these", "this", "through", "update", "using", "want", "when", "where", "which", "while", "with", "work", "working", "workspace", "write"]);
+function dupSignals(text) {
+  const s = String(text || ""), ids = new Set(), paths = new Set(), words = new Set();
+  for (const m of s.matchAll(/\b(?:F\d{2,4}|FR-\d+|BUG-\d+|GAP-\d+|M-\d+|ISSUE-\d+)\b/gi)) ids.add(m[0].toUpperCase());
+  for (const m of s.matchAll(/(?:`|\bid:\s*)([a-z0-9]+(?:-[a-z0-9]+)+)(?:`|\b)/g)) ids.add(m[1].toLowerCase());
+  for (const m of s.matchAll(/(?:^|[\s(`"'[])((?:docs|src|media|workflows|tools|hook|test)\/[A-Za-z0-9._/-]+\.[A-Za-z0-9]+|[A-Za-z0-9._-]+\.plan\.json)/g)) paths.add(m[1].replace(/\\/g, "/").toLowerCase());
+  for (const m of (s.split(/\r?\n/, 1)[0] || "").toLowerCase().matchAll(/\b[a-z0-9][a-z0-9_-]{3,}\b/g)) if (!CMP_DUP_STOP.has(m[0])) words.add(m[0]);
+  return { ids, paths, words };
+}
+function findComposerDuplicates(draftText) {
+  const d = dupSignals(draftText);
+  if (!d.ids.size && !d.paths.size && d.words.size < 3) return [];
+  const hits = [];
+  for (const t of state.tasks || []) {
+    if (!t || t.status === "done" || t.cancelled || t.discarded || t.nativeSubagent) continue;
+    const c = dupSignals([t.title, String(t.prompt || "").split(/\r?\n/, 1)[0], t.planFile].filter(Boolean).join("\n")), reasons = [];
+    let score = 0;
+    const sharedIds = [...d.ids].filter((x) => c.ids.has(x));
+    if (sharedIds.length) { reasons.push(sharedIds.slice(0, 3).join(", ")); score += 10 * sharedIds.length; }
+    const sharedPaths = [...d.paths].filter((x) => c.paths.has(x));
+    if (sharedPaths.length) { reasons.push(sharedPaths.slice(0, 2).join(", ")); score += 8 * sharedPaths.length; }
+    const sharedWords = [...d.words].filter((x) => c.words.has(x)), minLen = Math.min(d.words.size, c.words.size);
+    if (sharedWords.length >= 3 && minLen > 0 && sharedWords.length / minLen >= 0.5) { reasons.push(`terms: ${sharedWords.slice(0, 4).join(", ")}`); score += sharedWords.length; }
+    if (score > 0) hits.push({ id: t.id, title: t.title || "(untitled)", statusLabel: STATUS_INFO[columnOf(t)]?.word || t.status, score, reasons });
+  }
+  return hits.sort((a, b) => b.score - a.score).slice(0, 2);
+}
+let dupWorkTimer;
+function syncDuplicateWarning() {
+  const text = selectedPlan ? "" : promptBox.value.trim(), hits = text ? findComposerDuplicates(text) : [];
+  dupWorkNote.hidden = !hits.length;
+  if (!hits.length) { delete dupWorkNote.dataset.key; if (dupWorkNote.childNodes.length) dupWorkNote.replaceChildren(); return; }
+  const key = hits.map((h) => `${h.id}:${h.statusLabel}:${h.reasons.join(",")}`).join("|");
+  if (dupWorkNote.dataset.key === key) return;
+  dupWorkNote.dataset.key = key;
+  dupWorkNote.replaceChildren(...hits.map((hit) => el("div", { className: "cmp-dup-row" },
+    chipEl("Possible duplicate", "warn"),
+    el("span", { className: "cmp-dup-why", textContent: `Active card "${hit.title}" (${hit.statusLabel}) — ${hit.reasons.join(", ")}` }),
+    button("Open card", () => { closeComposer(); openCard(hit.id, { focus: true }); }, "Open the matching active card", "b-sec"))));
 }
 const planSetup = window.createPlanSetup?.({ send, onCancel: () => { send("cancelPlan"); leavePlan(); } });
+if (planSetup?.element) withFeatureSettings("runPlan", planSetup.element, { keepDefaults: true });
 function leavePlan() {
   if (!selectedPlan) return;
   const previous = selectedPlan; selectedPlan = undefined;
   promptBox.value = previous.draft;
   if (draftAccount !== null && [...accountBox.options].some((o) => o.value === previous.account)) accountBox.value = draftAccount || previous.account;
   for (const [box, value] of [[modelBox, previous.model], [effortBox, previous.effort], [permissionBox, previous.permission],
-    [agyPlannerBox, previous.agyPlanner], [agyPlannerEffortBox, previous.agyPlannerEffort],
-    [agyExecutorBox, previous.agyExecutor], [agyExecutorEffortBox, previous.agyExecutorEffort]]) { box.dataset.want = value || ""; box.dataset.choices = ""; }
-  orchestrator.box.checked = previous.orchestrator; planFirst.box.checked = previous.planFirst;
-  cardTerminal.box.checked = previous.cardTerminal;
+    [agyPlannerBox, previous.agyPlanner], [agyPlannerEffortBox, previous.agyPlannerEffort], [agyExecutorBox, previous.agyExecutor], [agyExecutorEffortBox, previous.agyExecutorEffort]]) {
+    box.dataset.want = value || ""; box.dataset.choices = "";
+  }
+  planFirst.box.checked = previous.planFirst; cardTerminal.box.checked = previous.cardTerminal;
   profileBox.dataset.want = previous.profile || ""; profileBox.dataset.choices = "";
   if (planSetup) { planSetup.clear(); delete planSetup.element.dataset.choices; }
   taskForm.hidden = false;
-  orchestrator.label.hidden = state.orchestratorEnabled === false;
   syncChoices(); syncProfiles(); syncComposerText(); grow(promptBox); saveDrafts(); promptBox.focus();
 }
-/** A control with an optional visible label tied by id (form.js gives each menu its id), and anything shown under it. */
 const field = (text, control, ...more) => el("div", { className: "fld" }, text ? el("label", { htmlFor: control.id, textContent: text }) : null, control, ...more);
-// The prompt row (F101): two separate buttons, in the tools row under the prompt box.
 const promptRow = el("div", { className: "row prompt-row" },
-  button("Run a plan…", () => send("runPlan"), "Pick a plan file from workflows/ and run its steps in order. It shows the steps first; nothing starts until you press Run."),
-  button("Load handoff", () => send("loadHandoff"), "Pick a handoff doc from docs/handoffs/ and put its text in the prompt box. Nothing starts."));
-for (const b of promptRow.children) b.prepend(icon("file"));
-// F180 (8 December 2026): four prompt buttons replace FR-06's fill-in templates (F170). A click sends the box's words to the
-// board, which writes a full prompt from them and from what it can read in this workspace without a model (src/prompt-buttons.ts);
-// with an empty box the board offers a pick list. The prompt lands in the box with Undo. Nothing starts.
-// What the board only found by matching words (related cards, register sections, decisions, a backlog row) comes a few seconds later,
-// after one small model call has said which of it bears on the request (the board's promptChecked message).
-const PROMPT_BUTTONS = [
-  ["fix", "Fix", "Write a bug-fix prompt from your words, the error log and related Done cards. With an empty box, pick a recent error. Nothing starts."],
-  ["build", "Build", "Write a build prompt from your words, the backlog, recorded decisions and related Done cards. With an empty box, pick an open backlog row. Nothing starts."],
-  ["review", "Review", "Write a read-only review prompt for a card's work. With an empty box, pick a card in Review or a recent Done card. Nothing starts."],
-  ["investigate", "Investigate", "Write a read-only prompt that asks for an answer with its evidence. With an empty box, pick a recent error or a Done card. Nothing starts."],
+  boardControl("runPlan", button("Run a plan…", () => send("runPlan"), "Pick a plan file from workflows/ and run its steps in order. It shows the steps first; nothing starts until you press Run.", "", "file")),
+  boardControl("loadHandoff", button("Load handoff", () => send("loadHandoff"), "Pick a handoff doc from docs/handoffs/ and put its text in the prompt box. Nothing starts.", "", "file")));
+const BUILTIN_PROMPT_BUTTONS = [
+  ["review", "Review", "Read-only Ponytail Ultra review — hunts dead code, over-engineering, and bloat to delete."],
+  ["compact", "Compact Code", "Compact and simplify code in small orchestrator-reviewed waves without changing behavior or edge cases."],
 ];
-/** A second button on a built prompt writes again from the same words or pick, and Undo still returns the first draft. */
+const builtinPromptTips = new Map(BUILTIN_PROMPT_BUTTONS.map(([id, , tip]) => [id, tip]));
+let promptRequest;
+const promptTemplateVisible = (id) => !state.promptTemplates || state.promptTemplates.some((t) => t.id === id && t.enabled);
 function requestPrompt(kind) {
-  const again = builtPrompt && promptBox.value.includes(builtPrompt.first);
-  send("promptButton", { ...(again ? { kind, subject: builtPrompt.subject, previous: builtPrompt.previous } : { kind, draft: promptBox.value }), account: accountBox.value });
+  paintPromptNote();
+  const requestId = newRequestId();
+  promptRequest = { kind, requestId, draft: promptBox.value };
+  send("promptButton", { kind, requestId, account: accountBox.value, ...(builtPrompt ? { subject: builtPrompt.subject, previous: builtPrompt.previous } : { draft: promptBox.value }) });
 }
-function setPromptText(text) {
-  promptBox.value = text; grow(promptBox); syncComposerText(); saveDrafts();
+function setPromptText(text) { promptBox.value = text; grow(promptBox); syncComposerText(); saveDrafts(); }
+
+// The toolbar sits behind the composer in some looks. Offer the same action inside it.
+let horizonRequest, horizonSave, horizonAttachment;
+const horizonPrefix = "\n\n[Long Horizon v1]\n", horizonSuffix = "\n[/Long Horizon]";
+function clearHorizonAttachment() { horizonAttachment = undefined; }
+function activeHorizonAttachment(prompt) {
+  if (!state.longHorizon || !horizonAttachment || typeof prompt !== "string") return undefined;
+  const marker = prompt.lastIndexOf(horizonPrefix);
+  if (marker < 0 || !prompt.endsWith(horizonSuffix)) { horizonAttachment = undefined; return undefined; }
+  return horizonAttachment;
 }
-/** A chip's ×: that part leaves the prompt, and the sentence above the parts leaves with the last of them. */
+function finishHorizonSave(reply) {
+  if (!horizonSave || horizonSave.requestId !== reply.requestId || horizonSave.kind !== reply.kind) return;
+  const current = horizonSave;
+  horizonSave = undefined;
+  current.settle(reply.ok === true);
+}
+function requestHorizonCase() {
+  if (!state.longHorizon || selectedPlan) return;
+  if (!boardUi.compose) openComposer();
+  const draft = promptBox.value;
+  if (!draft.trim()) { promptBox.focus(); return; }
+  const marker = draft.lastIndexOf(horizonPrefix);
+  const attached = marker >= 0 && draft.endsWith(horizonSuffix);
+  const original = attached ? draft.slice(0, marker) : draft;
+  const requestId = newRequestId();
+  horizonRequest = { requestId, draft, original, attached };
+  send("longHorizon", { requestId, prompt: original });
+}
+// Recognize whole, unambiguous prompts only. Other drafts start with blank inputs.
+function horizonLocalCheck(original, onSave) {
+  const prompt = original.trim();
+  const tick = /^Initial x=(-?\d+), v=(-?\d+)\. Each tick first adds (-?\d+) to v, then adds the new v to x\. Give x at ticks (\d+(?:,\d+)*)\.(?: step\(x,v\) returns \(x\+v\+\3,v\+\3\)\.)?(?: Reply comma-separated integers only, no spaces\.)?$/.exec(prompt);
+  const count = /^Of (\d+) records, (\d+) are missing\. How many are present\?$/.exec(prompt);
+  const kind = el("select", { ariaLabel: "Calculation" }, ...optList([["tick", "Tick positions"], ["remaining", "Remaining count"]]));
+  if (count) kind.value = "remaining";
+  const fields = el("div", { className: "row" });
+  const hint = el("p");
+  const output = el("p", { attr: { "aria-live": "polite" } });
+  let saveId;
+  const save = button("Save local check", () => {
+    const data = calculate();
+    if (!data) return;
+    saveId ??= newRequestId();
+    save.disabled = true;
+    onSave({ ...data, requestId: saveId }, ok => {
+      if (ok) saveId = undefined;
+      refresh();
+    });
+  }, "", "b-sec");
+  const input = (title, value = "", size = 10) => el("label", {}, title + " ", el("input", { type: "text", size, value }));
+  const positions = [input("Initial position", tick?.[1]), input("Velocity", tick?.[2]),
+    input("Acceleration", tick?.[3]), input("Ticks", tick?.[4], 20)];
+  const counts = [input("Total", count?.[1]), input("Excluded", count?.[2])];
+
+  function calculate() {
+    const moving = kind.value === "tick";
+    const raw = (moving ? positions : counts).map(label => label.lastElementChild.value.trim());
+    if (moving) {
+      const ticks = raw.pop().split(",", 33);
+      if (ticks.length > 32) return;
+      raw.push(...ticks.map(s => s.trim()));
+    }
+    if (raw.some(s => !/^-?\d+$/.test(s) || Math.abs(Number(s)) > 1000000)) return;
+    const values = raw.map(Number);
+    if (!moving) {
+      const [total, excluded] = values;
+      if (excluded < 0 || excluded > total) return;
+      return { kind: kind.value, values, preview: [total - excluded] };
+    }
+    const [initial, velocity, acceleration, ...times] = values;
+    if (times.some(t => t < 0 || t > 10000)) return;
+    // Simulate each update once. The hub uses a closed form instead.
+    const samples = [initial];
+    let v = velocity;
+    const last = Math.max(...times);
+    for (let t = 1; t <= last; t++) {
+      v += acceleration;
+      samples.push(samples[t - 1] + v);
+    }
+    return { kind: kind.value, values, preview: times.map(t => samples[t]) };
+  }
+  function refresh() {
+    const data = calculate();
+    save.disabled = !data;
+    output.textContent = data ? "Result · " + data.preview.join(",") : "Check the numbers and limits.";
+  }
+  function choose() {
+    const moving = kind.value === "tick";
+    fields.replaceChildren(...(moving ? positions : counts));
+    hint.textContent = moving ? "Add acceleration to velocity before moving. Enter up to 32 comma-separated ticks from 0 to 10000."
+      : "Subtract excluded from total. Both counts must be nonnegative.";
+    refresh();
+  }
+  kind.addEventListener("change", () => { saveId = undefined; choose(); });
+  fields.addEventListener("input", () => { saveId = undefined; refresh(); });
+  choose();
+  return el("details", { open: !!(tick || count) }, el("summary", { textContent: "Check locally" }),
+    el("label", {}, "Calculation ", kind), hint, fields, output,
+    el("p", { textContent: "Use whole numbers up to 1000000 in magnitude. Saving shares only the numeric check in the local inbox." }), save);
+}
+function previewHorizonCase(reply) {
+  if (!horizonRequest || horizonRequest.requestId !== reply.requestId) return;
+  const { draft, original, attached, refresh, owner } = horizonRequest;
+  horizonRequest = undefined;
+  if (!state.longHorizon || draft !== promptBox.value || selectedPlan || !boardUi.compose) return;
+  if (reply.invalidClass) { owner?.close(); return; }
+  if (refresh) { refresh(reply); return; }
+  let generatedPlan = reply.plan, generatedQuestion = reply.question, latestAdvisory = reply.advisorySnapshot;
+  const plan = el("textarea", { rows: 8, ariaLabel: "Test case",
+    value: attached ? draft.slice(draft.lastIndexOf(horizonPrefix) + horizonPrefix.length, -horizonSuffix.length) : reply.plan });
+  const question = el("textarea", { rows: 3, maxLength: 600, ariaLabel: "Research question", value: reply.question });
+  const labels = { family: "Family", operation: "Operation", complexity: "Complexity", difficulty: "Difficulty", role: "Role", sources: "Sources" };
+  const selectors = {};
+  const controls = Object.entries(labels).map(([key, title]) => {
+    const select = el("select", { ariaLabel: title }, ...reply.choices[key].map(value =>
+      el("option", { value: String(value), textContent: String(value) })));
+    select.value = String(reply.bucket[key]);
+    selectors[key] = select;
+    return el("label", {}, title + " ", select);
+  });
+  const procedure = el("input", { type: "number", min: "1", step: "1", placeholder: "Optional", ariaLabel: "Procedure receipt" });
+  const detail = el("input", { type: "checkbox" });
+  const count = el("input", { type: "checkbox" });
+  const countHint = "One independent count up to 100 characters. Uses single-source validation 2/2 and a numeric answer.";
+  const countFields = { family: "validation", operation: "validate", complexity: "2", difficulty: "2", sources: "single" };
+  let previous = {};
+  const checkLength = () => question.setCustomValidity(count.checked && question.value.trim().length > 100 ? countHint : "");
+  let queueSaveId;
+  const resetQueueSaveId = () => { queueSaveId = undefined; };
+  question.addEventListener("input", () => { resetQueueSaveId(); checkLength(); });
+  procedure.addEventListener("input", resetQueueSaveId);
+  detail.addEventListener("change", resetQueueSaveId);
+  count.addEventListener("change", () => {
+    resetQueueSaveId();
+    for (const [key, value] of Object.entries(countFields)) {
+      if (count.checked) previous[key] = selectors[key].value;
+      selectors[key].value = count.checked ? value : previous[key];
+      selectors[key].disabled = count.checked;
+    }
+    if (count.checked && question.value === generatedQuestion) question.value = "";
+    if (!count.checked && !question.value) question.value = generatedQuestion;
+    detail.disabled = procedure.disabled = count.checked;
+    checkLength();
+  });
+  const selectedClass = () => Object.fromEntries(Object.entries(selectors).map(([key, select]) =>
+    [key, key === "complexity" || key === "difficulty" ? Number(select.value) : select.value]));
+  const settings = el("details", {}, el("summary", { textContent: "Case and question settings" }),
+    el("div", { className: "row" }, ...controls),
+    el("div", { className: "row" }, el("label", {}, count, "Short count"), el("span", { textContent: countHint })),
+    el("div", { className: "row" }, el("label", {}, "Procedure receipt", procedure), el("label", {}, detail, "Per-model evidence")));
+  const queue = button("Queue question", () => {
+    if (!question.value.trim()) { question.focus(); return; }
+    if (!state.longHorizon || !boardUi.compose || selectedPlan || draft !== promptBox.value) { dialog.close(); return; }
+    if (!question.reportValidity() || !procedure.reportValidity()) return;
+    const selection = { ...selectedClass(), detail: !count.checked && detail.checked, count: count.checked };
+    if (!count.checked && procedure.value) selection.reuse = Number(procedure.value);
+    const requestId = queueSaveId ?? (queueSaveId = newRequestId());
+    queue.disabled = true;
+    horizonSave = { requestId, kind: "queue", owner: dialog, settle(ok) {
+      if (!dialog.open) return;
+      if (ok) { queueSaveId = undefined; dialog.close(); return; }
+      queue.disabled = false;
+      question.focus();
+    } };
+    send("longHorizonQueue", { requestId, prompt: original, question: question.value, selection });
+  }, "", "b-sec");
+  const finish = (remove) => {
+    if (state.longHorizon && boardUi.compose && !selectedPlan && draft === promptBox.value) {
+      if (!remove && !plan.value.trim()) { plan.focus(); return; }
+      if (remove) {
+        clearHorizonAttachment();
+      } else {
+        const reuseNum = !count.checked && procedure.value ? Number(procedure.value) : undefined;
+        horizonAttachment = {
+          selected: selectedClass(),
+          ...(reuseNum && Number.isSafeInteger(reuseNum) && reuseNum > 0 ? { reuse: reuseNum } : {}),
+          ...(latestAdvisory ? { advisory: latestAdvisory } : {}),
+        };
+      }
+      setPromptText(remove ? original : original + horizonPrefix + plan.value.trim() + horizonSuffix);
+      promptBox.dispatchEvent(new Event("input", { bubbles: true }));
+    }
+    dialog.close();
+    promptBox.focus();
+  };
+  const advisory = el("p", { textContent: reply.advisory });
+  const use = button("Use test case", () => finish(false), "", "b-pri");
+  const actions = el("div", { className: "row" },
+    attached ? button("Remove test case", () => finish(true), "", "b-sec") : null,
+    el("span", { className: "sp" }), button("Cancel", () => dialog.close(), "", "b-sec"),
+    use);
+  const local = horizonLocalCheck(original, (data, done) => {
+    if (!state.longHorizon || !boardUi.compose || selectedPlan || draft !== promptBox.value) {
+      done(false);
+      dialog.close();
+      return;
+    }
+    horizonSave = { requestId: data.requestId, kind: "local", owner: dialog, settle(ok) {
+      done(ok);
+      if (ok && dialog.open) dialog.close();
+    } };
+    send("longHorizonLocal", data);
+  });
+  const dialog = hdrDialog("pr-dialog horizon-case", "Long Horizon", undefined,
+    el("details", {}, el("summary", { textContent: "Original prompt" }), el("pre", { textContent: original })),
+    local, settings, advisory,
+    reply.pending > 0 ? button("Copy resume command", () => send("longHorizonResume", {}),
+      "Run in the LongHoriZen terminal to review the oldest pending answer.", "b-sec") : null,
+    reply.livePending > 0 ? button("Copy live review command", () => send("longHorizonResume", { live: true }),
+      "Show the oldest pending unpaired submission in the LongHoriZen terminal.", "b-sec") : null,
+    el("p", { textContent: "Edit the plan before adding it to the draft. No extra runs start." }), plan, actions,
+    el("hr"), el("strong", { textContent: "Research question" }),
+    el("p", { textContent: "Queue this question and its class locally. Omit private details. The draft stays unchanged." }),
+    question, queue);
+  function refreshClass() {
+    if (!state.longHorizon || draft !== promptBox.value || selectedPlan || !boardUi.compose) { dialog.close(); return; }
+    resetQueueSaveId();
+    const requestId = newRequestId();
+    use.disabled = queue.disabled = true;
+    advisory.textContent = "Updating class evidence…";
+    // Only the latest request can update this dialog. Edits can happen while it is in flight.
+    horizonRequest = { requestId, draft, original, attached, owner: dialog, refresh(next) {
+      if (!dialog.open) return;
+      const keepPlan = plan.value !== generatedPlan;
+      const keepQuestion = question.value !== generatedQuestion && (!count.checked || !!question.value);
+      if (!keepPlan) plan.value = next.plan;
+      if (!keepQuestion && !count.checked) question.value = next.question;
+      generatedPlan = next.plan;
+      generatedQuestion = next.question;
+      latestAdvisory = next.advisorySnapshot;
+      advisory.textContent = next.advisory + (keepPlan || keepQuestion ? " Edited text kept. Check it against the selected class." : "");
+      checkLength();
+      use.disabled = queue.disabled = false;
+    } };
+    send("longHorizon", { requestId, prompt: original, selection: selectedClass() });
+  }
+  for (const control of [...Object.values(selectors), count]) control.addEventListener("change", refreshClass);
+  dialog.addEventListener("close", () => {
+    if (horizonRequest?.owner === dialog) horizonRequest = undefined;
+    if (horizonSave?.owner === dialog) horizonSave = undefined;
+    dialog.remove();
+  }, { once: true });
+  openDialog(dialog);
+  if (local.open) local.querySelector("select").focus();
+  else plan.focus();
+}
+const horizonComposer = button("Long Horizon", requestHorizonCase, "", "b-sec");
+horizonComposer.hidden = true;
+function newCardFromSelection(sourceId, excerpt) {
+  const clipped = String(excerpt || "").trim().slice(0, 4000);
+  if (!clipped) return false;
+  const source = renderTasksById.get(sourceId), quoted = clipped.split(/\r?\n/).map((l) => `> ${l}`).join("\n");
+  const header = source ? `From card "${source.title}"${source.branch ? ` (branch ${source.branch})` : ""}:` : "";
+  const block = header ? [header, quoted, ""].join("\n\n") : `${quoted}\n\n`;
+  if (selectedPlan) { send("cancelPlan"); leavePlan(); }
+  promptBox.value = promptBox.value.trim() ? `${promptBox.value.trimEnd()}\n\n${block}` : block;
+  if (source && !source.nativeSubagent) parentId = source.id;
+  grow(promptBox); syncComposerText(); syncDuplicateWarning(); saveDrafts(); openComposer();
+  return true;
+}
 function dropPromptPart(part) {
   const b = builtPrompt;
   if (!b) return;
   b.parts = b.parts.filter((p) => p !== part);
-  let text = promptBox.value.replace(part.text, "");
-  if (!b.parts.length) text = text.replace(b.intro, "");
-  setPromptText(text.replace(/\n{3,}/g, "\n\n").trim());
+  let text = promptBox.value;
+  for (const block of b.parts.length ? [part.text] : [part.text, b.intro]) {
+    const section = `\n\n${block.replace(/\r\n?/g, "\n")}`, at = text.lastIndexOf(section);
+    if (at >= 0) text = text.slice(0, at) + text.slice(at + section.length);
+  }
+  setPromptText(text);
 }
 function undoBuiltPrompt() {
   const b = builtPrompt;
   if (!b) return;
-  builtPrompt = undefined;
+  promptRequest = builtPrompt = undefined;
   setPromptText(b.previous || ""); promptBox.focus();
 }
-/** Under the Prompts row while the box still holds a built prompt: how long it took, what it was written from, and Undo. */
 function paintPromptNote() {
-  if (builtPrompt && !promptBox.value.includes(builtPrompt.first)) builtPrompt = undefined; // added, cleared or replaced
-  const b = builtPrompt;
-  const c = b && b.checked;
-  const key = b ? [b.name, b.ms, b.checking ? "checking" : c ? `${c.by} ${c.ms} ${c.failed}` : "", ...b.parts.map((p) => p.label)].join("\n") : "";
+  if (builtPrompt && (!promptTemplateVisible(builtPrompt.templateId ?? builtPrompt.kind) || !promptBox.value.includes(builtPrompt.first))) builtPrompt = undefined;
+  const b = builtPrompt, name = b && (state.promptTemplates?.find((t) => t.id === (b.templateId ?? b.kind))?.name ?? b.name), c = b?.checked;
+  const key = b ? [name, b.personal, b.ms, b.checking ? "checking" : c ? `${c.by} ${c.ms} ${c.failed}` : "", ...b.parts.map((p) => p.label)].join("\n") : "";
   if (promptNote.dataset.key === key) return;
   promptNote.dataset.key = key; promptNote.hidden = !b;
   if (!b) { promptNote.replaceChildren(); return; }
-  const time = (ms) => (ms < 1000 ? `${ms} ms` : `${(ms / 1000).toFixed(1)} s`);
-  const took = time(b.ms);
-  // The check's line: while the model reads, then what it did. A failed check's reason is the line's tooltip.
+  const time = (ms) => (ms < 1000 ? `${ms} ms` : `${(ms / 1000).toFixed(1)} s`), took = time(b.ms);
   const check = b.checking ? el("span", { className: "cmp-checking", textContent: `${b.checking.by} is checking what else bears on it…` })
-    : !c ? null
-    : c.failed ? el("span", { className: "warn", title: c.failed, textContent: `${c.by} did not answer, so the parts found by words are unchecked.` })
+    : !c ? null : c.failed ? el("span", { className: "warn", title: c.failed, textContent: `${c.by} did not answer, so the parts found by words are unchecked.` })
     : el("span", { textContent: c.kept ? `Checked by ${c.by} in ${time(c.ms)}.` : `${c.by} found nothing else that bears on it (${time(c.ms)}).` });
   promptNote.replaceChildren(
-    el("span", { textContent: b.parts.length ? `${b.name} prompt written in ${took} from your words and:` : check ? `${b.name} prompt written in ${took} from your words.` : `${b.name} prompt written in ${took} from your words. Nothing related was found here.` }),
+    el("span", { textContent: b.personal ? `${name} prompt inserted.` : b.parts.length ? `${name} prompt written in ${took} from your words and:` : check ? `${name} prompt written in ${took} from your words.` : `${name} prompt written in ${took} from your words. Nothing related was found here.` }),
     ...b.parts.map((part) => button(`${part.label} ×`, () => dropPromptPart(part), "Take this part out of the prompt")),
     ...(check ? [check] : []),
     button("Undo", undoBuiltPrompt, "Put back what was in the box before the prompt was written"));
 }
-/** The model's answer about what the words found: the parts it kept join the prompt at its end, if the box still holds that prompt. */
 function applyPromptChecked(c) {
-  paintPromptNote(); // forgets a prompt the box no longer holds
+  paintPromptNote();
   const b = builtPrompt;
   if (!b || !b.checking || b.checking.token !== c.token) return;
   const parts = (Array.isArray(c.parts) ? c.parts : []).filter((p) => p && typeof p.text === "string" && typeof p.label === "string");
   b.checked = { by: b.checking.by, ms: Number(c.ms) || 0, failed: typeof c.failed === "string" ? c.failed : "", kept: parts.length };
   b.checking = undefined;
   if (parts.length) {
-    const first = !b.parts.length; // then the background's sentence is not in the box yet
+    const first = !b.parts.length;
     b.parts.push(...parts);
-    setPromptText([promptBox.value.trimEnd(), ...(first ? [b.intro] : []), ...parts.map((p) => p.text)].join("\n\n"));
+    setPromptText([promptBox.value, ...(first ? [b.intro] : []), ...parts.map((p) => p.text)].join("\n\n"));
   }
   paintPromptNote();
 }
-/** The board's answer to a prompt button: the prompt replaces the box's text. A plan being set up is left first, as Load handoff does. */
 function applyBuiltPrompt(b) {
-  openComposer();
+  if (!promptTemplateVisible(b.templateId ?? b.kind)) return;
+  if (b.requestId && (promptRequest?.requestId !== b.requestId || promptRequest.draft !== promptBox.value)) return;
+  promptRequest = undefined; openComposer();
   if (selectedPlan) { send("cancelPlan"); leavePlan(); }
   builtPrompt = { ...b, parts: Array.isArray(b.parts) ? [...b.parts] : [], ms: Number(b.ms) || 0 };
   setPromptText(b.text); promptBox.focus();
 }
 promptBox.addEventListener("input", paintPromptNote);
-const promptButtonRow = el("div", { className: "cmp-tpl", role: "group", ariaLabel: "Prompts" },
-  el("span", { textContent: "Prompts" }),
-  ...PROMPT_BUTTONS.map(([kind, name, tip]) => button(name, () => requestPrompt(kind), tip)));
-// FR-20: non-blocking headroom hint under the Account select (never blocks Add task or switches accounts).
+const promptButtonRow = withFeatureSettings("promptButtons", el("div", { className: "cmp-tpl", role: "group", ariaLabel: "Prompts" }));
+let promptButtonKey;
+function syncPromptButtons() {
+  const shown = boardControlVisible("promptButtons");
+  if (promptRequest && (!shown || !promptTemplateVisible(promptRequest.kind))) promptRequest = undefined;
+  paintPromptNote();
+  const promptTip = (t) => {
+    const d = typeof t.description === "string" ? t.description.trim() : "";
+    if (d) return d;
+    const built = builtinPromptTips.get(t.id);
+    if (built) return built;
+    const first = typeof t.prompt === "string" ? t.prompt.split(/\r\n?|\n/).map((l) => l.trim()).find(Boolean) : "";
+    return first ? (first.length > 140 ? `${first.slice(0, 139).trimEnd()}…` : first) : "";
+  };
+  const visible = !shown ? [] : state.promptTemplates ? state.promptTemplates.filter((t) => t.enabled).map((t) => [t.id, t.name, promptTip(t)]) : BUILTIN_PROMPT_BUTTONS;
+  const key = JSON.stringify(visible);
+  if (key === promptButtonKey) return;
+  promptButtonKey = key; promptButtonRow.hidden = !visible.length;
+  promptButtonRow.replaceChildren(...(visible.length ? [el("span", { textContent: "Prompts" }), ...visible.map(([id, name, tip]) => button(name, () => requestPrompt(id), tip))] : []));
+}
+
 const accountHeadroomHint = el("span", { className: "muted cmp-headroom", hidden: true });
-// FR-26 D2: one-line note under Account / Model when a saved pick is at a usage limit.
 const accountLimitNote = el("span", { className: "muted cmp-limit-note warn", role: "status", hidden: true });
 const modelLimitNote = el("span", { className: "muted cmp-limit-note warn", role: "status", hidden: true });
 function syncAccountHeadroom() {
-  if (typeof accountHeadroomFor !== "function") { accountHeadroomHint.hidden = true; return; }
-  const info = accountHeadroomFor(accountBox.value);
-  if (!info || !info.text) { accountHeadroomHint.hidden = true; return; }
+  const info = typeof accountHeadroomFor === "function" ? accountHeadroomFor(accountBox.value) : null;
+  accountHeadroomHint.hidden = !info?.text;
+  if (!info?.text) return;
   accountHeadroomHint.textContent = `Headroom: ${info.text}`;
   accountHeadroomHint.classList.toggle("warn", !!info.high);
-  accountHeadroomHint.hidden = false;
 }
 accountBox.addEventListener("change", () => {
-  syncAccountHeadroom();
-  syncDraftBlock();
+  syncAccountHeadroom(); syncDraftBlock();
   if (!accountBox.dataset.limitFallback || accountBox.value !== accountBox.dataset.limitFallback) {
-    accountLimitNote.textContent = "";
-    accountLimitNote.hidden = true;
-    delete accountBox.dataset.limitFallback;
-    delete accountBox.dataset.limitSavedWant;
+    accountLimitNote.textContent = ""; accountLimitNote.hidden = true;
+    delete accountBox.dataset.limitFallback; delete accountBox.dataset.limitSavedWant;
   }
 });
-// The context source's field keeps the asana-bar class its tests find it by.
-const accountField = field("", accountBox, accountLimitNote, accountHeadroomHint);
-const linkField = field("", asanaBox, obsidianBox, contextSourceBox);
+const accountField = withFeatureSettings("newTask", field("", accountBox, accountLimitNote, accountHeadroomHint));
+const linkField = boardControl("contextLinks", field("", asanaBox, obsidianBox, githubControls, githubHint, contextSourceBox));
 linkField.classList.add("asana-bar");
 function syncAccountColor() {
-  if (!accountBox.value) { delete accountField.dataset.provider; return; }
-  accountField.dataset.provider = providerOf(accountBox.value);
+  if (!accountBox.value) delete accountField.dataset.provider;
+  else accountField.dataset.provider = providerOf(accountBox.value);
 }
-// The Workflow box (Import plan, Run ready preparation, Run authorized ready steps, the lanes) was retired on 6 November 2026
-// (the user): Run a plan… is the one way to run a plan. Cards imported before keep Approve scope and Record result on the card.
-// The form's nodes are the ones built at load: they are arranged here once, and render only refills them in place.
-const agyOrchRow = el("div", { className: "cmp-orch", hidden: true },
-  field("Planner", agyPlannerBox),
-  field("Planner effort", agyPlannerEffortBox),
-  field("Executor", agyExecutorBox),
-  field("Executor effort", agyExecutorEffortBox));
-const agyOrchNote = el("p", { className: "muted cmp-orch-note", hidden: true });
+const agyOrchRow = withFeatureSettings("newTask", el("div", { className: "cmp-orch", hidden: true },
+  field("Planner", agyPlannerBox), field("Planner effort", agyPlannerEffortBox), field("Executor", agyExecutorBox), field("Executor effort", agyExecutorEffortBox)));
 const taskForm = el("section", { className: "form cmp" }, subtaskOf,
   el("div", { className: "cmp-box" }, el("label", { className: "vh", htmlFor: promptBox.id, textContent: "Task prompt" }), withMic(promptBox),
-    el("div", { className: "cmp-tools" }, el("span", { textContent: "Start from" }), promptRow),
-    promptButtonRow, promptNote),
-  el("div", { className: "cmp-grid" }, accountField, field("", modelBox, modelLimitNote), field("", effortBox),
-    field("", permissionBox, permissionHint), field("Profile", profileBox), linkField),
-  agyOrchRow, agyOrchNote,
-  profileNote, profileLists, draftContextNote, instructionSizeNote, refusedCreateBox,
-  el("div", { className: "cmp-opts" }, titleSplit.wrap, planSplit.wrap, cardTerminal.label, orchestrator.label),
-  el("div", { className: "cmp-help" }, newRefinement),
-  planPromptView);
-/** The composer's empty look (a dimmed Add row) follows the prompt's text. */
-function syncComposerText() {
-  taskForm.classList.toggle("has-text", !!promptBox.value.trim());
-}
-promptBox.addEventListener("input", syncComposerText);
-// Built once and never appended here: each look's mount moves it into its own host (a popover, a pane, the dock or a sheet).
-// The plan setup sits after the form and takes its place while a plan is loaded (taskForm.hidden).
-const composerBox = el("div", { className: "cmp-wrap" },
-  el("div", { className: "cmp-h" }, el("h3", { textContent: "New task" }), agentLegend(), iconButton("Close", "x", () => closeComposer())),
-  taskForm, ...(planSetup ? [planSetup.element] : []));
-syncChoices();
-syncPermissionHint();
-syncAccountColor();
-syncComposerText();
-syncInstructionWarnings();
-paintRefusedCreates();
+    el("div", { className: "cmp-tools" }, el("span", { textContent: "Start from" }), promptRow), promptButtonRow, promptNote),
+  el("div", { className: "cmp-grid" }, accountField, field("", modelBox, modelLimitNote), field("", effortBox), field("", permissionBox, permissionHint), field("Profile", profileBox), linkField),
+  agyOrchRow, profileNote, profileLists, draftContextNote, instructionSizeNote, dupWorkNote, refusedCreateBox,
+  el("div", { className: "cmp-opts" }, boardControl("autoTitle", titleSplit.wrap), boardControl("planFirst", planSplit.wrap), goalSlot, boardControl("cardTerminal", cardTerminal.label)),
+  el("div", { className: "cmp-help" }, newRefinement), planPromptView);
+const syncComposerText = () => {
+  horizonComposer.disabled = !promptBox.value.trim();
+  taskForm.classList.toggle("has-text", !horizonComposer.disabled);
+};
+promptBox.addEventListener("input", () => { syncComposerText(); clearTimeout(dupWorkTimer); dupWorkTimer = setTimeout(syncDuplicateWarning, 150); });
+const composerBox = withFeatureSettings("composer", el("div", { className: "cmp-wrap" },
+  el("div", { className: "cmp-h" }, el("h3", { textContent: "New task" }), horizonComposer, agentLegend(), iconButton("Close", "x", () => closeComposer())),
+  taskForm, ...(planSetup ? [planSetup.element] : [])));
+syncChoices(); syncPermissionHint(); syncAccountColor(); syncComposerText(); syncPromptButtons(); syncInstructionWarnings(); syncDuplicateWarning(); paintRefusedCreates();

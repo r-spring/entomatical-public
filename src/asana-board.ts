@@ -1,95 +1,75 @@
-/**
- * The VS Code side of the Asana context store (asana.ts): the token, the workspace's project, the list of its open tasks for the
- * new-task form, linking a card, the context read before a start, and the comment after Finish or Merge.
- *
- * Settings: entomatical.asana.project (a project gid, set per workspace by Entomatical: Choose Asana Project). The token comes from
- * the ASANA_PAT environment variable, else from VS Code's secret storage (Entomatical: Set Asana Token); it stays in memory.
- */
+/** VS Code side of the Asana context store (asana.ts). */
 import * as vscode from "vscode";
 import { Asana, AsanaTask, finishComment, projectGid } from "./asana";
+import { CONTEXT_REFRESH_MS, ContextSnapshotStore } from "./async-context-board";
 import type { Board, Task } from "./board";
+import { errMsg } from "./util";
 
 const SECRET = "entomatical.asana.token";
-const REFRESH_MS = 5 * 60_000;
 let secrets: vscode.SecretStorage | undefined;
 let changed: () => void = () => undefined;
 
 interface AsanaRequest { project: string; generation: number }
 export interface AsanaSelection extends AsanaRequest { choice: string }
-/** What the board's form shows: the project and its open tasks, or why they could not be read. */
 export interface AsanaSnapshot extends AsanaRequest { projectName?: string; tasks: AsanaTask[]; truncated?: boolean; error?: string }
-let generation = 0;
-let snapshot: AsanaSnapshot | undefined;
-let lastRefreshAt = 0;
-let hasBoard = false;
 
-// entomatical.asana.project is resource-scoped: read it for the board's folder, or VS Code logs a warning on every read.
+const store = new ContextSnapshotStore<AsanaSnapshot>();
 const settingsFor = () => vscode.workspace.getConfiguration("entomatical", vscode.workspace.workspaceFolders?.[0]?.uri);
 const project = () => projectGid(settingsFor().get<string>("asana.project", "") ?? "");
 const asanaActive = () => !["obsidian", "github", "none"].includes(settingsFor().get<string>("contextSource", "asana") ?? "asana");
-export const asanaSnapshot = () => snapshot && snapshot.project === project() ? snapshot : undefined;
-const isCurrent = (request: AsanaRequest) => request.generation === generation && request.project === project();
+export const asanaSnapshot = () => store.get(project());
 const staleSelection = () => new Error("The Asana selection expired. Refresh and pick again.");
-
-function currentSnapshot(request: AsanaRequest): AsanaSnapshot {
-  if (!snapshot || snapshot.project !== request.project || snapshot.generation !== request.generation || !isCurrent(request)) throw staleSelection();
-  return snapshot;
-}
-
-async function client(): Promise<Asana> {
-  const token = process.env.ASANA_PAT?.trim() || (await secrets?.get(SECRET))?.trim() || "";
-  return new Asana(token);
-}
+const selectionLive = (r: AsanaRequest) => store.isLive(r.generation, r.project, project());
+const currentSnapshot = (r: AsanaRequest) => {
+  const snap = store.snapshot;
+  if (!snap || snap.project !== r.project || !selectionLive(r)) throw staleSelection();
+  return snap;
+};
+const cardWithLink = (board: Board, task: Task, gid: string | undefined) => {
+  const cur = board.get(task.id);
+  return cur && cur.createdAt === task.createdAt && cur.asana?.gid === gid ? cur : undefined;
+};
+const client = async () => new Asana(process.env.ASANA_PAT?.trim() || (await secrets?.get(SECRET))?.trim() || "");
 
 export async function refreshAsana(): Promise<AsanaSnapshot | undefined> {
-  const gid = project();
-  const id = ++generation;
-  lastRefreshAt = Date.now();
-  if (snapshot && snapshot.project !== gid) {
-    snapshot = undefined;
-    changed();
-  }
+  const gid = project(), id = store.begin(gid);
+  if (store.snapshot && store.snapshot.project !== gid) { store.set(undefined, undefined); changed(); }
   if (!gid) return;
-  const request = { project: gid, generation: id };
+  const req = { project: gid, generation: id };
   let next: AsanaSnapshot;
   try {
     const asana = await client();
-    if (!isCurrent(request)) return;
+    if (!store.isCurrent(id, gid, project())) return;
     const [projectName, open] = await Promise.all([asana.projectName(gid), asana.openTasks(gid)]);
-    next = { ...request, projectName, tasks: open.tasks, truncated: open.truncated || undefined };
+    next = { ...req, projectName, tasks: open.tasks, truncated: open.truncated || undefined };
   } catch (e) {
-    next = { ...request, tasks: [], error: e instanceof Error ? e.message : String(e) };
+    next = { ...req, tasks: [], error: errMsg(e) };
   }
-  if (!isCurrent(request)) return;
-  snapshot = next;
+  if (!store.isCurrent(id, gid, project())) return;
+  store.set(gid, next);
   changed();
   return next;
 }
 
-export function refreshAsanaIfStale(): void {
-  if (!hasBoard || !asanaActive() || !project()) return;
-  if (!lastRefreshAt || Date.now() - lastRefreshAt >= REFRESH_MS) void refreshAsana();
-}
+export const refreshAsanaIfStale = (): void => { if (store.isStale(asanaActive(), !!project())) void refreshAsana(); };
 
 export function registerAsana(context: vscode.ExtensionContext, board: Board | undefined, onChange: () => void, isVisible: () => boolean = () => true) {
   secrets = context.secrets;
   changed = onChange;
-  hasBoard = !!board;
-  lastRefreshAt = 0;
-  const report = (p: Promise<unknown>) => p.catch((e) => vscode.window.showErrorMessage(`Entomatical: ${e instanceof Error ? e.message : String(e)}`));
-  let timer: ReturnType<typeof setInterval> | undefined;
-  if (board) {
-    timer = setInterval(() => { if (isVisible() && asanaActive()) void refreshAsana(); }, REFRESH_MS);
-    timer.unref?.();
-  }
-  context.subscriptions.push({ dispose: () => { if (timer !== undefined) clearInterval(timer); changed = () => undefined; secrets = undefined; snapshot = undefined; lastRefreshAt = 0; hasBoard = false; generation++; } },
+  store.hasBoard = !!board;
+  store.lastRefreshAt = 0;
+  const report = (p: Promise<unknown>) => p.catch((e) => vscode.window.showErrorMessage(`Entomatical: ${errMsg(e)}`));
+  const timer = board ? setInterval(() => { if (isVisible() && asanaActive()) void refreshAsana(); }, CONTEXT_REFRESH_MS) : undefined;
+  timer?.unref?.();
+  context.subscriptions.push(
+    { dispose: () => { if (timer !== undefined) clearInterval(timer); changed = () => undefined; secrets = undefined; store.reset(); } },
     vscode.workspace.onDidChangeConfiguration((e) => {
-      if (!board) return;
-      if (e.affectsConfiguration("entomatical.asana") || (e.affectsConfiguration("entomatical.contextSource") && asanaActive())) void refreshAsana();
+      if (board && (e.affectsConfiguration("entomatical.asana") || (e.affectsConfiguration("entomatical.contextSource") && asanaActive()))) void refreshAsana();
     }),
     vscode.commands.registerCommand("entomatical.asanaToken", () => report(setToken())),
     vscode.commands.registerCommand("entomatical.asanaProject", () => report(chooseProject())),
-    vscode.commands.registerCommand("entomatical.asanaRefresh", () => report(refreshAsana())));
+    vscode.commands.registerCommand("entomatical.asanaRefresh", () => report(refreshAsana())),
+  );
   if (board) {
     const before = board.beforeStart;
     board.beforeStart = async (task) => {
@@ -103,22 +83,22 @@ export function registerAsana(context: vscode.ExtensionContext, board: Board | u
         if (!cardWithLink(board, task, gid)) return;
         const text = await asana.context(gid);
         if (cardWithLink(board, task, gid)) board.startContext.set(task.id, text);
-      }
-      catch (e) { void vscode.window.showWarningMessage(`Entomatical: "${task.title}" starts without its Asana context. ${e instanceof Error ? e.message : String(e)}`); }
+      } catch (e) { void vscode.window.showWarningMessage(`Entomatical: "${task.title}" starts without its Asana context. ${errMsg(e)}`); }
     };
     if (isVisible() && asanaActive()) void refreshAsana();
   }
 }
 
 async function setToken() {
-  const value = await vscode.window.showInputBox({ title: "Asana personal access token", password: true, ignoreFocusOut: true,
-    prompt: process.env.ASANA_PAT ? "ASANA_PAT is set and is used first. A token saved here is used only when ASANA_PAT is empty." : "Saved in VS Code's secret storage. Leave empty to remove it." });
+  const value = await vscode.window.showInputBox({
+    title: "Asana personal access token", password: true, ignoreFocusOut: true,
+    prompt: process.env.ASANA_PAT ? "ASANA_PAT is set and is used first. A token saved here is used only when ASANA_PAT is empty." : "Saved in VS Code's secret storage. Leave empty to remove it.",
+  });
   if (value === undefined) return;
   if (value.trim()) await secrets!.store(SECRET, value.trim()); else await secrets!.delete(SECRET);
   await refreshAsana();
 }
 
-/** Two steps: an Asana workspace, then one of its projects. Escape on the project list goes back to the workspaces. */
 async function chooseProject() {
   const asana = await client();
   const reading = <T>(title: string, run: () => Promise<T>) => vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title }, run);
@@ -143,15 +123,8 @@ async function chooseProject() {
   await refreshAsana();
 }
 
-function cardWithLink(board: Board, task: Task, gid: string | undefined): Task | undefined {
-  const current = board.get(task.id);
-  return current && current.createdAt === task.createdAt && current.asana?.gid === gid ? current : undefined;
-}
-
-/** Links a card to the chosen Asana task: "new" creates one in the project from the card's title and prompt. */
 export async function linkAsana(board: Board, task: Task, selection: AsanaSelection): Promise<void> {
-  const { choice, project: gid } = selection;
-  const shown = currentSnapshot(selection), previous = task.asana?.gid;
+  const { choice, project: gid } = selection, shown = currentSnapshot(selection), previous = task.asana?.gid;
   if (choice === "new") {
     const asana = await client();
     currentSnapshot(selection);
@@ -159,7 +132,7 @@ export async function linkAsana(board: Board, task: Task, selection: AsanaSelect
     if (!cardWithLink(board, task, previous)) throw new Error("The card's Asana link changed. Open Asana task again.");
     const link = await asana.create(gid, task.title, task.prompt);
     const current = cardWithLink(board, task, previous);
-    if (!current || !isCurrent(selection)) throw new Error(`Asana created "${link.name}" (${link.gid}). The selection expired during creation. Refresh and pick the task again.`);
+    if (!current || !selectionLive(selection)) throw new Error(`Asana created "${link.name}" (${link.gid}). The selection expired during creation. Refresh and pick the task again.`);
     board.mustOwn();
     board.update(current, { asana: link });
     void refreshAsana();
@@ -170,28 +143,23 @@ export async function linkAsana(board: Board, task: Task, selection: AsanaSelect
   board.update(task, { asana: { gid: found.gid, name: found.name, url: found.url } });
 }
 
-/** More → Asana task: link, change or remove a card's Asana task. */
 export async function pickAsanaLink(board: Board, task: Task): Promise<void> {
-  board.mustOwn(); // first: "New" creates the Asana task before update() could refuse
+  board.mustOwn();
   const linked = task.asana?.gid;
   if (task.asana) {
-    const options = [{ label: "$(close) Unlink", description: task.asana.name, action: "unlink" }];
-    if (project()) options.push({ label: "Change Asana task…", description: "", action: "change" });
+    const options = [{ label: "$(close) Unlink", description: task.asana.name, action: "unlink" },
+      ...(project() ? [{ label: "Change Asana task…", description: "", action: "change" }] : [])];
     const action = await vscode.window.showQuickPick(options, { title: `Asana task for "${task.title}"` });
     if (!action) return;
     board.mustOwn();
     const current = cardWithLink(board, task, linked);
     if (!current) throw new Error("The card's Asana link changed. Open Asana task again.");
     task = current;
-    if (action.action === "unlink") {
-      board.update(task, { asana: undefined });
-      board.startContext.delete(task.id);
-      return;
-    }
+    if (action.action === "unlink") { board.update(task, { asana: undefined }); board.startContext.delete(task.id); return; }
   }
   if (!project()) throw new Error("No Asana project is set. Run Entomatical: Choose Asana Project.");
   const shown = await refreshAsana();
-  if (!shown || !isCurrent(shown)) throw staleSelection();
+  if (!shown || !store.isCurrent(shown.generation, shown.project, project())) throw staleSelection();
   if (shown.error) throw new Error(shown.error);
   const items = [
     { label: "$(add) New Asana task from this card", gid: "new" },
@@ -199,7 +167,7 @@ export async function pickAsanaLink(board: Board, task: Task): Promise<void> {
   ];
   const pick = await vscode.window.showQuickPick(items, { title: `Asana task for "${task.title}"`, placeHolder: shown.projectName });
   if (!pick) return;
-  board.mustOwn(); // again: the board can move to another window while the pick is open, and "New" creates the Asana task first
+  board.mustOwn();
   const current = cardWithLink(board, task, linked);
   if (!current) throw new Error("The card's Asana link changed. Open Asana task again.");
   await linkAsana(board, current, { project: shown.project, generation: shown.generation, choice: pick.gid });
@@ -207,9 +175,8 @@ export async function pickAsanaLink(board: Board, task: Task): Promise<void> {
   if (updated.sessionId) void vscode.window.showInformationMessage(`Entomatical: linked to "${updated.asana?.name}". This session already started, so its context was not sent; Finish still adds a comment there.`);
 }
 
-/** After Finish or Merge: a comment with the session's last reply on the linked Asana task. A failure is a warning, never a stop. */
 export async function commentOnFinish(task: Task, branch: string | undefined, reply: string | undefined): Promise<void> {
   if (!task.asana) return;
   try { await (await client()).comment(task.asana.gid, finishComment(task.title, task.id, branch, reply)); }
-  catch (e) { void vscode.window.showWarningMessage(`Entomatical: "${task.title}" is finished, but its Asana comment was not added. ${e instanceof Error ? e.message : String(e)}`); }
+  catch (e) { void vscode.window.showWarningMessage(`Entomatical: "${task.title}" is finished, but its Asana comment was not added. ${errMsg(e)}`); }
 }

@@ -21,17 +21,9 @@
 // A plan file is a name ending in .plan.json, or JSON content that is an object with "v": 1 and a "steps" list.
 // Prints nothing when it has no decision; on any error it prints nothing and exits 0, so the tool runs as asked.
 const fs = require("fs");
-let _path, _spawnSync, _waitBuf;
+const { waitMs, retryFile, readStdin, parseJsonSafe } = require("./common.js");
+let _path, _spawnSync;
 const getPath = () => (_path ??= require("path"));
-const waitMs = (ms) => Atomics.wait((_waitBuf ??= new Int32Array(new SharedArrayBuffer(4))), 0, 0, ms);
-const retryFile = (fn) => {
-  for (let attempt = 1; ; attempt++) {
-    try { return fn(); } catch (e) {
-      if (attempt >= 5 || (e.code !== "EPERM" && e.code !== "EBUSY" && e.code !== "EACCES")) throw e;
-      waitMs(25 * attempt);
-    }
-  }
-};
 
 const WIN = process.platform === "win32";
 const same = (a, b) => (WIN ? a.toLowerCase() === b.toLowerCase() : a === b);
@@ -219,27 +211,6 @@ function finish(event, env = process.env, pending, commit = commitPlan) {
   return lines.length ? { systemMessage: lines.join("\n") } : undefined;
 }
 
-function readStdin(cb) {
-  const chunks = [], buf = Buffer.allocUnsafe(8192);
-  try {
-    for (;;) {
-      let n = 0;
-      try { n = fs.readSync(0, buf, 0, buf.length, null); } catch (e) { if (e && e.code === "EOF") break; throw e; }
-      if (n === 0) break;
-      chunks.push(Buffer.from(buf.subarray(0, n)));
-    }
-  } catch (e) {
-    if (e && e.code === "EAGAIN") {
-      process.stdin.on("error", () => {}).on("data", (c) => chunks.push(typeof c === "string" ? Buffer.from(c) : c))
-        .on("end", () => cb(Buffer.concat(chunks).toString("utf8")));
-      return;
-    }
-    cb("");
-    return;
-  }
-  cb(Buffer.concat(chunks).toString("utf8"));
-}
-
 if (require.main === module) {
   // Windows: Node looks for "git" in the working folder first, here the card's folder, so a git.exe left there would run.
   // With this variable in the starting process it looks in PATH only (src/program.ts).
@@ -252,7 +223,7 @@ if (require.main === module) {
       if (!hasJson) {
         if (!pending || !data.includes('"Stop"') || !fs.existsSync(pending)) return;
       }
-      const event = JSON.parse(data) ?? {};
+      const event = parseJsonSafe(data);
       const out = event.hook_event_name === "PostToolUse" ? settle(event, process.env, commitPlan, pending)
         : event.hook_event_name === "Stop" ? (pending ? finish(event, process.env, pending) : undefined) : place(event);
       if (out) process.stdout.write(JSON.stringify(out));

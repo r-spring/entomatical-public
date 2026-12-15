@@ -1,10 +1,5 @@
-/* The card: the full card of a task (the mock's detail), its header, status line and headed sections, and the blocks inside them. */
-/* The full card (card.js card()): header, status line, action row, then one column of headed sections. Its host gives it the background,
-   the padding and the width, and may set its .d-body in two columns when wide; nothing in the card is wider than the host from 180 px up. */
 .vs .d { display: flex; flex-direction: column; gap: 10px; contain: layout style; }
-/* F52 card skin on the open card: 3 px left status stripe, 2 px top provider edge, Needs you tint/title, Done muted title. */
-.vs .card { position: relative; padding: 10px 12px; border-radius: 6px; background: var(--card);
-  border: 1px solid var(--hair); border-left: 3px solid var(--c); overflow: hidden; }
+.vs .card { position: relative; padding: 10px 12px; border-radius: 6px; background: var(--card); border: 1px solid var(--hair); border-left: 3px solid var(--c); overflow: hidden; }
 .vs .card::before { content: ""; position: absolute; top: 0; left: 0; right: 0; height: 2px; background: var(--p); pointer-events: none; }
 .vs[data-mode="narrow"] .card { padding: 8px; }
 .vs .card[data-status="needs-input"] { background: color-mix(in srgb, var(--needs) 8%, var(--card)); }
@@ -15,33 +10,25 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .card::before { 
 .vs .d-head { display: flex; flex-direction: column; gap: 5px; }
 .vs .d-top { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .vs .d-title { font-size: 16px; font-weight: 600; color: var(--strong); line-height: 1.3; text-wrap: balance; }
-/* Focus's hero is the one card to look at: its title is 20 px in an editor tab (the mock's hero), 16 px in the side bar. */
 .vs[data-look="focus"][data-mode="wide"] .hero .d-title { font-size: 18px; }
 .vs .d-meta { display: flex; flex-wrap: wrap; gap: 4px 6px; align-items: center; }
-/* The full agent line ("Claude · model · effort · account") wraps rather than widening a narrow host. */
 .vs .d-meta .agent-tag { white-space: normal; }
 .vs .d > .ln { margin: 0; }
 .vs .d-body { display: flex; flex-direction: column; gap: 10px; }
 .vs .d-body:empty { display: none; }
 .vs .d-sec { display: flex; flex-direction: column; gap: 4px; }
 .vs .d-sec > h3 { display: flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600; color: var(--muted); }
-/* A brief card (Focus, narrow Table) folds its prompts and details under one summary. */
 .vs .more > summary { list-style: none; display: flex; align-items: center; gap: 6px; cursor: pointer; font-size: 12px; font-weight: 600; color: var(--muted); }
 .vs .more > summary::-webkit-details-marker { display: none; }
 .vs .more[open] > summary .ic { transform: rotate(90deg); }
 .vs .more > .d-body { margin-top: 8px; }
-/* The latest reply, in the mock's quote look. */
 .vs .quote { padding: 8px 10px; border-radius: 4px; background: var(--sec); color: var(--strong); overflow-wrap: anywhere; }
-body.vscode-high-contrast .vs .quote, body.vscode-high-contrast-light .vs .quote { border: 1px solid var(--hair); }
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .quote { border: 1px solid var(--hair); }
 
-/* The action row: a long label wraps inside its button instead of pushing the row past a narrow host. When the row wraps, More stays
-   at the right edge of the last line, where it sits on a wide card. */
-.vs .card .acts .b, .vs .card .acts .split { max-width: 100%; }
+.vs .card .acts :is(.b, .split) { max-width: 100%; }
 .vs .card .acts .b { height: auto; min-height: 24px; white-space: normal; }
 .vs .card .acts > :last-child { margin-left: auto; }
 
-/* Today's blocks inside the card, in the card's own pieces: fields and selects 24 px high on the input colours, buttons in the shape of
-   the secondary button (the primary colour for .primary), rows 8 px apart, code in the editor font on the code colour. */
 .vs .card .d-body :is(input:not([type="checkbox"]), select, textarea), .vs .card .acts select { box-sizing: border-box; margin: 0;
   border: 1px solid var(--inb); border-radius: 4px; background: var(--input); color: var(--fg); font: inherit; font-size: 13px; }
 .vs .card .d-body :is(input:not([type="checkbox"]), select), .vs .card .acts select { height: 24px; min-height: 24px; padding: 0 6px; }
@@ -54,47 +41,35 @@ body.vscode-high-contrast .vs .quote, body.vscode-high-contrast-light .vs .quote
 .vs .card .d-body button:not(.b, .tt, .k-open, .grp-btn, .link, .lnk, .card-terminal *):enabled:hover { background: color-mix(in srgb, var(--fg) 8%, var(--sec)); }
 .vs .card .d-body button.primary:not(.b, .card-terminal *) { border-color: transparent; background: var(--btn); color: var(--btn-fg); }
 .vs .card .d-body button.primary:not(.b, .card-terminal *):enabled:hover { background: var(--btn-hover); }
-body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .card .d-body button:not(.b, .tt, .k-open, .grp-btn, .link, .lnk, .card-terminal *) {
-  border-color: var(--vscode-contrastBorder); }
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .card .d-body button:not(.b, .tt, .k-open, .grp-btn, .link, .lnk, .card-terminal *) { border-color: var(--vscode-contrastBorder); }
 .vs .card .d-body .toggle { min-height: 24px; border-radius: 4px; }
 .vs .card .d-body .row { gap: 8px; }
-.vs .card pre { margin: 4px 0 0; padding: 8px 10px; border-radius: 4px; background: var(--code); color: var(--fg); font-family: var(--font-mono);
-  font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
-/* A label and its field: the words beside a select or a number (the number at the row's end), above a text box. */
+.vs .card pre { margin: 4px 0 0; padding: 8px 10px; border-radius: 4px; background: var(--code); color: var(--fg); font-family: var(--font-mono); font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .vs .card .d-body label:has(> select, > input[type="number"]) { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); }
 .vs .card .d-body label > input[type="number"] { width: 88px; flex: none; margin-left: auto; }
 .vs .card .d-body label:has(> textarea) { display: flex; flex-direction: column; gap: 4px; }
 .vs .card .d-body details > label, .vs .card .rules > :not(summary) { margin-top: 8px; }
-/* The run section's cards: one bordered list, as the summaries' lists are. */
 .vs .card .d-sec .srows { border: 1px solid var(--hair); border-radius: 6px; overflow: hidden; }
 .vs .card .d-sec .srows > .srow { padding: 8px 10px; }
 .vs .card .d-sec .srows > .srow + .srow { border-top: 1px solid var(--hair); }
 
-/* Chips in the header: they wrap, and a chip wider than the card wraps its text. */
 .vs .card .chips { display: flex; flex-wrap: wrap; gap: 6px; }
 .vs .card .chip { max-width: 100%; height: auto; min-height: 20px; white-space: normal; }
 .vs .card .chip.verdict-done { color: var(--review); border-color: color-mix(in srgb, var(--review) 50%, transparent); }
-/* High contrast: the theme's orange chart colour is about 4.2:1 on black (F110 finding F4); the text takes the theme's own colour and the
-   border its active-border colour, so the chip still stands out. */
-body.vscode-high-contrast .chip:is(.asks, .repeating, .quiet.late, .verdict-done, .verdict-not-done, .verdict-unsure),
-body.vscode-high-contrast-light .chip:is(.asks, .repeating, .quiet.late, .verdict-done, .verdict-not-done, .verdict-unsure) { color: var(--fg); border-color: var(--vscode-contrastActiveBorder, currentColor); }
-/* A blocked profile's chip opens its reason (F110 finding F5); open, it takes the card's width. */
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .chip:is(.asks, .repeating, .quiet.late, .verdict-done, .verdict-not-done, .verdict-unsure) { color: var(--fg); border-color: var(--vscode-contrastActiveBorder, currentColor); }
 .vs .card details.chip { display: inline-block; }
 .profile-chip > summary { cursor: pointer; }
 .vs .card .profile-chip[open] { display: block; flex-basis: 100%; border-radius: 4px; padding: 2px 7px; }
 .profile-chip[open] > span { display: block; color: var(--fg); margin-top: 2px; }
 
-/* "Claude Opus 5.5 Session ID: …" in its provider's colour, orange on Claude (7 December 2026); the card's data-provider sets --p. */
 .session-label { font-size: var(--fs-small); color: var(--p, var(--muted)); }
 .vs .d-sec[data-sec="details"] > details > summary { cursor: pointer; color: var(--muted); }
 .vs .d-sec[data-sec="details"] > details[open] > summary { color: var(--fg); }
 .meta, .refinement .muted { color: var(--muted); }
 .vs .card .muted:last-child { margin-bottom: 0; }
 .cost { font-size: 0.9em; }
-/* Whether a card's work is in the main folder: one line in the 284 px sidebar; the whole reason is in the mouse-over. */
 .delivery { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .delivery.refused { color: var(--needs); }
-/* Done when and Review: a column of blocks 6 px apart; a button on its own takes its width, not the column's. */
 .completion { display: flex; flex-direction: column; gap: 6px; margin: 0; padding-left: 8px; border-left: 2px solid var(--link); overflow-wrap: anywhere; }
 .completion .muted, .completion .error { margin: 0; }
 .completion > button { align-self: flex-start; }
@@ -113,36 +88,25 @@ body.vscode-high-contrast-light .chip:is(.asks, .repeating, .quiet.late, .verdic
 .prompt { white-space: pre-wrap; overflow-wrap: anywhere; margin: var(--s1) 0; padding-left: 6px; border-left: 2px solid var(--link); }
 .readout { margin-top: 3px; color: var(--muted); white-space: pre-wrap; overflow-wrap: anywhere; }
 .waiting { margin: 0; font-size: 12px; color: var(--needs); overflow-wrap: anywhere; }
-
 .agents summary { cursor: pointer; color: var(--muted); }
 .agent { margin: var(--s1) 0; padding-left: 6px; border-left: 2px solid var(--muted); }
 .agent.working { border-left-color: var(--running); }
 .agent.done { color: var(--muted); }
 .agent-head { overflow-wrap: anywhere; }
-
 .step { margin: 0; padding-left: 8px; border-left: 2px solid var(--link); overflow-wrap: anywhere; }
 .readiness { font-size: 0.9em; }
 .readiness.dependency, .readiness.resource { color: var(--needs); }
 .readiness.blocked, .readiness.attempt { color: var(--err); }
 .readiness.closed { color: var(--muted); }
-
-/* The drawer timeline. */
 .timeline { margin-top: var(--s1); }
 .timeline div { font-family: var(--font-mono); font-size: var(--fs-small); white-space: pre-wrap; margin: 1px 0; }
-
-/* The in-card terminal takes the card's width; the sections' gap spaces it. */
 .vs .card .card-terminal { margin: 0; }
 
-/* A run on the board (F69, F71, F75, F76): the plan row and the run report. The plan row's limits sit in a grid, two or three to a
-   line on a wide card and one on a narrow one; every other block of the row takes the whole width. */
 .plan { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 200px), 1fr)); gap: 8px 16px; margin: 0; }
 .plan > * { grid-column: 1 / -1; margin: 0; }
 .plan > label:not(.toggle) { grid-column: auto; }
 .plan > .toggle { justify-self: start; }
-.plan pre { max-height: 300px; overflow-y: auto; }
-/* A fieldset is min-content wide by default, so the Governed run section was cut off in a narrow side bar (F111, W1). */
 .plan fieldset { min-inline-size: 0; }
-/* Plan first (F78): the planner's run in the card's Plan section: its lines, its questions with a box each, its answers so far. */
 .vs .card .plan-first { display: flex; flex-direction: column; gap: 6px; }
 .vs .card .plan-first > * { margin: 0; }
 .vs .card .plan-first > details > summary { cursor: pointer; color: var(--muted); }
@@ -152,19 +116,17 @@ body.vscode-high-contrast-light .chip:is(.asks, .repeating, .quiet.late, .verdic
 .vs .card .governed > legend { padding: 0 4px; font-size: 12px; font-weight: 600; color: var(--muted); }
 .vs .card .governed > .toggle { align-self: flex-start; }
 .report .readout { margin-bottom: var(--s1); }
-/* FR-04 pin toggle active state on open card header. */
 .vs .card .d-top .b.pinned { color: var(--running); background: var(--sec); }
-/* FR-05 compact review evidence box beside Merge/Finish. */
 .vs .review-ev { display: flex; flex-direction: column; gap: 6px; padding: 8px 10px; border: 1px solid var(--hair2); border-radius: 6px; background: var(--sec); }
 .vs .review-ev-h { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .vs .review-ev-h strong { font-size: 12px; color: var(--strong); }
 .vs .review-files { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; font-family: var(--font-mono); font-size: 11px; color: var(--fg); overflow-wrap: anywhere; }
-/* FR-15..FR-17 observed activity strip, category counts, context, child lanes, todos and touched files. */
+
 .vs .activity { display: flex; flex-direction: column; gap: 8px; }
 .vs .act-strip { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 2px; height: 10px; }
 .vs .act-sl { border-radius: 2px; background: var(--track); position: relative; }
 .vs .act-sl.st-unknown { background: repeating-linear-gradient(45deg, transparent, transparent 2px, var(--hair2) 2px, var(--hair2) 4px); border: 1px dotted var(--hair2); }
-.vs .act-sl.cat-read { background: var(--act-read, color-mix(in srgb, var(--running) 55%, var(--track))); } /* --act-*: F178 activityColors.* */
+.vs .act-sl.cat-read { background: var(--act-read, color-mix(in srgb, var(--running) 55%, var(--track))); }
 .vs .act-sl.cat-edit { background: var(--act-edit, var(--review)); }
 .vs .act-sl.cat-shell { background: var(--act-shell, var(--needs)); }
 .vs .act-sl.cat-test { background: var(--act-test, var(--running)); }
@@ -179,15 +141,16 @@ body.vscode-high-contrast-light .chip:is(.asks, .repeating, .quiet.late, .verdic
 .vs .act-ctx.ctx-hot { --c: var(--err); }
 .vs .act-ctx.ctx-hot .muted { color: var(--err); font-weight: 600; }
 .vs .act-ctx.ctx-hot .chip { color: var(--err); border-color: color-mix(in srgb, var(--err) 50%, transparent); }
-.vs .act-kids summary, .vs .act-files summary { cursor: pointer; font-size: 12px; color: var(--muted); }
-.vs .act-kid-list, .vs .act-todos ul, .vs .act-files ul { list-style: none; margin: 4px 0 0; padding: 0; display: flex; flex-direction: column; gap: 4px; font-size: 12px; }
-.vs .act-kid { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px; }
-.vs .act-todos li { display: flex; align-items: baseline; gap: 6px; }
+.vs :is(.act-kids, .act-files) summary { cursor: pointer; font-size: 12px; color: var(--muted); }
+.vs :is(.act-kid-list, .act-todos ul, .act-files ul) { list-style: none; margin: 4px 0 0; padding: 0; display: flex; flex-direction: column; gap: 4px; font-size: 12px; }
+.vs :is(.act-kid, .act-todos li) { display: flex; align-items: baseline; gap: 6px; }
+.vs .act-kid { flex-wrap: wrap; }
 .vs .act-todos .td-st { font-size: 11px; color: var(--muted); font-family: var(--font-mono); }
 .vs .act-todos .td-completed { color: var(--muted); text-decoration: line-through; }
 .vs .act-todos .td-in_progress .td-st { color: var(--running); }
 .vs .act-path { font-family: var(--font-mono); font-size: 11px; overflow-wrap: anywhere; }
 body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .card .d-top .b.pinned { border-color: var(--vscode-contrastActiveBorder); }
 body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .act-sl { border: 1px solid var(--vscode-contrastBorder); }
-body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .act-ctx:is(.ctx-warm, .ctx-hot) .muted,
-body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .act-ctx:is(.ctx-warm, .ctx-hot) .chip { color: var(--fg); border-color: var(--vscode-contrastActiveBorder, currentColor); }
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .act-ctx:is(.ctx-warm, .ctx-hot) :is(.muted, .chip) { color: var(--fg); border-color: var(--vscode-contrastActiveBorder, currentColor); }
+.sel-action { position: fixed; z-index: 60; padding: 2px; border-radius: 6px; background: var(--card); border: 1px solid var(--hair2); box-shadow: 0 4px 12px var(--shadow); }
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .sel-action { border-color: var(--vscode-contrastActiveBorder); }

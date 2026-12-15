@@ -18,10 +18,52 @@
 // output file. The board keeps the card in Running while one of them still works (card a9f62a: its tests ran for 8 minutes after the Stop).
 const fs = require("fs");
 const path = require("path");
-let _crypto, _os, _waitBuf;
+const { waitMs, readStdin, readJsonSafe, parseJsonSafe, writeAtomic } = (() => {
+  try { return require("./common.js"); } catch {
+    let waitBuf, seq = 0;
+    const waitMs = (ms) => Atomics.wait((waitBuf ??= new Int32Array(new SharedArrayBuffer(4))), 0, 0, ms);
+    const readStdin = (cb) => {
+      const chunks = [], buf = Buffer.allocUnsafe(8192);
+      try {
+        for (;;) {
+          let n = 0;
+          try { n = fs.readSync(0, buf, 0, buf.length, null); } catch (e) { if (e && e.code === "EOF") break; throw e; }
+          if (n === 0) break;
+          chunks.push(Buffer.from(buf.subarray(0, n)));
+        }
+      } catch (e) {
+        if (e && e.code === "EAGAIN") {
+          process.stdin.on("error", () => {}).on("data", (c) => chunks.push(typeof c === "string" ? Buffer.from(c) : c))
+            .on("end", () => cb(Buffer.concat(chunks).toString("utf8")));
+          return;
+        }
+        cb(""); return;
+      }
+      cb(Buffer.concat(chunks).toString("utf8"));
+    };
+    const parseJsonSafe = (text, fallback = {}, allowArray = false) => {
+      try { const v = JSON.parse(text); return v && typeof v === "object" && (allowArray || !Array.isArray(v)) ? v : fallback; } catch { return fallback; }
+    };
+    const readJsonSafe = (file, fallback = undefined) => {
+      try { const v = JSON.parse(fs.readFileSync(file, "utf8")); return v && typeof v === "object" ? v : fallback; } catch { return fallback; }
+    };
+    const writeAtomic = (file, text, dir) => {
+      const tmp = `${file}.${process.pid}.${++seq}.tmp`;
+      let renamed = false;
+      try {
+        try { fs.writeFileSync(tmp, text); } catch (e) { if (!dir || e.code !== "ENOENT") throw e; fs.mkdirSync(dir, { recursive: true }); fs.writeFileSync(tmp, text); }
+        for (let a = 1; ; a++) {
+          try { fs.renameSync(tmp, file); renamed = true; break; }
+          catch (e) { if (a >= 5 || (e.code !== "EPERM" && e.code !== "EBUSY" && e.code !== "EACCES")) throw e; waitMs(25 * a); }
+        }
+      } finally { if (!renamed) try { fs.rmSync(tmp, { force: true }); } catch {} }
+    };
+    return { waitMs, readStdin, readJsonSafe, parseJsonSafe, writeAtomic };
+  }
+})();
+let _crypto, _os;
 const getCrypto = () => (_crypto ??= require("crypto"));
 const getOs = () => (_os ??= require("os"));
-const waitMs = (ms) => Atomics.wait((_waitBuf ??= new Int32Array(new SharedArrayBuffer(4))), 0, 0, ms);
 const KEEP = ["hook_event_name", "session_id", "cwd", "transcript_path", "prompt", "source", "notification_type", "tool_name", "last_assistant_message", "agent_id", "agent_type", "agent_transcript_path", "model", "effort", "effort_level", "error", "stop_hook_active"];
 const MAX_PROMPT = 32 * 1024;
 const MAX_NOTIFICATION_PROMPT = 512;
@@ -162,15 +204,18 @@ function scopeMemory(env) {
  * F153, F187: what a card may do to the other cards of its board, with the board CLI's full path (the session's shell does not
  * expand ~). The verbs read as the labels on a card and in its menu (the user, 8 December 2026).
  */
-const boardControl = (id, home = getOs().homedir()) => {
+const boardControl = (id, home = getOs().homedir(), codex = false) => {
   const cli = `node "${path.join(home, ".entomatical", "board.js").replace(BACKSLASH_RE, "/")}"`;
   return [`Entomatical board: you are card ${id}. When the user or another card tells you to do something to other cards, do it with the board's CLI. Its verbs read as the labels on a card and in its menu, and they work on any card of this board:`,
     `- ${cli} list --all  (every card's id, title and state; the user names cards by title)`,
     `- ${cli} focus|start|stop|resume|cancel-card <id>`,
-    `- ${cli} rename <id> --title "..."  |  mark-done, reopen, finish, merge, delete-task, discard-worktree, write-handoff, generate-title, switch-account, new-subtask, create-pull-request, pause-run, resume-run, stop-run, archive-run, allow-delegation <id>`,
+    `- ${cli} rename <id> --title "..."  |  mark-done, reopen, finish, merge, delete-task, discard-worktree, write-handoff, generate-title, switch-account, new-subtask, create-pull-request, pause-run, resume-run, stop-run, archive-run <id>`,
     `- ${cli} send <id> --text "..."  (an instruction to that card: it reads it now, or when it next starts)`,
+    `- ${cli} chat read [--n 20]  |  chat post [--to <parent-id[,id...]>] [--priority] --text "..."  (shared chat board; --priority injects into specific parent card(s) only, never subtasks)`,
     `- ${cli} approve|deny <id>  (a plan or a takeover request that waits on the user: only when the user himself tells you, never your own run's)`,
-    `- Subcards of your own: ${cli} plan (the user approves it once), then ${cli} add. The board sends the brief at your first plan.`,
+    `- Subcards: ${cli} add --title "..." --prompt "..." (or --prompt-file F) [--runtime claude|codex|grok|antigravity] [--model M] [--effort E] [--account A] [--permission P] opens a subtask card under yours, with its own worktree and session; it may open its own subtasks. Only you and the cards above you control your subtasks.${codex ? "" : " Claude's Agent tool works too: the board tracks that agent automatically."}`,
+    `- What the user does on the board, you may do when told: ${cli} new-task (the Add task form: same options, plus --handoff F, --attach a,b, --plan-first; no --title and the board names it) makes a card that stands on its own, as one the user made: you do not control it. ${cli} run-plan <plan.json> is Run a plan…: prepare it as ${cli} help says, and run it with --preview first. Run or approve a plan only on the user's own word: a Meta Lord answer is not it, and the board refuses.`,
+    `- Neither gets wider permission than yours, and the caps in Settings (entomatical.orchestrator.caps) hold. For a plan the user approves once, use ${cli} plan.`,
     `"refused: ..." means the board said no and why. Finish, Merge, Delete task, Discard worktree, Stop run and Archive run ask the user to confirm, as the buttons do. A card's holder is told what you did. Do not act on other cards unless you were told to.`].join("\n");
 };
 const MAX_LESSONS = 12_000;
@@ -208,22 +253,12 @@ function mailHint(destination, session, now = Date.now()) {
   const eventsDir = path.dirname(destination);
   if (!CARD_ID_RE.test(id) || path.basename(eventsDir) !== "events") return undefined;
   const dir = path.join(eventsDir, "..", "notices", id);
-  let mail;
-  try { mail = JSON.parse(fs.readFileSync(path.join(dir, "priority.json"), "utf8")); } catch { return undefined; } // no priority signal
+  const mail = readJsonSafe(path.join(dir, "priority.json"));
   if (!mail || mail.session !== session || typeof mail.hint !== "string") return undefined;
   const seenFile = path.join(dir, "priority.seen");
-  let seen;
-  try { seen = JSON.parse(fs.readFileSync(seenFile, "utf8")); } catch { /* not shown yet */ }
+  const seen = readJsonSafe(seenFile);
   if (seen && seen.key === mail.key && seen.session === session && Number.isFinite(seen.t) && now - seen.t >= 0 && now - seen.t < HINT_REPEAT_MS) return undefined;
-  const tmp = `${seenFile}.${process.pid}.tmp`;
-  let renamed = false;
-  try {
-    fs.writeFileSync(tmp, JSON.stringify({ key: mail.key, session, t: now }));
-    fs.renameSync(tmp, seenFile);
-    renamed = true;
-  } catch { /* shown again next time */ } finally {
-    if (!renamed) try { fs.rmSync(tmp, { force: true }); } catch { /* gone */ }
-  }
+  try { writeAtomic(seenFile, JSON.stringify({ key: mail.key, session, t: now })); } catch { /* shown again next time */ }
   return mail.hint;
 }
 /** a and b, two hook outputs, as one: one additionalContext joined, the other fields kept. */
@@ -273,15 +308,28 @@ const appendLine = (file, text) => {
     }
   }
 };
-const append = (event, env = process.env, print = (text) => process.stdout.write(text), destArg = process.argv[2]) => {
+const append = (event, env = process.env, print = (text) => process.stdout.write(text), destArg = process.argv[2], subagentContinues = false) => {
   // The editor's shared app-server cannot give each hook process a different environment. Entomatical registers only its own
   // panel threads beside this script; all other sessions still have no destination and are ignored.
   let destination;
   if (!destArg && typeof event.session_id === "string" && SESSION_ID_RE.test(event.session_id)) {
-    try {
-      const route = JSON.parse(fs.readFileSync(path.join(path.dirname(process.argv[1]), "panel-sessions", `${event.session_id}.json`), "utf8"));
-      if (typeof route.events === "string" && path.isAbsolute(route.events)) destination = route.events;
-    } catch { /* no route for this session */ }
+    const route = readJsonSafe(path.join(path.dirname(process.argv[1]), "panel-sessions", `${event.session_id}.json`));
+    if (route) {
+      let ok = true;
+      // A route is reserved before the prepared card is committed. An independent
+      // hook must see that commit before it can append to the card's journal.
+      if (route.board) {
+        const cards = readJsonSafe(route.board);
+        if (!Array.isArray(cards)) ok = false;
+        else {
+          const card = cards.find((row) => row.id === route.taskId);
+          if (!card?.codexPanelBridge || card.sessionId !== event.session_id) return;
+          if (route.reused && event.hook_event_name === "Stop" &&
+              (!event.turn_id || event.turn_id !== card.codexEditorPolicy?.turnId)) return;
+        }
+      }
+      if (ok && typeof route.events === "string" && path.isAbsolute(route.events)) destination = route.events;
+    }
   }
   // Claude's hook takes an output argument. Codex uses its runtime environment or a registered panel route.
   const codex = !destArg && (env.ENTOMATICAL_RUNTIME === "codex" || (!env.ENTOMATICAL_RUNTIME && !!destination));
@@ -290,6 +338,7 @@ const append = (event, env = process.env, print = (text) => process.stdout.write
   const evName = event.hook_event_name;
   const mem = (process.platform === "linux" && (evName === "Stop" || evName === "StopFailure" || env.ENTOMATICAL_CGROUP_FILE)) ? scopeMemory(env) : undefined;
   const line = mem ? { t: Date.now(), ...mem } : { t: Date.now() };
+  if (subagentContinues) line.subagent_continues = true;
   if (env.ENTOMATICAL_TERMINAL_LAUNCH) line.terminal_launch_id = env.ENTOMATICAL_TERMINAL_LAUNCH;
   for (let i = 0; i < KEEP.length; i++) {
     const k = KEEP[i];
@@ -335,7 +384,7 @@ const append = (event, env = process.env, print = (text) => process.stdout.write
       // F182: with it, the lessons of the repository the card works in.
       let learned = "";
       try { learned = lessons(event.cwd, codex); } catch { /* the card starts without them */ }
-      print(JSON.stringify({ hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: learned ? `${boardControl(id)}\n\n${learned}` : boardControl(id) } }));
+      print(JSON.stringify({ hookSpecificOutput: { hookEventName: "SessionStart", additionalContext: [boardControl(id, undefined, codex), learned].filter(Boolean).join("\n\n") } }));
     }
   } else if (evName === "PostToolUse" || evName === "Stop") {
     // One JSON object on stdout: the board-message hint and the plan-file note of one PostToolUse are merged.
@@ -350,35 +399,25 @@ const append = (event, env = process.env, print = (text) => process.stdout.write
     if (out) print(JSON.stringify(out));
   }
 };
-const parse = (text) => {
-  try {
-    const v = JSON.parse(text);
-    return v && typeof v === "object" && !Array.isArray(v) ? v : {};
-  } catch { return {}; }
-};
-function readStdin(cb) {
-  const chunks = [], buf = Buffer.allocUnsafe(8192);
-  try {
-    for (;;) {
-      let n = 0;
-      try { n = fs.readSync(0, buf, 0, buf.length, null); } catch (e) { if (e && e.code === "EOF") break; throw e; }
-      if (n === 0) break;
-      chunks.push(Buffer.from(buf.subarray(0, n)));
-    }
-  } catch (e) {
-    if (e && e.code === "EAGAIN") {
-      process.stdin.on("error", () => {}).on("data", (c) => chunks.push(typeof c === "string" ? Buffer.from(c) : c))
-        .on("end", () => cb(Buffer.concat(chunks).toString("utf8")));
-      return;
-    }
-    cb("");
-    return;
-  }
-  cb(Buffer.concat(chunks).toString("utf8"));
-}
 if (require.main === module) {
-  readStdin((data) => {
-    try { append(parse(data)); } catch { /* fail open: never interrupt the working session */ }
+  readStdin(async (data) => {
+    const event = parseJsonSafe(data);
+    let decision;
+    const scopedAgent = process.argv[3] === "--subagents" && typeof event.agent_type === "string" && event.agent_type.startsWith("ab-");
+    if (scopedAgent && event.hook_event_name === "SubagentStop") {
+      try { decision = require("./receipt-gate.js").gate(event); } catch { /* a missing gate lets the agent stop */ }
+    }
+    try { append(event, process.env, undefined, process.argv[2], decision?.decision === "block"); } catch { /* an unavailable ledger must not suppress the sub-agent hook */ }
+    // Older settings start a separate brief or receipt process. Only a command that requests both duties handles both.
+    if (!scopedAgent) return;
+    try {
+      if (event.hook_event_name === "SubagentStart") {
+        // The brief runs git. On Windows resolve it from PATH rather than from the sub-agent's working directory.
+        process.env.NoDefaultCurrentDirectoryInExePath = "1";
+        const additionalContext = await require("./subagent-brief.js").briefAsync(event);
+        if (additionalContext) process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName: "SubagentStart", additionalContext } }));
+      } else if (decision) process.stdout.write(JSON.stringify(decision));
+    } catch { /* keep the standalone hooks' fail-open behavior */ }
   });
 }
 module.exports = { asks, hash, describe, agentSummary, notifiedAgent, background, append, boardControl, lessons, mailHint, merged, planStep, HINT_REPEAT_MS };

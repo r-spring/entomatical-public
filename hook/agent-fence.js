@@ -7,6 +7,7 @@
 // are not understood), so it stops a role's mistakes, not an attacker; move to a real tokenizer if a fenced role is seen getting past it.
 // PowerShell cmdlets (Remove-Item, Set-Content) are not word-matched either: in the PowerShell tool only the git rules hold.
 const fs = require("fs");
+const { readStdin, parseJsonSafe } = require("./common.js");
 let _path;
 const getPath = () => (_path ??= require("path"));
 // 8 December 2026: ab-reviewer and ab-test-gate were deleted (no reviewer or test-gate agent; AGENTS.md rules 10 and 12).
@@ -107,8 +108,15 @@ const BYPASS_SHELLS = new Set(["sh", "bash", "zsh", "dash", "ksh", "fish", "ash"
 const BYPASS_PS_REMOVE = new Set(["remove-item", "ri", "del", "erase", "rd", "rmdir"]);
 const BYPASS_READ_CMDS = new Set(["cat", "head", "tail", "less", "more", "bat", "tac", "nl", "od", "xxd", "strings", "base64", "get-content", "gc", "type"]);
 const BYPASS_SEARCH_CMDS = new Set(["grep", "rg", "sed", "awk"]);
-const BYPASS_READ_VAL_FLAGS = new Set(["-n", "-c", "--bytes", "--lines", "-tail", "-totalcount", "-head", "-encoding", "-delimiter", "-readcount", "-wait"]);
-const BYPASS_SEARCH_VAL_FLAGS = new Set(["-e", "--regexp", "-f", "--file", "-m", "--max-count", "-A", "-B", "-C", "--after-context", "--before-context", "--context", "-g", "--glob", "-t", "--type", "-F", "-v"]);
+const BYPASS_READ_VAL_FLAGS = new Set(["--bytes", "--lines", "-tail", "-totalcount", "-head", "-encoding", "-delimiter", "-readcount"]);
+const BYPASS_READ_CMD_VAL_FLAGS = {
+  head: new Set(["-n", "-c"]),
+  tail: new Set(["-n", "-c"]),
+  od: new Set(["-j", "-N", "-t", "-A", "-w"]),
+  nl: new Set(["-b", "-h", "-f", "-i", "-l", "-n", "-s", "-v", "-w"]),
+};
+const BYPASS_SEARCH_VAL_FLAGS = new Set(["-e", "--regexp", "-f", "--file", "-m", "--max-count", "-A", "-B", "-C", "--after-context", "--before-context", "--context", "-g", "--glob", "-t", "--type"]);
+const BYPASS_AWK_VAL_FLAGS = new Set(["-F", "-v"]);
 const BYPASS_PUSH_VAL_FLAGS = new Set(["-o", "--push-option", "--receive-pack", "--exec", "--repo"]);
 
 const stripOuterQuotes = (w) => w.replace(/^["']+|["']+$/g, "").trim();
@@ -271,7 +279,8 @@ function bypassHazard(command) {
         if (!afterOpts && clean.startsWith("-")) {
           const pathVal = /^-(?:Literal)?Path:(.+)$/i.exec(clean)?.[1];
           if (pathVal && isSecretReadPath(pathVal)) return `[bypass guardrail] Blocked reading secret file (${pathVal}).`;
-          if (BYPASS_READ_VAL_FLAGS.has(clean.toLowerCase())) i++;
+          const lower = clean.toLowerCase();
+          if (BYPASS_READ_VAL_FLAGS.has(lower) || BYPASS_READ_CMD_VAL_FLAGS[base]?.has(clean)) i++;
           continue;
         }
         if (clean.startsWith(">") || clean.startsWith("2>") || clean === "<") { if (clean === ">" || clean === ">>" || clean === "<") i++; continue; }
@@ -284,7 +293,7 @@ function bypassHazard(command) {
         if (!afterOpts && clean === "--") { afterOpts = true; continue; }
         if (!afterOpts && clean.startsWith("-")) {
           if (clean === "-e" || clean === "--regexp" || clean === "-f" || clean === "--file") sawExpr = true;
-          if (BYPASS_SEARCH_VAL_FLAGS.has(clean)) i++;
+          if (BYPASS_SEARCH_VAL_FLAGS.has(clean) || (base === "awk" && BYPASS_AWK_VAL_FLAGS.has(clean))) i++;
           continue;
         }
         if (clean.startsWith(">") || clean.startsWith("2>") || clean === "<") { if (clean === ">" || clean === ">>" || clean === "<") i++; continue; }
@@ -337,34 +346,13 @@ function fence(event, linked = sharedModules) {
   return undefined;
 }
 
-function readStdin(cb) {
-  const chunks = [], buf = Buffer.allocUnsafe(8192);
-  try {
-    for (;;) {
-      let n = 0;
-      try { n = fs.readSync(0, buf, 0, buf.length, null); } catch (e) { if (e && e.code === "EOF") break; throw e; }
-      if (n === 0) break;
-      chunks.push(Buffer.from(buf.subarray(0, n)));
-    }
-  } catch (e) {
-    if (e && e.code === "EAGAIN") {
-      process.stdin.on("error", () => {}).on("data", (c) => chunks.push(typeof c === "string" ? Buffer.from(c) : c))
-        .on("end", () => cb(Buffer.concat(chunks).toString("utf8")));
-      return;
-    }
-    cb("");
-    return;
-  }
-  cb(Buffer.concat(chunks).toString("utf8"));
-}
-
 if (require.main === module) {
   readStdin((data) => {
     try {
       const bypassGuard = process.env.ENTOMATICAL_BYPASS_GUARD === "1";
       if (!data || (!bypassGuard && !data.includes("ab-") && !NPM_ANY_RE.test(data))) return;
       if (!data.includes('"Bash"') && !data.includes('"PowerShell"')) return;
-      const out = fence(JSON.parse(data) ?? {});
+      const out = fence(parseJsonSafe(data));
       if (out) process.stdout.write(JSON.stringify(out));
     } catch { /* fail open: the command runs as asked */ }
   });

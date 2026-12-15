@@ -8,6 +8,7 @@
 !wrapper/entomatical-claude.js
 !wrapper/entomatical-codex.js
 !wrapper/entomatical-grok.js
+!wrapper/relay-core.js
 # Ship runtime role briefs explicitly; broad negations also let internal repair reports through.
 # workflows/: the check catalogue and its guide only; archive/ holds internal plans.
 !workflows/checks.json
