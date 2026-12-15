@@ -1,0 +1,171 @@
+name: Entomatical public tests
+
+# Runs free CI on the public repository across Windows and Linux:
+# compile, Windows wrapper build, Clean-HOME CLI + extension activation smoke check,
+# VSIX packaging check (Windows), and unit tests whenever a test/ suite is present.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: entomatical-public-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    if: github.repository == 'r-spring/entomatical-public'
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+
+      - name: Install locked dependencies
+        run: npm ci
+
+      - name: Compile TypeScript
+        run: npm run build
+
+      - name: Build Windows wrapper
+        if: runner.os == 'Windows'
+        run: npm run build:wrapper
+
+      - name: Clean-HOME smoke check
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $base = Join-Path $env:RUNNER_TEMP 'clean-smoke'
+          if (Test-Path $base) { Remove-Item -Recurse -Force $base }
+          $cleanHome = Join-Path $base 'home'
+          $cleanRepo = Join-Path $base 'repo'
+          New-Item -ItemType Directory -Force -Path (Join-Path $cleanHome '.config'), (Join-Path $cleanRepo '.entomatical') | Out-Null
+
+          git -C $cleanRepo init -q -b main
+          Set-Content -Path (Join-Path $cleanRepo 'README.md') -Value 'smoke' -NoNewline
+          git -C $cleanRepo add README.md
+          git -C $cleanRepo -c user.name=Smoke -c user.email=smoke@example.invalid commit -qm 'init'
+          Set-Content -Path (Join-Path $cleanRepo '.entomatical/tasks.json') -Value '[]'
+
+          $env:SMOKE_REPO = $cleanRepo
+          $env:HOME = $cleanHome
+          $env:USERPROFILE = $cleanHome
+          $env:XDG_CONFIG_HOME = Join-Path $cleanHome '.config'
+          $env:GIT_CONFIG_GLOBAL = if ($IsWindows) { 'NUL' } else { '/dev/null' }
+          $env:GIT_CONFIG_NOSYSTEM = '1'
+          Remove-Item Env:GIT_AUTHOR_NAME, Env:GIT_AUTHOR_EMAIL -ErrorAction SilentlyContinue
+
+          node -e '
+            const assert = require("node:assert/strict");
+            const Module = require("node:module");
+            const path = require("node:path");
+            const { execFileSync } = require("node:child_process");
+            const repo = process.env.SMOKE_REPO;
+            const listOut = execFileSync("node", [path.join(process.cwd(), "tools", "board.js"), "list"], { cwd: repo, encoding: "utf8" });
+            assert.ok(typeof listOut === "string");
+            const pkg = require("./package.json");
+            const declared = new Set((pkg.contributes?.commands || []).map((c) => c.command));
+            const noop = () => {};
+            const disp = { dispose: noop };
+            const registered = new Set();
+            const conf = { get: (_k, d) => d, inspect: () => undefined, update: async () => {} };
+            const vscodeStub = {
+              ExtensionMode: { Production: 1, Development: 2, Test: 3 },
+              Uri: { file: (fsPath) => ({ scheme: "file", fsPath }), parse: (s) => ({ toString: () => s }) },
+              StatusBarAlignment: { Left: 1, Right: 2 },
+              RelativePattern: class {},
+              ThemeIcon: class {},
+              EventEmitter: class { constructor() { this.event = () => disp; } fire() {} dispose() {} },
+              extensions: { all: [], getExtension: () => undefined, onDidChange: () => disp },
+              commands: { registerCommand: (id) => { registered.add(id); return disp; }, executeCommand: async () => undefined },
+              workspace: {
+                workspaceFolders: [{ uri: { scheme: "file", fsPath: repo }, name: "clean-repo", index: 0 }],
+                workspaceFile: undefined,
+                textDocuments: [],
+                getConfiguration: () => conf,
+                onDidChangeConfiguration: () => disp,
+                onDidChangeTextDocument: () => disp,
+                onDidChangeWorkspaceFolders: () => disp,
+                createFileSystemWatcher: () => ({ ...disp, onDidCreate: noop, onDidChange: noop, onDidDelete: noop }),
+                registerTextDocumentContentProvider: () => disp,
+              },
+              window: {
+                activeTextEditor: undefined,
+                showInformationMessage: async () => undefined,
+                showWarningMessage: async () => undefined,
+                showErrorMessage: async () => undefined,
+                onDidOpenTerminal: () => disp,
+                onDidCloseTerminal: () => disp,
+                onDidChangeActiveTextEditor: () => disp,
+                onDidChangeTextEditorSelection: () => disp,
+                onDidChangeVisibleTextEditors: () => disp,
+                terminals: [],
+                createOutputChannel: () => ({ ...disp, appendLine: noop, append: noop, clear: noop, show: noop }),
+                createStatusBarItem: () => ({ ...disp, show: noop }),
+                registerWebviewViewProvider: () => disp,
+                registerWebviewPanelSerializer: () => disp,
+              },
+              env: { openExternal: async () => true },
+            };
+            const origLoad = Module._load;
+            Module._load = function (request, parent, isMain) {
+              if (request === "vscode") return vscodeStub;
+              return origLoad.call(this, request, parent, isMain);
+            };
+            Promise.resolve(require("./out/extension.js").activate({
+              subscriptions: [],
+              extensionMode: 1,
+              extensionPath: process.cwd(),
+              extension: { id: "r-spring.entomatical" },
+              globalState: { get: () => undefined, update: async () => {} },
+              workspaceState: { get: () => undefined, update: async () => {} },
+            })).then(async () => {
+              const core = ["entomatical.openBoardTab", "entomatical.task.viewTranscript", "entomatical.task.reviewDiff"].filter((id) => declared.has(id));
+              assert.ok(core.length > 0, "No core commands declared in package.json");
+              for (const id of core) {
+                assert.ok(registered.has(id), "Missing command: " + id);
+              }
+              const ext = require("./out/extension.js");
+              if (typeof ext.deactivate === "function") await ext.deactivate();
+              console.log("Clean-HOME smoke check passed:", registered.size, "commands");
+              process.exit(0);
+            }).catch((err) => { console.error(err); process.exit(1); });
+          '
+
+      - name: Package and check VSIX
+        if: runner.os == 'Windows'
+        run: node tools/package.js --skip-build
+
+      - name: Unit tests (when present)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (Test-Path 'test/run.js') {
+            git config --global user.name 'Test Fixture'
+            git config --global user.email 'fixture@localhost'
+            git config --global init.defaultBranch main
+            node test/run.js --test-reporter=tap --test-concurrency=4 'test/*.test.js'
+          } else {
+            Write-Host 'No test/ directory in this public export; skipped unit suite.'
+          }
+          if ((Test-Path 'test') -and (Get-ChildItem -Path 'test' -Filter 'test_*.py' -ErrorAction SilentlyContinue)) {
+            $t = New-Item -ItemType Directory -Force -Path (Join-Path $env:RUNNER_TEMP 'python-suite')
+            $env:TEMP = $env:TMP = $env:TMPDIR = $t.FullName
+            python -B -m unittest discover -s test -p 'test_*.py' -v
+          }
