@@ -3,7 +3,7 @@
   "displayName": "Entomatical",
   "description": "Manage Claude Code, Codex, Grok and Antigravity tasks in Git worktrees, with checks, orchestration and optional dictation.",
   "publisher": "r-spring",
-  "version": "0.15.5",
+  "version": "0.15.6",
   "license": "GPL-3.0-only",
   "repository": {
     "type": "git",
@@ -1414,7 +1414,7 @@
             "scope": "application",
             "default": true,
             "order": 11,
-            "markdownDescription": "Show the Prompts buttons (Review, Compact Code and personal prompt templates) in the new-task form. [Edit prompt templates](command:entomatical.editPromptTemplates)."
+            "markdownDescription": "Show the Prompts buttons (Review, Compact Code, Commit & Release, Run Tests and personal prompt templates) in the new-task form. [Edit prompt templates](command:entomatical.editPromptTemplates)."
           }
         }
       },

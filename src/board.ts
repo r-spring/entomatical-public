@@ -163,7 +163,7 @@ type CodexGoal = {
 type PanelActivity = { threadId: string; launchToken?: string; turnId?: string; method: string; status?: any };
 
 type TakeoverAsk = Readonly<{ id?: string; by: string; reason: string; at: string }>;
-type WorktreeAllocation = { card: Task; worktree: string; branch: string; addedBaseBranch?: boolean; state: "new" | "rollback" | "kept" | "preexisting" };
+type WorktreeAllocation = { card: Task; worktree: string; branch: string; addedBaseBranch?: boolean; addedBranchBase?: boolean; state: "new" | "rollback" | "kept" | "preexisting" };
 
 /**
  * F41: a background session the board tried to end that is still live. unread: its process was not ended by pid, because nobody
@@ -332,6 +332,8 @@ export interface Task {
   branch?: string;
   /** Main checkout branch recorded when this card's worktree was created from HEAD (Dec 4 L1). */
   baseBranch?: string;
+  /** Initial HEAD SHA recorded when this card's new task branch was created (for Meta Lord git-state proof). */
+  branchBase?: string;
   sessionId?: string;
   status: Status;
   /** Found running in the repo rather than started from the board. */
@@ -1263,7 +1265,7 @@ const ROLE_RECOVERY_HOLD = "The previous role delivery may have started before t
  * there fails silently and the card stops moving. Same approach as placeCodexHook in codex.ts. When the scripts cannot be copied
  * (none bundled, as in tests, or the folder is not writable) the bundled path is used as before.
  */
-const HOOK_SCRIPTS = ["hook.js", "common.js", "statusline.js", "subagent-brief.js", "receipt-gate.js", "agent-fence.js", "plan-folder.js"];
+const HOOK_SCRIPTS = ["hook.js", "common.js", "agy-hook.js", "statusline.js", "subagent-brief.js", "receipt-gate.js", "agent-fence.js", "plan-folder.js"];
 /** placeHookScripts' last answer per (bundled hook, folder), with the size and mtime of every script on both sides when it gave it. */
 const placedHooks = new Map<string, { sig: string; result: string }>();
 export function placeHookScripts(bundledHook: string, dir = path.join(os.homedir(), ".entomatical", "hook")): string {
@@ -1281,7 +1283,7 @@ function placeHookScriptsNow(bundledHook: string, dir: string): string {
     for (const name of HOOK_SCRIPTS) {
       const from = path.join(path.dirname(bundledHook), name);
       let data: string;
-      try { data = fs.readFileSync(from, "utf8"); } catch { if (name === "common.js") continue; return bundledHook; }
+      try { data = fs.readFileSync(from, "utf8"); } catch { if (name === "common.js" || name === "agy-hook.js") continue; return bundledHook; }
       const to = path.join(dir, name);
       if (tryOr(() => fs.readFileSync(to, "utf8"), undefined) === data) continue;
       writeAtomic(to, data); // a window running another version may read it at the same moment
@@ -4915,7 +4917,8 @@ export class Board implements vscode.Disposable {
     return { ok: true, id: task.id, into: op.pre.branch, head: op.pre.head, after, op: op.id, ...(notes.length ? { notes } : {}), ...(cleanup ? { cleanupPending: cleanup } : {}) };
   }
   private clearedWorktreePatch(task: Task, extra: Partial<Task> = {}): Partial<Task> {
-    return { transcript: this.transcriptOf(task), ...ranIn(task), worktree: undefined, branch: undefined, cleanupPending: undefined, cleanup: undefined, ...extra };
+    this.clearAgyBrief(task.id);
+    return { transcript: this.transcriptOf(task), ...ranIn(task), worktree: undefined, branch: undefined, branchBase: undefined, cleanupPending: undefined, cleanup: undefined, ...extra };
   }
   private recordCleanupPending(task: Task, sha: string, into: string, why: string) {
     this.update(task, { cleanupPending: true, cleanup: task.cleanup ?? { sha, into, at: new Date().toISOString(), why, holders: [] }, transcript: this.transcriptOf(task) });
@@ -7603,18 +7606,25 @@ export class Board implements vscode.Disposable {
     const acpBrief = this.acpLaunchBrief(task);
     return [identity, boundaries, delegation, governed, supervise, submit, inputs, acpBrief, mail].filter(Boolean).join("\n\n");
   }
+  /** True when Entomatical's Antigravity SessionStart hook (`agy-hook.js`) is registered in `~/.gemini/config/hooks.json`. */
+  agyHookReady: () => boolean = () => false;
+  private agyBriefFile(id: string): string { return path.join(this.dir, "agy-brief", `${id}.txt`); }
+  private writeAgyBrief(id: string, text: string): boolean {
+    try { writeAtomic(this.agyBriefFile(id), text); return true; } catch { return false; }
+  }
+  private clearAgyBrief(id: string): void {
+    try { fs.rmSync(this.agyBriefFile(id), { force: true }); } catch { /* absent or locked */ }
+  }
   private acpLaunchBrief(task: Task): string {
     if (!isAcp(task.provider) || task.council || task.adopted) return "";
     const cli = `node "${this.boardCli.replace(/\\/g, "/")}"`;
     const parts = [
-      "Workspace & process safety: worktrees link node_modules to the main checkout — never run `npm ci` or delete shared dependencies. Never run Stop-Process, taskkill, or kill on sibling node/claude/codex/grok/agy processes; stop other cards only through board.js.",
+      "Worktree shares node_modules (no npm ci); never kill sibling node/agent procs.",
     ];
     if (this.orchestratorEnabled()) {
-      parts.push(
-        `Board control (${task.id}): when told to inspect or control cards, use ${cli} (list --all, show <id>, focus|start|stop|resume|cancel-card <id>, add --title "..." --prompt "..." [--runtime claude|codex|grok|antigravity], send <id> --text "...", receive, chat read, chat post [--to <id>] [--priority] --text "...", finish <id>).`,
-      );
+      parts.push(`Card ${task.id}: for other cards/chat, use ${cli} help.`);
     }
-    if (!task.orchestrator && !task.openedBy && !task.planRun && !task.workflow) {
+    if (!task.orchestrator && !task.openedBy && !task.planRun && !task.workflow && this.metaLordAllowed && this.metaLordConfig().enabled) {
       parts.push(metalordQuestionMod().CARD_COMPLETION_MARKER_NOTE);
     }
     return parts.join("\n");
@@ -8184,10 +8194,13 @@ export class Board implements vscode.Disposable {
           if (this.enableWorktreePool) this.scheduleSpareWarm(1_000);
         }
       }
-      if (newBranch && task.parentId && this.get(task.parentId)?.planRun?.stepIds?.includes(task.id))
-        task.planStartRevision = await gitMod().readHeadSha(worktree);
-      this.worktreeAllocations.set(task, { card: task, worktree, branch, ...(baseBranch ? { addedBaseBranch: true } : {}), state: newBranch ? "new" : "preexisting" });
-      const basePatch = baseBranch ? { baseBranch } : {};
+      const isPlanStep = !!(newBranch && task.parentId && this.get(task.parentId)?.planRun?.stepIds?.includes(task.id));
+      const branchBase = newBranch
+        ? (isPlanStep ? await gitMod().readHeadSha(worktree) : await gitMod().readHeadSha(worktree).catch(() => undefined))
+        : undefined;
+      if (isPlanStep && branchBase) task.planStartRevision = branchBase;
+      this.worktreeAllocations.set(task, { card: task, worktree, branch, ...(baseBranch ? { addedBaseBranch: true } : {}), ...(branchBase ? { addedBranchBase: true } : {}), state: newBranch ? "new" : "preexisting" });
+      const basePatch = { ...(baseBranch ? { baseBranch } : {}), ...(branchBase ? { branchBase } : {}) };
       const reopenedPatch = !forChild && (task.merged || task.discarded)
         ? { merged: undefined, discarded: undefined, delivery: undefined, deliveryTurns: undefined }
         : {};
@@ -8391,7 +8404,7 @@ export class Board implements vscode.Disposable {
     const branchExists = keepOpts?.keepBranch ? fs.existsSync(made.worktree) : await gitMod().hasBranch(this.repo, made.branch).catch(() => true);
     if (branchExists || !this.isOwner() || this.get(t.id) !== t || this.worktreeAllocations.get(t) !== made || t.worktree !== made.worktree || t.branch !== made.branch) return;
     this.worktreeAllocations.delete(t);
-    const revert = { worktree: undefined, branch: undefined, ...(made.addedBaseBranch ? { baseBranch: undefined } : {}) };
+    const revert = { worktree: undefined, branch: undefined, ...(made.addedBaseBranch ? { baseBranch: undefined } : {}), ...(made.addedBranchBase ? { branchBase: undefined } : {}) };
     if (t === task) this.update(t, revert);
     else { Object.assign(t, revert); this.save(); }
   }
@@ -12504,22 +12517,25 @@ export class Board implements vscode.Disposable {
     if (this.get(task.id) !== task || task.provider !== provider || task.configDir !== configDir || this.live().includes(task.id)) throw new Error("The card changed while its terminal was starting.");
     // RT-13: validate the composed terminal prompt and CLI arguments before creating a worktree or mutating task state.
     const permission = (unattendedCard ? this.managedPermission(task) : task.permission) || acpMod().PROVIDER_DEFAULT_PERMISSION;
-    const choices = { model, effort: task.effort, permission, ...(task.agyOrchestrator ? { agyOrchestrator: task.agyOrchestrator } : {}) };
     const followUp = followUpPrompt?.trim();
     const hasRunContext = !!(task.orchestrator || task.openedBy || this.childrenOf(task.id).length || this.pendingNotices.get(task.id)?.size);
     const metaLordMarkerBrief = !hasRunContext && !managed && !task.council && !task.adopted && !task.planRun && !task.workflow
       && this.metaLordAllowed && this.metaLordConfig().enabled ? metalordQuestionMod().CARD_COMPLETION_MARKER_NOTE : "";
     const brief = !hasRunContext && managed ? this.acpLaunchBrief(task) : metaLordMarkerBrief;
-    const rawBasePrompt = () => {
+    const preUsedBase = !reopens && (!followUp || !resume);
+    const preAgyHookBrief = provider === "antigravity" && preUsedBase && !!brief && this.agyHookReady();
+    const preGrokRulesBrief = provider === "grok" && preUsedBase && !!brief;
+    const choices = { model, effort: task.effort, permission, ...(task.agyOrchestrator ? { agyOrchestrator: task.agyOrchestrator } : {}), ...(preGrokRulesBrief ? { rules: brief } : {}) };
+    const rawBasePrompt = (inlineBrief: boolean) => {
       const p = this.promptFor(task);
-      return brief ? `${brief}\n\n${p}` : p;
+      return inlineBrief && brief ? `${brief}\n\n${p}` : p;
     };
-    const composePrompt = (isReopen: boolean) => {
+    const composePrompt = (isReopen: boolean, inlineBrief: boolean) => {
       if (isReopen) return followUp ? `${followUp}\n\n${cardTerminalTurnNote(this.boardCli)}` : "";
-      const body = followUp ? (resume ? followUp : `${rawBasePrompt()}\n\n${followUp}`) : rawBasePrompt();
+      const body = followUp ? (resume ? followUp : `${rawBasePrompt(inlineBrief)}\n\n${followUp}`) : rawBasePrompt(inlineBrief);
       return `${resume ? `${CARD_TERMINAL_RESUME_NOTE}\n\n` : ""}${body}\n\n${cardTerminalTurnNote(this.boardCli)}`;
     };
-    const preflightPrompt = composePrompt(reopens);
+    const preflightPrompt = composePrompt(reopens, !(preAgyHookBrief || preGrokRulesBrief));
     if (!reopens && (!preflightPrompt.trim() || preflightPrompt.includes("\0"))) throw new Error("The initial terminal prompt must not be empty or contain NUL.");
     {
       const preFile = acpMod().acpBinary(provider);
@@ -12534,7 +12550,10 @@ export class Board implements vscode.Disposable {
     if (task.model !== requested) throw new Error("The model changed while preparing the launch.");
     const reopen = provider === "antigravity" ? this.agyReopen(task, resume) : undefined;
     const usedBase = !reopen && (!followUp || !resume);
-    const prompt = composePrompt(!!reopen);
+    const agyHookBrief = provider === "antigravity" && usedBase && !!brief && this.agyHookReady() && this.writeAgyBrief(task.id, brief);
+    const grokRulesBrief = provider === "grok" && usedBase && !!brief;
+    const launchChoices = { model, effort: task.effort, permission, ...(task.agyOrchestrator ? { agyOrchestrator: task.agyOrchestrator } : {}), ...(grokRulesBrief ? { rules: brief } : {}) };
+    const prompt = composePrompt(!!reopen, !(agyHookBrief || grokRulesBrief));
     const env = this.taskEnv(task);
     const blankOpToken = Object.fromEntries(Object.keys(process.env).filter((k) => k.toUpperCase() === OPERATOR_TOKEN_ENV).map((k) => [k, ""]));
     const log = provider === "antigravity" && !reopen ? path.join(env.TMPDIR, `agy-${Date.now().toString(36)}.log`) : undefined;
@@ -12568,17 +12587,20 @@ export class Board implements vscode.Disposable {
           + (prompt ? JSON.stringify({ t: now, hook_event_name: "UserPromptSubmit", source: "card-terminal", prompt }) + "\n" : ""));
       } catch { /* no events folder */ }
     };
-    const request = { id: task.id, provider, cwd: task.worktree!, configDir, prompt, env: { ...blankOpToken, ...env }, extraArgs, ...choices };
+    const request = { id: task.id, provider, cwd: task.worktree!, configDir, prompt, env: { ...blankOpToken, ...env }, extraArgs, ...launchChoices };
     beforeSend?.(prompt);
     if (native) {
       const file = acpMod().acpBinary("antigravity");
-      const args = [...acpMod().antigravityArgs(choices), ...extraArgs, ...(prompt ? [`--prompt-interactive=${prompt}`] : [])];
-      if (!cardTerminalMod().argvFits(file, args)) throw new Error("The initial terminal prompt is too long for this system's command line (Windows: 32,767 characters in all; Linux: 128 KiB).");
-      const term = agyTerminalMod().launchAgyTerminal({ ...request, env: { ...env, ...(stripOperatorTokenTerminal() as unknown as Record<string, string>) }, name: terminalName(task), file, args, preserveFocus: preserveFocus || this.shouldPreserveFocus() });
+      const args = [...acpMod().antigravityArgs(launchChoices), ...extraArgs, ...(prompt ? [`--prompt-interactive=${prompt}`] : [])];
+      if (!cardTerminalMod().argvFits(file, args)) { if (agyHookBrief) this.clearAgyBrief(task.id); throw new Error("The initial terminal prompt is too long for this system's command line (Windows: 32,767 characters in all; Linux: 128 KiB)."); }
+      let term: vscode.Terminal;
+      try { term = agyTerminalMod().launchAgyTerminal({ ...request, env: { ...env, ...(stripOperatorTokenTerminal() as unknown as Record<string, string>) }, name: terminalName(task), file, args, preserveFocus: preserveFocus || this.shouldPreserveFocus() }); }
+      catch (e) { if (agyHookBrief) this.clearAgyBrief(task.id); throw e; }
       this.terminals.set(task.id, term);
       try {
         this.update(task, { ...record, vscodeTerminal: true, cliEditorTab: undefined });
       } catch (error) {
+        if (agyHookBrief) this.clearAgyBrief(task.id);
         if (this.terminals.get(task.id) === term) this.terminals.delete(task.id);
         term.dispose();
         throw error;
@@ -12588,7 +12610,9 @@ export class Board implements vscode.Disposable {
       if (resume && !reopen) this.agyNotReopened(task);
       return;
     }
-    const session = this.cardTerminals.start(request);
+    let session: ReturnType<Board["cardTerminals"]["start"]>;
+    try { session = this.cardTerminals.start(request); }
+    catch (e) { if (agyHookBrief) this.clearAgyBrief(task.id); throw e; }
     let tab: vscode.Terminal | undefined;
     try {
       if (terminalPanel) {
@@ -12694,8 +12718,11 @@ export class Board implements vscode.Disposable {
     let conversation: string | undefined;
     const hasRunContext = !!(task.orchestrator || task.openedBy || this.childrenOf(task.id).length || this.pendingNotices.get(task.id)?.size);
     const brief = !hasRunContext ? this.acpLaunchBrief(task) : "", basePrompt = this.promptFor(task);
-    try { conversation = await panel.start(task.worktree!, brief ? `${brief}\n\n${basePrompt}` : basePrompt, task.title, this.repo, task.model, task.effort, task.agyOrchestrator); }
-    catch (e) { throw new Error(`${errMsg(e)} To run it in its own terminal instead, add the task again with Card terminal ticked.`); }
+    const agyHookBrief = provider === "antigravity" && !!brief && this.agyHookReady() && this.writeAgyBrief(task.id, brief);
+    const grokRelayBrief = provider === "grok" && !!brief;
+    const sentPrompt = agyHookBrief || grokRelayBrief || !brief ? basePrompt : `${brief}\n\n${basePrompt}`;
+    try { conversation = await panel.start(task.worktree!, sentPrompt, task.title, this.repo, task.model, task.effort, task.agyOrchestrator, grokRelayBrief ? brief : undefined); }
+    catch (e) { if (agyHookBrief) this.clearAgyBrief(task.id); throw new Error(`${errMsg(e)} To run it in its own terminal instead, add the task again with Card terminal ticked.`); }
     try {
       this.update(task, { providerPanel: { extension: panel.extension, name: panel.name, ...(conversation ? { conversation } : {}), ...(panel.drives ? { drives: true } : {}) },
         status: "running", interrupted: undefined, held: undefined, controller: undefined, takenOver: undefined });
@@ -16498,19 +16525,26 @@ Done when: ${t.completion?.doneWhen ?? "the listed acceptance checks pass"}`;
     return undefined;
   }
 
-  /** Explicit standalone `[CARD:READY]` / `[CARD:NEEDS_YOU]` / `[CARD:BLOCKED]` marker from the settled turn, across all providers. */
-  metaLordCardMarker(task: Task): import("./metalord-question").CardMarker | undefined {
+  /** Reads settled-turn metadata from whichever provider owns `task` (Codex, Antigravity, Grok, Claude, or Stop hook). */
+  private readSettledTurnMeta<T>(
+    task: Task,
+    pick: {
+      codex: (r: import("./codex").Rollout) => T | undefined;
+      agy: (t: import("./agyStore").AgyTurnOutput) => T | undefined;
+      claude: (file: string) => T | undefined;
+      reply: (text: string) => T | undefined;
+    },
+  ): T | undefined {
     if (task.status !== "review" || task.metaLordReopenedAt || task.interrupted || task.launchError || task.waitsForReset || task.cancelled
       || task.takeoverAsk || (task.plan?.preview && !task.approved)) return undefined;
     if (task.provider === "antigravity" && this.isAgyActivelyRunning?.(task)) return undefined;
-    const { cardCompletionMarker } = metalordQuestionMod();
     const summary = this.cardSummary(task);
     const end = summary.tailMainEvents.findLast(e => eventStatus(e) !== undefined);
     if (end && ["StopFailure", "Interrupt"].includes(end.hook_event_name ?? "")) return undefined;
     if (task.provider === "codex") {
       const file = this.transcriptOf(task);
       const rollout = file ? codexMod().readRollout(file) : undefined;
-      if (rollout?.turn) return rollout.done ? rollout.cardMarker : undefined;
+      if (rollout?.turn) return rollout.done ? pick.codex(rollout) : undefined;
     }
     if (task.provider === "antigravity") {
       const ref = typeof this.agyConversationOf === "function" ? this.agyConversationOf(task) : undefined;
@@ -16518,26 +16552,48 @@ Done when: ${t.completion?.doneWhen ?? "the listed acceptance checks pass"}`;
         const store = agyStoreMod();
         if (store.agyConversationRunning(ref.store, ref.conv, this.agyHome)) return undefined;
         const turn = store.agySinceLastPrompt(ref.store, ref.conv, this.agyHome);
-        if (turn) return !turn.waiting && !turn.errors.length ? turn.cardMarker : undefined;
+        if (turn) return !turn.waiting && !turn.errors.length ? pick.agy(turn) : undefined;
       }
     }
     if (!task.provider && this.outsidePrompts(task, summary.promptsBare).lastIsOutside) {
       const file = this.transcriptOf(task);
-      return file ? sessionsMod().lastAssistantMarker(file) : undefined;
+      return file ? pick.claude(file) : undefined;
     }
-    if (end?.hook_event_name === "Stop" && typeof end.last_assistant_message === "string") return cardCompletionMarker(end.last_assistant_message);
+    if (end?.hook_event_name === "Stop" && typeof end.last_assistant_message === "string") return pick.reply(end.last_assistant_message);
     if (end && eventStatus(end) !== "review") return undefined;
     if (task.provider === "grok" && task.worktree && task.configDir) {
       const acp = acpSessionsMod();
       const state = acp.grokTerminalStatus(task.configDir, task.worktree);
       if (state && (state.status !== "review" || state.interrupted)) return undefined;
-      return cardCompletionMarker(acp.grokLastAssistantMessage(task.configDir, task.worktree, process.platform, true) ?? "");
+      return pick.reply(acp.grokLastAssistantMessage(task.configDir, task.worktree, process.platform, true) ?? "");
     }
     if (!task.provider) {
       const file = this.transcriptOf(task);
-      return file ? sessionsMod().lastAssistantMarker(file) : undefined;
+      return file ? pick.claude(file) : undefined;
     }
     return undefined;
+  }
+
+  /** Explicit standalone `[CARD:READY]` / `[CARD:NEEDS_YOU]` / `[CARD:BLOCKED]` marker from the settled turn, across all providers. */
+  metaLordCardMarker(task: Task): import("./metalord-question").CardMarker | undefined {
+    const { cardCompletionMarker } = metalordQuestionMod();
+    return this.readSettledTurnMeta(task, {
+      codex: (r) => r.cardMarker,
+      agy: (t) => t.cardMarker,
+      claude: (file) => sessionsMod().lastAssistantMarker(file),
+      reply: (text) => cardCompletionMarker(text),
+    });
+  }
+
+  /** Provider-agnostic Gate 1 + Gate 2 end-state detector (read-only detail offer + clean body). */
+  metaLordDetailEndState(task: Task): import("./metalord-question").DetailEndState | undefined {
+    const { detailOnlyEndState } = metalordQuestionMod();
+    return this.readSettledTurnMeta(task, {
+      codex: (r) => r.detailEndState,
+      agy: (t) => t.detailEndState,
+      claude: (file) => sessionsMod().lastAssistantDetailEnd(file),
+      reply: (text) => detailOnlyEndState(text),
+    });
   }
 
   /** Antigravity-only completion sign-off ("Next step: Push ...?" or already-pushed summary + detail-only offer). */
@@ -16565,6 +16621,41 @@ Done when: ${t.completion?.doneWhen ?? "the listed acceptance checks pass"}`;
   /** Local target ancestry proof for already-landed Meta Lord Finish (overridable in unit tests). */
   private metaLordBranchInTarget(branch: string, target: string): Promise<boolean> {
     return finishMod().isAncestor(this.repo, branch, target);
+  }
+
+  /** True when `branch` is still at its initial `branchBase` commit (overridable in unit tests). */
+  private async metaLordBranchAtBase(branch: string, base: string): Promise<boolean> {
+    if (!this.repo) return false;
+    const head = await gitMod().git(this.repo, ["rev-parse", "--verify", `refs/heads/${branch}`]).catch(() => "");
+    return !!head && head === base;
+  }
+
+  /** Gate 3: read-only git ground truth for a detail-only end state across all providers (overridable in unit tests). */
+  private async metaLordDetailGitState(task: Task, claimsLanded: boolean): Promise<{ state: "landed" } | { state: "unpushed" } | { state: "leave"; reason: string }> {
+    if (!this.repo || !task.worktree || !task.branch) return { state: "leave", reason: "it has no repository worktree to verify" };
+    if (!fs.existsSync(path.join(task.worktree, ".git"))) return { state: "leave", reason: "its worktree folder is gone" };
+    if (this.metaLordHasVault()) return { state: "leave", reason: "its repository uses a vault, which only you can finish" };
+    let plan: import("./finish").FinishPlan;
+    try {
+      plan = await finishMod().planFinish(this.repo, task.worktree, task.branch, { ...(task.baseBranch ? { expectedTarget: task.baseBranch } : {}) });
+    } catch (e) {
+      return { state: "leave", reason: `its branch could not be verified (${errMsg(e)})` };
+    }
+    if (plan.dirty.length) return { state: "leave", reason: "its worktree has uncommitted files" };
+    const head = await gitMod().git(this.repo, ["rev-parse", "--verify", `refs/heads/${task.branch}`]).catch(() => "");
+    if (!head) return { state: "leave", reason: "its branch could not be verified" };
+    if (task.branchBase && head === task.branchBase) return { state: "leave", reason: "its branch has no new commits yet" };
+    const inLocal = await this.metaLordBranchInTarget(task.branch, plan.target);
+    const inRemote = !!plan.remote && await finishMod().landedIn(this.repo, task.branch, plan, { allowNetwork: false });
+    if (inLocal && inRemote) {
+      if (task.branchBase || claimsLanded) return { state: "landed" };
+      return { state: "leave", reason: "its branch has no unpushed commits to finish" };
+    }
+    if (plan.commits.length || (plan.remote && !inRemote && (task.branchBase ? head !== task.branchBase : !inLocal))) {
+      return { state: "unpushed" };
+    }
+    if (inLocal && !plan.remote) return { state: "leave", reason: "it has no remote target to verify the push against" };
+    return { state: "leave", reason: "its branch has no new commits yet" };
   }
 
   /** Project evidence that can actually change the worker's options. A new Stop or a reworded reply alone is not progress. */
@@ -16782,6 +16873,10 @@ Done when: ${t.completion?.doneWhen ?? "the listed acceptance checks pass"}`;
         if (plan.dirty.length) { refusedBy = "its worktree has uncommitted files"; return false; }
         if (!plan.remote) { refusedBy = "it has no remote target to verify the push against"; return false; }
         if (!state.landed) { refusedBy = "its branch is not in the remote target yet"; return false; }
+        if (latest.branchBase && await this.metaLordBranchAtBase(latest.branch!, latest.branchBase)) {
+          refusedBy = "its branch has no new commits yet";
+          return false;
+        }
         if (!(await this.metaLordBranchInTarget(latest.branch!, plan.target))) {
           refusedBy = `its commits are not in local ${plan.target} yet`;
           return false;
@@ -16814,9 +16909,10 @@ Done when: ${t.completion?.doneWhen ?? "the listed acceptance checks pass"}`;
   /**
    * F179 (experimental): ordered idle-turn rules across all providers:
    * 0. Explicit `[CARD:NEEDS_YOU]` / `[CARD:BLOCKED]` -> leave for user.
-   * 1. Safe single work offer ("Want me to X?") -> answer "Yes, please X." (never finish early).
-   * 2. Explicit `[CARD:READY]` (with no non-detail closing question) or legacy Antigravity sign-off -> serialized Finish.
-   * 3. Everything else -> leave for user (prompting Yes/No Finish on outside-card holds).
+   * 1. Safe single work offer ("Want me to X?") -> answer "Yes, please X." (read-only detail offers are held, never auto-answered).
+   * 2. Explicit `[CARD:READY]` (with no non-detail closing question) or Antigravity push-ready sign-off -> serialized Finish.
+   * 3. Detail-only end state (3-gate: read-only offer + clean body + git proof) -> auto-Finish when already landed, Yes/No Finish ask when clean commits are unpushed, leave when dirty or zero commits.
+   * 4. Everything else -> leave for user (prompting Yes/No Finish on outside-card holds).
    */
   private async answerIdleCard(id: string): Promise<void> {
     const cur = this.get(id);
@@ -16860,15 +16956,50 @@ Done when: ${t.completion?.doneWhen ?? "the listed acceptance checks pass"}`;
     }
     const readyFinish = cardMarker?.kind === "ready" && (!question || metalordQuestionMod().isDetailOnlyQuestion(question))
       ? { kind: "card-ready" as const, signal: cardMarker.signal } : undefined;
-    const finishMatch = readyFinish ?? this.metaLordFinishSignal(cur);
-    if (finishMatch) {
+    const agySignOff = readyFinish ? undefined : this.metaLordFinishSignal(cur);
+    const directFinish = readyFinish ?? (agySignOff?.kind === "push-ready" ? agySignOff : undefined);
+    if (directFinish) {
       const finishBlock = this.metaLordFinishRefusal(cur);
       if (finishBlock) {
         const note = `Left for you: ${finishBlock}`;
-        record("left", note, "inspect", note, finishMatch.signal);
+        record("left", note, "inspect", note, directFinish.signal);
         this.changed.fire();
       } else {
-        this.enqueueMetaLordFinish(cur, turn, finishMatch.signal, false, finishMatch.kind === "already-landed");
+        this.enqueueMetaLordFinish(cur, turn, directFinish.signal, false, false);
+      }
+      return;
+    }
+    const detailEnd = this.metaLordDetailEndState(cur);
+    if (detailEnd) {
+      const finishBlock = this.metaLordFinishRefusal(cur);
+      if (finishBlock) {
+        const note = `Left for you: ${finishBlock}`;
+        record("left", note, "inspect", note, detailEnd.signal);
+        this.changed.fire();
+        return;
+      }
+      if (detailEnd.claimsLanded) {
+        this.enqueueMetaLordFinish(cur, turn, detailEnd.signal, false, true);
+        return;
+      }
+      const gitState = await this.metaLordDetailGitState(cur, false);
+      const latest = this.get(id);
+      if (this.disposed || !this.owned || !this.isOwner() || !latest || latest.metaLordMuted || latest.cancelled || latest.status !== "review"
+        || this.metaLordWatchOnHold(latest) || (latest.merged && !latest.worktree) || this.completing.has(latest.id)
+        || this.metaLordFinishing?.has(latest.id) || this.isAgyActivelyRunning(latest)
+        || this.metaLordWatchTurn(latest, orchestratorMod().settleKey(this.statusOf(latest)), cfg) !== turn) return;
+      if (gitState.state === "landed") {
+        this.enqueueMetaLordFinish(latest, turn, detailEnd.signal, false, true);
+      } else if (gitState.state === "unpushed" && !this.metaLordHasVault()) {
+        const why = "it only offers optional detail and has clean commits ready to finish";
+        const note = `Left for you: ${why}`;
+        record("left", note, "inspect", note, detailEnd.signal, { turn, question: detailEnd.signal, reason: why, at: new Date().toISOString() });
+        this.changed.fire();
+      } else {
+        const reason = gitState.state === "unpushed" ? "its repository uses a vault, which only you can finish" : gitState.reason;
+        const note = `Left for you: ${reason}`;
+        record("left", note, "inspect", note, detailEnd.signal);
+        this.changed.fire();
       }
       return;
     }

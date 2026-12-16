@@ -194,10 +194,10 @@ export function antigravityPrintArgs(o: { model: string; permission?: string; ag
   return [...antigravityArgs({ model: o.model, permission: o.permission ?? "bypass", agyOrchestrator: o.agyOrchestrator }), ...(o.conversation ? [`--conversation=${o.conversation}`] : []), "--disable-slash-commands", "--output-format=stream-json", `--print=${o.prompt}`];
 }
 
-export function grokArgs(o: { model?: string; effort?: string; permission?: string }): string[] {
+export function grokArgs(o: { model?: string; effort?: string; permission?: string; rules?: string }): string[] {
   if (o.permission && !Object.hasOwn(GROK_PERMISSIONS, o.permission)) throw new Error(`Unknown permission mode ${o.permission}.`);
   if (o.effort && !/^[a-z]+$/.test(o.effort)) throw new Error(`Unknown effort level ${o.effort} for Grok.`);
-  return [...(o.model ? [`--model=${exactModel("grok", o.model)}`] : []), ...(o.effort ? [`--reasoning-effort=${o.effort}`] : []), ...(o.permission ? GROK_PERMISSIONS[o.permission] : [])];
+  return [...(o.model ? [`--model=${exactModel("grok", o.model)}`] : []), ...(o.effort ? [`--reasoning-effort=${o.effort}`] : []), ...(o.permission ? GROK_PERMISSIONS[o.permission] : []), ...(o.rules ? ["--rules", o.rules] : [])];
 }
 
 export function parseGrokModels(text: string): { ids: string[]; default?: string } {

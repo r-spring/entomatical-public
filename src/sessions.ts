@@ -7,7 +7,7 @@ import { execFile } from "child_process";
 import { promisify } from "util";
 import type { Account, Status } from "./board";
 import { findProgram, programCommand, programPath } from "./program";
-import { cardCompletionMarker, closingQuestion, type CardMarker } from "./metalord-question";
+import { cardCompletionMarker, closingQuestion, detailOnlyEndState, type CardMarker, type DetailEndState } from "./metalord-question";
 import { errMsg, readJson, renameSyncRetry, tryOr } from "./util";
 
 export interface LiveSession {
@@ -1048,15 +1048,15 @@ export function readUsage(configDir: string, dir = USAGE_DIR, key = usageKey(con
   if (legacy === key || (options?.knownDirs && new Set(options.knownDirs.filter((d) => legacyUsageKey(d) === legacy).map((d) => norm(d || DEFAULT_DIR))).size > 1)) return undefined;
   return parseUsageFile(path.join(dir, `${legacy}.json`));
 }
-const replyCache = new Map<string, { key: string; text?: string; closing?: string; marker?: CardMarker }>();
-function readLastAssistant(file: string): { key: string; text?: string; closing?: string; marker?: CardMarker } | undefined {
+const replyCache = new Map<string, { key: string; text?: string; closing?: string; marker?: CardMarker; detailEnd?: DetailEndState }>();
+function readLastAssistant(file: string): { key: string; text?: string; closing?: string; marker?: CardMarker; detailEnd?: DetailEndState } | undefined {
   const st0 = statInPass(file);
   if (!st0) { replyCache.delete(file); return undefined; }
   const key0 = `${st0.size}:${st0.mtimeMs}`, hit0 = lruGet(replyCache, file);
   if (hit0?.key === key0) return hit0;
   const tail = readTailLines(file, 256 * 1024, () => replyCache.delete(file));
   if (!tail) return undefined;
-  let reply: string | undefined, closing: string | undefined, marker: CardMarker | undefined, newerTurn = false;
+  let reply: string | undefined, closing: string | undefined, marker: CardMarker | undefined, detailEnd: DetailEndState | undefined, newerTurn = false;
   for (let i = tail.lines.length - 1; i >= 0; i--) {
     const line = tail.lines[i];
     if (!line.includes('"type":"assistant"') && !line.includes('"type":"user"')) continue;
@@ -1069,12 +1069,12 @@ function readLastAssistant(file: string): { key: string; text?: string; closing?
       if (Array.isArray(content) && content.some((p) => p.type === "tool_use")) newerTurn = true;
       if (text.trim()) {
         reply = text.trim().split("\n")[0].slice(0, 160);
-        if (!newerTurn && e.message?.stop_reason === "end_turn") { closing = closingQuestion(text); marker = cardCompletionMarker(text); }
+        if (!newerTurn && e.message?.stop_reason === "end_turn") { closing = closingQuestion(text); marker = cardCompletionMarker(text); detailEnd = detailOnlyEndState(text); }
         break;
       }
     } catch { /* partial line */ }
   }
-  const entry = { key: `${tail.size}:${tail.mtimeMs}`, text: reply, closing, marker };
+  const entry = { key: `${tail.size}:${tail.mtimeMs}`, text: reply, closing, marker, detailEnd };
   lruSet(replyCache, file, entry, REPLY_CACHE_LIMIT);
   return entry;
 }
@@ -1083,6 +1083,9 @@ export function lastAssistantText(file: string, part: "text" | "closing" = "text
 }
 export function lastAssistantMarker(file: string): CardMarker | undefined {
   return readLastAssistant(file)?.marker;
+}
+export function lastAssistantDetailEnd(file: string): DetailEndState | undefined {
+  return readLastAssistant(file)?.detailEnd;
 }
 export function transitionNote(from: Status, to: Status, adopted: boolean | undefined, error?: string): "input" | "done" | undefined {
   if (adopted) return undefined;

@@ -204,7 +204,7 @@ export class CardTerminals {
     return { ...entry.state, snapshot: entry.output.text() };
   }
 
-  start(request: { id: string; provider: AcpProvider; cwd: string; configDir?: string; prompt: string; env?: Record<string, string>; notice?: string; model?: string; effort?: string; permission?: string; agyOrchestrator?: AgyOrchestratorConfig; extraArgs?: string[] }): CardTerminalState {
+  start(request: { id: string; provider: AcpProvider; cwd: string; configDir?: string; prompt: string; env?: Record<string, string>; notice?: string; model?: string; effort?: string; permission?: string; rules?: string; agyOrchestrator?: AgyOrchestratorConfig; extraArgs?: string[] }): CardTerminalState {
     const { id, provider, cwd, configDir, prompt, env, notice } = request;
     this.check(id);
     if (this.has(id)) throw new Error("A terminal is already running on this card.");

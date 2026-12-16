@@ -4,9 +4,9 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import { normalFolder } from "./providerPanel";
-import { agyFinishMatch, cardCompletionMarker, closingQuestion, type AgyFinishSignalKind, type CardMarker } from "./metalord-question";
+import { agyFinishMatch, cardCompletionMarker, closingQuestion, detailOnlyEndState, type AgyFinishSignalKind, type CardMarker, type DetailEndState } from "./metalord-question";
 import { sqlite } from "./providerUsage";
-import { lruGet, lruSet, readTailLines, type Subagent } from "./sessions";
+import { lruGet, lruSet, readTailLines, writeFileAtomic, type Subagent } from "./sessions";
 import { readJson, tryOr } from "./util";
 
 export const AGY_HUB_STORE = "antigravity";
@@ -153,7 +153,7 @@ export function agyLogConversation(log: string): string | undefined {
 }
 
 export interface AgyTurnOutput {
-  prompt?: string; promptAt?: number; output: string; errors: string[]; waiting?: string; activity?: string; closingQuestion?: string; cardMarker?: CardMarker; finishSignal?: string; finishSignalKind?: AgyFinishSignalKind;
+  prompt?: string; promptAt?: number; output: string; errors: string[]; waiting?: string; activity?: string; closingQuestion?: string; cardMarker?: CardMarker; detailEndState?: DetailEndState; finishSignal?: string; finishSignalKind?: AgyFinishSignalKind;
 }
 
 const altStore = (s: string) => (s === AGY_HUB_STORE ? AGY_CLI_STORE : AGY_HUB_STORE);
@@ -238,10 +238,11 @@ export function agySinceLastPrompt(store: string, id: string, home?: string): Ag
       && !(Array.isArray(ending?.tool_calls) ? ending.tool_calls.length : ending?.tool_calls) ? endingText : "";
     const question = settledEnding ? closingQuestion(settledEnding) : undefined;
     const cardMarker = settledEnding ? cardCompletionMarker(settledEnding) : undefined;
+    const detailEnd = settledEnding ? detailOnlyEndState(settledEnding) : undefined;
     const finishMatch = settledEnding ? agyFinishMatch(settledEnding) : undefined;
     if (!output && !errors.length && !waiting && !activity) return undefined;
     const created = lastUser >= 0 ? entries[lastUser].created_at : undefined, promptAt = typeof created === "string" ? Date.parse(created) : NaN;
-    return { ...(prompt ? { prompt } : {}), ...(Number.isFinite(promptAt) ? { promptAt } : {}), output, errors, ...(waiting ? { waiting } : {}), ...(activity ? { activity } : {}), ...(question ? { closingQuestion: question } : {}), ...(cardMarker ? { cardMarker } : {}), ...(finishMatch ? { finishSignal: finishMatch.signal, finishSignalKind: finishMatch.kind } : {}) };
+    return { ...(prompt ? { prompt } : {}), ...(Number.isFinite(promptAt) ? { promptAt } : {}), output, errors, ...(waiting ? { waiting } : {}), ...(activity ? { activity } : {}), ...(question ? { closingQuestion: question } : {}), ...(cardMarker ? { cardMarker } : {}), ...(detailEnd ? { detailEndState: detailEnd } : {}), ...(finishMatch ? { finishSignal: finishMatch.signal, finishSignalKind: finishMatch.kind } : {}) };
   }, false);
 }
 export function agyBrainArtifacts(store: string, id: string, home?: string, cap = 20): string[] {
@@ -497,4 +498,32 @@ export function agyLastAssistantMessage(store: string, id: string, home?: string
       return undefined;
     } finally { db.close(); }
   } catch { return undefined; }
+}
+
+/**
+ * Registers Entomatical's Antigravity SessionStart hook (`agy-hook.js`) in `~/.gemini/config/hooks.json`
+ * so card launch briefs are injected as hidden system messages instead of prepended to the user's prompt.
+ * Never overwrites other hook entries or a malformed hooks.json; returns true only when installed and verified.
+ */
+export function ensureAntigravityHook(hookFile: string, geminiConfigDir = path.join(os.homedir(), ".gemini", "config")): boolean {
+  try {
+    if (!hookFile || !fs.existsSync(hookFile)) return false;
+    const hooksPath = path.join(geminiConfigDir, "hooks.json");
+    let cfg: Record<string, unknown> = {};
+    if (fs.existsSync(hooksPath)) {
+      const parsed = JSON.parse(fs.readFileSync(hooksPath, "utf8")) as unknown;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
+      cfg = parsed as Record<string, unknown>;
+    }
+    const desired = {
+      SessionStart: [
+        { type: "command", command: `node "${hookFile.replace(/\\/g, "/")}"`, timeout: 5 },
+      ],
+    };
+    if (JSON.stringify(cfg.entomatical) === JSON.stringify(desired)) return true;
+    fs.mkdirSync(geminiConfigDir, { recursive: true });
+    cfg.entomatical = desired;
+    writeFileAtomic(hooksPath, JSON.stringify(cfg, null, 2) + "\n");
+    return true;
+  } catch { return false; }
 }

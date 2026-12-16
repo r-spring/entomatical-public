@@ -34,7 +34,7 @@ export interface PanelConversation {
 
 export interface ProviderPanel {
   readonly extension: string; readonly name: string; readonly drives: boolean;
-  start(cwd: string, prompt: string, title: string, repo: string, model?: string, effort?: string, agyOrchestrator?: AgyOrchestratorConfig): Promise<string | undefined>;
+  start(cwd: string, prompt: string, title: string, repo: string, model?: string, effort?: string, agyOrchestrator?: AgyOrchestratorConfig, brief?: string): Promise<string | undefined>;
   open(conversation?: string, cwd?: string, title?: string): Promise<void>;
   send?(conversation: string, text: string, cwd?: string, model?: string, effort?: string, agyOrchestrator?: AgyOrchestratorConfig, title?: string): Promise<void>;
   stop?(conversation: string): Promise<void>; close?(conversation: string, cwd: string, timeoutMs: number): Promise<void>;
@@ -563,7 +563,7 @@ export function grokPanel(host: PanelHost, extension = GROK_EXTENSION, dir = GRO
     if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(conversation)) throw new Error("This Grok session is not open in this window; open it in the Grok panel first.");
     return path.join(dir, `${conversation}.sock`);
   };
-  const launch = async (fields: { cwd: string; prompt?: string; resume?: string }, again: string): Promise<string> => {
+  const launch = async (fields: { cwd: string; prompt?: string; brief?: string; resume?: string }, again: string): Promise<string> => {
     const queueKey = path.resolve(dir), prev = launchQueues.get(queueKey) ?? Promise.resolve();
     let release!: () => void; const gate = new Promise<void>((r) => { release = r; }), tail = prev.then(() => gate);
     launchQueues.set(queueKey, tail); await prev;
@@ -597,7 +597,7 @@ export function grokPanel(host: PanelHost, extension = GROK_EXTENSION, dir = GRO
   const ensureOpen = async (conversation: string, cwd: string) => { if (!states().has(conversation)) await launch({ cwd, resume: conversation }, "try again"); };
   return {
     extension, name: "the Grok panel", drives: true, conversations,
-    start: (cwd, prompt) => launch({ cwd, prompt }, "press Start again"),
+    start: (cwd, prompt, _title, _repo, _model, _effort, _agyOrch, brief) => launch({ cwd, prompt, ...(brief ? { brief } : {}) }, "press Start again"),
     async open(conversation, cwd) { if (conversation && cwd) await ensureOpen(conversation, cwd); await host.command("grok.open"); },
     async send(conversation, text, cwd) { if (cwd) await ensureOpen(conversation, cwd); await relayCommand(sock(conversation), { op: "prompt", text }); },
     async close(conversation, cwd, timeoutMs) {

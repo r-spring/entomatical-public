@@ -4,7 +4,7 @@ export type CardMarkerKind = "ready" | "needs-you";
 export interface CardMarker { kind: CardMarkerKind; signal: string; }
 
 export const CARD_COMPLETION_MARKER_NOTE =
-  "Completion marker: when all requested work is done with no remaining work or user decision, end your final reply with [CARD:READY] on its own last line (never emit [CARD:READY] while still offering more work like \"Want me to X?\"). If blocked or waiting on a user decision, end with [CARD:NEEDS_YOU] on its own last line.";
+  "Final reply last line: [CARD:READY] when fully done (no open offers/decisions), or [CARD:NEEDS_YOU] if waiting.";
 
 /**
  * Explicit standalone completion marker on the final non-empty line of a reply:
@@ -76,28 +76,56 @@ export function closingQuestion(reply: string): string | undefined {
 const AGY_FINISH_TAIL = /(?:^|(?<=[\n.!?。！？])[ \t]*)(next steps?\s*[:—–-]\s*push(?:\s+([^?？!;\n]{1,80}?))?\s+to\s+origin\/(?:main|master)\s*[?？]\s+want\s+(?:the\s+|more\s+|any\s+|full\s+)?details?(?:\s+([^?？]{1,160}))?[?？])$/i;
 const AGY_FINISH_REF_HOLD = /\b(?:or|force|delete|remove|reset|revert|publish|release|deploy|install)\b/i;
 const AGY_FINISH_TAIL_HOLD = /\bor\s+(?:should|shall|would|want|do|ready|can)\b/i;
-const AGY_LANDED_DETAIL = /^(want\s+(?:the\s+|more\s+|any\s+|full\s+)?details?(?:\s+(?:on|about|for)\s+([^?？!;\n]{1,160}))?[?？])$/i;
-const AGY_LANDED_TAIL_HOLD = /\bor\s+(?:should|shall|would|want|do|ready|can|may|let|cut|publish|release|deploy|push|merge|start|run|fix|revert|delete|remove|install|proceed|continue|keep|leave)\b/i;
+const DETAIL_NOUN = "(?:details?|breakdown|walkthrough|summary|explanation|rundown|deep[- ]dive|overview|full\\s+list|diff)";
+const DETAIL_NOUN_OFFER = new RegExp(`^((?:(?:do\\s+you\\s+|did\\s+you\\s+)?want|would\\s+you\\s+(?:like|want)|need)\\s+(?:(?:the|more|any|full|a|an)\\s+)?${DETAIL_NOUN}(?:\\s+(?:on|of|about|for)\\s+([^?？!;\\n]{1,160}))?[?？])$`, "i");
+const DETAIL_ANY_Q = /^(any\s+(?:other\s+)?questions?(?:\s+(?:on|about|for)\s+([^?？!;\n]{1,160}))?[?？])$/i;
+const DETAIL_LET_ME_KNOW = new RegExp(`^(let\\s+me\\s+know\\s+(?:if|whether)\\s+you(?:['’]d\\s+like|\\s+want|\\s+need)\\s+(?:(?:the|more|any|full|a|an)\\s+)?${DETAIL_NOUN}(?:\\s+(?:on|of|about|for)\\s+([^?？!;\\n]{1,160}))?[.!]?)$`, "i");
+const DETAIL_VERB_OFFER = new RegExp(`^((?:(?:do\\s+you\\s+|did\\s+you\\s+)?want\\s+me\\s+to|would\\s+you\\s+(?:like|want)\\s+me\\s+to|(?:should|shall|can|could)\\s+i)\\s+(?:explain|walk(?:\\s+you)?\\s+through|break\\s+down|elaborate\\s+on|expand\\s+on|summarize|list|show(?:\\s+you)?\\s+(?:(?:the|more|full|a)\\s+)?${DETAIL_NOUN})(?:\\s+([^?？!;\\n]{1,160}))?[?？])$`, "i");
+const DETAIL_TAIL_HOLD = /\bor\s+(?:should|shall|would|want|do|ready|can|may|let|cut|publish|release|deploy|push|merge|commit|start|run|fix|edit|write|update|create|implement|revert|reset|delete|remove|install|proceed|continue|keep|leave|open|send|post|apply|wire)\b|\b(?:and|then)\s+(?:should|shall|would|want|ready|can)\b/i;
+const DETAIL_VERB_TAIL_HOLD = /\b(?:and|then|before|after)\s+(?:also\s+)?(?:cut|publish|release|deploy|push|merge|commit|start|run|fix|edit|write|update|create|add|change|implement|refactor|revert|reset|delete|remove|install|proceed|continue|open|send|post|file|submit|apply|wire|test|build)\b|\b(?:into|to)\s+(?:a\s+file|disk|obsidian|asana|github|email)\b|\bin\s+\S+\.(?:md|txt|json|ya?ml|ts|js)\b/i;
 const AGY_LANDED_REF_CODE = /^(?:[0-9a-f]{7,40}|(?:origin\/)?(?:main|master|task\/[a-z0-9._-]+))$/i;
 const AGY_LANDED_PUSHED = /\bpushed\b[^.\n?!;]{0,80}\borigin\/(?:main|master)\b(?![^.\n?!;]*[?？])|\borigin\/(?:main|master)\b[^.\n?!;]{0,40}\b(?:updated|pushed)\b(?![^.\n?!;]*[?？])/i;
 const AGY_LANDED_DELIVERED = /\b(?:committed|merged|fast-forward(?:ed)?)\b/i;
-const AGY_LANDED_HOLD = /\b(?:unpushed|(?:not|never|did\s+not|didn['’]t|could\s+not|couldn['’]t|unable\s+to|failed\s+to|without|before|left|leave|hold(?:ing)?|held|waiting\s+to|ready\s+to|want\s+me\s+to|shall\s+i|should\s+i)\s+(?:yet\s+)?push(?:ed|ing)?|if\s+you(?:['’]d)?\s+(?:want|like|prefer)[^.\n]{0,40}\bpushed|(?:could\s+not|couldn['’]t|unable\s+to|failed\s+to|did\s+not|didn['’]t|not\s+(?:yet\s+)?|never)\s+fast-forward(?:ed|ing)?)\b/i;
-const AGY_LANDED_BODY_GATE = /^(?:confirm\b|reply\b|choose\b|pick\b|next(?:\s+step)?\s*:|blocked\s*:|action\s+(?:needed|required)\s*:|decisions?\s*:|waiting\s+(?:for|on)\s+you\b)/i;
+const DETAIL_BODY_HOLD = /\b(?:unpushed|(?:not|never|did\s+not|didn['’]t|could\s+not|couldn['’]t|unable\s+to|failed\s+to|without|before|left|leave|hold(?:ing)?|held|waiting\s+to|ready\s+to|want\s+me\s+to|shall\s+i|should\s+i)\s+(?:yet\s+)?push(?:ed|ing)?|if\s+you(?:['’]d)?\s+(?:want|like|prefer)[^.\n]{0,40}\bpushed|(?:could\s+not|couldn['’]t|unable\s+to|failed\s+to|did\s+not|didn['’]t|not\s+(?:yet\s+)?|never)\s+(?:fast-forward(?:ed|ing)?|commit(?:ted|ting)?|merg(?:e|ed|ing)|finish(?:ed|ing)?)|(?:not\s+yet\s+committed|uncommitted\s+(?:changes|files)|merge\s+conflict|tests?\s+fail(?:ed|ing)|build\s+fail(?:ed|ing)|blocked\s+(?:by|on))\b)/i;
+const DETAIL_BODY_GATE = /^(?:confirm\b|reply\b|choose\b|pick\b|next(?:\s+step)?\s*:|blocked\s*:|action\s+(?:needed|required)\s*:|decisions?\s*:|waiting\s+(?:for|on)\s+you\b|what\s+you\s+(?:must|need\s+to)\s+do\s*:)/i;
 
 export type AgyFinishSignalKind = "push-ready" | "already-landed";
 export interface AgyFinishMatch { kind: AgyFinishSignalKind; signal: string; }
+export interface DetailEndState { signal: string; claimsLanded: boolean; }
 
 const cleanLine = (line: string) => line.replace(/^[ \t]*[-*][ \t]+/, "").replace(/\*\*|__|`/g, "").replace(/[ \t]+/g, " ").trim();
 const cleanParagraph = (s: string) => s.split(/\r?\n/).map(cleanLine).filter(Boolean).join("\n");
 
-/** True when a closing question only offers optional detail ("Want the detail on X?"), not remaining work or a decision. */
-export function isDetailOnlyQuestion(question: string | undefined): boolean {
-  if (!question?.trim() || question.includes("\n")) return false;
-  const m = AGY_LANDED_DETAIL.exec(cleanLine(question));
-  return !!m && !(m[2] && AGY_LANDED_TAIL_HOLD.test(m[2]));
+function matchDetailOffer(raw: string): string | undefined {
+  if (!raw.trim() || raw.includes("\n")) return undefined;
+  const line = cleanLine(raw);
+  for (const re of [DETAIL_NOUN_OFFER, DETAIL_ANY_Q, DETAIL_LET_ME_KNOW]) {
+    const m = re.exec(line);
+    if (m) return m[2] && DETAIL_TAIL_HOLD.test(m[2]) ? undefined : m[1].replace(/\s+/g, " ").trim();
+  }
+  const vm = DETAIL_VERB_OFFER.exec(line);
+  if (vm) return vm[2] && (DETAIL_TAIL_HOLD.test(vm[2]) || DETAIL_VERB_TAIL_HOLD.test(vm[2])) ? undefined : vm[1].replace(/\s+/g, " ").trim();
+  return undefined;
 }
 
-function agyLandedFinishMatch(paragraphs: readonly string[]): AgyFinishMatch | undefined {
+/** True when a closing question only offers optional read-only detail/explanation, not remaining work or a decision. */
+export function isDetailOnlyQuestion(question: string | undefined): boolean {
+  return !!question && !!matchDetailOffer(question);
+}
+
+/**
+ * Provider-agnostic end-state detector (Gate 1 + Gate 2):
+ * - Gate 1: closing sentence is a read-only detail/explanation offer with no action clause.
+ * - Gate 2: reply body above it has no open questions, blocker/action headers, or hold/failure cues.
+ * Board pairs this with Gate 3 (git worktree + branchBase/landed ground truth).
+ */
+export function detailOnlyEndState(reply: string): DetailEndState | undefined {
+  const prose = stripReplyProse(reply);
+  if (!prose) return undefined;
+  return matchDetailEndStateParagraphs(prose.split(/\n\s*\n/).map((p) => p.trim()).filter(Boolean));
+}
+
+function matchDetailEndStateParagraphs(paragraphs: readonly string[]): DetailEndState | undefined {
   if (!paragraphs.length) return undefined;
   const last = paragraphs.at(-1)!;
   if (QUOTE_LEAD.test(last) || EXAMPLE_LEAD.test(last) || EXAMPLE_LEAD.test(paragraphs.at(-2)?.trim() ?? "")) return undefined;
@@ -109,10 +137,15 @@ function agyLandedFinishMatch(paragraphs: readonly string[]): AgyFinishMatch | u
     detailRaw = cleanLine(tailLine);
     bodyParts = [...bodyParts, rawLines.slice(0, -1).join("\n")];
   }
+  let signal = matchDetailOffer(detailRaw);
+  if (!signal) {
+    const sentences = detailRaw.split(/(?<=[.!?。！？])\s+/u).map((s) => s.trim()).filter(Boolean);
+    if (sentences.length < 2) return undefined;
+    signal = matchDetailOffer(sentences.at(-1)!);
+    if (!signal) return undefined;
+    bodyParts = [...bodyParts, sentences.slice(0, -1).join(" ")];
+  }
   if (!bodyParts.length) return undefined;
-  const dm = AGY_LANDED_DETAIL.exec(detailRaw);
-  if (!dm) return undefined;
-  if (dm[2] && AGY_LANDED_TAIL_HOLD.test(dm[2])) return undefined;
   const cleanBody = bodyParts.join("\n\n")
     .split(/\r?\n/)
     .filter((line) => !/^[ \t]*>/.test(line))
@@ -125,11 +158,16 @@ function agyLandedFinishMatch(paragraphs: readonly string[]): AgyFinishMatch | u
       .trim())
     .filter(Boolean);
   if (!cleanBody.length) return undefined;
-  if (cleanBody.some((line) => AGY_LANDED_BODY_GATE.test(line) || /[?？]$/u.test(line))) return undefined;
+  if (cleanBody.some((line) => DETAIL_BODY_GATE.test(line) || /[?？](?:\s|$)/u.test(line))) return undefined;
   const bodyText = cleanBody.join("\n");
-  if (AGY_LANDED_HOLD.test(bodyText)) return undefined;
-  if (!AGY_LANDED_PUSHED.test(bodyText) || !AGY_LANDED_DELIVERED.test(bodyText)) return undefined;
-  return { kind: "already-landed", signal: dm[1].replace(/\s+/g, " ").trim() };
+  if (DETAIL_BODY_HOLD.test(bodyText)) return undefined;
+  const claimsLanded = AGY_LANDED_PUSHED.test(bodyText) && AGY_LANDED_DELIVERED.test(bodyText);
+  return { signal, claimsLanded };
+}
+
+function agyLandedFinishMatch(paragraphs: readonly string[]): AgyFinishMatch | undefined {
+  const m = matchDetailEndStateParagraphs(paragraphs);
+  return m?.claimsLanded ? { kind: "already-landed", signal: m.signal } : undefined;
 }
 
 /**

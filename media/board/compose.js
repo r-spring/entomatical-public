@@ -123,6 +123,8 @@ const promptRow = el("div", { className: "row prompt-row" },
 const BUILTIN_PROMPT_BUTTONS = [
   ["review", "Review", "Read-only Ponytail Ultra review — hunts dead code, over-engineering, and bloat to delete."],
   ["compact", "Compact Code", "Compact and simplify code in small orchestrator-reviewed waves without changing behavior or edge cases."],
+  ["release", "Commit & Release", "Commit and push all intended changes, create a new release build, and publish it to the configured marketplaces."],
+  ["test", "Run Tests", "Find and run any tests needed for recent or untested changes that have not been run yet."],
 ];
 const builtinPromptTips = new Map(BUILTIN_PROMPT_BUTTONS.map(([id, , tip]) => [id, tip]));
 let promptRequest;
@@ -417,8 +419,8 @@ function undoBuiltPrompt() {
 }
 function paintPromptNote() {
   if (builtPrompt && (!promptTemplateVisible(builtPrompt.templateId ?? builtPrompt.kind) || !promptBox.value.includes(builtPrompt.first))) builtPrompt = undefined;
-  const b = builtPrompt, name = b && (state.promptTemplates?.find((t) => t.id === (b.templateId ?? b.kind))?.name ?? b.name), c = b?.checked;
-  const key = b ? [name, b.personal, b.ms, b.checking ? "checking" : c ? `${c.by} ${c.ms} ${c.failed}` : "", ...b.parts.map((p) => p.label)].join("\n") : "";
+  const b = builtPrompt, name = b && (state.promptTemplates?.find((t) => t.id === (b.templateId ?? b.kind))?.name ?? b.name), c = b?.checked, inserted = !!(b?.personal || b?.standalone || !b?.subject?.text?.trim());
+  const key = b ? [name, inserted, b.ms, b.checking ? "checking" : c ? `${c.by} ${c.ms} ${c.failed}` : "", ...b.parts.map((p) => p.label)].join("\n") : "";
   if (promptNote.dataset.key === key) return;
   promptNote.dataset.key = key; promptNote.hidden = !b;
   if (!b) { promptNote.replaceChildren(); return; }
@@ -427,7 +429,7 @@ function paintPromptNote() {
     : !c ? null : c.failed ? el("span", { className: "warn", title: c.failed, textContent: `${c.by} did not answer, so the parts found by words are unchecked.` })
     : el("span", { textContent: c.kept ? `Checked by ${c.by} in ${time(c.ms)}.` : `${c.by} found nothing else that bears on it (${time(c.ms)}).` });
   promptNote.replaceChildren(
-    el("span", { textContent: b.personal ? `${name} prompt inserted.` : b.parts.length ? `${name} prompt written in ${took} from your words and:` : check ? `${name} prompt written in ${took} from your words.` : `${name} prompt written in ${took} from your words. Nothing related was found here.` }),
+    el("span", { textContent: inserted ? `${name} prompt inserted.` : b.parts.length ? `${name} prompt written in ${took} from your words and:` : check ? `${name} prompt written in ${took} from your words.` : `${name} prompt written in ${took} from your words. Nothing related was found here.` }),
     ...b.parts.map((part) => button(`${part.label} ×`, () => dropPromptPart(part), "Take this part out of the prompt")),
     ...(check ? [check] : []),
     button("Undo", undoBuiltPrompt, "Put back what was in the box before the prompt was written"));

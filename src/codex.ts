@@ -9,7 +9,7 @@ import { CodexWsl, fromWsl, rememberCodexHome, toWsl, WSL_PREFIX, wslCommand, ws
 import { isTempRoot } from "./workspace";
 import { Exchange, inRepo, inside, LiveSession, lruGet, lruSet, perPass, readUsage, REPLY_CAP, setDefaultCodexDir, Subagent, Usage, USAGE_DIR, usageKey, UsageWindow, writeFileAtomic } from "./sessions";
 import { exactModel } from "./models";
-import { cardCompletionMarker, closingQuestion, type CardMarker } from "./metalord-question";
+import { cardCompletionMarker, closingQuestion, detailOnlyEndState, type CardMarker, type DetailEndState } from "./metalord-question";
 import { argvFits } from "./cardTerminal";
 import { codexShellEnv, killProcessTree, programPath } from "./program";
 import { errMsg, tryOr } from "./util";
@@ -532,7 +532,7 @@ export function rolloutTerminalFact(row: unknown): RolloutTerminalFact | undefin
 export interface Rollout {
   file: string; thread: string; cwd?: string; startedAt?: number; source?: string; parent?: string;
   nickname?: string; role?: string; agentPath?: string; model?: string; exchanges: Exchange[];
-  lastUserPromptAt?: number; lastReply?: string; closingQuestion?: string; cardMarker?: CardMarker; turn?: "running" | "review";
+  lastUserPromptAt?: number; lastReply?: string; closingQuestion?: string; cardMarker?: CardMarker; detailEndState?: DetailEndState; turn?: "running" | "review";
   turnId?: string; turns: number; pending: Map<string, boolean>; at?: number; rateLimits?: unknown;
   agents: Map<string, { path?: string; kind: string; updated: number; nickname?: string; model?: string; effort?: string }>;
   steps: number; doing: string; done: boolean;
@@ -643,13 +643,14 @@ function apply(s: Rollout, r: any) {
     else if (p.source && typeof p.source === "object") s.source = Object.keys(p.source)[0];
   } else if (r.type === "turn_context") { if (typeof p.model === "string") s.model = p.model; }
   else if (r.type === "event_msg") {
-    if (p.type === "task_started") { s.turn = "running"; s.turnId = p.turn_id; s.turns++; s.done = false; s.closingQuestion = undefined; s.cardMarker = undefined; s.pending.clear(); }
+    if (p.type === "task_started") { s.turn = "running"; s.turnId = p.turn_id; s.turns++; s.done = false; s.closingQuestion = undefined; s.cardMarker = undefined; s.detailEndState = undefined; s.pending.clear(); }
     else if (p.type === "task_complete") {
       if (p.turn_id && s.turnId && p.turn_id !== s.turnId) return;
       s.turn = "review"; s.done = true; s.pending.clear();
       if (typeof p.last_agent_message === "string" && p.last_agent_message.trim()) {
         s.closingQuestion = closingQuestion(p.last_agent_message);
         s.cardMarker = cardCompletionMarker(p.last_agent_message);
+        s.detailEndState = detailOnlyEndState(p.last_agent_message);
         const reply = p.last_agent_message.trim().slice(0, REPLY_CAP);
         s.lastReply = reply;
         const last = s.exchanges.at(-1);
@@ -692,6 +693,7 @@ function apply(s: Rollout, r: any) {
       const finalText = p.content.filter((c: any) => c?.type === "output_text" && typeof c.text === "string").map((c: any) => c.text).join("\n");
       s.closingQuestion = closingQuestion(finalText);
       s.cardMarker = cardCompletionMarker(finalText);
+      s.detailEndState = detailOnlyEndState(finalText);
     }
     if ((p.type === "custom_tool_call" || p.type === "function_call") && typeof p.call_id === "string") {
       const input = typeof p.input === "string" ? p.input : typeof p.arguments === "string" ? p.arguments : "";

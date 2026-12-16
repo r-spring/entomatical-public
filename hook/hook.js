@@ -224,18 +224,12 @@ function scopeMemory(env) {
  */
 const boardControl = (id, home = getOs().homedir(), codex = false) => {
   const cli = `node "${path.join(home, ".entomatical", "board.js").replace(BACKSLASH_RE, "/")}"`;
-  return [`Entomatical board: you are card ${id}. When the user or another card tells you to do something to other cards, do it with the board's CLI. Its verbs read as the labels on a card and in its menu, and they work on any card of this board:`,
-    `- ${cli} list --all  (every card's id, title and state; the user names cards by title)`,
-    `- ${cli} focus|start|stop|resume|cancel-card <id>`,
-    `- ${cli} rename <id> --title "..."  |  mark-done, reopen, finish, merge, delete-task, discard-worktree, write-handoff, generate-title, switch-account, new-subtask, create-pull-request, pause-run, resume-run, stop-run, archive-run <id>`,
-    `- ${cli} send <id> --text "..."  (an instruction to that card: it reads it now, or when it next starts)`,
-    `- ${cli} chat read [--n 20]  |  chat post [--to <parent-id[,id...]>] [--priority] --text "..."  (shared chat board; --priority injects into specific parent card(s) only, never subtasks)`,
-    `- ${cli} approve|deny <id>  (a plan or a takeover request that waits on the user: only when the user himself tells you, never your own run's)`,
-    `- Subcards: ${cli} add --title "..." --prompt "..." (or --prompt-file F) [--runtime claude|codex|grok|antigravity] [--model M] [--effort E] [--account A] [--permission P] opens a subtask card under yours, with its own worktree and session; it may open its own subtasks. Only you and the cards above you control your subtasks.${codex ? "" : " Claude's Agent tool works too: the board tracks that agent automatically."}`,
-    `- What the user does on the board, you may do when told: ${cli} new-task (the Add task form: same options, plus --handoff F, --attach a,b, --plan-first; no --title and the board names it) makes a card that stands on its own, as one the user made: you do not control it. ${cli} run-plan <plan.json> is Run a plan…: prepare it as ${cli} help says, and run it with --preview first. Run or approve a plan only on the user's own word: a Meta Lord answer is not it, and the board refuses.`,
-    `- Neither gets wider permission than yours, and the caps in Settings (entomatical.orchestrator.caps) hold. For a plan the user approves once, use ${cli} plan.`,
-    `- Completion marker (ordinary standalone cards): when all requested work is done with no remaining work or user decision, end your final reply with [CARD:READY] on its own last line (never emit [CARD:READY] while still offering more work like "Want me to X?"). If blocked or waiting on a user decision, end with [CARD:NEEDS_YOU] on its own last line.`,
-    `"refused: ..." means the board said no and why. Finish, Merge, Delete task, Discard worktree, Stop run and Archive run ask the user to confirm, as the buttons do. A card's holder is told what you did. Do not act on other cards unless you were told to.`].join("\n");
+  return [
+    `Entomatical card ${id}. Act on other cards only when the user or another card asks (${cli} help for all verbs):`,
+    `- ${cli} focus|start|stop|resume|cancel-card <id> | list --all | send <id> --text "..." | chat read|post [--to <ids>] [--priority] --text "..."`,
+    `- add (subtask${codex ? "" : "; Agent tool also tracked"}) | new-task (standalone) | approve|deny <id> | run-plan <file> (--preview first; only on the user's own word, never Meta Lord).`,
+    `- Standalone final line: [CARD:READY] when done (no open offers/decisions), or [CARD:NEEDS_YOU] if waiting.`,
+  ].join("\n");
 };
 const MAX_LESSONS = 12_000;
 const HOW_TO_USE_RE = /^## How to use\r?\n[\s\S]*?(?=^## )/m;

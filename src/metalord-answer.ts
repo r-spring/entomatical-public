@@ -1,4 +1,6 @@
-export type IdleHold = "plan" | "remove" | "outside" | "install" | "spend";
+import { isDetailOnlyQuestion } from "./metalord-question";
+
+export type IdleHold = "plan" | "remove" | "outside" | "install" | "spend" | "detail";
 export type IdleDecision = { answer: string } | { leave: string; hold?: IdleHold };
 
 const OFFERS: RegExp[] = [
@@ -25,6 +27,7 @@ const VAGUE = /\b(?:anything|something|whichever|either)\b|\bany (?:of|other)\b|
 export function decideIdleAnswer(question: string | undefined): IdleDecision {
   if (!question?.trim()) return { leave: "its reply does not end with a question" };
   if (question.includes("\n")) return { leave: "it asks you to choose between options" };
+  if (isDetailOnlyQuestion(question)) return { leave: "it only offers optional detail, not more work", hold: "detail" };
   const sentence = question.trim().replace(/^(?:\*\*|__)/, "").replace(/[?？.!]+$/u, "").trim().replace(/(?:\*\*|__)$/, "").replace(/[?？.!]+$/u, "").trim();
   const offered = OFFERS.map((re) => re.exec(sentence)).find(Boolean);
   if (!offered) return { leave: "it is not a simple offer to do something" };

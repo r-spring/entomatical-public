@@ -31,6 +31,7 @@ const regCmd = (id: string, fn: (...args: any[]) => unknown): vscode.Disposable 
 const deferStartup = (mode: vscode.ExtensionMode | undefined) => mode === vscode.ExtensionMode.Production || mode === vscode.ExtensionMode.Development;
 
 const sessionTabsMod = lazy(() => require("./session-tabs") as typeof import("./session-tabs"));
+const agyStoreMod = lazy(() => require("./agyStore") as typeof import("./agyStore"));
 const selftestMod = lazy(() => require("./selftest") as typeof import("./selftest"));
 const voiceMod = lazy(() => require("./voice") as typeof import("./voice"));
 const speechSettingsMod = lazy(() => require("./speech-settings") as typeof import("./speech-settings"));
@@ -585,6 +586,7 @@ export async function activate(context: vscode.ExtensionContext) {
   context.subscriptions.push({ dispose: () => accountsMod().disposeAccounts?.() });
 
   const board = repo ? new (boardMod().Board)(repo, path.join(context.extensionPath, "hook", "hook.js"), placeFiles ? undefined : path.join(repo, ".entomatical", "hook-dev"), false) : undefined;
+  const agyHookInstalled = !!(placeFiles && board && agyStoreMod().ensureAntigravityHook?.(path.join(path.dirname(board.hookScript), "agy-hook.js")));
   if (board) {
     context.subscriptions.push(headlessActivity = new (headlessActivityMod().HeadlessActivity)(board));
     board.strictProbe = context.extensionMode === vscode.ExtensionMode.Development && cfg().get<boolean>("dev.strictProbe", false) === true;
@@ -649,6 +651,7 @@ export async function activate(context: vscode.ExtensionContext) {
       codexEditor: () => !!vscode.extensions.getExtension("openai.chatgpt"),
       providerPanel: (provider: "grok" | "antigravity") => providerPanels()[provider],
       providerPanelStart: providerPanelStarts,
+      agyHookReady: () => agyHookInstalled,
       panelHook: placeFiles ? codexMod().CODEX_HOOK : board.hookScript,
       startCodexPanel: codexPanelStarter(placeFiles ? codexMod().CODEX_HOOK : board.hookScript, () => localBridge, (automatic) => board.tabColumn("codex", automatic)),
       tabColumn: providerTabColumn, shouldPreserveFocus: focusProtected, runWhenUnprotected: deferWhenFocused, waitUntilUnprotected: waitFocusClear,
@@ -1960,12 +1963,11 @@ class BoardView implements vscode.WebviewViewProvider, vscode.WebviewPanelSerial
         catch (e) { void webview.postMessage({ boardThemeResult: { request: m.request, action: m.action, error: errMsg(e) } }); }
       },
       promptButton: async (m) => {
-        const pb = promptButtonsMod(), kind = pb.promptKind(m.kind), chosen = () => boardPromptTemplates().find((entry) => entry.id === m.kind && entry.enabled);
-        let template = chosen();
+        const pb = promptButtonsMod(), kind = pb.promptKind(m.kind), template = boardPromptTemplates().find((entry) => entry.id === m.kind && entry.enabled);
         if (!board || !template) return;
         const draft = typeof m.draft === "string" ? m.draft : "", previous = typeof m.previous === "string" ? m.previous : draft;
         const subjObj = m.subject as { text?: unknown } | undefined;
-        const subjectFromBox: import("./prompt-buttons").Subject | undefined = subjObj && typeof subjObj.text === "string" ? subjObj as import("./prompt-buttons").Subject : draft.trim() ? { text: draft.trim() } : undefined;
+        const subjectFromBox: import("./prompt-buttons").Subject | undefined = subjObj && typeof subjObj.text === "string" && subjObj.text.trim() ? subjObj as import("./prompt-buttons").Subject : draft.trim() ? { text: draft.trim() } : undefined;
         const selection = { templateId: template.id, requestId: m.requestId, previous };
         if (!kind) {
           void webview.postMessage({ builtPrompt: { ...selection, name: template.name, personal: true, subject: subjectFromBox,
@@ -1974,9 +1976,7 @@ class BoardView implements vscode.WebviewViewProvider, vscode.WebviewPanelSerial
         }
         try {
           const ctx = { repo: board.repo, dir: board.dir, tasks: board.tasks, cli: path.join(os.homedir(), ".entomatical", "board.js") };
-          const subject = subjectFromBox ?? await pickPromptSubject(kind, template.name, pb.subjectChoices(ctx, kind));
-          template = chosen();
-          if (!subject?.text.trim() || !template) return;
+          const subject = subjectFromBox ?? { text: "" };
           const started = Date.now(), built = pb.buildPrompt(ctx, kind, subject, template);
           const check = cfg().get<boolean>("prompts.checkLeads", true) ? pb.leadCheck(ctx, kind, subject) : undefined;
           if (check) {
@@ -5010,26 +5010,6 @@ async function checkPromptLeads(board: Board, webview: vscode.Webview, token: st
   } catch (e) {
     if (promptLeadCheck === controller) answer(unchecked, controller.signal.aborted ? "no answer in 20 s" : errMsg(e));
   } finally { if (promptLeadCheck === controller) promptLeadCheck = undefined; }
-}
-
-function pickPromptSubject(kind: import("./prompt-buttons").PromptKind, name: string, choices: import("./prompt-buttons").SubjectChoice[]): Promise<import("./prompt-buttons").Subject | undefined> {
-  type Item = vscode.QuickPickItem & { subject?: import("./prompt-buttons").Subject };
-  const QUESTIONS = { review: "which work?", compact: "which code or subsystem?" };
-  const items: Item[] = [];
-  let group = "";
-  for (const c of choices) {
-    if (c.group !== group) items.push({ label: (group = c.group), kind: vscode.QuickPickItemKind.Separator });
-    items.push({ label: c.label, description: c.description, detail: c.detail, subject: c.subject });
-  }
-  return new Promise((resolve) => {
-    const qp = vscode.window.createQuickPick<Item>();
-    qp.title = `${name}: ${QUESTIONS[kind]}`; qp.items = items; qp.matchOnDescription = true; qp.matchOnDetail = true;
-    qp.placeholder = choices.length ? "Pick one, or type it in your own words and press Enter. The prompt goes into the box; nothing starts." : "Nothing to pick from in this workspace yet. Type it in your own words and press Enter.";
-    let done = false;
-    const end = (subject?: import("./prompt-buttons").Subject) => { if (!done) { done = true; resolve(subject); qp.dispose(); } };
-    qp.onDidAccept(() => end(qp.selectedItems[0]?.subject ?? (qp.value.trim() ? { text: qp.value.trim() } : undefined)));
-    qp.onDidHide(() => end()); qp.show();
-  });
 }
 
 export function readUserVaultsSetting(): unknown { return cfg()?.inspect("finish.vaults")?.globalValue; }

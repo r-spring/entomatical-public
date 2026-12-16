@@ -52,6 +52,7 @@ if (!(args[0] === "agent" && args.includes("stdio"))) { // --version, login and 
       fs.chmodSync(dir, 0o700);
       const file = path.join(dir, "pending.json");
       const fits = (p) => !!p && typeof p.id === "string" && PENDING_ID_RE.test(p.id) && (typeof p.prompt === "string" || safeId(p.resume))
+        && (p.brief === undefined || typeof p.brief === "string")
         && typeof p.cwd === "string" && typeof p.from === "string"
         && real(p.from) === real(process.cwd()) && fs.statSync(p.cwd).isDirectory();
       if (Date.now() - fs.statSync(file).mtimeMs > 60_000) return undefined;
@@ -149,12 +150,13 @@ if (!(args[0] === "agent" && args.includes("stdio"))) { // --version, login and 
     save(id);
   };
   /** The prompt as a quoted line in the panel (the extension draws no bubble for a live user chunk), then the turn itself. */
-  const prompt = (id, text) => {
+  const prompt = (id, text, brief) => {
     toExt({ jsonrpc: "2.0", method: "session/update", params: { sessionId: id, update: { sessionUpdate: "agent_message_chunk",
       content: { type: "text", text: `\n\n> From the Entomatical board:\n${quote(text)}\n\n` } } } });
     const rid = `ento-${++seq}`;
     started(id, rid);
-    return toGrok({ jsonrpc: "2.0", id: rid, method: "session/prompt", params: { sessionId: id, prompt: [{ type: "text", text }] } });
+    const full = typeof brief === "string" && brief ? `${brief}\n\n${text}` : text;
+    return toGrok({ jsonrpc: "2.0", id: rid, method: "session/prompt", params: { sessionId: id, prompt: [{ type: "text", text: full }] } });
   };
   let stop;
   const command = (id, line, c) => {
@@ -203,7 +205,7 @@ if (!(args[0] === "agent" && args.includes("stdio"))) { // --version, login and 
     launched = true;
     s.launch = pending.id;
     if (pending.resume) save(launchSession); // loaded: the board waits for this, then sends its follow-up
-    else prompt(launchSession, pending.prompt);
+    else prompt(launchSession, pending.prompt, pending.brief);
     try { fs.rmSync(pending.taken, { force: true }); } catch (e) { warn(`pending start ${pending.taken}`, e); }
   };
   const arm = () => { clearTimeout(quiet); quiet = setTimeout(launch, quietMs); };
