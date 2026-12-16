@@ -64,7 +64,14 @@ export function registerAsana(context: vscode.ExtensionContext, board: Board | u
   context.subscriptions.push(
     { dispose: () => { if (timer !== undefined) clearInterval(timer); changed = () => undefined; secrets = undefined; store.reset(); } },
     vscode.workspace.onDidChangeConfiguration((e) => {
-      if (board && (e.affectsConfiguration("entomatical.asana") || (e.affectsConfiguration("entomatical.contextSource") && asanaActive()))) void refreshAsana();
+      if (!board) return;
+      if (e.affectsConfiguration("entomatical.asana")) {
+        if (asanaActive()) void refreshAsana();
+        else { store.generation++; store.set(undefined, undefined); changed(); }
+      } else if (e.affectsConfiguration("entomatical.contextSource")) {
+        if (asanaActive()) void refreshAsana();
+        else changed();
+      }
     }),
     vscode.commands.registerCommand("entomatical.asanaToken", () => report(setToken())),
     vscode.commands.registerCommand("entomatical.asanaProject", () => report(chooseProject())),

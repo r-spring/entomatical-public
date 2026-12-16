@@ -8,7 +8,7 @@ import type { PlanFile, PlanCard } from "./plan";
 import type { Catalogue } from "./checks";
 import type { Governance } from "./orchestrator";
 import { programPath } from "./program";
-import { errMsg } from "./util";
+import { errMsg, sha256Fd } from "./util";
 
 export type InputValues = Record<string, string | string[]>;
 export interface Input { type: "text" | "list"; required: boolean; default?: string | string[] }
@@ -84,9 +84,7 @@ function hashFile(file: string): string {
     const cacheable = Math.abs(Date.now() - Number(st.mtimeNs / 1_000_000n)) >= 100;
     const hit = cacheable ? hashCache.get(file) : undefined;
     if (hit?.stamp === stamp) return hit.hash;
-    const h = crypto.createHash("sha256"), buf = Buffer.allocUnsafe(HASH_CHUNK);
-    for (let n: number; (n = fs.readSync(fd, buf, 0, buf.length, null)) > 0;) h.update(n === buf.length ? buf : buf.subarray(0, n));
-    const hash = h.digest("hex");
+    const hash = sha256Fd(fd);
     if (cacheable) { hashCache.delete(file); if (hashCache.size >= HASH_CACHE_MAX) hashCache.delete(hashCache.keys().next().value!); hashCache.set(file, { stamp, hash }); }
     return hash;
   } finally { fs.closeSync(fd); }

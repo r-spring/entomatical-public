@@ -1,6 +1,7 @@
 import * as fs from "fs";
 import * as path from "path";
 import { runSpeechFile } from "./speech-process";
+import { errMsg } from "./util";
 import type { SpeechOptions } from "./voice";
 
 export interface ParakeetControls { threads?: number; useGpu?: boolean; gpuDevice?: number; printSegments?: boolean; quiet?: boolean }
@@ -57,7 +58,9 @@ export function parakeetArgs(options: SpeechOptions, files: string[], outputPref
     args.push("-otxt", "-of", outputPrefix);
   }
   for (const file of files) {
-    if (!path.isAbsolute(file) || !fs.statSync(file).isFile()) throw new Error("Choose existing local audio files for Parakeet.");
+    let isFile = false;
+    if (path.isAbsolute(file)) try { isFile = fs.statSync(file, { throwIfNoEntry: false })?.isFile() === true; } catch {}
+    if (!isFile) throw new Error("Choose existing local audio files for Parakeet.");
     args.push("-f", file);
   }
   if (!files.length) throw new Error("Choose at least one audio file for Parakeet.");
@@ -78,6 +81,10 @@ export async function runParakeet(options: SpeechOptions, files: string[], signa
     if (e && typeof e === "object" && "stderr" in e) {
       const f = e as { stderr?: string; stdout?: string };
       lastDetails = `Parakeet failed after ${Date.now() - started} ms.\n\n${f.stderr ?? ""}\n${f.stdout ?? ""}`;
+    } else if (signal.aborted) {
+      lastDetails = `Parakeet was cancelled after ${Date.now() - started} ms.`;
+    } else {
+      lastDetails = `Parakeet failed after ${Date.now() - started} ms.\n\n${errMsg(e)}`;
     }
     if (signal.aborted) throw e;
     throw new Error("Parakeet transcription failed. Check the model, audio and GPU settings, or open Parakeet details.");

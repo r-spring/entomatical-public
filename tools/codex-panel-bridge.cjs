@@ -374,6 +374,10 @@ module.exports = function installPanelBridge(vscode, connection, subscriptions, 
     if (typeof threadId !== "string" || !threadId) return;
     await request("thread/archive", { threadId });
   }));
+  subscriptions.push(vscode.commands.registerCommand("entomatical.codexPanelName", async (threadId, name) => {
+    if (typeof threadId !== "string" || !threadId || typeof name !== "string" || !name.trim()) return;
+    await request("thread/name/set", { threadId, name: name.trim() });
+  }));
   subscriptions.push(vscode.commands.registerCommand("entomatical.codexPanelStartWithTokenStopV1", startPanel));
   subscriptions.push(vscode.commands.registerCommand("entomatical.codexPanelControlV1", async (options) => {
     const { threadId, action, text, expectedTurnId } = options;

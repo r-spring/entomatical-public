@@ -6,8 +6,7 @@ import * as os from "os";
 import * as path from "path";
 import { exactModel, familyLabel, isExactModel, newestOf, parseModel, tryResolve } from "./models";
 import { ownPids } from "./acpSessions";
-import { killProcessTree } from "./codex";
-import { programCommand, programPath } from "./program";
+import { killProcessTree, programCommand, programPath } from "./program";
 import type { Usage, UsageWindow } from "./sessions";
 import { errMsg, tryOr } from "./util";
 
@@ -224,6 +223,13 @@ export function acpModelChoice(provider: AcpProvider, options: AcpOption[], aske
   return { option, value };
 }
 
+export function acpEffortChoice(options: readonly AcpOption[], effort: string, who: string): AcpOption {
+  const option = options.find((o) => o.category === "thought_level");
+  if (!option) throw new Error(`${who} advertises no effort choice; leave the effort empty to use its default.`);
+  if (!option.values.some((v) => v.value === effort)) throw new Error(`${who} does not advertise effort ${effort}. It offers: ${option.values.map((v) => v.value).join(", ") || "none"}.`);
+  return option;
+}
+
 const grokSeen = new Map<string, { ids: string[]; default?: string }>();
 export const grokListed = (grokHome: string) => ({ asked: grokSeen.has(grokHome), ids: grokSeen.get(grokHome)?.ids ?? [], default: grokSeen.get(grokHome)?.default });
 export function rememberGrokModels(grokHome: string, listed: { ids: string[]; default?: string }) {
@@ -245,6 +251,8 @@ export function discoverGrokModels(grokHome: string): Promise<{ ok: boolean; ids
   return probe;
 }
 
+export const ACP_SHARED_STRIP = ["ENTOMATICAL_OPERATOR_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "OPENAI_API_KEY", "ASANA_PAT"] as const;
+export const GROK_AUTH_ENV = ["GROK_HOME", "XAI_API_KEY", "GROK_DEPLOYMENT_KEY"] as const;
 export const ANTIGRAVITY_AUTH_ENV = ["GEMINI_HOME", "GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "AGY_ADC_AUTH"];
 
 function installedAcp(provider: AcpProvider, env: NodeJS.ProcessEnv, platform: NodeJS.Platform): string | undefined {
@@ -287,10 +295,10 @@ export function acpProgram(provider: AcpProvider, args: string[], grokHome?: str
   { file: string; args: string[]; env: NodeJS.ProcessEnv; verbatim?: true } {
   const clean = { ...env };
   const clear = (...names: string[]) => { for (const key of Object.keys(clean)) if (names.includes(key.toUpperCase())) delete clean[key]; };
-  clear("ENTOMATICAL_OPERATOR_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "OPENAI_API_KEY", "ASANA_PAT");
+  clear(...ACP_SHARED_STRIP);
   if (provider === "grok") {
     if (!grokHome) throw new Error("Choose a Grok profile before starting a task.");
-    clear("GROK_HOME", "XAI_API_KEY", "GROK_DEPLOYMENT_KEY");
+    clear(...GROK_AUTH_ENV);
     clean.GROK_HOME = grokHome;
   } else clear(...ANTIGRAVITY_AUTH_ENV);
   const installed = installedAcp(provider, env, platform);

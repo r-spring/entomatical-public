@@ -2,6 +2,7 @@
 // or headless stream-json output (system/init). Reused by tools/strict-probe-check.js and Board.attestStrictCard.
 // RT-10: an empty transcript or one with nothing reported is always inconclusive (a mismatch), never certified.
 import * as fs from "fs";
+import { errMsg } from "./util";
 
 const IDENTIFIER = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 const validId = (value: unknown): value is string => typeof value === "string" && IDENTIFIER.test(value);
@@ -73,7 +74,7 @@ export function seen(file: string): ObservedCapabilities {
   try {
     raw = fs.readFileSync(file, "utf8");
   } catch (error) {
-    out.inconclusive = `transcript unreadable: ${(error as NodeJS.ErrnoException)?.code ?? (error instanceof Error ? error.message : String(error))}`;
+    out.inconclusive = `transcript unreadable: ${(error as NodeJS.ErrnoException)?.code ?? errMsg(error)}`;
     return out;
   }
   const lines = raw.split("\n");
@@ -271,17 +272,26 @@ export function seen(file: string): ObservedCapabilities {
       out.source = "interactive";
     }
   } catch (error) {
-    out.inconclusive = "line " + lineNumber + ": " + (error instanceof SyntaxError ? "invalid JSON" : error instanceof Error ? error.message : String(error));
+    out.inconclusive = "line " + lineNumber + ": " + (error instanceof SyntaxError ? "invalid JSON" : errMsg(error));
   }
   return out;
 }
+
+const PLUGIN_HOOK = /[\\/]\.claude[^\\/]*[\\/](?:[^\\/]+[\\/])?plugins[\\/]|[\\/]plugins[\\/]cache[\\/]|CLAUDE_PLUGIN_ROOT/i;
+const normHookPath = (s: string) => s.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+const isPluginHook = (h: string, configDir?: string): boolean => {
+  if (PLUGIN_HOOK.test(h)) return true;
+  if (!configDir) return false;
+  const dir = normHookPath(configDir);
+  return !!dir && normHookPath(h).includes(`${dir}/plugins/`);
+};
 
 /**
  * Compares observed capabilities against the strict profile's allowed MCP server IDs.
  * Returns a list of problems; an empty list means the transcript attested cleanly.
  * RT-10: any missing/empty/inconclusive observation always produces an INCONCLUSIVE failure.
  */
-export function judge(s: Partial<ObservedCapabilities> | null | undefined, allow: string[]): string[] {
+export function judge(s: Partial<ObservedCapabilities> | null | undefined, allow: string[], configDir?: string): string[] {
   if (!s || !validId(s.sessionId) || s.inconclusive !== null || s.source === "none") {
     return ["INCONCLUSIVE: " + (s?.inconclusive || "missing session evidence")];
   }
@@ -296,16 +306,16 @@ export function judge(s: Partial<ObservedCapabilities> | null | undefined, allow
     for (const n of servers) bad.push(`${status} MCP server ${n}`);
   }
   for (const n of s.agents ?? []) if (n.includes(":")) bad.push("plugin agent " + n);
-  for (const h of s.hooks ?? []) if (/[\\/]\.claude[\\/]plugins[\\/]|CLAUDE_PLUGIN_ROOT/.test(h)) bad.push("plugin hook " + h);
+  for (const h of s.hooks ?? []) if (isPluginHook(h, configDir)) bad.push("plugin hook " + h);
   const initial = s.initialMcpServers instanceof Set ? s.initialMcpServers : new Set<string>(s.initialMcpServers ?? []);
   for (const n of allow) if (!initial.has(n)) bad.push(`selected MCP server ${n} is missing from the initial listing`);
   return bad;
 }
 
 /** Runs post-start attestation on a transcript file against the strict manifest's allowed MCP servers. */
-export function attestTranscript(file: string, allow: string[]): AttestationResult {
+export function attestTranscript(file: string, allow: string[], configDir?: string): AttestationResult {
   const observed = seen(file);
-  const problems = judge(observed, allow);
+  const problems = judge(observed, allow, configDir);
   return {
     ok: problems.length === 0 && observed.inconclusive === null && observed.source !== "none",
     problems,

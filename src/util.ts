@@ -1,3 +1,4 @@
+import * as crypto from "crypto";
 import * as fs from "fs";
 import * as path from "path";
 
@@ -16,6 +17,19 @@ export function readJson<T>(file: string, fallback: T): T {
   try { return JSON.parse(fs.readFileSync(file, "utf8")) as T; } catch { return fallback; }
 }
 
+const renameSleepBuf = new Int32Array(new SharedArrayBuffer(4));
+
+/** Renames `tmp` over `file`, retrying briefly on transient Windows antivirus locks (`EPERM`/`EBUSY`/`EACCES`). */
+export function renameSyncRetry(tmp: string, file: string): void {
+  for (let attempt = 1; ; attempt++) {
+    try { fs.renameSync(tmp, file); return; } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (attempt >= 4 || (code !== "EPERM" && code !== "EBUSY" && code !== "EACCES")) throw err;
+      Atomics.wait(renameSleepBuf, 0, 0, 50 * attempt);
+    }
+  }
+}
+
 /** Atomically writes `data` as JSON to `file`, creating parent directories as needed. */
 export function writeJsonAtomic(file: string, data: unknown, indent?: number): void {
   const dir = path.dirname(file);
@@ -24,7 +38,7 @@ export function writeJsonAtomic(file: string, data: unknown, indent?: number): v
   const body = indent !== undefined ? JSON.stringify(data, null, indent) : JSON.stringify(data);
   try {
     fs.writeFileSync(tmp, body, "utf8");
-    fs.renameSync(tmp, file);
+    renameSyncRetry(tmp, file);
   } catch (e) {
     try { fs.rmSync(tmp, { force: true }); } catch { /* best-effort cleanup */ }
     throw e;
@@ -37,68 +51,51 @@ export function lazy<T>(load: () => T): () => T {
   return () => (mod ??= load());
 }
 
-/** Incrementally reads complete JSONL lines from `file` starting at byte `offset`, returning the next byte offset. */
-export function tailJsonl<T = unknown>(
-  file: string,
-  offset: number,
-  onLine: (item: T) => void,
-  throwOnMissing = false,
-  opts?: { maxLineBytes?: number; lineFilter?: (line: string) => boolean },
-): number {
-  let fd: number | undefined;
-  let start = offset;
-  try {
-    fd = fs.openSync(file, "r");
-    const st = fs.fstatSync(fd);
-    start = offset > st.size ? 0 : offset;
-    if (st.size <= start) return start;
-    const maxLine = opts?.maxLineBytes ?? 0;
-    const chunk = Buffer.allocUnsafe(Math.min(64 * 1024, Math.max(1, st.size - start)));
-    let pos = start, lineStart = start, skipping = false, fragBytes = 0;
-    let frags: Buffer[] = [];
-    while (pos < st.size) {
-      const n = fs.readSync(fd, chunk, 0, Math.min(chunk.length, st.size - pos), pos);
-      if (n <= 0) break;
-      const chunkStart = pos;
-      pos += n;
-      const slice = chunk.subarray(0, n);
-      let s = 0;
-      for (let nl = slice.indexOf(10); nl >= 0; nl = slice.indexOf(10, s)) {
-        const piece = slice.subarray(s, nl);
-        s = nl + 1;
-        lineStart = chunkStart + s;
-        if (skipping) { skipping = false; continue; }
-        let rec: Buffer;
-        if (frags.length) {
-          frags.push(piece);
-          rec = Buffer.concat(frags);
-          frags = [];
-          fragBytes = 0;
-        } else {
-          rec = piece;
-        }
-        if (maxLine > 0 && rec.length > maxLine) continue;
-        const t = rec.toString("utf8").trim();
-        if (!t || (opts?.lineFilter && !opts.lineFilter(t))) continue;
-        try { onLine(JSON.parse(t) as T); } catch { /* skip malformed JSONL line */ }
+/** Canonical JSON with UTF-16 sorted object keys, omitting `undefined` properties. */
+export const canonicalJson = (v: unknown): string => Array.isArray(v) ? `[${v.map(canonicalJson).join(",")}]`
+  : v && typeof v === "object" ? `{${Object.keys(v).sort().filter((k) => (v as Record<string, unknown>)[k] !== undefined).map((k) => `${JSON.stringify(k)}:${canonicalJson((v as Record<string, unknown>)[k])}`).join(",")}}`
+  : JSON.stringify(v);
+
+/** Stat-stamped bounded cache for validated JSON stores (skips files <100 ms old to avoid stale same-tick edits). */
+export function createStatJsonCache<T>(parse: (raw: string, file: string) => T, empty: () => T, max = 32) {
+  const cache = new Map<string, { stamp: string; value: T }>();
+  return {
+    read(file: string): T {
+      let stamp: string | undefined, cacheable = false;
+      try {
+        const st = fs.statSync(file, { bigint: true });
+        stamp = `${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`;
+        cacheable = Math.abs(Date.now() - Number(st.mtimeNs / 1_000_000n)) >= 100;
+        const hit = cache.get(file);
+        if (hit && hit.stamp === stamp && cacheable) return structuredClone(hit.value);
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code === "ENOENT") { cache.delete(file); return empty(); }
       }
-      if (s < n && !skipping) {
-        const rem = slice.subarray(s);
-        if (maxLine > 0 && fragBytes + rem.length > maxLine) {
-          frags = [];
-          fragBytes = 0;
-          skipping = true;
-        } else {
-          frags.push(Buffer.from(rem));
-          fragBytes += rem.length;
-        }
+      let raw: string;
+      try { raw = fs.readFileSync(file, "utf8"); } catch (e) {
+        if ((e as NodeJS.ErrnoException).code === "ENOENT") { cache.delete(file); return empty(); }
+        throw e;
       }
-    }
-    return skipping ? pos : lineStart;
-  } catch (e) {
-    if (throwOnMissing && (e as NodeJS.ErrnoException)?.code === "ENOENT") throw e;
-    return (e as NodeJS.ErrnoException)?.code === "ENOENT" ? 0 : start;
-  } finally {
-    if (fd !== undefined) fs.closeSync(fd);
-  }
+      const parsed = parse(raw, file);
+      if (stamp && cacheable) {
+        if (cache.size >= max) cache.delete(cache.keys().next().value!);
+        cache.set(file, { stamp, value: structuredClone(parsed) });
+      }
+      return parsed;
+    },
+    delete(file: string): void { cache.delete(file); },
+  };
+}
+
+/** Computes a SHA-256 hex digest from an open file descriptor in 1 MiB chunks. */
+export function sha256Fd(fd: number): string {
+  const hash = crypto.createHash("sha256"), buf = Buffer.allocUnsafe(1024 * 1024);
+  for (let n = fs.readSync(fd, buf, 0, buf.length, null); n > 0; n = fs.readSync(fd, buf, 0, buf.length, null)) hash.update(n === buf.length ? buf : buf.subarray(0, n));
+  return hash.digest("hex");
+}
+
+/** Computes a file's SHA-256 hex digest in 1 MiB chunks. */
+export function sha256File(file: string): string {
+  const fd = fs.openSync(file, "r");
+  try { return sha256Fd(fd); } finally { fs.closeSync(fd); }
 }

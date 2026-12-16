@@ -48,15 +48,14 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .card .d-body bu
 .vs .card .d-body label:has(> select, > input[type="number"]) { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); }
 .vs .card .d-body label > input[type="number"] { width: 88px; flex: none; margin-left: auto; }
 .vs .card .d-body label:has(> textarea) { display: flex; flex-direction: column; gap: 4px; }
-.vs .card .d-body details > label, .vs .card .rules > :not(summary) { margin-top: 8px; }
+.vs .card .d-body details > label { margin-top: 8px; }
 .vs .card .d-sec .srows { border: 1px solid var(--hair); border-radius: 6px; overflow: hidden; }
 .vs .card .d-sec .srows > .srow { padding: 8px 10px; }
 .vs .card .d-sec .srows > .srow + .srow { border-top: 1px solid var(--hair); }
 
 .vs .card .chips { display: flex; flex-wrap: wrap; gap: 6px; }
 .vs .card .chip { max-width: 100%; height: auto; min-height: 20px; white-space: normal; }
-.vs .card .chip.verdict-done { color: var(--review); border-color: color-mix(in srgb, var(--review) 50%, transparent); }
-body:is(.vscode-high-contrast, .vscode-high-contrast-light) .chip:is(.asks, .repeating, .quiet.late, .verdict-done, .verdict-not-done, .verdict-unsure) { color: var(--fg); border-color: var(--vscode-contrastActiveBorder, currentColor); }
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .chip:is(.asks, .repeating, .quiet.late) { color: var(--fg); border-color: var(--vscode-contrastActiveBorder, currentColor); }
 .vs .card details.chip { display: inline-block; }
 .profile-chip > summary { cursor: pointer; }
 .vs .card .profile-chip[open] { display: block; flex-basis: 100%; border-radius: 4px; padding: 2px 7px; }
@@ -74,13 +73,7 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) .chip:is(.asks, .rep
 .completion .muted, .completion .error { margin: 0; }
 .completion > button { align-self: flex-start; }
 .vs .card .completion > div:not([class]) { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
-.done-when { display: flex; flex-direction: column; gap: 6px; }
-.done-when ol { display: flex; flex-direction: column; gap: 8px; margin: 0; padding-left: 20px; }
-.done-when li > .row { margin-top: 4px; }
 .check-failure pre { max-height: 14em; overflow: auto; }
-.completion .rules textarea { width: 100%; }
-.review-meta { font-size: var(--fs-small); color: var(--muted); }
-.auto-review-row { display: flex; align-items: center; gap: 8px; }
 
 .prompts summary { cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--muted); }
 .prompt-list { max-height: 320px; overflow-y: auto; }
@@ -152,5 +145,5 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) .chip:is(.asks, .rep
 body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .card .d-top .b.pinned { border-color: var(--vscode-contrastActiveBorder); }
 body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .act-sl { border: 1px solid var(--vscode-contrastBorder); }
 body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .act-ctx:is(.ctx-warm, .ctx-hot) :is(.muted, .chip) { color: var(--fg); border-color: var(--vscode-contrastActiveBorder, currentColor); }
-.sel-action { position: fixed; z-index: 60; padding: 2px; border-radius: 6px; background: var(--card); border: 1px solid var(--hair2); box-shadow: 0 4px 12px var(--shadow); }
+.sel-action { position: fixed; z-index: 60; padding: 2px; border-radius: 6px; background: var(--card, var(--raise)); border: 1px solid var(--hair2); box-shadow: 0 4px 12px var(--shadow); }
 body:is(.vscode-high-contrast, .vscode-high-contrast-light) .sel-action { border-color: var(--vscode-contrastActiveBorder); }

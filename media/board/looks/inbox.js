@@ -38,17 +38,19 @@ function syncInboxList(slots, model, narrow) {
     const archived = g.key === "done" && !!renderArchivedSig;
     if (!g.cards.length && !archived) continue;
     const rec = ensureInboxGroup(slots, g.key, narrow), countText = String(g.cards.length);
-    const syncRows = () => reconcileKeyed(rec.ul, g.cards, (t) => t.id, (t) => summarySig(t, { narrow, kid: model.kidOf.has(t.id) }), (t) => summaryRow(summaryOf(t), { narrow, kid: model.kidOf.has(t.id) }));
+    const syncRows = () => {
+      const trees = localTreeLayout(g.cards, model.treeIndex);
+      reconcileKeyed(rec.ul, g.cards, (t) => t.id, (t) => { const tr = trees.get(t.id); return summarySig(t, { narrow, kid: (tr?.depth || 0) > 0, tree: tr }); },
+        (t) => { const tr = trees.get(t.id); return summaryRow(summaryOf(t), { narrow, kid: (tr?.depth || 0) > 0, tree: tr }); });
+    };
     if (g.key !== "done") { setText(rec.plainBadge, countText); syncRows(); nodes.push(rec.plainHead, rec.ul); continue; }
     const showBody = boardUi.filter === "done" || boardUi.doneOpen;
     if (boardUi.filter === "done") { setText(rec.plainBadge, countText); nodes.push(rec.plainHead); }
     else { setText(rec.toggleBadge, countText); syncDoneToggle(rec, !!boardUi.doneOpen, "toggleBtn", "toggleOpen", "toggleIcon"); nodes.push(rec.toggleHead); }
     if (showBody) {
       if (g.cards.length) { syncRows(); nodes.push(rec.ul); }
-      if (archived) {
-        if (rec.archSig !== renderArchivedSig || !rec.archEl) { rec.archEl = archivedRuns(); rec.archSig = renderArchivedSig; }
-        if (rec.archEl) nodes.push(rec.archEl);
-      }
+      const archEl = cachedArchivedRuns(rec);
+      if (archEl) nodes.push(archEl);
     }
   }
   if (nodes.length) { syncChildren(slots.groups, nodes); return; }

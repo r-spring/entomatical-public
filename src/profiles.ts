@@ -7,9 +7,10 @@ import * as crypto from "crypto";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
-import { CODEX_DIR } from "./codex";
+import { CODEX_DIR, toCodexPath, trustRoot } from "./codex";
 import { withLock } from "./jobs";
 import { writeFileAtomic } from "./sessions";
+import { canonicalJson, createStatJsonCache, errMsg, readJson as readJsonFile } from "./util";
 import { samePath } from "./workspace";
 
 export const PROFILE_FILE_VERSION = 1;
@@ -56,12 +57,9 @@ const CREDENTIAL = /^(account:[\w.@+ ·:()-]{1,128}|env:[A-Z_][A-Z0-9_]{0,127})$
 // Token-shaped text written as a "reference" (account:sk-ant-…, a JWT, a long random run) is refused as a likely secret.
 const SECRETISH = /sk-|ghp_|gho_|github_pat_|xox[abpr]-|AKIA|AIza|eyJ|[A-Za-z0-9_-]{32}/;
 
-const canonical = (v: unknown): string => Array.isArray(v) ? `[${v.map(canonical).join(",")}]`
-  : v && typeof v === "object" ? `{${Object.keys(v).sort().filter((k) => (v as Record<string, unknown>)[k] !== undefined).map((k) => `${JSON.stringify(k)}:${canonical((v as Record<string, unknown>)[k])}`).join(",")}}`
-  : JSON.stringify(v);
 /** sha256 of a revision's content (name, description, variants), independent of key order. */
 export function revisionHash(r: Pick<Revision, "name" | "description" | "variants">): string {
-  return crypto.createHash("sha256").update(canonical({ name: r.name, description: r.description, variants: r.variants })).digest("hex");
+  return crypto.createHash("sha256").update(canonicalJson({ name: r.name, description: r.description, variants: r.variants })).digest("hex");
 }
 
 function only(o: unknown, keys: string[], where: string): Record<string, unknown> {
@@ -92,30 +90,12 @@ function validVariant(v: unknown, where: string): Variant {
   return o as unknown as Variant;
 }
 
-/** Parsed profile files cached by stat stamp; only files >100 ms old are cached so rapid same-tick in-place edits never hit stale data. */
-const PROFILE_CACHE_MAX = 32;
-const profileCache = new Map<string, { stamp: string; profiles: Profile[] }>();
-
-/** Reads one profile file. Missing: no profiles. Unknown version or a malformed profile: throws, so nothing in it is selectable. */
-export function readProfiles(file: string): Profile[] {
-  let stamp: string | undefined;
-  let cacheable = false;
-  try {
-    const st = fs.statSync(file, { bigint: true });
-    stamp = `${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`;
-    cacheable = Math.abs(Date.now() - Number(st.mtimeNs / 1_000_000n)) >= 100;
-    const hit = profileCache.get(file);
-    if (hit && hit.stamp === stamp && cacheable) return structuredClone(hit.profiles);
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === "ENOENT") { profileCache.delete(file); return []; }
-  }
-  let raw: string;
-  try { raw = fs.readFileSync(file, "utf8"); } catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") { profileCache.delete(file); return []; } throw e; } // a locked file is not an empty one
+const profileCache = createStatJsonCache<Profile[]>((raw, file) => {
   const doc = only(JSON.parse(raw), ["version", "profiles"], file);
   if (doc.version !== PROFILE_FILE_VERSION) throw new Error(`${file} has version ${JSON.stringify(doc.version)}, which this Entomatical cannot read`);
   if (!Array.isArray(doc.profiles)) throw new Error(`${file}: profiles is not a list`);
   const ids = new Set<string>();
-  const parsed = doc.profiles.map((p, i) => {
+  return doc.profiles.map((p, i) => {
     const o = only(p, ["id", "archived", "revisions"], `profiles[${i}]`);
     if (typeof o.id !== "string" || !UUID.test(o.id)) throw new Error(`profiles[${i}].id must be a lower-case UUID`);
     if (o.archived !== undefined && typeof o.archived !== "boolean") throw new Error(`profile ${o.id}: archived must be true or false`);
@@ -135,12 +115,10 @@ export function readProfiles(file: string): Profile[] {
     }
     return o as unknown as Profile;
   });
-  if (stamp && cacheable) {
-    if (profileCache.size >= PROFILE_CACHE_MAX) profileCache.delete(profileCache.keys().next().value!);
-    profileCache.set(file, { stamp, profiles: structuredClone(parsed) });
-  }
-  return parsed;
-}
+}, () => []);
+
+/** Reads one profile file. Missing: no profiles. Unknown version or a malformed profile: throws, so nothing in it is selectable. */
+export function readProfiles(file: string): Profile[] { return profileCache.read(file); }
 
 /** Writes a new revision (or a new profile when id is absent); earlier revisions are copied unchanged. Returns the scoped id. */
 export function saveRevision(file: string, scope: Scope, content: Pick<Revision, "name" | "description" | "variants">, id?: string): { ref: string; revision: number } {
@@ -158,7 +136,7 @@ function appendRevision(file: string, scope: Scope, content: Pick<Revision, "nam
   if (c.description !== undefined && typeof c.description !== "string") throw new Error("A description must be text.");
   const revision = (p.revisions.at(-1)?.revision ?? 0) + 1;
   const r = { revision, name: c.name, ...(c.description !== undefined ? { description: c.description } : {}), variants: only(c.variants, PROVIDERS, "variants") as Revision["variants"] };
-  for (const [k, v] of Object.entries(r.variants)) { if (!PROVIDERS.includes(k as Provider)) throw new Error(`Unknown provider ${k}.`); validVariant(v, `variants.${k}`); }
+  for (const [k, v] of Object.entries(r.variants)) validVariant(v, `variants.${k}`);
   p.revisions.push({ ...r, hash: revisionHash(r) });
   writeFileAtomic(file, JSON.stringify({ version: PROFILE_FILE_VERSION, profiles }, null, 2) + "\n");
   profileCache.delete(file);
@@ -183,7 +161,7 @@ export function catalog(files: Partial<Record<Scope, string>>): { entries: Catal
         const r = p.revisions.at(-1)!;
         entries.push({ ref: `${scope}:${p.id}`, scope, name: r.name, revision: r.revision, archived: !!p.archived, altered: !!r.hash && r.hash !== revisionHash(r) });
       }
-    } catch (e) { errors.push(`${scope} profiles: ${e instanceof Error ? e.message : String(e)}`); }
+    } catch (e) { errors.push(`${scope} profiles: ${errMsg(e)}`); }
   }
   return { entries, errors };
 }
@@ -212,13 +190,13 @@ export function snapshotProblem(sel: unknown): string | undefined {
     const v = only(s.variants, PROVIDERS, "snapshot variants");
     for (const k of Object.keys(v)) validVariant(v[k], `snapshot variants.${k}`);
     return undefined;
-  } catch (e) { return e instanceof Error ? e.message : String(e); }
+  } catch (e) { return errMsg(e); }
 }
 
 export interface Found { kind: Kind; id: string; source: string; version?: string; enabled: boolean; via?: string; copiesDefinition?: boolean }
 export interface Inventory { items: Found[]; unknown: string[] }
 
-const readJson = (f: string): Record<string, unknown> | undefined => { try { return JSON.parse(fs.readFileSync(f, "utf8")); } catch { return undefined; } };
+const readJson = (f: string) => readJsonFile<Record<string, unknown> | undefined>(f, undefined);
 const dirs = (d: string) => { try { return fs.readdirSync(d, { withFileTypes: true }).filter((e) => e.isDirectory() || e.isSymbolicLink()).map((e) => e.name).sort(); } catch { return []; } };
 const keys = (o: unknown) => o && typeof o === "object" && !Array.isArray(o) ? Object.keys(o) : [];
 const entriesOf = (o: unknown): [string, unknown][] => o && typeof o === "object" && !Array.isArray(o) ? Object.entries(o as Record<string, unknown>) : [];
@@ -339,20 +317,54 @@ const SEP = "\u0001";
 export function parseToml(text: string): Toml {
   const tables: Toml = new Map([["", {}]]);
   let cur = tables.get("")!, pending: { key: string; text: string } | undefined;
+  let multiline: { key: string; delim: '"""' | "'''"; text: string } | undefined;
   const scalar = (v: string): unknown => v === "true" ? true : v === "false" ? false : /^[+-]?\d[\d_]*(\.\d+)?$/.test(v) ? Number(v.replace(/_/g, ""))
     : v.startsWith("\"") ? (() => { try { return JSON.parse(v); } catch { return v; } })() : v.startsWith("'") && v.endsWith("'") ? v.slice(1, -1)
     : v.startsWith("[") ? [...v.matchAll(/"((?:[^"\\]|\\.)*)"|'([^']*)'/g)].map((m) => m[2] ?? JSON.parse(`"${m[1]}"`)) : v;
   const segs = (h: string) => [...h.matchAll(/\s*(?:"((?:[^"\\]|\\.)*)"|'([^']*)'|([\w-]+))\s*(?:\.|$)/g)].map((m) => m[2] ?? (m[1] !== undefined ? JSON.parse(`"${m[1]}"`) : m[3]));
+  const findMultiEnd = (s: string, start: number, delim: '"""' | "'''"): number => {
+    const q = delim[0];
+    for (let i = start; i < s.length; i++) {
+      if (q === '"' && s[i] === "\\") { i++; continue; }
+      if (s.startsWith(delim, i)) {
+        let end = i + 3;
+        while (end < s.length && s[end] === q && end - i < 5) end++;
+        return end;
+      }
+    }
+    return -1;
+  };
   const stripComment = (s: string): string => {
     let quote: '"' | "'" | undefined;
     for (let i = 0; i < s.length; i++) {
       const ch = s[i];
       if (quote === '"') { if (ch === "\\") i++; else if (ch === '"') quote = undefined; }
       else if (quote === "'") { if (ch === "'") quote = undefined; }
+      else if (s.startsWith('"""', i) || s.startsWith("'''", i)) {
+        const end = findMultiEnd(s, i + 3, s.slice(i, i + 3) as '"""' | "'''");
+        if (end < 0) return s;
+        i = end - 1;
+      }
       else if (ch === '"' || ch === "'") quote = ch;
       else if (ch === "#") return s.slice(0, i).trim();
     }
     return s;
+  };
+  const parseHeader = (line: string): string | undefined => {
+    const dbl = line.startsWith("[[");
+    let quote: '"' | "'" | undefined;
+    for (let i = dbl ? 2 : 1; i < line.length; i++) {
+      const ch = line[i];
+      if (quote === '"') { if (ch === "\\") i++; else if (ch === '"') quote = undefined; }
+      else if (quote === "'") { if (ch === "'") quote = undefined; }
+      else if (ch === '"' || ch === "'") quote = ch;
+      else if (ch === "[") return undefined;
+      else if (ch === "]") {
+        if (dbl) return line[i + 1] === "]" && i + 2 === line.length ? line.slice(2, i) : undefined;
+        return i + 1 === line.length ? line.slice(1, i) : undefined;
+      }
+    }
+    return undefined;
   };
   const hasCloseBracket = (s: string): boolean => {
     let quote: '"' | "'" | undefined;
@@ -366,13 +378,22 @@ export function parseToml(text: string): Toml {
     return false;
   };
   for (const raw of text.split(/\r?\n/)) {
+    if (multiline) {
+      const end = findMultiEnd(raw, 0, multiline.delim);
+      if (end >= 0) {
+        multiline.text += "\n" + raw.slice(0, end);
+        cur[multiline.key] = multiline.text;
+        multiline = undefined;
+      } else multiline.text += "\n" + raw;
+      continue;
+    }
     const line = stripComment(raw.trim());
     if (pending) { if (line) pending.text += " " + line; if (line && hasCloseBracket(line)) { cur[pending.key] = scalar(pending.text); pending = undefined; } continue; }
     if (!line) continue;
     if (line.startsWith("[")) {
-      const h = /^(\[\[?)([^[\]]+)(\]\]?)$/.exec(line);
-      if (!h || h[1].length !== h[3].length) throw new Error("malformed TOML table header");
-      const parts = segs(h[2]);
+      const inner = parseHeader(line);
+      if (inner === undefined) throw new Error("malformed TOML table header");
+      const parts = segs(inner);
       if (!parts.length) throw new Error("empty TOML table header");
       const k = parts.join(SEP);
       if (!tables.has(k)) tables.set(k, {});
@@ -381,10 +402,18 @@ export function parseToml(text: string): Toml {
     }
     const kv = /^("(?:[^"\\]|\\.)*"|'[^']*'|[\w-]+)\s*=\s*(.+)$/.exec(line);
     if (!kv) continue;
-    const key = segs(kv[1])[0];
-    if (kv[2].startsWith("[") && !hasCloseBracket(kv[2])) pending = { key, text: kv[2] };
-    else cur[key] = scalar(kv[2]);
+    const key = segs(kv[1])[0], val = kv[2];
+    if (val.startsWith('"""') || val.startsWith("'''")) {
+      const delim = val.slice(0, 3) as '"""' | "'''";
+      const end = findMultiEnd(val, 3, delim);
+      if (end < 0) multiline = { key, delim, text: val };
+      else cur[key] = val.slice(0, end);
+      continue;
+    }
+    if (val.startsWith("[") && !hasCloseBracket(val)) pending = { key, text: val };
+    else cur[key] = scalar(val);
   }
+  if (multiline) throw new Error(`unterminated TOML multi-line string for ${multiline.key}`);
   if (pending) throw new Error(`unterminated TOML array for ${pending.key}`);
   return tables;
 }
@@ -395,7 +424,7 @@ const children = (t: Toml, ...prefix: string[]) => [...t].filter(([k]) => { cons
 function load<T>(file: string, parse: (text: string) => T, unknown: string[]): T | undefined {
   let text: string;
   try { text = fs.readFileSync(file, "utf8"); } catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") unknown.push(`${file} (${(e as Error).message})`); return undefined; }
-  try { return parse(text); } catch (e) { unknown.push(`${file} (${e instanceof Error ? e.message : String(e)})`); return undefined; }
+  try { return parse(text); } catch (e) { unknown.push(`${file} (${errMsg(e)})`); return undefined; }
 }
 const json = (text: string) => text.trim() ? JSON.parse(text) as Record<string, any> : {};
 /** Folders holding a SKILL.md, as the three CLIs define a skill. */
@@ -429,7 +458,20 @@ export function codexInventory(home: string, cwd: string): Inventory {
     bundle(items, dir, id, on, [".mcp.json"], unknown);
   }
   for (const [s, t] of children(cfg, "mcp_servers")) items.push({ kind: "mcp", id: s, source: "user", enabled: t.enabled !== false });
-  const trusted = children(cfg, "projects").some(([p, t]) => t.trust_level === "trusted" && samePath(p, cwd));
+  const stripWinLong = (p: string) => (process.platform === "win32" ? p.replace(/^\\\\\?\\UNC\\/i, "\\\\").replace(/^\\\\\?\\/, "") : p);
+  const codexSameFolder = (key: string, folder: string): boolean => {
+    const wslPath = toCodexPath(folder);
+    if (wslPath !== folder) return samePath(key, wslPath, "linux");
+    return samePath(stripWinLong(key), stripWinLong(folder));
+  };
+  const projects = children(cfg, "projects");
+  const trustOf = (folder: string | undefined): string | undefined => {
+    if (!folder) return undefined;
+    const hit = projects.find(([p]) => codexSameFolder(p, folder));
+    return typeof hit?.[1].trust_level === "string" ? hit[1].trust_level : undefined;
+  };
+  const realCwd = (() => { try { return fs.realpathSync.native(cwd); } catch { return cwd; } })();
+  const trusted = (trustOf(cwd) ?? (realCwd !== cwd ? trustOf(realCwd) : undefined) ?? trustOf(trustRoot(cwd))) === "trusted";
   const proj = load(path.join(cwd, ".codex", "config.toml"), parseToml, unknown);
   if (proj) for (const [s, t] of children(proj, "mcp_servers")) items.push({ kind: "mcp", id: s, source: "project", enabled: trusted && t.enabled !== false });
   for (const s of skills(path.join(home, "skills"))) items.push({ kind: "skill", id: s, source: "user", enabled: true });

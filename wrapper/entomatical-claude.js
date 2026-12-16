@@ -31,8 +31,8 @@ const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const { spawn } = require("child_process");
-const { NL_RE, retry, writeAtomic, makeWriter, passthrough, drainExit } = require("./relay-core.js");
-let _crypto, _StringDecoder;
+const { NL_RE, waitMs, retry, writeAtomic, makeWriter, passthrough, attachStop } = require("./relay-core.js");
+let _crypto;
 const getCrypto = () => (_crypto ??= require("crypto"));
 
 const WIN = process.platform === "win32";
@@ -50,6 +50,7 @@ const SENSITIVE_ARG_KV = /^(--?[A-Za-z0-9_.-]*(?:token|secret|key|passw(?:or)?d|
 const SENSITIVE_ARG_VALUE = /\b(?:Bearer|Basic|Token)\s+[A-Za-z0-9._~+/=-]{8,}|\b(?:sk-[A-Za-z0-9_-]{8,}|xai-[A-Za-z0-9_-]{8,}|gsk_[A-Za-z0-9]{8,}|gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,}|xox[abprs]-[A-Za-z0-9-]{8,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,}|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,})\b|(?<![A-Za-z0-9_/:])(?:[12]\/\d{6,}(?:\/\d{6,})?:[A-Za-z0-9_-]{16,}|0\/[0-9a-f]{32})\b/gi;
 // Non-chat CLI subcommands/flags that never carry stream-json traffic: pass straight through with stdio: "inherit".
 const PASSTHROUGH_ARGS = new Set(["--version", "-v", "--help", "-h", "auth", "login", "logout", "doctor", "mcp", "config", "update", "install", "setup-token", "plugin"]);
+const isStreamJson = (args) => args.some((a) => a === "stream-json" || a.startsWith("--input-format"));
 
 function isSymlink(p) {
   try {
@@ -171,7 +172,7 @@ function launchKey(name, kind, payload) {
 
 /** Applies a launch file if one matches (changes run.cwd, run.env, args); returns the task's first prompt for a new session. */
 function apply(args, run) {
-  if (!args.some((a) => a === "stream-json" || a.startsWith("--input-format"))) return undefined; // not a chat session
+  if (!isStreamJson(args)) return undefined; // not a chat session
   // Claude Code's config-cache probe (its spawnConfigProbe sets CLAUDE_CODE_CONFIG_PROBE=1) is a stream-json session that ends
   // within seconds. Seen on Windows, 31 October 2026 (extension 2.1.314): "Use panel" at a first Start made it run, it took
   // pending.txt, and the task's own panel opened a blank chat. It is never a board task, so it takes no launch file.
@@ -266,6 +267,9 @@ function apply(args, run) {
     return void log("the resume launch file no longer matches its launch key: not used");
   }
   if (lines.length < 3 || !fs.existsSync(lines[0]) || !fs.statSync(lines[0]).isDirectory()) return undefined;
+  run.fromLaunch = true;
+  if (!claimed && resume !== undefined) run.resumeSession = resume;
+  if (lines[4] && lines[4].trim()) run.launchTitle = lines[4].trim();
   run.cwd = lines[0];
   if (lines[1]) run.env.CLAUDE_CONFIG_DIR = lines[1];
   else delete run.env.CLAUDE_CONFIG_DIR; // main-account tasks must not inherit the IDE default
@@ -287,12 +291,17 @@ function apply(args, run) {
       mode = parsedSettings.permissions?.defaultMode;
       // Record the card's events file so panel control_request dialogs (e.g. request_user_dialog, elicitation, can_use_tool)
       // surface immediately in Needs you even if a hook did not fire for that dialog subtype.
-      const stopHook = parsedSettings.hooks?.Stop?.[0]?.hooks?.[0];
-      if (Array.isArray(stopHook?.args) && typeof stopHook.args[1] === "string" && path.isAbsolute(stopHook.args[1])) {
-        run.eventsFile = stopHook.args[1];
-      } else if (typeof stopHook?.command === "string") {
-        const quoted = stopHook.command.match(/"([^"]+\.jsonl)"/);
-        if (quoted && path.isAbsolute(quoted[1])) run.eventsFile = quoted[1];
+      const envEvents = parsedSettings.env?.ENTOMATICAL_EVENTS;
+      if (typeof envEvents === "string" && path.isAbsolute(envEvents)) {
+        run.eventsFile = envEvents;
+      } else {
+        const stopHook = parsedSettings.hooks?.Stop?.[0]?.hooks?.[0];
+        if (Array.isArray(stopHook?.args) && typeof stopHook.args[1] === "string" && path.isAbsolute(stopHook.args[1])) {
+          run.eventsFile = stopHook.args[1];
+        } else if (typeof stopHook?.command === "string") {
+          const quoted = stopHook.command.match(/"([^"]+\.jsonl)"/);
+          if (quoted && path.isAbsolute(quoted[1])) run.eventsFile = quoted[1];
+        }
       }
       if (!run.eventsFile) {
         const derived = path.join(path.dirname(path.dirname(lines[2])), "events", `${path.basename(lines[2], ".json")}.jsonl`);
@@ -456,34 +465,71 @@ function usageFromEvent(info) {
   return Object.keys(out).length ? out : undefined;
 }
 
+function withFileLock(file, fn, timeoutMs = 5_000) {
+  const lock = `${file}.lock`, reap = `${lock}.reap`, token = `${process.pid}:${getCrypto().randomBytes(6).toString("hex")}\n`;
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    try { fs.writeFileSync(lock, token, { flag: "wx" }); break; } catch (e) {
+      if (e.code !== "EEXIST" && !(WIN && (e.code === "EPERM" || e.code === "EBUSY"))) return;
+    }
+    let st;
+    try { st = fs.statSync(lock, { bigint: true }); }
+    catch { if (Date.now() > deadline) return; continue; }
+    const now = Date.now();
+    if (now - Number(st.mtimeNs / 1_000_000n) > 10_000) {
+      let reaping = false;
+      try { fs.writeFileSync(reap, token, { flag: "wx" }); reaping = true; }
+      catch { try { const rst = fs.statSync(reap, { bigint: true }); if (Date.now() - Number(rst.mtimeNs / 1_000_000n) > 10_000) fs.rmSync(reap, { force: true }); } catch {} }
+      if (reaping) {
+        try {
+          const st2 = fs.statSync(lock, { bigint: true });
+          if (Date.now() - Number(st2.mtimeNs / 1_000_000n) > 10_000) { fs.rmSync(lock, { force: true }); continue; }
+        } catch {} finally { try { fs.rmSync(reap, { force: true }); } catch {} }
+      }
+    }
+    if (now > deadline) return;
+    waitMs(2 + Math.floor(Math.random() * 6));
+  }
+  try { return fn(); } finally {
+    for (let i = 0; i < 5; i++) {
+      try { if (fs.readFileSync(lock, "utf8") === token) fs.rmSync(lock, { force: true, maxRetries: 5, retryDelay: 20 }); break; }
+      catch (e) {
+        if (e.code !== "ENOENT" && WIN && (e.code === "EBUSY" || e.code === "EPERM") && i < 4) waitMs(10);
+        else break;
+      }
+    }
+  }
+}
+
 function recordAllowedRateLimit(dir, key, info, now, configDir) {
   if (!info || (info.status !== "allowed" && info.status !== "allowed_warning")) return;
   try {
     const limitsPath = path.join(dir, "limits.json");
     if (!fs.existsSync(limitsPath)) return; // only write newer-evidence clears when limits.json already exists
-    let login = key;
+    let login = key.toLowerCase();
     try {
-      const normDir = (p) => process.platform === "win32" ? path.resolve(p || path.join(os.homedir(), ".claude")).toLowerCase() : path.resolve(p || path.join(os.homedir(), ".claude"));
-      const want = normDir(configDir || "");
+      const defaultDir = path.join(os.homedir(), ".claude"), want = norm(configDir || defaultDir);
       const statuses = JSON.parse(fs.readFileSync(path.join(dir, "auth-status.json"), "utf8"));
-      const hit = Array.isArray(statuses) ? statuses.find((s) => s && s.loggedIn && typeof s.email === "string" && normDir(s.configDir || "") === want) : undefined;
+      const hit = Array.isArray(statuses) ? statuses.find((s) => s && s.loggedIn && typeof s.email === "string" && norm(s.configDir || defaultDir) === want) : undefined;
       if (hit && hit.email) login = hit.email.trim().toLowerCase();
     } catch { /* fall back to key */ }
     const model = SCOPED_WINDOWS[info.rateLimitType] ? SCOPED_WINDOWS[info.rateLimitType].toLowerCase() : undefined;
-    let store = { v: 1, refusals: [], successes: [] };
-    try {
-      const parsed = JSON.parse(retry(() => fs.readFileSync(limitsPath, "utf8")));
-      if (parsed && typeof parsed === "object") store = { v: 1, refusals: Array.isArray(parsed.refusals) ? parsed.refusals : [], successes: Array.isArray(parsed.successes) ? parsed.successes : [] };
-    } catch (e) {
-      if (e && e.code !== "ENOENT" && !(e instanceof SyntaxError)) return;
-    }
-    const sKey = (s) => `${s.provider}\0${s.login}\0${s.model || ""}`;
-    const entry = { provider: "claude", login, ...(model ? { model } : {}), at: now, kind: "rate_limit_allowed" };
-    const target = sKey(entry);
-    store.refusals = store.refusals.filter((r) => typeof r.until === "number" && r.until > now);
-    store.successes = store.successes.filter((s) => sKey(s) !== target && now - s.at < 8 * 86_400_000);
-    store.successes.push(entry);
-    try { writeAtomic(limitsPath, JSON.stringify(store, null, 2), { attempts: 10, delayMs: () => 50 }); } catch { /* ignore */ }
+    withFileLock(limitsPath, () => {
+      let store = { v: 1, refusals: [], successes: [] };
+      try {
+        const parsed = JSON.parse(retry(() => fs.readFileSync(limitsPath, "utf8")));
+        if (parsed && typeof parsed === "object") store = { v: 1, refusals: Array.isArray(parsed.refusals) ? parsed.refusals : [], successes: Array.isArray(parsed.successes) ? parsed.successes : [] };
+      } catch (e) {
+        if (e && e.code !== "ENOENT" && !(e instanceof SyntaxError)) return;
+      }
+      const sKey = (s) => `${s.provider}\0${s.login}\0${s.model || ""}`;
+      const entry = { provider: "claude", login, ...(model ? { model } : {}), at: now, kind: "rate_limit_allowed" };
+      const target = sKey(entry);
+      store.refusals = store.refusals.filter((r) => typeof r.until === "number" && r.until > now);
+      store.successes = store.successes.filter((s) => sKey(s) !== target && now - s.at < 8 * 86_400_000);
+      store.successes.push(entry);
+      try { writeAtomic(limitsPath, JSON.stringify(store, null, 2), { attempts: 10, delayMs: () => 50 }); } catch { /* ignore */ }
+    });
   } catch { /* best effort */ }
 }
 
@@ -618,17 +664,27 @@ function notePanelControlIn(line, eventsFile, seen, pendingControls) {
   }
 }
 
-// The panel tab's title for a card whose first prompt this wrapper sends (the user, 8 December 2026). Claude Code tells the panel a
-// session's name (system/session_title_changed: --name, /rename, a rename by the host), and the panel puts that on its tab. It does
-// not tell the panel the title it generates itself, which it only writes into the transcript as an ai-title record, and the panel
-// makes a title of its own only for a prompt typed into it (Claude Code 2.1.339). So such a card's tab had no title. The wrapper
-// reads the title from the transcript once it is there and tells the panel in Claude's own message.
-const TITLE_EVERY_MS = 1000, TITLE_TRIES = 90, TITLE_FILE_CAP = 32 << 20, TITLE_LINE_CAP = 4096, TITLE_MAX = 200;
-const INIT_SESSION = /"session_id":"([0-9a-fA-F-]{8,64})"/;
+// The panel tab's title for an Entomatical card (the user, 8 December 2026; expanded for --name and --resume). Claude Code tells the
+// panel a session's name (system/session_title_changed: --name, /rename, a rename by the host), and the panel puts that on its tab.
+// It does not emit session_title_changed for an ai-title it generates itself (neither on first start nor on --resume), and on --name
+// or custom-title --resume it emits session_title_changed before system/init or control_response, which can race ahead of webview
+// mount (startChatWhilePageLoads / deserializeWebviewPanel in Claude Code 2.1.348) and be dropped. Reading the title from the
+// transcript (or launch name) and announcing it once the stream is live labels new, pre-named, resumed and reloaded tabs alike.
+const TITLE_EVERY_MS = 1000, TITLE_RESUME_MS = 300, TITLE_REANNOUNCE_MS = 3000, TITLE_TRIES = 90, TITLE_FILE_CAP = 32 << 20, TITLE_TAIL_CAP = 256 << 10, TITLE_LINE_CAP = 4096, TITLE_MAX = 200;
 
 /** The session id of claude's system/init line; undefined for any other line. */
 function initSession(line) {
-  return line.includes('"subtype":"init"') && line.includes('"type":"system"') ? INIT_SESSION.exec(line)?.[1] : undefined;
+  return line.includes('"subtype":"init"') && line.includes('"type":"system"') ? SESSION_FIELD.exec(line)?.[1] : undefined;
+}
+
+/** True for claude's reply to the extension's initialize control_request (on --resume without a prompt, no system/init follows). */
+function isControlResponse(line) {
+  return line.includes('"type":"control_response"');
+}
+
+/** True for claude's own system/session_title_changed line (e.g. a later /rename from the user). */
+function isTitleChanged(line) {
+  return line.includes('"session_title_changed"') && line.includes('"type":"system"');
 }
 
 /** Where Claude Code keeps a session's transcript: <config>/projects/<the folder, every other character than a letter or digit as "-">/<id>.jsonl. */
@@ -636,16 +692,7 @@ function transcriptFile(configDir, cwd, sessionId) {
   return path.join(configDir || path.join(os.homedir(), ".claude"), "projects", cwd.replace(/[^a-zA-Z0-9]/g, "-"), `${sessionId}.jsonl`);
 }
 
-/** The session's title in its transcript: the last rename (custom-title), else the last title Claude generated (ai-title). */
-function transcriptTitle(file) {
-  let text;
-  try {
-    if (fs.statSync(file).size > TITLE_FILE_CAP) return undefined;
-    text = fs.readFileSync(file, "utf8");
-  } catch {
-    return undefined; // not written yet
-  }
-  let custom, generated;
+function scanTitles(text, found) {
   for (let from = 0, nl; from < text.length; from = nl + 1) {
     nl = text.indexOf("\n", from);
     if (nl < 0) nl = text.length;
@@ -654,12 +701,45 @@ function transcriptTitle(file) {
     if (!line.includes('"custom-title"') && !line.includes('"ai-title"')) continue;
     try {
       const o = JSON.parse(line);
-      if (o.type === "custom-title" && typeof o.customTitle === "string" && o.customTitle.trim()) custom = o.customTitle.trim();
-      else if (o.type === "ai-title" && typeof o.aiTitle === "string" && o.aiTitle.trim()) generated = o.aiTitle.trim();
+      if (o.type === "custom-title" && typeof o.customTitle === "string" && o.customTitle.trim()) found.custom = o.customTitle.trim();
+      else if (o.type === "ai-title" && typeof o.aiTitle === "string" && o.aiTitle.trim()) found.generated = o.aiTitle.trim();
     } catch {
       // a line still being written: the next read has it whole
     }
   }
+}
+
+/** The session's custom and AI-generated titles in its transcript. */
+function transcriptTitles(file) {
+  const found = { custom: undefined, generated: undefined };
+  try {
+    const size = fs.statSync(file).size;
+    if (size <= TITLE_FILE_CAP) {
+      scanTitles(fs.readFileSync(file, "utf8"), found);
+    } else {
+      // Very large transcripts keep ai-title near the start and custom-title renames near the end.
+      const fd = fs.openSync(file, "r");
+      try {
+        const head = Buffer.alloc(Math.min(size, TITLE_TAIL_CAP));
+        const headRead = fs.readSync(fd, head, 0, head.length, 0);
+        scanTitles(head.subarray(0, headRead).toString("utf8"), found);
+        const tailStart = Math.max(headRead, size - TITLE_TAIL_CAP);
+        const tail = Buffer.alloc(size - tailStart);
+        const tailRead = fs.readSync(fd, tail, 0, tail.length, tailStart);
+        scanTitles(tail.subarray(0, tailRead).toString("utf8"), found);
+      } finally {
+        fs.closeSync(fd);
+      }
+    }
+  } catch {
+    return found; // not written yet
+  }
+  return found;
+}
+
+/** The session's title in its transcript: the last rename (custom-title), else the last title Claude generated (ai-title). */
+function transcriptTitle(file) {
+  const { custom, generated } = transcriptTitles(file);
   return custom || generated;
 }
 
@@ -681,13 +761,18 @@ function main() {
   // That turns off the CLI's feature flags, so trusted-device enrollment never runs and Remote Control gets
   // HTTP 403 "elevated session requires a trusted device". Drop it so Remote Control works.
   delete run.env.DISABLE_TELEMETRY;
-  const isStreamJson = args.some((a) => a === "stream-json" || a.startsWith("--input-format"));
-  if (!isStreamJson && args.length > 0 && PASSTHROUGH_ARGS.has(args[0])) {
+  // Set for the inner wrapper: if it starts this wrapper again (under another name), that one runs claude directly.
+  // A depth, not a flag: claude's children inherit it, and a VSCodium started from a panel session's tool must still give its
+  // panels the inner wrapper (memory cap, telemetry fix). A loop through a renamed copy still stops after two levels.
+  const wrapCommand = () => {
     const depth = Number(run.env.ENTOMATICAL_WRAPPED) || 0;
     const inner = depth < 2 ? innerWrapper() : undefined;
     if (inner) run.env.ENTOMATICAL_WRAPPED = String(depth + 1);
     else delete run.env.ENTOMATICAL_WRAPPED;
-    const command = inner ? [inner, argv[0], ...args] : [argv[0], ...args];
+    return { inner, command: inner ? [inner, argv[0], ...args] : [argv[0], ...args] };
+  };
+  if (!isStreamJson(args) && args.length > 0 && PASSTHROUGH_ARGS.has(args[0])) {
+    const { command } = wrapCommand();
     const failed = (e) => {
       process.stderr.write(`entomatical-claude: could not start ${command[0]}: ${e.message}\n`);
       process.exit(127);
@@ -705,14 +790,7 @@ function main() {
       process.exit(1);
     }
   }
-  // Set for the inner wrapper: if it starts this wrapper again (under another name), that one runs claude directly.
-  // A depth, not a flag: claude's children inherit it, and a VSCodium started from a panel session's tool must still give its
-  // panels the inner wrapper (memory cap, telemetry fix). A loop through a renamed copy still stops after two levels.
-  const depth = Number(run.env.ENTOMATICAL_WRAPPED) || 0;
-  const inner = depth < 2 ? innerWrapper() : undefined;
-  if (inner) run.env.ENTOMATICAL_WRAPPED = String(depth + 1);
-  else delete run.env.ENTOMATICAL_WRAPPED;
-  const command = inner ? [inner, argv[0], ...args] : [argv[0], ...args];
+  const { inner, command } = wrapCommand();
   log(`cwd=${run.cwd} config=${run.env.CLAUDE_CONFIG_DIR ?? ""} prompt=${firstPrompt !== undefined} inner=${inner ?? ""} args=${JSON.stringify(redactArgs(args))}`);
   const key = usageKey(run.env.CLAUDE_CONFIG_DIR);
   const seen = {}; // seen.last: the stream's last session id
@@ -745,8 +823,8 @@ function main() {
   child.stdin.on("error", () => {}); // claude already gone
   process.stdin.on("error", () => {});
   const writeChild = makeWriter(process.stdin, child.stdin);
-  _StringDecoder ??= require("string_decoder").StringDecoder;
-  const inDecoder = new _StringDecoder("utf8");
+  const { StringDecoder } = require("string_decoder");
+  const inDecoder = new StringDecoder("utf8");
   let inPending = "", inSkipping = false;
   process.stdin.on("data", (b) => {
     const nl = inject ? b.indexOf(10) : -1;
@@ -787,24 +865,27 @@ function main() {
   // mode it launched with (claudeCode.initialPermissionMode) and ignores the one system/init reports, so a bypass card showed
   // "Edit automatically" (Claude Code 2.1.335, 3 December 2026). Right after claude's first system/init line comes claude's own
   // message for a mode change, naming the mode init reported; the picker then shows it, as after a change made in the panel.
-  let announce = run.announceMode === true, head = [], headSize = 0, outPaused = false;
+  let announce = run.announceMode === true, head = [], headSize = 0;
   let lastByte = 10; // the last byte passed on: a line of the wrapper's own goes in only after a whole line (10)
+  const writeOut = makeWriter(child.stdout, process.stdout);
   const out = (b) => {
     if (!b.length) return;
-    lastByte = b[b.length - 1];
-    if (process.stdout.write(b) || outPaused) return;
-    outPaused = true;
-    child.stdout.pause();
-    process.stdout.once("drain", () => {
-      outPaused = false;
-      child.stdout.resume();
-    });
+    lastByte = typeof b === "string" ? b.charCodeAt(b.length - 1) : b[b.length - 1];
+    writeOut(b);
   };
-  // The tab's title (transcriptTitle above): only for a first prompt sent from here, and not when the card has a name (--name).
-  const title = { wanted: firstPrompt !== undefined && !args.includes("--name"), session: undefined, timer: undefined, tries: 0, line: undefined };
+  // The tab's title (transcriptTitles above): for any Entomatical panel launch — unnamed first prompt (polls for ai-title),
+  // pre-named first prompt (--name, re-announced after system/init so startChatWhilePageLoads cannot drop it), and resumed
+  // sessions (announced after control_response/init, since claude --resume never emits session_title_changed for ai-title).
+  const resumeMode = !!(run.fromLaunch && run.resumeSession);
+  const namedStart = !!(run.fromLaunch && !run.resumeSession && run.launchTitle);
+  const unnamedStart = firstPrompt !== undefined && !args.includes("--name") && !resumeMode;
+  const title = { wanted: unnamedStart || namedStart || resumeMode, session: undefined, timer: undefined, retryTimer: undefined, tries: 0, line: undefined, ready: false, sent: undefined };
   const titleDone = () => {
     title.wanted = false;
     clearInterval(title.timer);
+    clearTimeout(title.retryTimer);
+    title.timer = undefined;
+    title.retryTimer = undefined;
   };
   const titleOut = () => {
     if (!title.line || lastByte !== 10) return; // claude is in the middle of a line: after it (stdout's data handler)
@@ -812,23 +893,73 @@ function main() {
     title.line = undefined;
     out(line);
   };
-  const titleCheck = () => {
-    const found = transcriptTitle(transcriptFile(run.env.CLAUDE_CONFIG_DIR, run.cwd, title.session));
-    if (!found && ++title.tries < TITLE_TRIES) return;
-    titleDone();
-    if (!found) return log(`no session title in the transcript after ${TITLE_TRIES} looks: the panel tab keeps its own`);
+  const resolveTitle = () => {
+    const { custom, generated } = transcriptTitles(transcriptFile(run.env.CLAUDE_CONFIG_DIR, run.cwd, title.session));
+    return custom || run.launchTitle || generated;
+  };
+  const emitTitle = (found, quiet = false) => {
     title.line = Buffer.from(titleMessage(title.session, found));
-    log(`panel told the session's title: ${found}`);
+    if (!quiet) log(`panel told the session's title: ${found}`);
+    title.sent = found;
     titleOut();
   };
-  const titleWatch = (line) => {
-    title.session = initSession(line);
-    if (!title.session) return;
-    title.timer = setInterval(titleCheck, TITLE_EVERY_MS);
-    title.timer.unref();
+  const scheduleReannounce = () => {
+    // Re-send once quietly in case the first announcement raced with webview mount (adoptPersistedTitle is idempotent when already set).
+    clearTimeout(title.retryTimer);
+    title.retryTimer = setTimeout(() => {
+      if (!title.wanted || !title.session) return;
+      const latest = resolveTitle();
+      titleDone();
+      if (latest) emitTitle(latest, latest === title.sent);
+    }, TITLE_REANNOUNCE_MS);
+    title.retryTimer.unref();
   };
-  _StringDecoder ??= require("string_decoder").StringDecoder;
-  const decoder = new _StringDecoder("utf8");
+  const titleCheck = () => {
+    if (!title.wanted || !title.session) return;
+    const found = resolveTitle();
+    if (!found) {
+      if (resumeMode && firstPrompt === undefined) { titleDone(); return; }
+      if (++title.tries < TITLE_TRIES) return;
+      titleDone();
+      return log(`no session title in the transcript after ${TITLE_TRIES} looks: the panel tab keeps its own`);
+    }
+    clearInterval(title.timer);
+    title.timer = undefined;
+    emitTitle(found);
+    if (namedStart || resumeMode) scheduleReannounce();
+    else titleDone();
+  };
+  const titleWatch = (line) => {
+    if (title.ready) {
+      // A session_title_changed from Claude after startup is a live rename (e.g. /rename); never overwrite it.
+      if (isTitleChanged(line)) titleDone();
+      return;
+    }
+    const sid = initSession(line) || (resumeMode && isControlResponse(line) ? run.resumeSession : undefined);
+    if (!sid) return;
+    title.session = sid;
+    title.ready = true;
+    if (resumeMode) {
+      title.retryTimer = setTimeout(() => {
+        if (!title.wanted) return;
+        const found = resolveTitle();
+        if (found) {
+          emitTitle(found);
+          scheduleReannounce();
+        } else if (firstPrompt !== undefined) {
+          title.timer = setInterval(titleCheck, TITLE_EVERY_MS);
+          title.timer.unref();
+        } else {
+          titleDone();
+        }
+      }, TITLE_RESUME_MS);
+      title.retryTimer.unref();
+    } else {
+      title.timer = setInterval(titleCheck, TITLE_EVERY_MS);
+      title.timer.unref();
+    }
+  };
+  const decoder = new StringDecoder("utf8");
   const parts = [];
   let pendingLen = 0;
   let skipping = false;
@@ -864,7 +995,7 @@ function main() {
         const tail = text.slice(from, nl);
         if (pendingLen + tail.length <= LINE_CAP) {
           const line = parts.length ? (parts.push(tail), parts.join("")) : tail;
-          if (title.wanted && !title.session) titleWatch(line);
+          if (title.wanted) titleWatch(line);
           noteSession(line, seen);
           noteRateLimit(line, key, seen, run.env.CLAUDE_CONFIG_DIR);
           notePanelControlOut(line, run.eventsFile, seen, pendingControls);
@@ -887,38 +1018,14 @@ function main() {
     }
   });
 
-  // Ends claude's group with sig, then SIGKILL after 3 s: the Claude extension SIGKILLs this wrapper 5 s after its SIGTERM.
-  let stopping = false;
-  const killGroup = (sig) => {
-    try {
-      process.kill(-child.pid, sig);
-    } catch {
-      // already gone
-    }
-  };
-  const stop = (sig) => {
-    if (stopping) return;
-    stopping = true;
-    cleanStrictMcp(); // Windows exits at once below
-    if (WIN) process.exit(128 + os.constants.signals[sig]); // the launcher's kill-on-close job ends claude
-    killGroup(sig);
-    setTimeout(() => {
-      killGroup("SIGKILL");
-      process.exit(128 + os.constants.signals[sig]);
-    }, 3000).unref();
-  };
-  for (const sig of WIN ? [] : ["SIGTERM", "SIGINT", "SIGHUP"]) process.on(sig, () => stop(sig));
-  // VSCodium went away (EPIPE): nobody reads claude any more, so it is ended as on a signal instead of this wrapper dying alone.
-  process.stdout.on("error", (e) => {
-    log(`stdout closed: ${e.code}`);
-    stop("SIGTERM");
-  });
-  child.on("close", (code, signal) => {
-    titleDone();
-    if (stopping) killGroup("SIGKILL"); // a tool child left in claude's group that ignored the signal
-    cleanStrictMcp(); // the strict card's MCP file goes with its session (strictArgs)
-    // Exit once VSCodium has everything claude printed: process.exit drops what is still queued.
-    drainExit(code, signal);
+  // Ends claude's group with sig, then SIGKILL after 3 s; on Windows the launcher's kill-on-close job ends claude.
+  attachStop(child, {
+    win: WIN,
+    killOnWin: false,
+    signalsOnWin: false,
+    onStop: cleanStrictMcp,
+    onStdoutError: (e) => log(`stdout closed: ${e.code}`),
+    onClose: () => { titleDone(); cleanStrictMcp(); },
   });
 }
 

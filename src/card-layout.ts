@@ -31,12 +31,12 @@ export function changeCardLayout(was: unknown, change: unknown, known: (id: stri
   return {
     order: keep(rows("order"), (status, v) => {
       const { by, ids } = record(v);
-      if (!(status in COLUMNS) || typeof by !== "string" || !ORDERS.includes(by) || !Array.isArray(ids)) return undefined;
+      if (!Object.hasOwn(COLUMNS, status) || typeof by !== "string" || !ORDERS.includes(by) || !Array.isArray(ids)) return undefined;
       const list = ids.filter((row): row is [string, string] => Array.isArray(row) && row.length === 2 && row.every((x) => typeof x === "string") && known(row[0]));
       return list.length ? { by, ids: list } : undefined;
     }),
     heights: keep(rows("heights"), (id, v) => (known(id) ? within(v, 30, 4000) : undefined)),
-    lanes: keep(rows("lanes"), (status, v) => (status in COLUMNS ? within(v, 0.01, 100) : undefined)),
+    lanes: keep(rows("lanes"), (status, v) => (Object.hasOwn(COLUMNS, status) ? within(v, 0.01, 100) : undefined)),
     ...(drawer === undefined ? {} : { drawer }),
     ...(composer === undefined ? {} : { composer }),
   };

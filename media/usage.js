@@ -67,44 +67,6 @@ function usageLine(usage, now = Date.now(), plan) {
   return [...parts, age].filter(Boolean).join(" · ");
 }
 
-function limitedClaudeBuckets(state, account, now = Date.now()) {
-  if (!account) return [];
-  const out = [], seen = new Set();
-  const add = (name) => { const clean = typeof name === "string" ? name.trim() : "", k = clean.toLowerCase(); if (clean && clean !== "Model" && !seen.has(k)) { seen.add(k); out.push(clean); } };
-  const lim = state?.limits?.[account]?.models;
-  if (lim && typeof lim === "object") {
-    for (const [family, info] of Object.entries(lim)) if (info && typeof info.until === "number" && info.until > now) add(family.charAt(0).toUpperCase() + family.slice(1));
-    return out;
-  }
-  for (const item of state?.limitedModels?.[account] || []) {
-    const resets = typeof item === "object" ? item?.resets : undefined;
-    if (!(typeof resets === "number" && Number.isFinite(resets) && resets > 0 && resets * 1000 <= now)) add(typeof item === "string" ? item : item?.name);
-  }
-  const acct = String(account).trim().toLowerCase();
-  for (const r of state?.accountRows || []) {
-    if (r?.provider || !r?.loggedIn || !r.email) continue;
-    const email = r.email.trim().toLowerCase(), folder = r.folder === "main (~/.claude)" ? "~/.claude" : String(r.folder || "").trim().toLowerCase();
-    if (acct === email || acct === `${email} (${folder})`) for (const s of r.usage?.scoped || []) if (usageWindow({ at: s.at, w: s.pct, wResets: s.resets }, "w", now).tone === "limited") add(s.name);
-  }
-  return out;
-}
-function limitedClaudeModel(state, account, value, label = "", now = Date.now()) {
-  const hit = modelLimit(state, account, value, label, now);
-  if (hit) return hit.model ? hit.model.charAt(0).toUpperCase() + hit.model.slice(1) : hit.window;
-  const buckets = limitedClaudeBuckets(state, account, now);
-  if (!buckets.length) return undefined;
-  let family = "", cleanLabel = "";
-  if (!value) {
-    const def = state?.defaultModels?.[account];
-    if (!def) return undefined;
-    cleanLabel = String(def).trim().toLowerCase(); family = cleanLabel.split(/\s+/)[0] || "";
-  } else {
-    family = /^(?:claude-)?([a-z]+)(?:-|$)/.exec(String(value).trim().toLowerCase())?.[1] || "";
-    cleanLabel = String(label || "").replace(/^Default:\s*/i, "").trim().toLowerCase();
-  }
-  return buckets.find((bucket) => { const b = bucket.toLowerCase(); return /^[a-z]+$/.test(b) ? family === b : cleanLabel === b || cleanLabel.startsWith(`${b} `); });
-}
-
 const CLAUDE_LIMIT_FALLBACK_ORDER = ["fable", "opus", "sonnet", "haiku"];
 function limitTime(until, clock, now = Date.now()) {
   return formatHostDate(until, clock, "toLocaleString", Math.abs(until - now) > 6 * 86_400_000
@@ -198,4 +160,4 @@ function stateHash(value, skipRootKeys = false, taskHashOf = null) {
   return `${(h1 >>> 0).toString(16).padStart(8, "0")}${(h2 >>> 0).toString(16).padStart(8, "0")}:${n}`;
 }
 const columnsKey = (state, taskHashOf = null) => stateHash(state || {}, true, taskHashOf);
-if (typeof module !== "undefined") module.exports = { formatHostDate, usageWindow, usageLine, windowShort, shortUsageGroup, fiveHourShown, limitedClaudeBuckets, limitedClaudeModel, limitTime, accountLimit, accountRowLimit, modelLimit, claudeDefaultFallback, limitOptionText, limitModelOptionText, limitDefaultLabel, limitFallbackNote, limitModelFallbackNote, limitAllProviderNote, limitCardChip, limitAccountRowText, columnsKey, stateHash };
+if (typeof module !== "undefined") module.exports = { formatHostDate, usageWindow, usageLine, windowShort, shortUsageGroup, fiveHourShown, limitTime, accountLimit, accountRowLimit, modelLimit, claudeDefaultFallback, limitOptionText, limitModelOptionText, limitDefaultLabel, limitFallbackNote, limitModelFallbackNote, limitAllProviderNote, limitCardChip, limitAccountRowText, columnsKey, stateHash };

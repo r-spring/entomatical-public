@@ -5,7 +5,7 @@ const LOOK_IMPLS = {};
 const boardUi = {
   sel: null, compose: false, accounts: false, accountsProvider: "", tab: "", filter: "all", query: "", idx: 0, doneOpen: false, dismissed: "",
   pinned: [], folded: [], provider: "", account: "", stateFilter: "", filtersOpen: false, reviewRound: null,
-  metaLordOpen: false, metaLordTab: "chat", metaLordDockOpen: false,
+  metaLordOpen: false, metaLordDockOpen: false,
   chatOpen: false, chatSeenId: "",
 };
 for (const [key, value] of Object.entries(savedDrafts.boardUi || {})) {
@@ -42,8 +42,8 @@ const isWaitingOrBlocked = (t) => !!t && t.status !== "done" && (columnOf(t) ===
 const activeExtraFilterCount = () => (boardUi.provider ? 1 : 0) + (boardUi.account ? 1 : 0) + (boardUi.stateFilter ? 1 : 0);
 
 function savedBoardUi() {
-  const { sel, compose, tab, filter, query, idx, doneOpen, pinned, folded, provider, account, stateFilter, reviewRound, metaLordOpen, metaLordTab, metaLordDockOpen, chatOpen, chatSeenId } = boardUi;
-  return { sel, compose, tab, tabFilter: true, filter, query, idx, doneOpen, pinned, folded, provider, account, stateFilter, reviewRound, metaLordOpen, metaLordTab, metaLordDockOpen, chatOpen, chatSeenId, look: currentLook() };
+  const { sel, compose, tab, filter, query, idx, doneOpen, pinned, folded, provider, account, stateFilter, reviewRound, metaLordOpen, metaLordDockOpen, chatOpen, chatSeenId } = boardUi;
+  return { sel, compose, tab, tabFilter: true, filter, query, idx, doneOpen, pinned, folded, provider, account, stateFilter, reviewRound, metaLordOpen, metaLordDockOpen, chatOpen, chatSeenId, look: currentLook() };
 }
 let boardUiSaveQueued = false;
 function flushSaveBoardUi() { boardUiSaveQueued = false; vscode.setState({ ...(vscode.getState?.() || {}), boardUi: savedBoardUi() }); }
@@ -204,18 +204,124 @@ function orderedCards(key, cards, kidOf) {
   return hit.sorted;
 }
 
+function treeToneOf(rootId) {
+  let h = 2166136261;
+  for (let i = 0; i < rootId.length; i++) { h ^= rootId.charCodeAt(i); h = Math.imul(h, 16777619); }
+  return (h >>> 0) % TREE_TONE_COUNT;
+}
+function buildTreeIndex(tasks, folded) {
+  const byId = new Map(), visible = [];
+  for (const t of tasks) { byId.set(t.id, t); if (!folded.has(t.id)) visible.push(t); }
+  const rootOf = new Map(), ancestorsOf = new Map(), familyCount = new Map(), descListOf = new Map();
+  for (const t of visible) {
+    const chain = [], seen = new Set([t.id]);
+    let cur = t, cycle = null;
+    while (cur.parentId && byId.has(cur.parentId)) {
+      if (seen.has(cur.parentId)) { cycle = [...seen]; break; }
+      const p = byId.get(cur.parentId);
+      seen.add(p.id); chain.push(p); cur = p;
+    }
+    const rootId = cycle ? cycle.slice().sort()[0] : cur.id;
+    rootOf.set(t.id, rootId);
+    const ancestors = chain.reverse().map((a) => ({ id: a.id, title: a.title }));
+    ancestorsOf.set(t.id, ancestors);
+    familyCount.set(rootId, (familyCount.get(rootId) || 0) + 1);
+    for (const a of ancestors) {
+      let list = descListOf.get(a.id);
+      if (!list) descListOf.set(a.id, list = []);
+      list.push(t);
+    }
+  }
+  const index = new Map();
+  for (const t of visible) {
+    const rootId = rootOf.get(t.id), inTree = (familyCount.get(rootId) || 0) > 1;
+    const ancestors = ancestorsOf.get(t.id) || [], parent = ancestors.at(-1) || null;
+    const desc = descListOf.get(t.id) || [];
+    const kidSummary = desc.length ? desc.slice(0, 6).map((d) => d.title).join(", ") + (desc.length > 6 ? `, +${desc.length - 6}` : "") : "";
+    index.set(t.id, {
+      rootId: inTree ? rootId : "",
+      rootTitle: inTree ? (byId.get(rootId)?.title || "") : "",
+      tone: inTree ? treeToneOf(rootId) : -1,
+      parentId: parent ? parent.id : "",
+      parentTitle: parent ? parent.title : "",
+      ancestors,
+      totalKids: desc.length,
+      kidSummary,
+    });
+  }
+  return index;
+}
+function localTreeLayout(cards, treeIndex) {
+  const info = new Map();
+  if (!cards?.length) return info;
+  const stack = [], attachedChildren = new Map(), nodes = [];
+  for (const t of cards) {
+    while (stack.length && stack[stack.length - 1].id !== t.parentId) stack.pop();
+    const parentEntry = stack.length ? stack[stack.length - 1] : null;
+    const depth = parentEntry ? parentEntry.node.depth + 1 : 0;
+    const g = treeIndex?.get(t.id);
+    const rootId = g?.rootId || (parentEntry ? (parentEntry.node.rootId || parentEntry.id) : "");
+    const tone = g ? g.tone : (rootId ? treeToneOf(rootId) : -1);
+    const node = {
+      id: t.id, depth, localParentId: parentEntry ? parentEntry.id : "",
+      isLast: true, hasLocalKids: false, guides: [],
+      rootId, rootTitle: g?.rootTitle || (parentEntry ? (parentEntry.node.rootTitle || renderTasksById.get(rootId)?.title || "") : ""), tone,
+      parentId: g?.parentId || (parentEntry ? parentEntry.id : ""), parentTitle: g?.parentTitle || (parentEntry ? (renderTasksById.get(parentEntry.id)?.title || "") : ""),
+      ancestors: g?.ancestors || [],
+      totalKids: g?.totalKids || 0, kidSummary: g?.kidSummary || "",
+      detached: !!(g?.parentId && depth === 0),
+    };
+    if (parentEntry) {
+      parentEntry.node.hasLocalKids = true;
+      let list = attachedChildren.get(parentEntry.id);
+      if (!list) attachedChildren.set(parentEntry.id, list = []);
+      list.push(node);
+    }
+    stack.push({ id: t.id, node });
+    info.set(t.id, node);
+    nodes.push(node);
+  }
+  for (const list of attachedChildren.values()) {
+    for (let i = 0; i < list.length; i++) list[i].isLast = i === list.length - 1;
+  }
+  for (const node of nodes) {
+    if (node.depth > 1) {
+      const p = info.get(node.localParentId);
+      node.guides = p ? [...p.guides, !p.isLast] : [];
+    }
+  }
+  return info;
+}
+function taskTreeInfo(t) {
+  if (!t) return null;
+  const cached = cachedBoardModel?.treeIndex?.get(t.id);
+  if (cached) return cached;
+  if (!t.parentId || !renderTasksById.has(t.parentId)) return null;
+  const chain = [], seen = new Set([t.id]);
+  let cur = t, cycle = null;
+  while (cur.parentId && renderTasksById.has(cur.parentId)) {
+    if (seen.has(cur.parentId)) { cycle = [...seen]; break; }
+    const p = renderTasksById.get(cur.parentId);
+    seen.add(p.id); chain.push(p); cur = p;
+  }
+  const rootId = cycle ? cycle.slice().sort()[0] : cur.id;
+  const ancestors = chain.reverse().map((a) => ({ id: a.id, title: a.title })), parent = ancestors.at(-1) || null;
+  return { rootId, rootTitle: renderTasksById.get(rootId)?.title || "", tone: treeToneOf(rootId), parentId: parent?.id || "", parentTitle: parent?.title || "", ancestors, totalKids: 0, kidSummary: "" };
+}
+const treeSig = (tr) => !tr ? "" : `${tr.depth}:${tr.isLast ? 1 : 0}${tr.hasLocalKids ? 1 : 0}${tr.detached ? 1 : 0}:${tr.guides.map((g) => (g ? 1 : 0)).join("")}:${tr.rootId}:${tr.tone}:${tr.totalKids}:${tr.kidSummary}:${tr.ancestors.map((a) => `${a.id}:${a.title}`).join("\0")}`;
+
 let cachedBoardModel = null, cachedBoardModelDeps = null;
 function boardModel(look, mode) {
   const tasks = state.tasks || [], impl = LOOK_IMPLS[look];
   const hasSearch = !!impl?.search?.(mode) && (!impl.searchOnRequest || hostSearch);
   const query = hasSearch ? boardUi.query : "", providerF = hasSearch ? boardUi.provider : "", accountF = hasSearch ? boardUi.account : "", stateF = hasSearch ? boardUi.stateFilter : "";
-  const deps = [look, mode, tasks, state.cardOrder, state.cardLayout, state.setup, snapshotReady, query, providerF, accountF, stateF, boardUi.pinned, boardControlVisible("pinCards"), boardUi.folded, boardUi.reviewRound, STALE_WAIT_MS];
+  const deps = [look, mode, tasks, state.cardOrder, state.cardLayout, state.setup, snapshotReady, query, providerF, accountF, stateF, boardUi.pinned, boardControlVisible("pinCards"), boardUi.folded, boardUi.reviewRound, STALE_WAIT_MS, QUIET_FROM, Math.floor(Date.now() / 60_000)];
   if (cachedBoardModel && sameRefs(deps, cachedBoardModelDeps)) {
     const open = renderTasksById.get(boardUi.sel) || null;
     return cachedBoardModel.open === open ? cachedBoardModel : { ...cachedBoardModel, open };
   }
   const words = query ? String(query).toLowerCase().split(/\s+/).filter(Boolean) : null, hasWords = !!(words && words.length);
-  const folded = hiddenChildren(), kidOf = new Set(), buckets = Object.create(null);
+  const folded = hiddenChildren(), treeIndex = buildTreeIndex(tasks, folded), kidOf = new Set(), buckets = Object.create(null);
   for (const key of STATUS_ORDER) buckets[key] = { cards: [], total: 0 };
   let staleCount = 0;
   for (const t of tasks) {
@@ -232,7 +338,7 @@ function boardModel(look, mode) {
   const byKey = Object.create(null);
   const groups = STATUS_ORDER.map((key) => { const { cards, total } = buckets[key]; return (byKey[key] = { key, word: STATUS_INFO[key].word, cards: orderedCards(key, cards, kidOf), total }); });
   let roundHeld = null;
-  if (boardUi.reviewRound && !hasWords && !providerF && !accountF && !stateF) {
+  if (impl?.reviewRound && boardUi.reviewRound && !hasWords && !providerF && !accountF && !stateF) {
     const rr = applyReviewRound(byKey["needs-input"].cards, byKey.review.cards, boardUi.reviewRound.ids);
     byKey["needs-input"].cards = rr.needs; byKey.review.cards = rr.review;
     roundHeld = { active: true, needs: rr.heldNeeds.length, review: rr.heldReview.length, total: rr.heldTotal };
@@ -240,7 +346,7 @@ function boardModel(look, mode) {
   const counts = { all: 0, stale: staleCount };
   for (const g of groups) { counts[g.key] = g.cards.length; counts.all += g.cards.length; }
   const result = {
-    look, mode, tasks, groups, byKey, kidOf, counts, roundHeld, queue: [...byKey["needs-input"].cards, ...byKey.review.cards],
+    look, mode, tasks, groups, byKey, kidOf, treeIndex, counts, roundHeld, queue: [...byKey["needs-input"].cards, ...byKey.review.cards],
     open: renderTasksById.get(boardUi.sel) || null, empty: snapshotReady && tasks.length === 0,
     none: tasks.length > 0 && counts.all === 0 && !roundHeld?.total, setup: !!state.setup,
   };
@@ -249,6 +355,7 @@ function boardModel(look, mode) {
 }
 const groupsFor = (model, filter) => filter === "all" ? model.groups : [model.byKey[filter]].filter(Boolean);
 
+const actionResetRev = new Map();
 let renderGlobalSummarySig = "", renderGlobalCardSig = "", renderArchivedSig = "";
 function prepareRenderSigs() {
   renderGlobalSummarySig = stateHash([
@@ -266,10 +373,11 @@ function liveShapeSig(t) {
   if (shape === undefined) { const { doing, liveHeartbeat, updatedAt, lastEventAt, _rev, ...rest } = t; liveShapeCache.set(t, shape = stateHash(rest)); }
   return shape;
 }
-function summarySig(t, { kid = false, narrow = false } = {}) {
+function summarySig(t, { kid = false, narrow = false, tree = null } = {}) {
   const id = t.id, st = t.status === "running" && (t.doing?.at || t.liveHeartbeat) && renderLiveSet.has(id) ? statusLine(t) : null;
   const shape = st && st.kind === "live" && (st.doingAt || st.liveHeartbeat) ? `live:${liveShapeSig(t)}` : taskSig(t);
-  let sig = `${shape}|${boardUi.sel === id ? 1 : 0}${kid ? 1 : 0}${narrow ? 1 : 0}${isPinned(id) ? 1 : 0}${isStaleCard(t) ? 1 : 0}${renderLiveSet.has(id) ? 1 : 0}${renderOwnSet.has(id) ? 1 : 0}${renderFirstTurnSet.has(id) ? 1 : 0}${renderPanelFirstTurnSet.has(id) ? 1 : 0}${finishClicked.has(id) ? 1 : 0}|${waitingOn.get(id) || 0}|${startIn.get(id) || ""}|${resumeIn.get(id) || ""}|${renderGlobalSummarySig}|${state.metaLord?.cardCoverage?.[id] || ""}`;
+  let sig = `${shape}|${boardUi.sel === id ? 1 : 0}${kid ? 1 : 0}${narrow ? 1 : 0}${isPinned(id) ? 1 : 0}${isStaleCard(t) ? 1 : 0}${renderLiveSet.has(id) ? 1 : 0}${renderOwnSet.has(id) ? 1 : 0}${renderFirstTurnSet.has(id) ? 1 : 0}${renderPanelFirstTurnSet.has(id) ? 1 : 0}${finishClicked.has(id) ? 1 : 0}|${actionResetRev.get(id) || 0}|${waitingOn.get(id) || 0}|${startIn.get(id) || ""}|${resumeIn.get(id) || ""}|${renderGlobalSummarySig}|${state.metaLord?.cardCoverage?.[id] || ""}`;
+  if (tree) sig += `|tr${treeSig(tree)}`;
   if (t.nativeSubagent) sig += `|p${renderTasksById.get(t.parentId)?.title || ""}`;
   if (t.status === "running") { const qm = quietMinutes(t); if (qm >= QUIET_FROM) sig += `|q${qm}`; }
   if (t.run) {
@@ -282,8 +390,13 @@ function openCardSig(t, { brief = false, nohead = false, pagerSig = "" } = {}) {
   const id = t.id;
   let sig = `${summarySig(t)}|${renderGlobalCardSig}|${brief ? 1 : 0}${nohead ? 1 : 0}|${pagerSig}`;
   if (t.status === "queued" && !t.sessionId && typeof accountHeadroomFor === "function") { const hr = accountHeadroomFor(t.account || state.activeAccount); sig += `|hr:${hr?.text || ""}:${hr?.nextResetAt || ""}`; }
-  if (t.parentId) sig += `|p${renderTasksById.get(t.parentId)?.title || ""}`;
+  if (t.parentId) {
+    const ti = taskTreeInfo(t);
+    sig += `|p${renderTasksById.get(t.parentId)?.title || ""}|pa${ti?.ancestors?.map((a) => `${a.id}:${a.title}`).join("\0") || ""}`;
+  }
   if (t.dependsOn?.length) sig += `|dep${t.dependsOn.map((d) => renderTasksById.get(d)?.title || d).join("\0")}`;
+  const mlAsk = state.metaLord?.finishAsks?.find((a) => a.cardId === id);
+  if (mlAsk) sig += `|mla:${mlAsk.turn}`;
   if (t.run) for (const k of foldedKids(t)) sig += `|rk${summarySig(k, { narrow: true })}`;
   return sig + `|ui:${openPrompts.has(id) ? 1 : 0}${showAll.has(id) ? 1 : 0}${detailOpen.has(id) ? 1 : 0}${profileOpen.has(id) ? 1 : 0}${briefOpen.has(id) ? 1 : 0}:${agentToggle.has(id) ? (agentToggle.get(id) ? 1 : 0) : -1}`;
 }
@@ -460,7 +573,6 @@ function placeFilters() {
 }
 const settingsButton = (iconOnly) => withFeatureSettings("board", iconOnly ? iconButton("Settings", "gear", () => send("openSettings")) : button("Settings", () => send("openSettings"), "", "b-ghost", "gear"));
 const layerPopover = (label, scrollKey) => el("div", { className: "pop", role: "dialog", ariaLabel: label, hidden: true, data: { scroll: scrollKey } });
-const layerSheet = (label, scrollKey) => el("div", { className: "sheet", role: "dialog", ariaLabel: label, hidden: true, data: { scroll: scrollKey } });
 const layerModal = (label, scrollKey, onShade) => ({
   shade: el("div", { className: "shade", hidden: true, onclick: () => onShade() }),
   box: el("div", { className: "pop modal", role: "dialog", ariaLabel: label, hidden: true, data: { scroll: scrollKey }, attr: { "aria-modal": "true" } }),
@@ -603,9 +715,22 @@ boardRoot.addEventListener("click", (e) => {
 }, true);
 boardRoot.addEventListener("click", (e) => {
   const holder = e.target.closest?.("[data-id]"), control = e.target.closest?.("button, select, input, textarea, label, summary, a");
-  if (!holder || (control && !control.hasAttribute("data-open")) || getSelection()?.toString().trim()) return;
+  if (!holder || (control ? !control.hasAttribute("data-open") : !!getSelection()?.toString().trim())) return;
   openCard(holder.dataset.id, { toggle: !!LOOK_IMPLS[currentLook()]?.toggleOpen, focus: true });
 });
+let hoveredTreeRoot = "";
+function setTreeHover(rootId) {
+  const next = rootId || "";
+  if (next === hoveredTreeRoot) return;
+  if (hoveredTreeRoot) for (const n of boardRoot.querySelectorAll(".tree-hi")) n.classList.remove("tree-hi");
+  hoveredTreeRoot = next;
+  if (next) for (const n of boardRoot.querySelectorAll(`[data-tree-root="${cssEsc(next)}"]`)) n.classList.add("tree-hi");
+}
+boardRoot.addEventListener("pointerover", (e) => {
+  const holder = e.target.closest?.("[data-tree-root]");
+  setTreeHover(holder?.dataset.treeRoot || "");
+});
+boardRoot.addEventListener("pointerleave", () => setTreeHover(""));
 const anyModalDialogOpen = () => promptEditor.open || (typeof prAnyDialogOpen === "function" && prAnyDialogOpen()) || !!document.querySelector("dialog.horizon-case[open]");
 document.addEventListener("keydown", (e) => {
   if (e.defaultPrevented || anyModalDialogOpen() || themeEditor.contains(e.target) || e.target.closest?.(".xterm")) return;

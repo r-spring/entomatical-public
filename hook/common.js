@@ -49,7 +49,7 @@ function parseJsonSafe(text, fallback = {}, allowArray = false) {
 /** Reads and parses a JSON file (objects or arrays), returning fallback if missing, invalid, or primitive. */
 function readJsonSafe(file, fallback = undefined) {
   try {
-    const v = JSON.parse(fs.readFileSync(file, "utf8"));
+    const v = JSON.parse(retryFile(() => fs.readFileSync(file, "utf8")));
     return v && typeof v === "object" ? v : fallback;
   } catch {
     return fallback;

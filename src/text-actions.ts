@@ -1,5 +1,5 @@
 import * as path from "path";
-import { execFile, spawn } from "child_process";
+import { spawn } from "child_process";
 import { createInterface } from "readline";
 import { claudeBinary, claudeCommand, environment, newestModel, textCall, textJob, viaProvider, type AcpVia, type HelperOutput, type TextModel, type TextEffort, type TextVia } from "./worker";
 import type { CodexModel } from "./codex";
@@ -20,8 +20,8 @@ import { openReceipt } from "./helper-receipt";
 import { HELPER_EFFORT_ORDER, applyPick, type ActionPick } from "./action-picks";
 import { claudeModelOk } from "./models";
 import { ANSWERS_LIMIT, DRAFT_LIMIT, HANDOFF_LIMIT, TITLE_DRAFT_LIMIT } from "./limits";
-import { programPath } from "./program";
-import { errMsg, tryOr } from "./util";
+import { killProcessTree } from "./program";
+import { errMsg } from "./util";
 
 /**
  * Refine draft always runs on the most capable model at its highest effort (the user, 4 November 2026, Q2): the selected
@@ -577,7 +577,7 @@ export function withRule(prompt: string, rule: CompletionRule) {
 
 /** Independent, metadata-only CLI control connection. No prompt is sent to the working session. */
 export async function renameSavedSession(cwd: string, configDir: string, sessionId: string, title: string): Promise<void> {
-  validTitle(title);
+  const cleanTitle = validTitle(title);
   if (!/^[0-9a-f-]{36}$/i.test(sessionId)) throw new Error("The session ID is not valid.");
   return new Promise((resolve, reject) => {
     const env = environment(configDir);
@@ -589,23 +589,7 @@ export async function renameSavedSession(cwd: string, configDir: string, session
     const reader = createInterface({ input: child.stdout });
     let done = false;
     const isAlive = () => child.exitCode === null && child.signalCode === null;
-    const killChild = () => {
-      if (!isAlive()) return;
-      const pid = child.pid;
-      if (process.platform === "win32") {
-        if (pid) execFile(programPath("taskkill"), ["/PID", String(pid), "/T", "/F"], { windowsHide: true }, () => {});
-        else tryOr(() => child.kill(), false);
-        return;
-      }
-      const sendSig = (sig: NodeJS.Signals) => {
-        if (detachedPosix && pid && tryOr(() => (process.kill(-pid, sig), true), false)) return;
-        tryOr(() => child.kill(sig), false);
-      };
-      sendSig("SIGTERM");
-      const escalate = setTimeout(() => { if (isAlive()) sendSig("SIGKILL"); }, 1500);
-      escalate.unref?.();
-      child.once("exit", () => clearTimeout(escalate));
-    };
+    const killChild = () => { if (isAlive()) killProcessTree(child, detachedPosix, 1500, { winFallback: false }); };
     const onPrematureExit = () => finish(new Error("Claude exited before confirming the rename."));
     const finish = (e?: Error) => {
       if (done) return;
@@ -640,7 +624,7 @@ export async function renameSavedSession(cwd: string, configDir: string, session
         const m = JSON.parse(line), r = m.response;
         if (m.type !== "control_response" || !["initialize", "rename"].includes(r?.request_id)) return;
         if (r.subtype !== "success") return finish(new Error(r.error || "The CLI rejected native rename. Use manual Rename."));
-        if (r.request_id === "initialize") send("rename", { subtype: "rename_session", title, source: "host", session_id: sessionId });
+        if (r.request_id === "initialize") send("rename", { subtype: "rename_session", title: cleanTitle, source: "host", session_id: sessionId });
         else finish();
       } catch { /* unrelated CLI output */ }
     });

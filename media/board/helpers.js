@@ -29,8 +29,8 @@ const pickedModel = (action, provider) => { const p = actionPick(action); return
 const pickModels = (provider, account) => provider === "claude" ? claudeModels() : provider === "codex" ? (state.codex?.models || []).map((m) => [m.model, hiddenMark(m, m.label || m.model)]) : provider === "grok" ? grokChoices(account) : agyChoices(account);
 const pickedId = (provider, model) => provider === "codex" && model ? codexShort(model)?.id || model : provider === "claude" && model ? state.claudeIds?.[model] || model : model;
 function pickEfforts(provider, account, model) {
-  if (provider === "claude") return claudeEffortsOf(model).map((e) => [e, e]);
-  if (provider === "codex") return (model ? codexModel(codexShort(model)?.id || model)?.efforts || [] : [...new Set((state.codex?.models || []).flatMap((m) => m.efforts))]).map((e) => [e, e]);
+  if (provider === "claude") return claudeEffortsOf(pickedId("claude", model)).map((e) => [e, e]);
+  if (provider === "codex") return codexEffortsOf(model).map((e) => [e, e]);
   return provider === "grok" ? grokEffortChoices(account, model) : agyEffortChoices(account, model);
 }
 function pickWords(action, own) {
@@ -172,16 +172,7 @@ function pickable(b, action, own, tip) {
   return b;
 }
 function withArrow(b, action, own) {
-  const kind = b.classList.contains("b-pri") ? "b-pri" : "b-sec";
-  const arrow = el("button", { type: "button", className: "split-arrow", ariaLabel: `Provider, model and effort for ${ACTION_NAMES[action]}`, title: `Provider, model and effort for ${ACTION_NAMES[action]}`, disabled: action === "finish" && b.disabled, attr: { "aria-haspopup": "menu" } }, icon("down"));
-  dress(arrow, kind);
-  arrow.onclick = (e) => {
-    e.stopPropagation();
-    if (arrow.disabled) return;
-    if (!actionMenu.hidden && menuFor?.anchor === arrow) return shutActionMenu(false);
-    const r = arrow.getBoundingClientRect();
-    openActionMenu(action, arrow, own(), r.left, r.bottom + 2);
-  };
+  const arrow = dress(makeSplitArrow(action, `Provider, model and effort for ${ACTION_NAMES[action]}`, own, action === "finish" && b.disabled), b.classList.contains("b-pri") ? "b-pri" : "b-sec");
   return el("span", { className: "split" }, b, arrow);
 }
 function validRefinementSelection(s, action = "refine") {
@@ -193,7 +184,8 @@ function updateRefinementControl(controls) {
   const start = controls.querySelector("[data-refine-start]"), line = controls.querySelector("[data-refine-selection]");
   start.disabled = !!r?.pending || !ok;
   setText(start, `Refine draft: ${helperUses("refine", selection.account)}`);
-  const lineText = ok ? "" : selection.account && isCodex(selection.account) ? "The Codex CLI lists no Astra model, so Refine cannot run on Codex." : "Select an account above.";
+  const refineAcct = selection.account && state.accounts.includes(selection.account) ? pickedAccount("refine", selection.account) : "";
+  const lineText = ok ? "" : refineAcct && isCodex(refineAcct) ? "The Codex CLI lists no Astra model, so Refine cannot run on Codex." : "Select an account above.";
   setText(line, lineText); line.hidden = !lineText || !boardControlVisible("refineDraft");
   for (const b of controls.querySelectorAll("[data-pick-action]")) b.title = `${b.dataset.tip} ${pickHint(b.dataset.pickAction, selection.account)}`;
   for (const b of controls.querySelectorAll("[data-refine-answers]")) b.disabled = !validRefinementSelection(r?.selection, b.dataset.pickAction);

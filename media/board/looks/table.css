@@ -3,7 +3,6 @@
 .vs[data-look="table"] .tb-chips { flex: 0 1 auto; }
 @media (max-width: 989px) { .vs[data-look="table"] .tb-bar .tb-chips { order: 1; flex-basis: 100%; } }
 .vs[data-look="table"] .tb-body { display: flex; flex-direction: column; gap: 8px; }
-.vs[data-look="table"] .modal { width: min(740px, calc(100% - 24px)); }
 
 .vs[data-look="table"] .tb { width: 100%; border-collapse: collapse; table-layout: fixed; }
 .vs[data-look="table"] .tb th { text-align: left; font-size: 12px; font-weight: 600; color: var(--muted); padding: 5px 8px;
@@ -33,14 +32,23 @@
 .vs[data-look="table"] .c-task .tt { flex: 0 0 auto; max-width: 100%; }
 .vs[data-look="table"] .c-task .chip { display: inline-block; max-width: 100%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; line-height: 18px; }
 .vs[data-look="table"] .c-task .chip > .ic { vertical-align: top; margin: 1px 4px 0 0; }
-.vs[data-look="table"] .tb tr.kid .c-task { padding-left: 34px; }
+.vs[data-look="table"] .tb td.c-task { position: relative; }
+.vs[data-look="table"] .tb td.c-task > .tree-of { margin-bottom: 3px; }
+.vs[data-look="table"] .tb tr.kid td.c-task { padding-left: calc(var(--td-x) + var(--tree-depth, 1) * var(--tree-step)); }
 .vs[data-look="table"] .tb tr.kid .tt { font-weight: 500; }
+.vs[data-look="table"] .tb tr.kid td.c-task > .tree-g { left: var(--td-x); top: 0; bottom: 0; width: calc(var(--tree-depth, 1) * var(--tree-step)); }
+.vs[data-look="table"] .tb tr.kid td.c-task > .tree-g > .tg-b { right: 5px; height: 50%; }
+.vs[data-look="table"] .tb tr.tree-has-kids td.c-task::after { content: ""; position: absolute;
+  left: calc(var(--td-x) + var(--tree-depth, 0) * var(--tree-step) + var(--tree-x)); top: calc(50% + 9px); bottom: 0;
+  width: var(--tree-w); background: var(--tree-line); pointer-events: none; transition: background-color .14s ease; }
+.vs[data-look="table"] .tb tr.r.tree-hi:not(.on) > td { background: color-mix(in srgb, var(--tree-c, var(--focus)) 8%, transparent); }
 .vs[data-look="table"] .c-agent .agent-tag { display: flex; overflow: hidden; }
 .vs[data-look="table"] .c-agent .agent-tag > :not(.pb) { min-width: 0; }
 .vs[data-look="table"] .c-agent .pb { margin-right: 6px; vertical-align: middle; }
 .vs[data-look="table"] .c-act .acts { flex-wrap: wrap; justify-content: flex-end; }
 .vs[data-look="table"] .tb-fold .grp { padding: 0; }
 body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs[data-look="table"] .tb tr.r > td,
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs[data-look="table"] .tb tr.r.tree-hi:not(.on) > td,
 body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs[data-look="table"] .tb tr.r.s-needs:is(:hover, .on) > td { box-shadow: none; background: transparent; }
 body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs[data-look="table"] .tb tr.r > td:first-child { box-shadow: inset 3px 0 0 var(--vscode-contrastBorder); }
 body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs[data-look="table"] .tb tr.r.on > td:first-child { box-shadow: inset 3px 0 0 var(--vscode-contrastActiveBorder); }

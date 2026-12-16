@@ -104,16 +104,16 @@
       return plan;
     }
     const graphDraft = (plan) => ({ order: plan.steps.map((s) => s.id), dependencies: Object.fromEntries(plan.steps.map((s) => [s.id, s.after || []])) });
-    function confirmChanges(lines) {
+    function confirmChanges(lines, { heading = "Replace these existing settings?", ok = "Apply changes", cancel: cancelLabel = "Keep current settings", ariaLabel = "Confirm preset changes" } = {}) {
       cancelConfirm?.();
       const confirmedRevision = revision;
       return new Promise((resolve) => {
-        const box = node("div", { className: "plan-setup-confirm", role: "group", ariaLabel: "Confirm preset changes" }, node("p", { textContent: "Replace these existing settings?" }), node("ul", {}, ...lines.map((line) => node("li", { textContent: line }))));
+        const box = node("div", { className: "plan-setup-confirm", role: "group", ariaLabel }, node("p", { textContent: heading }), node("ul", {}, ...lines.map((line) => node("li", { textContent: line }))));
         let done = false;
         const finish = (answer) => { if (done) return; done = true; if (cancelConfirm === cancel) cancelConfirm = undefined; box.remove(); resolve(answer && revision === confirmedRevision); };
         const cancel = () => finish(false);
         cancelConfirm = cancel;
-        box.append(node("button", { textContent: "Apply changes", onclick: () => finish(true) }), node("button", { textContent: "Keep current settings", onclick: () => finish(false) }));
+        box.append(node("button", { textContent: ok, onclick: () => finish(true) }), node("button", { textContent: cancelLabel, onclick: () => finish(false) }));
         presetsBox.append(box); box.querySelector("button")?.focus();
       });
     }
@@ -123,7 +123,7 @@
       if (window.PlanPresets) presets = window.PlanPresets.mount(presetsBox, { plan: sourceDraft(), presets: presetList,
         onSave: (name, settings) => send("savePlanPreset", { selectionId: selection.selectionId, name, settings }),
         onRename: (id, name) => send("renamePlanPreset", { selectionId: selection.selectionId, id, name }),
-        onDelete: async (id) => { if (await confirmChanges(["Delete this personal preset?"])) send("deletePlanPreset", { selectionId: selection.selectionId, id }); },
+        onDelete: async (id) => { if (await confirmChanges(["Delete this personal preset?"], { heading: "Delete personal preset?", ok: "Delete preset", cancel: "Keep preset", ariaLabel: "Confirm preset deletion" })) send("deletePlanPreset", { selectionId: selection.selectionId, id }); },
         confirm: confirmChanges,
         onApply: (plan) => change(() => {
           for (const key of fields) draft.defaults[key] = plan[key] || null;
@@ -240,7 +240,7 @@
               if (/reviewer|judge|scribe/i.test(text)) {
                 rolesOpen = true; if (details) details.open = true;
                 const label = /reviewer/i.test(text) ? `Reviewer ${/account/i.test(text) ? "account" : /effort/i.test(text) ? "effort" : "model"}`
-                  : /judge/i.test(text) ? "Standing judge model" : /after|milestone/i.test(text) ? "Scribe milestones" : /document/i.test(text) ? "Scribe documents" : "Standing scribe model";
+                  : /judge/i.test(text) ? "Standing judge model" : /after|milestone|unknown step/i.test(text) ? "Scribe milestones" : /document/i.test(text) ? "Scribe documents" : "Standing scribe model";
                 [...element.querySelectorAll("[aria-label]")].find((e) => e.getAttribute("aria-label") === label)?.focus();
               } else element.querySelector('#plan-panel-setup [aria-invalid="true"]')?.focus();
             }
@@ -321,8 +321,8 @@
       }
       if (draft.scribe && typeof draft.scribe === "object" && !Array.isArray(draft.scribe)) roles.append(
         picker(draft.scribe, "model", "Standing scribe model", "Use account default", resolveAccount(draft.defaults.account), ""),
-        multiline("Scribe documents", scribeDocuments, (v) => { scribeDocuments = v; draft.scribe.documents = v.split(/\r?\n/).filter(Boolean); }, "One repository-relative path per line."),
-        multiline("Scribe milestones", scribeMilestones, (v) => { scribeMilestones = v; draft.scribe.after = v.split(/\r?\n/).filter(Boolean); }, "One source step ID per line."),
+        multiline("Scribe documents", scribeDocuments, (v) => { scribeDocuments = v; draft.scribe.documents = v.split(/\r?\n/).map((l) => l.trim()).filter(Boolean); }, "One repository-relative path per line."),
+        multiline("Scribe milestones", scribeMilestones, (v) => { scribeMilestones = v; draft.scribe.after = v.split(/\r?\n/).map((l) => l.trim()).filter(Boolean); }, "One source step ID per line."),
         node("p", { textContent: "Scribe inherits the plan account and permission; it updates these documents at the listed milestones." }));
       const roleDetails = node("details", { className: "plan-setup-roles", open: rolesOpen }, node("summary", { textContent: "Review and standing roles" }), roles);
       roleDetails.ontoggle = () => { rolesOpen = roleDetails.open; };
@@ -367,12 +367,12 @@
         const messages = errorTexts.filter((text) => {
           if (label.startsWith("Variable ")) return text.includes(`"${label.slice(9)}"`);
           if (label.startsWith("Input ")) { const name = label.slice(6); return text.includes(`"${name}"`) || text.includes(`Input ${name} `) || text.includes(`Required input ${name} `); }
-          if (label.startsWith("Worker default ")) return text.startsWith(`"${label.slice(15)}"`);
+          if (label.startsWith("Worker default ")) return text.startsWith(`"${label.slice(15)}"`) || (label === "Worker default permission" && /worker permission/i.test(text));
           if (label.startsWith("Reviewer ")) return /reviewer/i.test(text) && text.toLowerCase().includes(label.slice(9).toLowerCase());
           if (label === "Standing judge model") return /judge/i.test(text) && /model/i.test(text);
           if (label === "Standing scribe model") return /scribe/i.test(text) && /model/i.test(text);
           if (label === "Scribe documents") return /scribe/i.test(text) && /documents|document/i.test(text);
-          return label === "Scribe milestones" && /scribe/i.test(text) && /after|milestone/i.test(text);
+          return label === "Scribe milestones" && /scribe/i.test(text) && /after|milestone|unknown step/i.test(text);
         });
         if (messages.length) {
           const error = node("small", { className: "plan-setup-error", textContent: messages.join(" "), id: `plan-setup-error-${label.replace(/[^a-z0-9]/gi, "-")}` });
@@ -404,6 +404,9 @@
         for (const s of selection.raw.steps || []) if (!next.steps[s.id] || typeof next.steps[s.id] !== "object") throw new Error(`Missing source step ${s.id}.`);
         draft = copy(next);
         if (isV2) inputTexts = Object.fromEntries(Object.entries(draft.inputs || {}).filter(([, v]) => Array.isArray(v)).map(([k, v]) => [k, v.join("\n")]));
+        scribeDocuments = Array.isArray(draft.scribe?.documents) ? draft.scribe.documents.join("\n") : "";
+        scribeMilestones = Array.isArray(draft.scribe?.after) ? draft.scribe.after.join("\n") : "";
+        graph?.update({ plan: sourceDraft(), expanded: [], externalCards: state.tasks || [] });
         request(); render();
       },
       load(next, nextState = {}) {

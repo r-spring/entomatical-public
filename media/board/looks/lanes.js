@@ -1,8 +1,6 @@
-// Entomatical board, Lanes look: status lanes (folded to rails when empty/collapsed), drawer card view, and popover/sheet composer.
-function lanesTile(t, kid) {
-  const tile = summaryTile(summaryOf(t));
-  if (kid) tile.classList.add("kid");
-  return arrangeTile(tile, t);
+// Entomatical board, Lanes look: status lanes (folded to rails when empty/collapsed), drawer card view, and popover composer.
+function lanesTile(t, tree) {
+  return arrangeTile(summaryTile(summaryOf(t), { tree }), t);
 }
 function syncLanesContent(container, afterNode, model, group) {
   const cards = group.cards;
@@ -11,18 +9,16 @@ function syncLanesContent(container, afterNode, model, group) {
     noneEl = container._none || (container._none = el("p", { className: "none", textContent: "No cards here." }));
     if (noneEl.parentNode !== container) container.append(noneEl);
   } else if (container._none?.parentNode === container) container._none.remove();
-  let archEl = null;
-  if (group.key === "done" && renderArchivedSig) {
-    if (container._archSig !== renderArchivedSig || !container._arch) {
-      if (container._arch?.parentNode === container) container._arch.remove();
-      container._arch = archivedRuns(); container._archSig = renderArchivedSig;
-    }
-    archEl = container._arch;
-    if (archEl && (archEl.parentNode !== container || container.lastChild !== archEl)) container.append(archEl);
+  const archEl = group.key === "done" ? cachedArchivedRuns(container, "_arch", "_archSig") : null;
+  if (archEl) {
+    if (archEl.parentNode !== container || container.lastChild !== archEl) container.append(archEl);
   } else if (container._arch?.parentNode === container) container._arch.remove();
   if (noneEl && archEl && noneEl.nextSibling !== archEl) container.insertBefore(noneEl, archEl);
-  reconcileKeyed(container, cards, (t) => t.id, (t) => `${summarySig(t, { kid: model.kidOf.has(t.id) })}|${state.cardLayout?.heights?.[t.id] || ""}`,
-    (t) => lanesTile(t, model.kidOf.has(t.id)), afterNode, noneEl || archEl || null);
+  const trees = localTreeLayout(cards, model.treeIndex);
+  reconcileKeyed(container, cards, (t) => t.id, (t) => {
+    const tr = trees.get(t.id);
+    return `${summarySig(t, { kid: (tr?.depth || 0) > 0, tree: tr })}|${state.cardLayout?.heights?.[t.id] || ""}`;
+  }, (t) => lanesTile(t, trees.get(t.id)), afterNode, noneEl || archEl || null);
 }
 
 function anchorLaneOrder(lockedIds, liveCards) {
@@ -35,6 +31,7 @@ function anchorLaneOrder(lockedIds, liveCards) {
 }
 const laneAnchors = new Map();
 function clearLaneAnchor(key) { const entry = laneAnchors.get(key); if (entry) { if (entry.timer) clearTimeout(entry.timer); laneAnchors.delete(key); } }
+function clearAllLaneAnchors() { for (const key of [...laneAnchors.keys()]) clearLaneAnchor(key); }
 function makeLanesColumn(key, foldBtn) {
   const word = STATUS_INFO[key].word, badge = countBadge(0);
   const undo = Object.assign(iconButton(`Undo the dragged order of ${word}`, "refresh", () => { clearLaneAnchor(key); saveLayout({ order: { [key]: null } }); }), { hidden: true });
@@ -140,21 +137,30 @@ function lanesRoundBar(model, slots) {
 }
 function updateLanesBody(model, mode, slots) {
   const roundBar = lanesRoundBar(model, slots);
-  if (!model.tasks.length) { syncEmptyArchive(slots, model); return; }
-  if (model.none) { syncChildren(slots.body, [slots.noneMatchEl || (slots.noneMatchEl = el("p", { className: "none", textContent: "No cards match." }))]); return; }
+  if (!model.tasks.length) {
+    clearAllLaneAnchors();
+    syncEmptyArchive(slots, model, roundBar ? [roundBar] : []);
+    return;
+  }
+  if (model.none) {
+    clearAllLaneAnchors();
+    const noneEl = slots.noneMatchEl || (slots.noneMatchEl = el("p", { className: "none", textContent: "No cards match." }));
+    syncChildren(slots.body, roundBar ? [roundBar, noneEl] : [noneEl]);
+    return;
+  }
   if (mode === "wide") {
     const w = ensureLanesWide(slots), colEls = [];
     setCls(w.cols, `cols${boardUi.doneOpen ? " open" : ""}${lanesShared() ? " shared" : ""}`);
     for (const key of STATUS_ORDER) {
       if (key === "done") continue;
       const g = model.byKey[key], col = w.lanes.get(key);
-      if (!g.cards.length) { if (col.filled) { syncLanesContent(col.sec, col.head, model, g); col.filled = false; } colEls.push(col.emptyRail); continue; }
-      if (boardUi.folded.includes(key)) { setText(col.foldedBadge, String(g.cards.length)); colEls.push(col.foldedRail); continue; }
+      if (!g.cards.length) { clearLaneAnchor(key); if (col.filled) { syncLanesContent(col.sec, col.head, model, g); col.filled = false; } colEls.push(col.emptyRail); continue; }
+      if (boardUi.folded.includes(key)) { clearLaneAnchor(key); setText(col.foldedBadge, String(g.cards.length)); colEls.push(col.foldedRail); continue; }
       col.filled = true; syncLanesColumn(col, model, g); growLane(col.sec, laneShare(key)); colEls.push(col.sec);
     }
     const done = model.byKey.done;
     if (boardUi.doneOpen) { syncLanesColumn(w.doneCol, model, done); growLane(w.doneCol.sec, laneShare("done")); colEls.push(w.doneCol.sec); }
-    else { setText(w.railBadge, String(done.cards.length)); colEls.push(w.rail); }
+    else { clearLaneAnchor("done"); setText(w.railBadge, String(done.cards.length)); colEls.push(w.rail); }
     if (colEls.some((lane) => lane.matches(".col:is(.s-running, .s-review)"))) {
       const firstOpen = colEls.findIndex((lane) => lane.classList.contains("col")), before = colEls.slice(0, firstOpen), after = colEls.slice(firstOpen);
       syncChildren(w.cols, [...before, ...after.filter((l) => l.classList.contains("col")), ...after.filter((l) => l.classList.contains("rail"))]);
@@ -169,13 +175,14 @@ function updateLanesBody(model, mode, slots) {
     if (t.btn.ariaLabel !== `${t.word}, ${countText}`) t.btn.ariaLabel = `${t.word}, ${countText}`;
     setAttr(t.btn, "aria-pressed", String(on));
   }
-  if (tab) { syncLanesContent(n.single, null, model, model.byKey[tab]); syncChildren(n.panel, [n.single]); }
+  if (tab) { clearAllLaneAnchors(); syncLanesContent(n.single, null, model, model.byKey[tab]); syncChildren(n.panel, [n.single]); }
   else {
+    clearLaneAnchor("done");
     const colEls = [];
     for (const key of STATUS_ORDER) {
       if (key === "done") continue;
       const g = model.byKey[key];
-      if (!g.cards.length) continue;
+      if (!g.cards.length) { clearLaneAnchor(key); continue; }
       const col = n.lanes.get(key); syncLanesColumn(col, model, g); colEls.push(col.sec);
     }
     syncChildren(n.stack, colEls.length ? colEls : [n.noneEl]); syncChildren(n.panel, [n.stack]);
@@ -185,15 +192,14 @@ function updateLanesBody(model, mode, slots) {
 
 registerLook("lanes", {
   mount(root, mode) {
+    clearAllLaneAnchors();
     const wide = mode === "wide", body = el("div", { className: "l-body" }), chatTop = chatTopCtrl(), mlTop = mlTopCtrl();
     const main = el("div", { className: "scroll l-main", data: { scroll: "main" } }, (chatTop || mlTop) ? el("div", { className: "l-top" }, el("span", { className: "sp" }), chatTop, mlTop) : null, usageStrip, noticeBox, mlCrownCtrl(), body);
     const drawer = layerDrawer("Card", "drawer", !wide, () => closeCard());
     if (wide) drawer.el.append(edgeGrip("card"));
-    const composer = wide ? layerPopover("New task", "cmp") : layerSheet("New task", "cmp");
-    if (wide) {
-      composer.classList.add("cmp-pop"); composer.removeAttribute("data-scroll");
-      composer.append(el("div", { className: "pop-body", data: { scroll: "cmp" } }, composerBox), edgeGrip("cmp-w"), edgeGrip("cmp-h"), edgeGrip("cmp-wh"));
-    } else composer.append(composerBox);
+    const composer = layerPopover("New task", "cmp");
+    composer.classList.add("cmp-pop"); composer.removeAttribute("data-scroll");
+    composer.append(el("div", { className: "pop-body", data: { scroll: "cmp" } }, composerBox), edgeGrip("cmp-w"), edgeGrip("cmp-h"), edgeGrip("cmp-wh"));
     root.append(main, drawer.el, composer);
     return { body, drawer, composer };
   },
@@ -203,7 +209,7 @@ registerLook("lanes", {
     if (mode === "wide") sizeDrawer(slots.drawer.el);
     showLayer(slots.drawer.el, !!model.open);
     showLayer(slots.composer, boardUi.compose);
-    if (mode === "wide") sizeComposer(slots.composer);
+    sizeComposer(slots.composer);
   },
-  search: () => true, searchOnRequest: true, cardOverlay: () => true, toggleOpen: false,
+  search: () => true, searchOnRequest: true, cardOverlay: () => true, toggleOpen: false, reviewRound: true,
 });

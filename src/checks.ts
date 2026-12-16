@@ -6,6 +6,7 @@ import type { Board, Task } from "./board";
 import { checkRuleId, doneWhenConditions, isTop } from "./done-review";
 import { runCards } from "./orchestrator";
 import { alive, readJson, saveJson, startWorker, type Receipt } from "./jobs";
+import { lruGet, lruSet } from "./sessions";
 import { tempEnv, tempRoot } from "./workspace";
 import { rerootBoardPath } from "./moved";
 import { programPath } from "./program";
@@ -118,8 +119,8 @@ const short = (rev?: string) => rev ? rev.slice(0, 7) : "an unrecorded revision"
 const RUN_CACHE_MAX = 200;
 const runCache = new Map<string, { job?: CheckJob; results: CommandResult[] }>();
 function readRun(run: string, finished: boolean, complete = false): { job?: CheckJob; results: CommandResult[] } {
-  const hit = finished ? runCache.get(run) : undefined;
-  if (hit) { runCache.delete(run); runCache.set(run, hit); return hit; }
+  const hit = finished ? lruGet(runCache, run) : undefined;
+  if (hit) return hit;
   let transientError = false;
   const read = <T>(name: string): T | undefined => {
     try { return readJson<T>(path.join(run, name)); }
@@ -129,8 +130,7 @@ function readRun(run: string, finished: boolean, complete = false): { job?: Chec
   const results = Array.isArray(job?.commands) ? job!.commands.map((_, i) => read<{ exitCode: number | null; timedOut?: boolean }>(`check-${i}.json`)) : [];
   const out = { job, results };
   if (finished && job && !transientError && !(complete && results.some((r) => r === undefined))) {
-    while (runCache.size >= RUN_CACHE_MAX) { const oldest = runCache.keys().next().value; if (oldest === undefined) break; runCache.delete(oldest); }
-    runCache.set(run, out);
+    lruSet(runCache, run, out, RUN_CACHE_MAX);
   }
   return out;
 }
@@ -248,8 +248,15 @@ export class TaskChecks {
     if (this.disposed || (task.planRun?.deliveryCommands && !planDelivery) || !this.owns(task) || (task.orchestrator && !task.deliveryReady && !planDelivery)) return;
     this.board.mustOwn();
     if (!task.worktree || !fs.existsSync(task.worktree)) return this.board.recordChecks(task, { status: "error", run: "", error: "This task's worktree is gone, so its checks cannot run." });
+    const retiring = process.platform === "linux" ? this.runningWorker(task) : undefined;
     this.stop(task);
-    const run = path.join(this.board.dir, "checks", task.id, String(Date.now())), state = knownState ?? worktreeState(task.worktree);
+    if (retiring && !task.retiringChecks?.some((r) => r.run === retiring.run && r.pid === retiring.pid)) {
+      this.board.recordRetiringChecks(task, [...(task.retiringChecks ?? []), retiring]);
+    }
+    const checksBase = path.join(this.board.dir, "checks", task.id);
+    let ts = Date.now();
+    while (fs.existsSync(path.join(checksBase, String(ts)))) ts++;
+    const run = path.join(checksBase, String(ts)), state = knownState ?? worktreeState(task.worktree);
     const context = { revision: state.revision, phase: task.orchestrator ? "delivery" as const : "task" as const, at: new Date().toISOString(), clean: state.clean };
     this.board.recordChecks(task, { status: "running", run, ...context });
     try {

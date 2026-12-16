@@ -6,13 +6,13 @@ import type { Board, Task } from "./board";
 import type { findCodexWsl } from "./codex";
 import type { ModelProvider } from "./models";
 import type { ActionKey, ActionPick, ActionPicks } from "./action-picks";
-import type { RunLog, WhenFull } from "./error-log";
+import type { WhenFull } from "./error-log";
 import type { PanelHost, ProviderPanel } from "./providerPanel";
 
 import type { AsanaSelection } from "./asana-board";
 import type { Authorization, EffectConfirmation, FixFinish, Readiness, VaultQuestion } from "./finish";
 import type { HeadlessActivity } from "./headless-activity";
-import type { HelperKind, HelperTabs } from "./helper-tab";
+import type { HelperTabs } from "./helper-tab";
 import type { FoundPlan } from "./plan";
 import type { PlanAnswered, PlanHelp } from "./plan-helper";
 import type { Provider } from "./profiles";
@@ -25,20 +25,15 @@ const lazy = <T>(load: () => T): (() => T) => util.lazy ? util.lazy(load) : (() 
 const errMsg = (e: unknown): string => util.errMsg ? util.errMsg(e) : (e instanceof Error ? e.message : String(e));
 const tryOr = <T>(fn: () => T, fallback: T): T => util.tryOr ? util.tryOr(fn, fallback) : (() => { try { return fn(); } catch { return fallback; } })();
 const readJson = <T>(file: string, fallback: T): T => util.readJson ? util.readJson(file, fallback) : tryOr(() => JSON.parse(fs.readFileSync(file, "utf8")) as T, fallback);
-const writeJsonAtomic = (file: string, data: unknown, indent?: number): void => {
-  if (util.writeJsonAtomic) return util.writeJsonAtomic(file, data, indent);
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, indent !== undefined ? JSON.stringify(data, null, indent) : JSON.stringify(data));
-};
 const cfg = (section = "entomatical", scope?: vscode.ConfigurationScope) => vscode.workspace?.getConfiguration(section, scope);
 const wsScope = () => vscode.workspace?.workspaceFolders?.[0]?.uri;
 const regCmd = (id: string, fn: (...args: any[]) => unknown): vscode.Disposable => vscode.commands.registerCommand(id, fn);
+const deferStartup = (mode: vscode.ExtensionMode | undefined) => mode === vscode.ExtensionMode.Production || mode === vscode.ExtensionMode.Development;
 
 const sessionTabsMod = lazy(() => require("./session-tabs") as typeof import("./session-tabs"));
 const selftestMod = lazy(() => require("./selftest") as typeof import("./selftest"));
 const voiceMod = lazy(() => require("./voice") as typeof import("./voice"));
 const speechSettingsMod = lazy(() => require("./speech-settings") as typeof import("./speech-settings"));
-const doneReviewMod = lazy(() => require("./done-review") as typeof import("./done-review"));
 const finishMod = lazy(() => require("./finish") as typeof import("./finish"));
 const autoFinishMod = lazy(() => require("./auto-finish") as typeof import("./auto-finish"));
 const councilMod = lazy(() => require("./council") as typeof import("./council"));
@@ -81,8 +76,9 @@ const operatorMod = lazy(() => require("./operator") as typeof import("./operato
 const usageHistoryMod = lazy(() => require("./usage-history") as typeof import("./usage-history"));
 const orchestratorMod = lazy(() => require("./orchestrator") as typeof import("./orchestrator"));
 const longHorizonMod = lazy(() => require("./long-horizon") as typeof import("./long-horizon"));
+const longHorizonEnabled = () => cfg().get<boolean>("experimental.longHorizon", false) === true;
 function recordLongHorizonOutcome(board: Board, task: Task, resolution: import("./long-horizon").LongHorizonResolution) {
-  if (!task.longHorizon || cfg().get<boolean>("experimental.longHorizon", false) !== true) return;
+  if (!task.longHorizon || !longHorizonEnabled()) return;
   void longHorizonMod().writeLongHorizonOutcome(task, board.repo, resolution).catch(() => undefined);
 }
 
@@ -331,7 +327,7 @@ function ensureReadOnlyDocs() {
 
 const SPEECH_LAZY_COMMANDS = [
   "entomatical.parakeetTools", "entomatical.parakeetSettings", "entomatical.parakeetDetails", "entomatical.parakeetHelp", "entomatical.parakeetFiles",
-  "entomatical.configureLocalSpeech", "entomatical.chooseWhisperModel", "entomatical.speechSettings", "entomatical.openSettings",
+  "entomatical.setupLocalSpeech", "entomatical.configureLocalSpeech", "entomatical.chooseWhisperModel", "entomatical.speechSettings", "entomatical.openSettings",
   "entomatical.setSpeechApiKey", "entomatical.clearSpeechApiKey",
 ] as const;
 const SETTINGS_CMD_QUERY: Record<string, string> = { "entomatical.openSettings": "", "entomatical.speechSettings": " speech", "entomatical.parakeetSettings": " parakeet" };
@@ -386,7 +382,7 @@ function registerPrBoard(context: vscode.ExtensionContext, board: Board | undefi
       if (!prBoard) return;
       void prBoard.detectOnly(board.repo).then(() => { if (isVisible()) void refreshLinkedPrs(board, false); }).catch(() => undefined);
     };
-    if (context.extensionMode === vscode.ExtensionMode.Production || context.extensionMode === vscode.ExtensionMode.Development) {
+    if (deferStartup(context.extensionMode)) {
       detectTimer = setTimeout(() => { detectTimer = undefined; runDetect(); }, 800);
       detectTimer.unref?.();
     } else runDetect();
@@ -643,6 +639,7 @@ export async function activate(context: vscode.ExtensionContext) {
       queryUsageForLimit: (provider: string, configDir: string) => {
         if (provider === "codex") void accountsMod().refreshAccountUsage(configDir || codexMod().CODEX_DIR);
         else if (provider === "claude") void accountsMod().refreshAccountUsage(configDir);
+        else if (provider === "grok") void accountsMod().refreshAccountUsage(configDir || path.join(os.homedir(), ".grok"));
         else if (provider === "antigravity") void accountsMod().refreshAccountUsage(providerUsageMod().AGY_DIR);
       },
       antigravityLoginId: accountsMod().antigravityLoginId,
@@ -671,6 +668,12 @@ export async function activate(context: vscode.ExtensionContext) {
         await vscode.commands.executeCommand("entomatical.codexPanelArchive", threadId);
         return true;
       },
+      nameCodexPanel: async (threadId: string, name: string) => {
+        if (!localBridge || !relayIsOn()) return false;
+        if (!await codexRelayMod().relay.connect(2000)) return false;
+        await vscode.commands.executeCommand("entomatical.codexPanelName", threadId, name);
+        return true;
+      },
       closeClaudeTab: async (task: Task) => { await closeClaudeTab(board, task); },
       autoTrustFolder: () => cfg().get<boolean>("terminal.autoTrustFolder", true),
       deliverEveryTurns: () => count(cfg().get<number>("deliver.everyTurns", 3), 3),
@@ -685,10 +688,26 @@ export async function activate(context: vscode.ExtensionContext) {
       maxRunning,
       maxRunningIncludeSubtasks,
       ruleWriter: (prompt: string, account?: string) => prepareRule(board, prompt, account ?? "", true),
-      reviewIsLive: () => false,
       planIsLive: (id: string) => plans.has(id),
       metaLordAllowed: metaLordExperimental(),
       metaLordDeliverClosed: (task: Task, prompt: string, beforeSend?: () => void) => askCard(board, task, prompt, beforeSend),
+      metaLordFinishCard: async (task: Task, confirm: Parameters<Board["complete"]>[1], step: (text: string) => void, options?: { landedOnly?: boolean }) => {
+        enterFinishing(board, task.id);
+        try {
+          const notes = await vscode.window.withProgress(
+            { location: vscode.ProgressLocation.Notification, title: `Entomatical: Meta Lord finishing "${task.title}"` },
+            (progress) => board.complete(task, confirm, (text) => { progress.report({ message: text }); step(text); },
+              async (t) => { await closeClaudeTab(board, t); }, undefined, { pick: currentActionPicks().finish, stopsWork: false, ...(options?.landedOnly ? { landedOnly: true } : {}) }),
+          );
+          const latest = board.get(task.id) ?? task;
+          if (notes) {
+            if (latest.status === "done") recordLongHorizonOutcome(board, latest, "finished");
+            if (notes.length) void vscode.window.showWarningMessage(`Entomatical: Meta Lord finished "${latest.title}". ${notes.join(" ")}`);
+            else void vscode.window.showInformationMessage(`Entomatical: Meta Lord finished "${latest.title}".`);
+          }
+          return notes;
+        } finally { leaveFinishing(board, task.id); }
+      },
     });
     if (!placeFiles) {
       board.briefPath = path.join(board.dir, "hook-dev", "BRIEF.md");
@@ -814,7 +833,7 @@ export async function activate(context: vscode.ExtensionContext) {
       context.subscriptions.push(w, w.onDidCreate(fn), w.onDidChange(fn), w.onDidDelete(fn));
     };
     if (fs.existsSync(workflowsDir)) {
-      boardView.markProfilesWatched(); boardView.markCouncilsWatched();
+      boardView.markCouncilsWatched();
       watch(new vscode.RelativePattern(vscode.Uri.file(workflowsDir), `{${PROFILE_FILE},${COUNCIL_FILE}}`), () => {
         boardView.invalidateProfiles(); boardView.invalidateCouncils(); boardView.bumpCatalog(); boardView.repost();
       });
@@ -861,8 +880,6 @@ export async function activate(context: vscode.ExtensionContext) {
     vscode.window.registerWebviewPanelSerializer(providerPanelMod().ANTIGRAVITY_DEDICATED_TAB, antigravityTabSerializer),
     ...Object.entries(boardCmds).map(([id, fn]) => regCmd(id, fn)),
   );
-  const accountsSub = accountsMod().onAccountsChanged?.(() => { boardView.bumpCatalog(); board?.refresh(); });
-  if (accountsSub) context.subscriptions.push(accountsSub);
   const accountStatus = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 20);
   accountStatus.command = "entomatical.switchAccount";
   const showAccount = () => {
@@ -871,7 +888,7 @@ export async function activate(context: vscode.ExtensionContext) {
     accountStatus.tooltip = "Claude IDE default for new chats. Click to choose the account; existing sessions keep theirs.";
     accountStatus.show();
   };
-  context.subscriptions.push(...[accountStatus, accountsMod().onAccountsChanged?.(showAccount)].filter(Boolean) as vscode.Disposable[]);
+  context.subscriptions.push(...[accountStatus, accountsMod().onAccountsChanged?.(() => { boardView.bumpCatalog(); board?.refresh(); showAccount(); })].filter(Boolean) as vscode.Disposable[]);
   onConfig((e) => { if (e.affectsConfiguration("claudeCode.environmentVariables")) { showAccount(); board?.refresh(); } });
   showAccount();
 
@@ -892,10 +909,10 @@ export async function activate(context: vscode.ExtensionContext) {
           : `Entomatical: ${kept.length} cards are merged with their worktrees kept (${kept.map((t) => `"${t.title}"`).join(", ")}). Press Finish on each to retry its cleanup.`);
       } catch (e) { console.error("Entomatical: kept worktrees", errMsg(e)); }
     };
-    if (context.extensionMode === vscode.ExtensionMode.Production || context.extensionMode === vscode.ExtensionMode.Development) scheduleBoardTimer(board, startBoard, 250);
+    if (deferStartup(context.extensionMode)) scheduleBoardTimer(board, startBoard, 250);
     else startBoard();
   }
-  if (context.extensionMode === vscode.ExtensionMode.Production || context.extensionMode === vscode.ExtensionMode.Development) {
+  if (deferStartup(context.extensionMode)) {
     let recoveryDisposed = false;
     const recoveryTimer = setTimeout(() => { if (!recoveryDisposed) void providerPanels().antigravity?.recoverStaleTab?.(() => recoveryDisposed).catch(() => undefined); }, 100);
     recoveryTimer.unref?.();
@@ -1016,7 +1033,7 @@ function startErrorLog(context: vscode.ExtensionContext, board: Board | undefine
     } catch (e) { console.error("Entomatical: error log", errMsg(e)); }
     try { errorLogMod().logInterrupted(board.dir); } catch (e) { console.error("Entomatical: interrupted runs", errMsg(e)); }
   };
-  if (context.extensionMode === vscode.ExtensionMode.Production || context.extensionMode === vscode.ExtensionMode.Development) {
+  if (deferStartup(context.extensionMode)) {
     let disposed = false;
     const timer = setTimeout(() => { if (!disposed && errorBoardDir === board.dir) loadEarlier(); }, 50);
     timer.unref?.();
@@ -1320,7 +1337,6 @@ class BoardView implements vscode.WebviewViewProvider, vscode.WebviewPanelSerial
   private sharedTimer?: ReturnType<typeof setInterval>;
   private sharedSubs: (vscode.Disposable | undefined)[] = [];
   private readonly attachments = new Set<() => void>();
-  private watchedProfiles = false;
   private watchedCouncils = false;
   private cachedProfiles?: { accountsKey: string; at: number; value: ReturnType<typeof profileView> };
   private cachedCouncils?: { at: number; value: ReturnType<typeof councilView> };
@@ -1416,7 +1432,6 @@ class BoardView implements vscode.WebviewViewProvider, vscode.WebviewPanelSerial
   sidebarVisible() { return !!this.view?.visible; }
   isVisible() { return [...this.posts].some((p) => p.visible()); }
   bumpCatalog() { this.catalogRev++; this.lastCatalogSig = ""; }
-  markProfilesWatched() { this.watchedProfiles = true; }
   markCouncilsWatched() { this.watchedCouncils = true; }
   invalidateProfiles() { this.cachedProfiles = undefined; invalidateProfileViewCache(this.board); }
   invalidateCouncils() { this.cachedCouncils = undefined; }
@@ -1675,33 +1690,32 @@ class BoardView implements vscode.WebviewViewProvider, vscode.WebviewPanelSerial
       const bRev = typeof boardCardRevFn === "function" ? boardCardRevFn.call(board, t.id) : undefined;
       const doneCacheable = t.status === "done" && !t.cleanupPending && !t.retiringChecks?.length && !t.orchestrator && !resuming.has(t.id) && bRev !== undefined && !t.worktree;
       const deferDone = t.status === "done" && !resuming.has(t.id) && bRev !== undefined && !this.hydratedDoneIds.has(t.id) && !layoutHeights?.[t.id];
-      const doneKey = doneCacheable ? `${deferDone ? "S" : "F"}\0${bRev}\0${partsKey}\0${t.watchedBy || t.openedBy ? board.get?.((t.watchedBy || t.openedBy)!)?.title ?? "" : ""}\0${t.profile ? board.profileProblem?.(t) ?? "" : ""}` : "";
+      const prNum = prNumOf(t), prStatus = prNum ? prByNumber?.[String(prNum)] : undefined, planReady = t.planFile ? this.planReadyFor(board, t) : undefined;
+      const controllerTitle = (t.watchedBy || t.openedBy) ? board.get?.((t.watchedBy || t.openedBy)!)?.title : undefined;
+      const profileBlocked = t.profile ? board.profileProblem?.(t) : undefined;
+      const doneKey = doneCacheable ? `${deferDone ? "S" : "F"}\0${bRev}\0${partsKey}\0${controllerTitle ?? ""}\0${profileBlocked ?? ""}\0${planReady ? "1" : ""}\0${prStatus ? JSON.stringify(prStatus) : ""}` : "";
       if (doneCacheable) { const hit = this.doneDtoCache.get(t.id); if (hit?.key === doneKey) return [hit.dto]; }
+      const slimChecks = t.checks ? (showCheckFailure || !t.checks.failure ? t.checks : { ...t.checks, failure: { lines: [], tail: "" } }) : undefined;
+      const runModel = deferDone ? (t.sentModel || t.model) : board.modelOf?.(t);
+      const sessionModel = t.acpOptions?.find((o) => o.category === "model")?.currentValue || t.sentModel || runModel || t.model;
+      const baseDto: Record<string, unknown> = {
+        ...t, takenOver: undefined, prompt: !deferDone && showPrompts ? t.prompt : "", usageRuns: undefined, boardPrompts: undefined,
+        plan: t.plan && !t.approved ? t.plan : undefined, completion: t.completion?.commands?.length ? { commands: t.completion.commands } : undefined,
+        checks: slimChecks, checkReceipt: t.checks?.run ? checksMod().summarizeCheckRun(t) : undefined, doneReview: undefined, doneReviewRun: undefined, spec: undefined,
+        profileBlocked, governed: undefined, cost: t.usageRuns?.length ? usageHistoryMod().taskCost?.(t.usageRuns) : undefined,
+        controllerTitle, runModel, sessionModelLabel: sessionModel ? modelsMod().modelLabel(t.provider ?? "claude", sessionModel) : undefined,
+        reviewable: false, memoryOom: LINUX ? t.memoryOom : undefined, vaultStatus: t.vault ? finishMod().vaultStatus?.(t.vault) : undefined, planReady, prStatus,
+      };
       if (deferDone) {
-        const slimChecks = t.checks ? (showCheckFailure || !t.checks.failure ? t.checks : { ...t.checks, failure: { lines: [], tail: "" } }) : undefined;
-        const prNum = prNumOf(t);
-        const runModel = t.sentModel || t.model;
-        const sessionModel = t.acpOptions?.find((o) => o.category === "model")?.currentValue || runModel;
-        const cachedReply = typeof board.cachedLastReply === "function" ? board.cachedLastReply(t) : undefined;
-        const dto: Record<string, unknown> = {
-          ...t, summaryOnly: true, takenOver: undefined, prompt: "", usageRuns: undefined, boardPrompts: undefined,
-          plan: t.plan && !t.approved ? t.plan : undefined, completion: t.completion?.commands?.length ? { commands: t.completion.commands } : undefined,
-          checks: slimChecks, checkReceipt: t.checks?.run ? checksMod().summarizeCheckRun(t) : undefined, doneReview: undefined, doneReviewRun: undefined, spec: undefined,
-          profileBlocked: t.profile ? board.profileProblem?.(t) : undefined, governed: undefined, governedView: t.governed ? board.governedViewOf?.(t) : undefined,
-          reply: cachedReply, cost: t.usageRuns?.length ? usageHistoryMod().taskCost?.(t.usageRuns) : undefined,
-          run: t.orchestrator || t.planRun ? board.runSummaryOf?.(t) : undefined,
-          controllerTitle: (t.watchedBy || t.openedBy) ? board.get?.((t.watchedBy || t.openedBy)!)?.title : undefined,
-          runModel, sessionModelLabel: sessionModel ? modelsMod().modelLabel(t.provider ?? "claude", sessionModel) : undefined, reviewable: false,
-          memoryOom: LINUX ? t.memoryOom : undefined, vaultStatus: t.vault ? finishMod().vaultStatus?.(t.vault) : undefined,
-          planReady: t.planFile ? this.planReadyFor(board, t) : undefined,
-          prStatus: prNum ? prByNumber?.[String(prNum)] : undefined,
-        };
+        const dto: Record<string, unknown> = Object.assign(baseDto, {
+          summaryOnly: true, governedView: t.governed ? board.governedViewOf?.(t) : undefined,
+          reply: typeof board.cachedLastReply === "function" ? board.cachedLastReply(t) : undefined, run: t.orchestrator || t.planRun ? board.runSummaryOf?.(t) : undefined,
+        });
         const sigExtra = JSON.stringify(["S", partsKey, dto.planReady, dto.reply, dto.vaultStatus, dto.run, dto.governedView, dto.profileBlocked, dto.controllerTitle, dto.runModel, dto.sessionModelLabel, dto.cost, dto.checkReceipt, dto.prStatus]);
         dto._rev = this.revForCard(t.id, bRev, dto, sigExtra);
         if (doneCacheable) this.doneDtoCache.set(t.id, { key: doneKey, dto }); else this.doneDtoCache.delete(t.id);
         return [dto];
       }
-      const runModel = board.modelOf?.(t), sessionModel = t.acpOptions?.find((o) => o.category === "model")?.currentValue || t.sentModel || runModel || t.model;
       let prompts: ReturnType<Board["prompts"]> | undefined, partialReply: string | undefined, replyStatus: string | undefined;
       if (showPrompts) prompts = typeof board.prompts === "function" ? board.prompts(t) : [];
       else if (typeof partialReplyFn === "function") {
@@ -1711,32 +1725,24 @@ class BoardView implements vscode.WebviewViewProvider, vscode.WebviewPanelSerial
         const last = board.prompts(t).at(-1);
         if (last?.replyStatus === "partial") { partialReply = last.reply; replyStatus = "partial"; }
       }
-      const slimChecks = t.checks ? (showCheckFailure || !t.checks.failure ? t.checks : { ...t.checks, failure: { lines: [], tail: "" } }) : undefined;
       const isFinishing = finishing.has(t.id) || board.completing?.get(t.id) === "Finish" || (t.status !== "done" && !t.cancelled && !!t.finishFix && !t.finishFix.settled);
-      const prNum = prNumOf(t), agents = board.subagentsOf?.(t);
+      const agents = board.subagentsOf?.(t);
       // Reuse this draw's observations for the live line and native child cards.
       const lastEventAt = board.lastEventAt?.(t, agents);
-      const dto: Record<string, unknown> = {
-        ...t, takenOver: undefined, prompt: showPrompts ? t.prompt : "", usageRuns: undefined, boardPrompts: undefined,
-        plan: t.plan && !t.approved ? t.plan : undefined, completion: t.completion?.commands?.length ? { commands: t.completion.commands } : undefined,
-        checks: slimChecks, checkReceipt: t.checks?.run ? checksMod().summarizeCheckRun(t) : undefined, doneReview: undefined, doneReviewRun: undefined, spec: undefined,
-        profileBlocked: t.profile ? board.profileProblem?.(t) : undefined, governed: undefined, governedView: board.governedViewOf?.(t),
+      const dto: Record<string, unknown> = Object.assign(baseDto, {
+        governedView: board.governedViewOf?.(t),
         ...(showPrompts ? { prompts } : {}), ...(partialReply !== undefined ? { partialReply, replyStatus } : {}), ...(showSubagents && agents ? { subagents: agents } : {}),
-        reply: board.lastReply?.(t), cost: t.usageRuns?.length ? usageHistoryMod().taskCost?.(t.usageRuns) : undefined,
-        waiting: board.waitingToStart?.(t) || undefined, readiness: board.readinessOf?.(t), queueWait: queueWait(board, t),
+        reply: board.lastReply?.(t), waiting: board.waitingToStart?.(t) || undefined, readiness: board.readinessOf?.(t), queueWait: queueWait(board, t),
         doing: board.doingOf?.(t), liveHeartbeat: board.liveHeartbeatOf?.(t, agents, lastEventAt), ...(showTimeline && board.timelineOf ? { timeline: board.timelineOf(t) } : {}),
-        activity: board.activitySummaryOf?.(t), run: board.runSummaryOf?.(t), controllerTitle: (t.watchedBy || t.openedBy) ? board.get?.((t.watchedBy || t.openedBy)!)?.title : undefined,
-        repeating: board.repeatingOf?.(t), lastEventAt, resuming: resuming.has(t.id), finishing: isFinishing || undefined, runModel,
-        sessionModelLabel: sessionModel ? modelsMod().modelLabel(t.provider ?? "claude", sessionModel) : undefined, reviewable: false,
+        activity: board.activitySummaryOf?.(t), run: board.runSummaryOf?.(t), repeating: board.repeatingOf?.(t), lastEventAt,
+        resuming: resuming.has(t.id), finishing: isFinishing || undefined,
         ...(showRunReport && t.orchestrator && board.finalReply ? { finalReply: board.finalReply(t) } : {}),
         notInMain: board.notInMainOf?.(t), countsWork: board.countsWork?.(t) || undefined, delivers: board.deliverable?.(t) || undefined,
-        idleBackground: board.idleBackground?.(t) || undefined, memoryOom: LINUX ? t.memoryOom : undefined,
-        vaultStatus: t.vault ? finishMod().vaultStatus?.(t.vault) : undefined,
+        idleBackground: board.idleBackground?.(t) || undefined,
         codexPanelControls: board.panelControlsCard?.(t) && (owner ??= board.isOwner?.() ?? false) || undefined,
         codexEditorTurn: board.editorTurnOnly?.(t) && (owner ??= board.isOwner?.() ?? false) || undefined,
-        planReady: this.planReadyFor(board, t), mcpHealth: board.mcpHealthOf?.(t),
-        prStatus: prNum ? prBoard?.viewState?.()?.byNumber?.[String(prNum)] : undefined,
-      };
+        mcpHealth: board.mcpHealthOf?.(t),
+      });
       const sigExtra = bRev !== undefined ? JSON.stringify([
         partsKey, dto.resuming, dto.finishing, dto.planReady, dto.codexPanelControls, dto.codexEditorTurn, dto.doing, dto.liveHeartbeat, dto.lastEventAt,
         dto.partialReply, dto.replyStatus, dto.reply, dto.prompts, dto.subagents, dto.timeline, dto.finalReply, dto.activity, dto.vaultStatus, dto.run,
@@ -1779,7 +1785,7 @@ class BoardView implements vscode.WebviewViewProvider, vscode.WebviewPanelSerial
       type: "state", catalogRev: this.catalogRev, focusSync: true, ...(newerVersion ? { newerVersion } : {}),
       accountRows: accountsMod().accountRows?.() ?? [], ...localTimeMod().hostClock?.(),
       autoStart: cfg().get<boolean>("autoStart", true), cards: parts, boardVisibility: boardVisibility(),
-      longHorizon: cfg().get<boolean>("experimental.longHorizon", false) === true,
+      longHorizon: longHorizonEnabled(),
       promptTemplates: boardPromptTemplates(), look: boardLook(), cardOrder: cardLayoutMod().cardOrder(readSetting),
       cardLayout: workspaceMemo?.get(CARD_LAYOUT_KEY), metaLordLook: metaLordLook(), ...resolveBoardTheme(activeTheme?.properties),
       usageMeter: usageMeterSettings(), lastUsed: cfg().get<boolean>("newTask.rememberLastUsed", true) ? workspaceMemo?.get(LAST_USED_KEY) : undefined,
@@ -1810,6 +1816,7 @@ class BoardView implements vscode.WebviewViewProvider, vscode.WebviewPanelSerial
         chat: board.chatMessages?.(100) ?? [],
         metaLord: !metaLordExperimental() ? undefined : (() => {
           const mc = board.metaLordConfig(), cardCoverage: Record<string, string> = {};
+          const finishAsks: { cardId: string; cardTitle: string; turn: string; question?: string; reason: string; at: string }[] = [];
           let watchedCount = 0;
           for (const t of board.tasks) {
             if (t.cancelled || t.status === "done") continue;
@@ -1818,8 +1825,14 @@ class BoardView implements vscode.WebviewViewProvider, vscode.WebviewPanelSerial
             if (t.metaLordDelivery && ["queued", "sending", "sent"].includes(t.metaLordDelivery.state)) cardCoverage[t.id] = "awaiting-delivery";
             else if (t.metaLordDelivery?.state === "failed") cardCoverage[t.id] = "delivery-failed";
             else if (t.metaLordState?.outcome) cardCoverage[t.id] = t.metaLordState.outcome;
+            if (mc.enabled && t.status === "review" && t.metaLordState?.finishAsk && !(t.merged && !t.worktree)
+              && !board.completing.has(t.id) && !board.isMetaLordFinishing?.(t.id)) {
+              const a = t.metaLordState.finishAsk;
+              finishAsks.push({ cardId: t.id, cardTitle: t.title, turn: a.turn, ...(a.question ? { question: a.question } : {}), reason: a.reason, at: a.at });
+            }
           }
-          return { config: mc, watchedCount, cardCoverage, log: board.metaLordLog(30) };
+          finishAsks.sort((a, b) => b.at.localeCompare(a.at));
+          return { config: mc, watchedCount, cardCoverage, finishAsks, log: board.metaLordLog(30) };
         })(),
       } : { tasks: [], live: [], own: [], accounts: [], codex: { accounts: [], models: [] }, setup: true,
         error: `Entomatical needs a saved workspace with a git repository folder. ${setupMissing.join(" ")} Set up does it and reopens the window.` }),
@@ -1887,12 +1900,12 @@ class BoardView implements vscode.WebviewViewProvider, vscode.WebviewPanelSerial
       board?.onCardFocus?.((event) => void webview.postMessage({ type: "terminalFocus", ...event })),
     ];
     let cleaned = false;
+    const abortHelpers = () => { for (const c of helpers.values()) { c.abort(); allHelpers.delete(c); } helpers.clear(); };
     const cleanup = () => {
       if (cleaned) return;
       cleaned = true; focusGuard?.removeWebview?.(boardKey); this.attachments.delete(cleanup); this.posts.delete(share);
       share.terminalDirty.clear(); if (this.posts.size === 0) this.stopShared(); helperTabs?.releaseBoard(boardKey);
-      for (const c of helpers.values()) { c.abort(); allHelpers.delete(c); }
-      helpers.clear(); receipts.clear(); subs.splice(0).forEach((s) => s?.dispose?.());
+      abortHelpers(); receipts.clear(); subs.splice(0).forEach((s) => s?.dispose?.());
       endDictation(webview);
       if (this.search?.webview === webview) this.search.box.hide();
     };
@@ -1902,6 +1915,7 @@ class BoardView implements vscode.WebviewViewProvider, vscode.WebviewPanelSerial
     let partialPlan: { sourceHash: string; ids: string[] } | undefined;
     const showErr = (e: unknown, prefix = "Entomatical: ") => void vscode.window.showErrorMessage(`${prefix}${errMsg(e)}`);
     const resetShareRev = () => { share.lastSentRev = 0; share.lastSentCardRevs.clear(); share.lastSentOrder = []; share.lastSentMeta.clear(); };
+    const sendSaved = (requestId: string | undefined, kind: "local" | "queue", ok: boolean) => { if (requestId) void webview.postMessage({ type: "longHorizonSaved", requestId, kind, ok }); };
     const handlePrCardAction = async (m: Record<string, unknown>, run: (task: Task, pb: NonNullable<ReturnType<typeof ensurePrBoard>>, num: number) => Promise<void>) => {
       if (!board || typeof m.id !== "string") return;
       const task = board.get(m.id), pb = ensurePrBoard(undefined, board.repo), num = prNumOf(task);
@@ -2022,8 +2036,7 @@ class BoardView implements vscode.WebviewViewProvider, vscode.WebviewPanelSerial
         const pending = this.pendingSettings;
         if (pending && (pending.target === webview || (pending.target === "sidebar" && this.view?.webview === webview))) { this.pendingSettings = undefined; void webview.postMessage({ boardAction: pending.action }); }
         focusGuard?.setWebview?.(boardKey, { visible: host.visible !== false, composeOpen: m.composeOpen === true });
-        for (const c of helpers.values()) { c.abort(); allHelpers.delete(c); }
-        helpers.clear();
+        abortHelpers();
         if (this.search?.webview === webview) void webview.postMessage({ boardSearch: { query: this.search.box.value } });
         resetShareRev();
         if (m.planSetupOpen === true) void vscode.window.showInformationMessage(readSetting("boardVisibility.runPlan") === false
@@ -2041,7 +2054,7 @@ class BoardView implements vscode.WebviewViewProvider, vscode.WebviewPanelSerial
         post();
       },
       githubRefresh: async () => { if (board) await refreshGithub(board.repo).catch((e) => showErr(e)); post(); },
-      openExternalUrl: (m) => { const u = typeof m.url === "string" ? m.url.trim() : ""; if (/^https?:\/\//i.test(u)) void vscode.env.openExternal(vscode.Uri.parse(u)); },
+      openExternalUrl: (m) => { const u = safeHttpUrl(m.url, true); if (u) void vscode.env.openExternal(vscode.Uri.parse(u)); },
       prRefresh: async (m) => {
         if (board) {
           const stateOpt = m.state === "closed" || m.state === "merged" || m.state === "all" ? m.state : m.state === "open" ? "open" : undefined;
@@ -2055,10 +2068,11 @@ class BoardView implements vscode.WebviewViewProvider, vscode.WebviewPanelSerial
         if (!board || typeof m.id !== "string") return;
         const task = board.get(m.id), pb = ensurePrBoard(undefined, board.repo);
         if (!pb || !task) return;
+        const reqField = m.request !== undefined ? { request: m.request } : {};
         try {
           const base = typeof m.base === "string" && m.base.trim() ? m.base.trim() : undefined;
-          void webview.postMessage({ prPreview: { taskId: task.id, preview: await pb.previewPr(board.repo, { id: task.id, title: task.title, prompt: task.prompt, branch: task.branch, baseBranch: task.baseBranch, worktree: task.worktree, summary: board.finalReply?.(task), pullRequestBase: task.pullRequestBase, github: task.github }, { base }) } });
-        } catch (e) { void webview.postMessage({ prPreview: { taskId: task.id, error: errMsg(e) } }); }
+          void webview.postMessage({ prPreview: { taskId: task.id, ...reqField, preview: await pb.previewPr(board.repo, prTaskInput(board, task), { base }) } });
+        } catch (e) { void webview.postMessage({ prPreview: { taskId: task.id, ...reqField, error: errMsg(e) } }); }
       },
       prSubmitCreate: async (m) => {
         if (board && typeof m.id === "string") {
@@ -2070,13 +2084,10 @@ class BoardView implements vscode.WebviewViewProvider, vscode.WebviewPanelSerial
               const head = (typeof m.head === "string" && m.head.trim()) || task.branch || "", remote = pb.viewState().repo?.remote || task.pullRequestRemote || "origin";
               const created = await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: `Entomatical: ${push ? "pushing branch and " : ""}creating PR for "${task.title}"` },
                 () => pb.createPr(board.repo, { head, base, title, body, draft, push, gitCwd: task.worktree || board.repo, remote }));
-              const pp = prProviderMod(), prNum = created.number ?? pp.parsePrNumberFromUrl(created.url);
-              board.update(task, { pullRequest: created.url, ...(prNum ? { pullRequestNumber: prNum } : {}), pullRequestHost: created.host, pullRequestTitle: title, pullRequestBranch: head, pullRequestRemote: remote, ...(base ? { pullRequestBase: base } : {}), ...(created.headSha ? { pullRequestHead: created.headSha } : {}) });
-              if (prNum) void pb.refreshPrStatus(board.repo, prNum).catch(() => undefined);
-              void webview.postMessage({ prCreated: { taskId: task.id, url: created.url, number: prNum, host: created.host } });
-              const label = prNum ? `${pp.prTerm(created.host)} ${pp.prDisplayPrefix(created.host)}${prNum}` : pp.prTerm(created.host);
-              const safeUrl = created.url && /^https?:\/\//i.test(created.url) ? created.url : undefined;
-              if (await vscode.window.showInformationMessage(`Entomatical: ${label} created for "${task.title}".`, ...(safeUrl ? ["Open PR"] : [])) === "Open PR" && safeUrl) void vscode.env.openExternal(vscode.Uri.parse(safeUrl));
+              await finishCreatedPr(board, board.get(task.id), task.title, created, { title, head, remote, ...(base ? { base } : {}) }, (prNum) => {
+                if (prNum) void pb.refreshPrStatus(board.repo, prNum).catch(() => undefined);
+                void webview.postMessage({ prCreated: { taskId: task.id, url: created.url, number: prNum, host: created.host } });
+              });
             } catch (e) {
               const msg = errMsg(e);
               void webview.postMessage({ prCreateError: { taskId: task.id, error: msg } });
@@ -2139,17 +2150,13 @@ class BoardView implements vscode.WebviewViewProvider, vscode.WebviewPanelSerial
         let tab: ReturnType<HelperTabs["start"]> | undefined, abortedByUser = false;
         try {
           await runTimedHelper({ timeoutMs: 600_000, onController: (c) => helpers.set(reqId, c) }, async (signal, isTimedOut) => {
-            let policy: ReturnType<ReturnType<typeof textActionsMod>["helperPolicy"]> | { error: string };
-            try {
-              policy = textActionsMod().helperPolicy(pickedAccount(board, "refine", m.account), boardMod().accounts().map((a) => a.name),
-                { accounts: codexMod().codexAccounts().map((a) => a.name), models: codexMod().codexModels() }, acpHelperAccounts(board), currentActionPicks().refine);
-            } catch (e) { policy = { error: errMsg(e) }; }
-            const detail = "error" in policy ? String(m.account ?? "") : isAcpProvider(policy.provider) ? `Uses the agent's default model · ${policy.account}` : `${policy.model} · ${policy.effort} effort · ${policy.account}`;
+            const { policy, error } = resolveHelperPolicy(board, "refine", m.account);
+            const detail = !policy ? String(m.account ?? "") : isAcpProvider(policy.provider) ? `Uses the agent's default model · ${policy.account}` : `${policy.model} · ${policy.effort} effort · ${policy.account}`;
             const ctrl = helpers.get(reqId)!;
             tab = tabs().start(`${boardKey}:new:refine`, { requestId: reqId, kind: "refine", target, detail, cancel: () => ctrl.abort(),
               title: helperTabMod().helperTitle("refine"), draft: typeof m.draft === "string" ? m.draft : "", answers: typeof m.answers === "string" ? m.answers : "" }, boardKey);
             try {
-              if ("error" in policy) throw new Error(policy.error);
+              if (!policy) throw error;
               const { model, effort } = policy;
               tab.line(`Model: ${policy.source}.`);
               const { configDir, via, fallback } = helperRoute(board, policy.account, policy.provider);
@@ -2176,6 +2183,31 @@ class BoardView implements vscode.WebviewViewProvider, vscode.WebviewPanelSerial
           });
         } catch (e) { const message = errMsg(e); tab?.fail(message, abortedByUser); void webview.postMessage({ refinement: { requestId: reqId, target, error: message } }); }
         finally { helpers.delete(reqId); }
+      },
+      longHorizonResume: async (m) => { if (longHorizonEnabled()) await vscode.env.clipboard.writeText(longHorizonMod().horizonResumeCommand(m.live === true)); },
+      longHorizonLocal: async (m) => {
+        const requestId = typeof m.requestId === "string" ? m.requestId : undefined;
+        if (!longHorizonEnabled()) return sendSaved(requestId, "local", false);
+        try {
+          await longHorizonMod().saveHorizonCheck(m.kind, m.values, m.preview, requestId);
+          sendSaved(requestId, "local", true);
+          void vscode.window.showInformationMessage("Long Horizon check saved. Preview the research queue to compare results. No worker started.");
+        } catch { sendSaved(requestId, "local", false); void vscode.window.showErrorMessage("Could not save the local check. Check the numbers and inbox permissions."); }
+      },
+      longHorizon: async (m) => {
+        const requestId = typeof m.requestId === "string" ? m.requestId : undefined;
+        if (!longHorizonEnabled() || typeof m.prompt !== "string" || !m.prompt.trim() || !requestId) return;
+        try { void webview.postMessage({ type: "longHorizonPreview", requestId, ...(await longHorizonMod().longHorizonPlan(m.prompt, m.selection as Record<string, unknown> | undefined)) }); }
+        catch { void webview.postMessage({ type: "longHorizonPreview", requestId, invalidClass: true }); void vscode.window.showErrorMessage("Long Horizon class unavailable. Reopen the preview."); }
+      },
+      longHorizonQueue: async (m) => {
+        const requestId = typeof m.requestId === "string" ? m.requestId : undefined;
+        if (!longHorizonEnabled() || typeof m.prompt !== "string" || !m.prompt.trim() || !requestId || typeof m.question !== "string" || !m.question.trim() || m.question.length > 600) return sendSaved(requestId, "queue", false);
+        try {
+          await longHorizonMod().queueLongHorizon(m.prompt, m.question.trim(), m.selection as Record<string, unknown> | undefined, requestId);
+          sendSaved(requestId, "queue", true);
+          void vscode.window.showInformationMessage("Long Horizon question queued locally. No worker started.");
+        } catch { sendSaved(requestId, "queue", false); void vscode.window.showErrorMessage("Could not queue the research question. Check access to the LongHoriZen inbox and try again."); }
       },
     };
     const presetMsg = async (m: Record<string, unknown>) => {
@@ -2277,57 +2309,6 @@ class BoardView implements vscode.WebviewViewProvider, vscode.WebviewPanelSerial
     };
     subs.push(webview.onDidReceiveMessage(async (m) => {
       const type = String(m.type ?? "");
-      if (type === "longHorizonResume" && cfg().get<boolean>("experimental.longHorizon", false) === true) {
-        await vscode.env.clipboard.writeText(longHorizonMod().horizonResumeCommand(m.live === true));
-        return;
-      }
-      if (type === "longHorizonLocal") {
-        const requestId = typeof m.requestId === "string" ? m.requestId : undefined;
-        if (cfg().get<boolean>("experimental.longHorizon", false) !== true) {
-          if (requestId) void webview.postMessage({ type: "longHorizonSaved", requestId, kind: "local", ok: false });
-          return;
-        }
-        try {
-          await longHorizonMod().saveHorizonCheck(m.kind, m.values, m.preview, requestId);
-          if (requestId) void webview.postMessage({ type: "longHorizonSaved", requestId, kind: "local", ok: true });
-          void vscode.window.showInformationMessage("Long Horizon check saved. Preview the research queue to compare results. No worker started.");
-        } catch {
-          if (requestId) void webview.postMessage({ type: "longHorizonSaved", requestId, kind: "local", ok: false });
-          void vscode.window.showErrorMessage("Could not save the local check. Check the numbers and inbox permissions.");
-        }
-        return;
-      }
-      if (type === "longHorizon" || type === "longHorizonQueue") {
-        const requestId = typeof m.requestId === "string" ? m.requestId : undefined;
-        if (cfg().get<boolean>("experimental.longHorizon", false) !== true ||
-            typeof m.prompt !== "string" || !m.prompt.trim() || !requestId) {
-          if (type === "longHorizonQueue" && requestId) void webview.postMessage({ type: "longHorizonSaved", requestId, kind: "queue", ok: false });
-          return;
-        }
-        if (type === "longHorizon") {
-          try {
-            const preview = await longHorizonMod().longHorizonPlan(m.prompt, m.selection);
-            void webview.postMessage({ type: "longHorizonPreview", requestId, ...preview });
-          } catch {
-            void webview.postMessage({ type: "longHorizonPreview", requestId, invalidClass: true });
-            void vscode.window.showErrorMessage("Long Horizon class unavailable. Reopen the preview.");
-          }
-        } else {
-          if (typeof m.question !== "string" || !m.question.trim() || m.question.length > 600) {
-            void webview.postMessage({ type: "longHorizonSaved", requestId, kind: "queue", ok: false });
-            return;
-          }
-          try {
-            await longHorizonMod().queueLongHorizon(m.prompt, m.question.trim(), m.selection, requestId);
-            void webview.postMessage({ type: "longHorizonSaved", requestId, kind: "queue", ok: true });
-            void vscode.window.showInformationMessage("Long Horizon question queued locally. No worker started.");
-          } catch {
-            void webview.postMessage({ type: "longHorizonSaved", requestId, kind: "queue", ok: false });
-            void vscode.window.showErrorMessage("Could not queue the research question. Check access to the LongHoriZen inbox and try again.");
-          }
-        }
-        return;
-      }
       if (startingPlan && (type === "cancelPlan" || type === "runPlan" || type === "loadHandoff")) return;
       if (type in earlyHandlers) { await earlyHandlers[type](m); return; }
       try {
@@ -2432,7 +2413,7 @@ function isSilentCardStart(board: Board, task: Task): boolean {
 
 interface NewCard {
   title: string; prompt: string; account: string; parentId: string; model: string; effort: string; completion: import("./board").Task["completion"];
-  step: Parameters<Board["add"]>[7] & object; name?: boolean; asana?: AsanaSelection; obsidian?: string; githubContext?: string;
+  step: Parameters<Board["add"]>[7] & object; name?: boolean; asana?: AsanaSelection; obsidian?: string; githubContext?: string; start?: "auto" | "manual";
 }
 let personalProfiles = "";
 const profileFiles = (board: Board) => ({ workspace: path.join(board.repo, "workflows", PROFILE_FILE), ...(personalProfiles ? { personal: personalProfiles } : {}) });
@@ -2456,7 +2437,7 @@ function profileViewKey(board: Board, files: Record<string, string>): string {
       parts.push(statStamp(path.join(base, "settings.json")), statStamp(dir ? path.join(base, ".claude.json") : path.join(home, ".claude.json")),
         statStamp(path.join(base, "plugins", "installed_plugins.json")), statStamp(path.join(base, "skills")));
     } else if (p === "grok") parts.push(statStamp(path.join(dir || path.join(home, ".grok"), "config.toml")));
-    else if (p === "codex") parts.push(statStamp(path.join(process.env.CODEX_HOME || path.join(home, ".codex"), "config.toml")));
+    else if (p === "codex") parts.push(statStamp(path.join(dir || codexMod().CODEX_DIR || process.env.CODEX_HOME || path.join(home, ".codex"), "config.toml")));
     else if (p === "antigravity") parts.push(statStamp(path.join(home, ".gemini", "config", "config.json")), statStamp(path.join(home, ".gemini", "config", "mcp_config.json")));
   }
   return parts.join("|");
@@ -2514,34 +2495,45 @@ function profileFirst(board: Board, task: import("./board").Task) {
   if (blocked) throw new Error(blocked);
 }
 /** Adds the card and starts it as the form does. Throws only when the board refuses the card; a failed start leaves it queued. */
-async function addCard(board: Board, c: NewCard, recordPrompt?: (id: string) => void, onCreated?: (id: string) => void) {
-  const autoStart = vscode.workspace.getConfiguration("entomatical").get<boolean>("autoStart", true);
-  const planning = !!c.step.planFirst;
+async function addCard(board: Board, c: NewCard, recordPrompt?: (id: string) => void, onCreated?: (id: string) => void, beforePrepare?: () => Promise<{ context?: string; meta?: Task["github"] }>) {
+  const autoStart = c.start === "manual" ? false : cfg().get<boolean>("autoStart", true), planning = !!c.step.planFirst;
   const resolvedAcct = c.account ? board.accountList?.().find((a) => a.name === c.account) : board.resolveAccount?.(undefined, c.model);
-  const isClaude = !resolvedAcct?.provider;
-  const step = !planning && autoStart && c.name && isClaude && !c.step.claudeTitle
-    ? { ...c.step, claudeTitle: true }
-    : c.step;
+  const step = !planning && autoStart && c.name && !resolvedAcct?.provider && !c.step.claudeTitle ? { ...c.step, claudeTitle: true } : c.step;
   const added = board.add(c.title, c.prompt, c.account, c.parentId, c.model, c.effort, c.completion, ...(Object.keys(step).length ? [step] : []));
   recordPrompt?.(added.id);
-  const prep = () => prepareAddedCard(board, added, c, autoStart, !!onCreated).catch((e) => {
-    void vscode.window.showWarningMessage(`Entomatical: card ${added.id} was added but setup did not finish. ${e instanceof Error ? e.message : String(e)}`);
-  });
-  if (onCreated) {
-    onCreated(added.id);
-    void prep();
-    return added.id;
-  }
+  const prep = () => (async () => {
+    let target = added, card = c;
+    if (beforePrepare) {
+      const gh = await beforePrepare();
+      if (disposedBoards.has(board) || (typeof board.isOwner === "function" && !board.isOwner())) return;
+      const live = board.get(added.id);
+      if (!live || live.createdAt !== added.createdAt) return;
+      if (gh.meta) board.update(live, { github: gh.meta });
+      target = live; card = { ...c, step, githubContext: gh.context };
+    }
+    await prepareAddedCard(board, target, card, autoStart, !!onCreated);
+  })().catch((e) => { void vscode.window.showWarningMessage(`Entomatical: card ${added.id} was added but setup did not finish. ${errMsg(e)}`); });
+  if (onCreated) { onCreated(added.id); void prep(); return added.id; }
   await prep();
   return added.id;
 }
 
-async function prepareAddedCard(board: Board, added: import("./board").Task, c: NewCard, autoStart = vscode.workspace.getConfiguration("entomatical").get<boolean>("autoStart", true), fromUserSubmit = false) {
+async function prepareAddedCard(board: Board, added: import("./board").Task, c: NewCard, autoStart = c.start === "manual" ? false : vscode.workspace.getConfiguration("entomatical").get<boolean>("autoStart", true), fromUserSubmit = false) {
   // A failed start leaves the card queued with its Start button; throwing would put the text back and invite a duplicate.
-  const namingTask = { ...added };
-  if (c.githubContext) board.update(added, { prompt: `${c.githubContext}\n\n${added.prompt}` });
+  const canContinue = () => !disposedBoards.has(board) && (typeof board.isOwner !== "function" || board.isOwner());
+  const currentCard = () => {
+    if (!canContinue()) return undefined;
+    const cur = board.get(added.id);
+    return cur && cur.createdAt === added.createdAt ? cur : undefined;
+  };
+  const canAutoStart = (cur: Task | undefined): cur is Task =>
+    !!cur && cur.status === "queued" && !cur.sessionId && !cur.providerPanel && !cur.cardTerminalStarted && !cur.cancelled && !board.isStarting?.(cur.id);
+  const initial = currentCard();
+  if (!initial) return;
+  const namingTask = { ...initial };
+  if (c.githubContext) board.update(initial, { prompt: `${c.githubContext}\n\n${initial.prompt}` });
   // A blocked capability profile: no naming call, no Asana or Obsidian link, no start. The card waits in Queued with its reason.
-  const blocked = board.profileProblem?.(added);
+  const blocked = board.profileProblem?.(initial);
   if (blocked) { void vscode.window.showWarningMessage(`Entomatical: the card was added but not started. ${blocked}`); return; }
   // A Claude task is named by Claude Code itself after its first reply (the user, 3 December 2026, card ca0778): no helper call, and the
   // card follows that title (discover() in board.ts). The other providers do not name their sessions, so a helper names theirs.
@@ -2549,35 +2541,50 @@ async function prepareAddedCard(board: Board, added: import("./board").Task, c: 
   // comes; Codex puts it on its thread when a turn ends (Board.nameThread). A copy, so the GitHub context above is not what gets named.
   // Plan first (F78, redesigned 8 December 2026): the card is added and never started here, whatever Auto start says. No session of
   // its own will name it, so the Title helper does, on any provider.
-  const planning = !!added.planFirst;
+  const planning = !!initial.planFirst;
   let deferred = false;
-  if (!planning && autoStart && c.name && !added.provider && !added.claudeTitle) board.update(added, { claudeTitle: true });
-  const naming = c.name && (planning || (autoStart && added.provider)) ? autoTitle(board, namingTask, currentActionPicks().title) : undefined;
+  if (!planning && autoStart && c.name && !initial.provider && !initial.claudeTitle) board.update(initial, { claudeTitle: true });
+  const naming = c.name && (planning || (autoStart && initial.provider)) ? autoTitle(board, namingTask, currentActionPicks().title) : undefined;
   // The Asana box (asana-board.ts): after the title, so a new Asana task gets the card's name; before the start, so its context goes in.
   if (c.asana) await naming; // a new Asana task still gets the card's name
-  if (c.asana) { activateAsanaStore(); await asanaBoardMod().linkAsana(board, added, c.asana).catch((e) => vscode.window.showWarningMessage(`Entomatical: the card was added without an Asana task. ${e instanceof Error ? e.message : String(e)}`)); }
-  if (c.obsidian) { activateObsidianStore(); await obsidianBoardMod().linkObsidian(board, added, c.obsidian).catch((e) => vscode.window.showWarningMessage(`Entomatical: the card was added without an Obsidian note. ${e instanceof Error ? e.message : String(e)}`)); }
+  if (c.asana) {
+    const liveForAsana = currentCard();
+    if (!liveForAsana) return;
+    activateAsanaStore();
+    await asanaBoardMod().linkAsana(board, liveForAsana, c.asana).catch((e) => vscode.window.showWarningMessage(`Entomatical: the card was added without an Asana task. ${errMsg(e)}`));
+  }
+  if (c.obsidian) {
+    const liveForObsidian = currentCard();
+    if (!liveForObsidian) return;
+    activateObsidianStore();
+    await obsidianBoardMod().linkObsidian(board, liveForObsidian, c.obsidian).catch((e) => vscode.window.showWarningMessage(`Entomatical: the card was added without an Obsidian note. ${errMsg(e)}`));
+  }
   if (planning) {
     // The planner writes a plan file for the task in its own tab (planCard); its outcome goes on the card, which then offers Run this
     // plan now. Not awaited: it runs for minutes, and the form was cleared on send.
-    void planCard(board, board.get(added.id) ?? added).catch((e) => vscode.window.showWarningMessage(`Entomatical: the card was added but its planner did not start. ${e instanceof Error ? e.message : String(e)}`));
+    const current = currentCard();
+    if (current && !current.cancelled) void planCard(board, current).catch((e) => vscode.window.showWarningMessage(`Entomatical: the card was added but its planner did not start. ${errMsg(e)}`));
   }
   // The running limit (F82 / D4): the card waits in Queued and the board starts it when it may (startHeld).
-  else if (autoStart && queueMod().waitReason(added, board.tasks, maxRunning(), undefined, maxRunningIncludeSubtasks())) board.update(added, { held: true });
   else if (autoStart) {
-    const startAdded = () => {
-      if (disposedBoards.has(board) || (typeof board.isOwner === "function" && !board.isOwner())) return;
-      const current = board.get(added.id);
-      if (!current || current.status !== "queued" || current.sessionId || current.providerPanel || current.cardTerminalStarted || current.cancelled || board.isStarting(current.id)) return;
-      if (queueMod().waitReason(current, board.tasks, maxRunning(), undefined, maxRunningIncludeSubtasks())) { board.update(current, { held: true }); return; }
-      return handle(board, { type: "start", id: current.id, automatic: true }).catch((e) => vscode.window.showErrorMessage(`Entomatical: ${e instanceof Error ? e.message : String(e)}`));
-    };
-    // A task the user just submitted from the composer starts right away (no 2 s typing-grace stall); only background/CLI creates defer behind focusProtected().
-    if (!fromUserSubmit && focusProtected() && !isSilentCardStart(board, added)) {
-      deferred = true;
-      deferWhenFocused(`start:${added.id}`, startAdded);
-    } else {
-      await handle(board, { type: "start", id: added.id, automatic: true }).catch((e) => vscode.window.showErrorMessage(`Entomatical: ${e instanceof Error ? e.message : String(e)}`));
+    const current = currentCard();
+    if (canAutoStart(current)) {
+      if (queueMod().waitReason(current, board.tasks, maxRunning(), undefined, maxRunningIncludeSubtasks())) board.update(current, { held: true });
+      else {
+        const startAdded = () => {
+          const live = currentCard();
+          if (!canAutoStart(live)) return;
+          if (queueMod().waitReason(live, board.tasks, maxRunning(), undefined, maxRunningIncludeSubtasks())) { board.update(live, { held: true }); return; }
+          return handle(board, { type: "start", id: live.id, automatic: true }).catch((e) => vscode.window.showErrorMessage(`Entomatical: ${errMsg(e)}`));
+        };
+        // A task the user just submitted from the composer starts right away (no 2 s typing-grace stall); only background/CLI creates defer behind focusProtected().
+        if (!fromUserSubmit && focusProtected() && !isSilentCardStart(board, current)) {
+          deferred = true;
+          deferWhenFocused(`start:${current.id}`, startAdded);
+        } else {
+          await handle(board, { type: "start", id: current.id, automatic: true }).catch((e) => vscode.window.showErrorMessage(`Entomatical: ${errMsg(e)}`));
+        }
+      }
     }
   }
   // A start deferred for focus waits for the composer, which closes only once this returns: do not hold it for the name (up to 45 s).
@@ -2612,9 +2619,12 @@ function boardVisibility(): Record<string, false> {
     .map((key) => [key.slice("boardVisibility.".length), false as const]));
 }
 async function restoreBoardVisibility(): Promise<void> {
-  const config = vscode.workspace.getConfiguration("entomatical");
+  const config = vscode.workspace.getConfiguration("entomatical", wsScope());
   for (const key of boardVisibilityKeys()) {
-    if (config.inspect(key)?.globalValue !== undefined) await config.update(key, undefined, vscode.ConfigurationTarget.Global);
+    const ins = config.inspect(key);
+    if (ins?.globalValue !== undefined) await config.update(key, undefined, vscode.ConfigurationTarget.Global);
+    if (ins?.workspaceValue !== undefined) await config.update(key, undefined, vscode.ConfigurationTarget.Workspace);
+    if (ins?.workspaceFolderValue !== undefined) await config.update(key, undefined, vscode.ConfigurationTarget.WorkspaceFolder);
   }
 }
 
@@ -2792,8 +2802,11 @@ function colorThemeKind(): "dark" | "light" | "hc" {
   return kind === K.HighContrast || kind === K.HighContrastLight ? "hc" : kind === K.Light ? "light" : "dark";
 }
 async function updateSetting(key: string, value: unknown): Promise<void> {
-  const c = cfg(), ins = c.inspect(key);
-  await c.update(key, value, ins?.workspaceValue !== undefined ? vscode.ConfigurationTarget.Workspace : vscode.ConfigurationTarget.Global);
+  const c = cfg("entomatical", wsScope()), ins = c.inspect(key);
+  const target = ins?.workspaceFolderValue !== undefined ? vscode.ConfigurationTarget.WorkspaceFolder
+    : ins?.workspaceValue !== undefined ? vscode.ConfigurationTarget.Workspace
+    : vscode.ConfigurationTarget.Global;
+  await c.update(key, value, target);
 }
 async function chooseTheme(extensionId: string): Promise<void> {
   const ap = appearanceMod(), c = cfg(), current = boardLook(), presetId = c.get<string>("appearance.colorPreset", "theme");
@@ -2910,7 +2923,7 @@ async function handleCreateMessage(board: Board, m: Record<string, unknown>, rec
     if (limitWhy) throw new Error(limitWhy);
     const launchIn = m.cardTerminal !== true && (m.launchIn === "panel" || m.launchIn === "terminal") ? m.launchIn : undefined;
     const agyOrchestrator = acpMod().normalizeAgyOrchestrator?.(m.agyOrchestrator);
-    const longHorizon = cfg().get<boolean>("experimental.longHorizon", false) === true && m.longHorizon
+    const longHorizon = longHorizonEnabled() && m.longHorizon
       ? longHorizonMod().parseLongHorizonAttachment(m.longHorizon, prompt) : undefined;
     const step = {
       ...(profile ? { profile } : {}), ...(textStr(m.permission) ? { permission: textStr(m.permission) } : {}),
@@ -2937,23 +2950,10 @@ async function handleCreateMessage(board: Board, m: Record<string, unknown>, rec
     const used = (m.lastUsed ?? {}) as Record<string, unknown>, usedAgyOrch = acpMod().normalizeAgyOrchestrator?.(used.agyOrchestrator);
     const persistLastUsed = !m.byCard ? () => workspaceMemo?.update(LAST_USED_KEY, { account, model: textStr(used.model), effort: textStr(used.effort), permission: textStr(used.permission), ...(usedAgyOrch ? { agyOrchestrator: usedAgyOrch } : {}) }) : undefined;
     const autoName = m.autoTitle !== false && !textStr(m.title).trim();
-    const cardPayload = { title: textStr(m.title), prompt, account, parentId, model: textStr(m.model), effort: textStr(m.effort), completion, name: autoName, asana, obsidian: textStr(m.obsidian) };
-    if (githubIssueNum && onCreated) {
-      const autoStart = cfg().get<boolean>("autoStart", true), planning = !!stepWithGithub.planFirst;
-      const resolvedAcct = account ? board.accountList?.().find((a) => a.name === account) : board.resolveAccount?.(undefined, textStr(m.model));
-      const initialStep = !planning && autoStart && autoName && !resolvedAcct?.provider ? { ...stepWithGithub, claudeTitle: true } : stepWithGithub;
-      const addedTask = board.add(textStr(m.title), prompt, account, parentId, textStr(m.model), textStr(m.effort), completion, ...(Object.keys(initialStep).length ? [initialStep] : []));
-      recordPrompt?.(addedTask.id);
-      onCreated(addedTask.id);
-      if (persistLastUsed) void Promise.resolve(persistLastUsed()).catch(() => undefined);
-      void (async () => {
-        const gh = await fetchGithubIssue(githubIssueNum);
-        if (gh.meta) board.update(addedTask, { github: gh.meta });
-        await prepareAddedCard(board, addedTask, { ...cardPayload, step: initialStep, githubContext: gh.context }, autoStart, true);
-      })().catch((e) => void vscode.window.showWarningMessage(`Entomatical: card ${addedTask.id} was added but setup did not finish. ${errMsg(e)}`));
-      return addedTask.id;
-    }
-    const added = await addCard(board, { ...cardPayload, step: stepWithGithub, githubContext }, recordPrompt, onCreated);
+    const startMode: "auto" | "manual" | undefined = m.start === "manual" ? "manual" : m.start === "auto" ? "auto" : undefined;
+    const added = await addCard(board,
+      { title: textStr(m.title), prompt, account, parentId, model: textStr(m.model), effort: textStr(m.effort), completion, name: autoName, asana, obsidian: textStr(m.obsidian), ...(startMode ? { start: startMode } : {}), step: stepWithGithub, githubContext },
+      recordPrompt, onCreated, githubIssueNum && onCreated ? () => fetchGithubIssue(githubIssueNum) : undefined);
     if (persistLastUsed) {
       if (onCreated) void Promise.resolve(persistLastUsed()).catch(() => undefined);
       else await persistLastUsed();
@@ -3019,6 +3019,7 @@ async function confirmTaskLimit(board: Board, task: Task): Promise<"proceed" | "
 
 async function promptValidatedRename(board: Board, task: Task, promptText: string, given: string | undefined, errTitle: string): Promise<{ current: Task; title: string } | undefined> {
   const { id, createdAt, openedBy, provider, account, configDir, sessionId, boardSessionId, title: previous } = task;
+  if (given !== undefined && (!given.trim() || /[\r\n\x00-\x1f]/.test(given))) throw new Error(errTitle);
   const title = given ?? await vscode.window.showInputBox({
     prompt: promptText, value: previous,
     validateInput: (v) => (!v.trim() || /[\r\n\x00-\x1f]/.test(v) ? errTitle : undefined),
@@ -3181,10 +3182,7 @@ async function handleHandoffContinue({ board, task }: TaskCtx) {
   board.mustOwn();
   const current = board.get(task.id);
   if (!current) return;
-  const running = board.own().includes(current.id), ext = !running && current.sessionId ? board.external.get(current.sessionId) : undefined;
-  const background = !running ? board.background(current) : undefined;
-  const panelHere = !background && !!ext?.pid && (await ancestors(ext)).includes(process.pid);
-  if (ext && !panelHere && !background) throw new Error("This session is open in another window. Close it there, then switch.");
+  const { running, background, panelHere } = await cardSessionPlacement(board, current);
   const isLive = running || panelHere || !!background || board.live().includes(current.id);
   const isResumable = !isLive && (!!(current.headless && current.sessionId) || !!(current.providerPanel && !current.cardTerminalStarted && board.panelTakesFollowUp?.(current)) || (!current.provider && !!current.sessionId && board.everReady(current)) || !!current.cardTerminalStarted);
   if (!isLive) {
@@ -3228,10 +3226,8 @@ async function handleSwitchAccount({ board, task, m, withAsked }: TaskCtx) {
     return;
   }
   await scan;
-  const fresh = board.canSwitch(task, pick.account.name), running = board.own().includes(task.id);
-  const live = !running && task.sessionId ? board.external.get(task.sessionId) : undefined;
-  const background = !running ? board.background(task) : undefined, panelHere = !background && !!live?.pid && (await ancestors(live)).includes(process.pid);
-  if (live && !panelHere && !background) throw new Error("This session is open in another window. Close it there, then switch.");
+  const fresh = board.canSwitch(task, pick.account.name);
+  const { running, background, panelHere } = await cardSessionPlacement(board, task);
   const started = board.backgroundToMove(task, pick.account.name), other = (pick.account.provider ?? "") !== (task.provider ?? "");
   if (running || panelHere || background || started.length || fresh) {
     const to = pick.account.provider ? ({ codex: "Codex", grok: "Grok", antigravity: "Antigravity" } as Record<string, string>)[pick.account.provider] : "Claude";
@@ -3423,12 +3419,11 @@ const TASK_HANDLERS: Record<string, (ctx: TaskCtx) => unknown> = {
   scheduleReset: ({ board, task, m }) => {
     board.mustOwn();
     const acctName = task.account || claudeDefaultName() || "", acct = acctName ? board.accountList().find((a) => a.name === acctName) : undefined;
-    const row = accountsMod().accountRows().find((r) => acct
-      ? (r.provider ?? "") === (acct.provider ?? "") && (acct.provider === "codex" || acct.provider === "antigravity" || sessionsMod().sameFolder(r.configDir ?? "", acct.configDir ?? ""))
-      : ((r.email || r.folder) === acctName || r.folder === acctName
-        || (r.provider === "grok" && (acctName === `Grok · ${r.folder}` || acctName === `Grok · ${r.email || r.folder}`))
-        || (r.provider === "antigravity" && (acctName === "Antigravity" || acctName === "Antigravity · Shared" || acctName === `Antigravity · ${r.email || r.folder}`))
-        || (r.provider === "codex" && (acctName === r.folder || acctName === `Codex (${r.folder})` || acctName === `Codex · ${r.email ?? "API key"}`))));
+    const rows = accountsMod().accountRows();
+    const row = acct ? matchAccountRow(rows, acct) : rows.find((r) => (r.email || r.folder) === acctName || r.folder === acctName
+      || (r.provider === "grok" && (acctName === `Grok · ${r.folder}` || acctName === `Grok · ${r.email || r.folder}`))
+      || (r.provider === "antigravity" && (acctName === "Antigravity" || acctName === "Antigravity · Shared" || acctName === `Antigravity · ${r.email || r.folder}`))
+      || (r.provider === "codex" && (acctName === r.folder || acctName === `Codex (${r.folder})` || acctName === `Codex · ${r.email ?? "API key"}` || acctName === `Codex · ${r.email ?? "API key"} (${r.folder})`)));
     const at = typeof m.at === "number" && Number.isFinite(m.at) && m.at > Date.now() ? m.at : (row ? usageHistoryMod().resetHeadroomAdvice({ account: acctName, usage: row.usage, weeklyQuota: row.weeklyQuota }) : undefined)?.nextResetAt;
     if (!at) throw new Error(`No upcoming reset time is known for ${acctName || "this account"}. Refresh usage or use Start directly.`);
     board.scheduleAfterReset(task, at, acctName);
@@ -3452,7 +3447,6 @@ const TASK_HANDLERS: Record<string, (ctx: TaskCtx) => unknown> = {
   handoffContinue: handleHandoffContinue, switchAccount: handleSwitchAccount, merge: handleMerge, finish: handleFinish,
   setAcpOption: ({ board, task, m }) => (board as unknown as { selectAcpOption: (task: Task, id: string, value: string) => void }).selectAcpOption(task, textStr(m.optionId), textStr(m.value)),
   stop: ({ board, task }) => board.userStop(task, { backgroundRelease: true }),
-  handBack: () => {},
   profileDefaults: async ({ board, task }) => {
     board.mustOwn();
     const preview = board.inheritedBy(task), { items, unknown } = preview, pick = "Run with Provider defaults instead";
@@ -3467,7 +3461,7 @@ const TASK_HANDLERS: Record<string, (ctx: TaskCtx) => unknown> = {
   asana: async ({ board, task }) => { activateAsanaStore(); await asanaBoardMod().pickAsanaLink(board, task); },
   obsidian: async ({ board, task }) => { activateObsidianStore(); await obsidianBoardMod().pickObsidianLink(board, task); },
   createPr: ({ board, task, asked }) => createGithubPrFlow(board, task, asked),
-  openPullRequest: ({ task }) => { if (task.pullRequest && /^https?:\/\//i.test(task.pullRequest)) void vscode.env.openExternal(vscode.Uri.parse(task.pullRequest)); },
+  openPullRequest: ({ task }) => { const u = safeHttpUrl(task.pullRequest); if (u) void vscode.env.openExternal(vscode.Uri.parse(u)); },
   discard: async ({ board, task, withAsked }) => {
     board.mustOwn();
     if (await vscode.window.showWarningMessage(`Throw away "${task.title}": its worktree and branch, including any uncommitted work?`, { modal: true, detail: withAsked() }, "Discard") === "Discard") {
@@ -3521,6 +3515,7 @@ const TASK_HANDLERS: Record<string, (ctx: TaskCtx) => unknown> = {
   reopen: ({ board, task }) => { if (board.reopenTask) board.reopenTask(task); else board.update(task, { status: "review", discarded: undefined }); },
   metaLordMuteCard: ({ board, task, m }) => board.setCardMetaLordMuted(task, !!m.muted),
   metaLordResetCard: ({ board, task }) => board.resetCardMetaLord(task),
+  metaLordFinishAsk: ({ board, task, m }) => board.respondMetaLordFinishAsk(task, m.accept === true, typeof m.turn === "string" ? m.turn : undefined),
   delete: async ({ board, task, withAsked }) => {
     board.mustOwn();
     const subtasks = board.descendantsOf
@@ -3644,7 +3639,7 @@ async function pushCardToPr(board: Board, task: Task): Promise<void> {
   const pb = requirePrBoard(board.repo), remote = task.pullRequestRemote || pb.viewState().repo?.remote || "origin", targetBranch = task.pullRequestBranch || task.branch;
   const dirty = (await gitMod().git(task.worktree, ["status", "--porcelain"]).catch(() => "")).trim();
   if (dirty && await vscode.window.showWarningMessage(`Push committed changes on "${task.branch}" to ${remote}/${targetBranch}?`, { modal: true, detail: "This worktree has uncommitted changes that will not be pushed." }, "Push committed changes") !== "Push committed changes") return;
-  const { headSha } = await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: `Entomatical: pushing ${task.branch} to ${remote}/${targetBranch}` }, () => pb.pushBranch(task.worktree!, targetBranch, remote));
+  const { headSha } = await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: `Entomatical: pushing ${task.branch} to ${remote}/${targetBranch}` }, () => pb.pushBranch(task.worktree!, targetBranch, remote, { fromHead: true }));
   board.update(task, { pullRequestHead: headSha, pullRequestRemote: remote, pullRequestBranch: targetBranch });
   const prNum = prNumOf(task);
   if (prNum) void pb.refreshPrStatus(board.repo, prNum).catch(() => undefined);
@@ -3687,18 +3682,30 @@ async function createCardFromPrFlow(board: Board, number: number, mode: "review"
   });
 }
 
+const safeHttpUrl = (u: unknown, trim = false): string | undefined => { const s = typeof u === "string" ? (trim ? u.trim() : u) : ""; return /^https?:\/\//i.test(s) ? s : undefined; };
+const prTaskInput = (board: Board, task: Task) => ({
+  id: task.id, title: task.title, prompt: task.prompt, branch: task.branch, baseBranch: task.baseBranch,
+  worktree: task.worktree, summary: board.finalReply?.(task), pullRequestBase: task.pullRequestBase, github: task.github,
+});
+async function finishCreatedPr(board: Board, target: Task | undefined, taskTitle: string, created: Awaited<ReturnType<import("./pr-board").PrBoard["createPr"]>>,
+  meta: { title: string; head?: string; remote: string; base?: string }, beforeToast?: (prNum: number | undefined) => void): Promise<void> {
+  const pp = prProviderMod(), prNum = created.number ?? pp.parsePrNumberFromUrl(created.url);
+  if (target) board.update(target, { pullRequest: created.url, ...(prNum ? { pullRequestNumber: prNum } : {}), pullRequestHost: created.host, pullRequestTitle: meta.title, pullRequestBranch: meta.head, pullRequestRemote: meta.remote, ...("base" in meta ? { pullRequestBase: meta.base } : {}), ...(created.headSha ? { pullRequestHead: created.headSha } : {}) });
+  beforeToast?.(prNum);
+  const label = prNum ? `${pp.prTerm(created.host)} ${pp.prDisplayPrefix(created.host)}${prNum}` : pp.prTerm(created.host), safeUrl = safeHttpUrl(created.url);
+  if (await vscode.window.showInformationMessage(`Entomatical: ${label} created for "${taskTitle}".`, ...(safeUrl ? ["Open PR"] : [])) === "Open PR" && safeUrl) void vscode.env.openExternal(vscode.Uri.parse(safeUrl));
+}
+
 async function createGithubPrFlow(board: Board, task: Task, askedBy?: string): Promise<void> {
   if (!task.branch || task.discarded || task.adopted) throw new Error("This card has no branch eligible for a pull request.");
   const pb = requirePrBoard(board.repo), pp = prProviderMod();
-  const preview = await pb.previewPr(board.repo, { id: task.id, title: task.title, prompt: task.prompt, branch: task.branch, baseBranch: task.baseBranch, worktree: task.worktree, summary: board.finalReply?.(task), pullRequestBase: task.pullRequestBase, github: task.github });
+  const preview = await pb.previewPr(board.repo, prTaskInput(board, task));
   if (preview.error) throw new Error(preview.error);
-  const openIfPicked = (pick: string | undefined, url: string | undefined) => { if (pick === "Open PR" && url) void vscode.env.openExternal(vscode.Uri.parse(url)); };
-  const safeHttp = (u?: string) => (u && /^https?:\/\//i.test(u) ? u : undefined);
   if (preview.existingPr?.state === "OPEN") {
-    const ex = preview.existingPr, safeUrl = safeHttp(ex.url);
+    const ex = preview.existingPr, safeUrl = safeHttpUrl(ex.url);
     board.update(task, { pullRequest: ex.url, pullRequestNumber: ex.number, pullRequestHost: ex.host, pullRequestTitle: ex.title, pullRequestBranch: preview.head, pullRequestRemote: preview.repo?.remote || "origin", pullRequestBase: ex.baseRefName || preview.base });
     const pick = await vscode.window.showInformationMessage(`Entomatical: ${pp.prTerm(ex.host)} ${pp.prDisplayPrefix(ex.host)}${ex.number} already exists for branch '${preview.head}'.`, ...(safeUrl ? ["Open PR"] : []), ...(task.worktree ? ["Push new commits"] : []));
-    if (pick === "Push new commits") await pushCardToPr(board, task); else openIfPicked(pick, safeUrl);
+    if (pick === "Push new commits") await pushCardToPr(board, task); else if (pick === "Open PR" && safeUrl) void vscode.env.openExternal(vscode.Uri.parse(safeUrl));
     return;
   }
   if (preview.commitCount === 0) { void vscode.window.showWarningMessage(`Entomatical: Cannot create a pull request for '${preview.head}': no commits ahead of '${preview.base}'. Commit your changes first.`); return; }
@@ -3712,15 +3719,11 @@ async function createGithubPrFlow(board: Board, task: Task, askedBy?: string): P
   if (pick !== priLabel && pick !== draftLabel) return;
   const remote = preview.repo?.remote || task.pullRequestRemote || "origin";
   const created = await pb.createPr(board.repo, { head: preview.head!, base: preview.base, title: preview.proposedTitle, body: preview.proposedBody, draft: pick === draftLabel, push: needsPush, gitCwd: task.worktree || board.repo, remote });
-  const prNum = created.number ?? pp.parsePrNumberFromUrl(created.url);
-  board.update(task, { pullRequest: created.url, ...(prNum ? { pullRequestNumber: prNum } : {}), pullRequestHost: created.host, pullRequestTitle: preview.proposedTitle, pullRequestBranch: preview.head, pullRequestRemote: remote, pullRequestBase: preview.base, ...(created.headSha ? { pullRequestHead: created.headSha } : {}) });
-  const label = prNum ? `${pp.prTerm(created.host)} ${pp.prDisplayPrefix(created.host)}${prNum}` : pp.prTerm(created.host);
-  const safeCreatedUrl = safeHttp(created.url);
-  openIfPicked(await vscode.window.showInformationMessage(`Entomatical: ${label} created for "${task.title}".`, ...(safeCreatedUrl ? ["Open PR"] : [])), safeCreatedUrl);
+  await finishCreatedPr(board, task, task.title, created, { title: preview.proposedTitle, head: preview.head, remote, base: preview.base });
 }
 
 async function runGithubCreatePrCommand(board: Board | undefined, taskId?: string): Promise<void> {
-  if (!board) { void vscode.window.showWarningMessage("Entomatical: open a folder with a git repository first."); return; }
+  if (!board) { void vscode.window.showWarningMessage(NO_REPO_WARN); return; }
   if (taskId) { const t = board.get(taskId); if (!t) throw new Error("The selected card is no longer available."); await createGithubPrFlow(board, t); return; }
   const eligible = board.tasks.filter((t) => (t.status === "review" || t.status === "done") && !!t.branch && !t.discarded && !t.adopted);
   if (!eligible.length) { void vscode.window.showInformationMessage("Entomatical: no Review or Done card with a branch is available to create a pull request."); return; }
@@ -3768,16 +3771,12 @@ async function planCard(board: Board, task: Task, opts: { answers?: PlanAnswered
   try {
     await runTimedHelper({ timeoutMs: 1_800_000, timeoutReason: ph.PLAN_TIMEOUT, onController: (c) => { controller = c; plans.set(task.id, c); } }, async (signal) => {
       board.update(task, { planHelp: { requestId, at, state: "running", ...(answered.length ? { answered } : {}) } });
-      let policy: ReturnType<ReturnType<typeof textActionsMod>["helperPolicy"]> | undefined, refused: unknown;
-      try {
-        policy = textActionsMod().helperPolicy(pickedAccount(board, "plan", task.account), boardMod().accounts().map((a) => a.name),
-          { accounts: codexMod().codexAccounts().map((a) => a.name), models: codexMod().codexModels() }, acpHelperAccounts(board), currentActionPicks().plan);
-      } catch (e) { refused = e; }
+      const { policy, error } = resolveHelperPolicy(board, "plan", task.account);
       const acp = !!policy && isAcpProvider(policy.provider);
       tab = tabs().start(`${task.id}:plan`, { requestId, kind: "plan", target: task.id, title: helperTabMod().helperTitle("plan", task.title), draft: task.prompt,
         answers: answered.map((a) => `Q: ${a.question}\nA: ${a.answer}`).join("\n\n"), cancel: () => controller.abort(ph.PLAN_CANCELLED),
         detail: !policy ? String(task.account ?? "") : acp ? `${policy.model || "Uses the agent's default model"} · ${policy.account}` : `${policy.model} · ${policy.effort} effort · ${policy.account}` });
-      if (!policy) throw refused;
+      if (!policy) throw error;
       tab.line(`Model: ${policy.source}.`);
       keep({ account: policy.account, model: policy.model || undefined, effort: policy.effort || undefined });
       log.set({ provider: policy.provider ?? "claude", account: policy.account, model: policy.model || "(the agent's default)", effort: policy.effort || "(default)" });
@@ -3850,6 +3849,12 @@ function helperRoute(board: Board, account: string | undefined, provider: string
   return { configDir, fallback: sessionsMod().otherAccountDirs(configDir) };
 }
 const acpHelperAccounts = (board: Board | undefined) => (board?.accountList?.() ?? []).filter((a) => isAcpProvider(a.provider)).map((a) => ({ name: a.name, provider: a.provider as "grok" | "antigravity" }));
+function resolveHelperPolicy(board: Board, action: "refine" | "plan", account: unknown): { policy: ReturnType<ReturnType<typeof textActionsMod>["helperPolicy"]>; error?: undefined } | { policy?: undefined; error: unknown } {
+  try {
+    return { policy: textActionsMod().helperPolicy(pickedAccount(board, action, account), boardMod().accounts().map((a) => a.name),
+      { accounts: codexMod().codexAccounts().map((a) => a.name), models: codexMod().codexModels() }, acpHelperAccounts(board), currentActionPicks()[action]) };
+  } catch (error) { return { error }; }
+}
 const claudeDefaultName = (): string | undefined => boardMod().accounts?.()?.find((a) => !a.provider && (sessionsMod().sameFolder?.(a.configDir ?? "", accountsMod().activeConfigDir?.() ?? "") ?? false))?.name;
 function acpCatalogsOf(board: Board) {
   const out: Record<string, { at: string; models: [string, string][]; efforts: [string, string][]; ask: string | null }> = {};
@@ -3917,7 +3922,10 @@ function titleRun(board: Board, task: Pick<import("./board").Task, "account" | "
 
 async function autoTitle(board: Board, task: import("./board").Task, pick?: ActionPick) {
   const title = await titleFor(board, task, pick), current = board.get(task.id);
-  if (title !== undefined && current && !current.named) board.update(current, { title, named: true });
+  if (title !== undefined && current && !current.named) {
+    board.update(current, { title, named: true });
+    if (current.provider === "codex") void board.syncCodexTitle?.(current);
+  }
 }
 
 async function titleFor(board: Board, task: import("./board").Task, pick?: ActionPick): Promise<string | undefined> {
@@ -4007,7 +4015,12 @@ async function generateAndApplyTitle(board: Board, task: Task): Promise<void> {
 
 async function applyGeneratedTitle(board: Board, task: import("./board").Task, title: string) {
   if (!board.isOwner()) throw new Error("Board ownership changed; the generated title was not applied.");
-  if (!task.sessionId || task.provider === "codex" || task.provider === "grok" || task.provider === "antigravity") { board.update(task, { title, named: true }); await board.nameThread(task); return; }
+  if (!task.sessionId || task.provider === "codex" || task.provider === "grok" || task.provider === "antigravity") {
+    board.update(task, { title, named: true });
+    if (task.provider === "codex" && typeof board.syncCodexTitle === "function") await board.syncCodexTitle(task);
+    else await board.nameThread(task);
+    return;
+  }
   if (isTitleBusy(task)) throw new Error("The session became busy; retry the title when it is idle.");
   const terminal = board.terminal(task);
   if (terminal) terminal.sendText(boardMod().paste(`/rename ${title}`), false);
@@ -4123,7 +4136,7 @@ async function turnOnRelay() {
   if (settingsOff() || !nodeOnPath()) return;
   const chatgpt = cfg("chatgpt")!, extension = vscode.extensions.getExtension("openai.chatgpt");
   if (chatgpt.get<boolean>("runCodexInWindowsSubsystemForLinux") || !extension || !fs.existsSync(codexRelayMod().RELAY) || relayIsOn()) return;
-  const before = chatgpt.get<string | null>("cliExecutable")?.trim();
+  const before = inspectGlobal<string | null>(chatgpt, "cliExecutable")?.trim();
   if (before && isFile(before) && !isRelay(before)) await writeInnerAtomic(codexRelayMod().CODEX_INNER, relayInnerContents(before));
   else if (!relayInner()) {
     const found = codexMod().installedBinary(), inner = path.isAbsolute(found) ? found : codexMod().bundledCodex(extension.extensionPath);
@@ -4325,17 +4338,18 @@ async function continueInWindow(board: Board, task: Task, account?: string): Pro
   await handle(board, { type: account ? board.switchAccount(task, account) : "resume", id: task.id, automatic: true });
 }
 
+function matchAccountRow(rows: ReturnType<ReturnType<typeof accountsMod>["accountRows"]>, acct: { configDir?: string; provider?: string }) {
+  return rows.find((r) => (r.provider ?? "") === (acct.provider ?? "") && (acct.provider === "antigravity"
+    || (acct.provider === "codex" ? (acct.configDir ? sessionsMod().sameFolder(r.configDir ?? "", acct.configDir) : !r.removable) : sessionsMod().sameFolder(r.configDir ?? "", acct.configDir ?? ""))));
+}
 type SwitchPick = vscode.QuickPickItem & { account?: import("./board").Account; limit?: import("./limits").LimitInfo };
 function buildSwitchAccountPicks(board: Board, task: Task, opts: { includeLimited: boolean }): SwitchPick[] {
   const here = task.provider ? undefined : tryOr(() => board.configDirOf(task), undefined);
   const rows = accountsMod().accountRows();
-  const rowOf = (a: { configDir?: string; provider?: string }) => rows.find((r) =>
-    (r.provider ?? "") === (a.provider ?? "") && (a.provider === "antigravity"
-      || (a.provider === "codex" ? (a.configDir ? sessionsMod().sameFolder(r.configDir, a.configDir) : !r.removable) : sessionsMod().sameFolder(r.configDir, a.configDir ?? ""))));
-  const hereEmail = (here !== undefined ? rowOf({ configDir: here })?.email : undefined) ?? task.account?.replace(/^Codex\s*[·:]\s*/i, "").replace(/ \(.*\)$/, "").toLowerCase();
+  const hereEmail = (here !== undefined ? matchAccountRow(rows, { configDir: here })?.email : undefined) ?? task.account?.replace(/^Codex\s*[·:]\s*/i, "").replace(/ \(.*\)$/, "").toLowerCase();
   const available: SwitchPick[] = [], limitedPicks: SwitchPick[] = [];
   for (const a of board.accountList().filter((a) => (!task.adopted || (!task.provider && !a.provider)) && a.name !== task.account && (a.provider || task.provider || here === undefined || !sessionsMod().sameFolder(a.configDir ?? "", here)))) {
-    const row = rowOf(a), other = (a.provider ?? "") !== (task.provider ?? ""), limit = board.limitOfAccount?.(a, !other ? task.model : undefined);
+    const row = matchAccountRow(rows, a), other = (a.provider ?? "") !== (task.provider ?? ""), limit = board.limitOfAccount?.(a, !other ? task.model : undefined);
     if (limit && !opts.includeLimited) continue;
     const providerDesc = a.provider ? ({ codex: "Codex", grok: "Grok", antigravity: "Antigravity" } as Record<string, string>)[a.provider] : `Claude · ${a.configDir ? path.basename(a.configDir) : "~/.claude"}`;
     const item: SwitchPick = {
@@ -4347,10 +4361,15 @@ function buildSwitchAccountPicks(board: Board, task: Task, opts: { includeLimite
   return opts.includeLimited && limitedPicks.length ? [...available, { label: "At a usage limit", kind: vscode.QuickPickItemKind?.Separator ?? -1 }, ...limitedPicks] : available;
 }
 
+async function cardSessionPlacement(board: Board, task: Task) {
+  const running = board.own().includes(task.id), external = !running && task.sessionId ? board.external.get(task.sessionId) : undefined;
+  const background = !running ? board.background(task) : undefined, panelHere = !background && !!external?.pid && (await ancestors(external)).includes(process.pid);
+  if (external && !panelHere && !background) throw new Error("This session is open in another window. Close it there, then switch.");
+  return { running, background, panelHere };
+}
+
 async function stopCardSessionForMove(board: Board, task: Task, targetAccount?: string, precomputedStarted?: import("./sessions").LiveSession[]): Promise<void> {
-  const running = board.own().includes(task.id), live = !running && task.sessionId ? board.external.get(task.sessionId) : undefined;
-  const background = !running ? board.background(task) : undefined, panelHere = !background && !!live?.pid && (await ancestors(live)).includes(process.pid);
-  if (live && !panelHere && !background) throw new Error("This session is open in another window. Close it there, then switch.");
+  const { running, background, panelHere } = await cardSessionPlacement(board, task);
   const started = precomputedStarted ?? (targetAccount ? board.backgroundToMove(task, targetAccount) : []);
   if (running || panelHere) {
     if (running) await board.stop(task); else board.killSession(task);
@@ -4397,9 +4416,31 @@ async function completePendingHandoffOnReview(board: Board, task: Task): Promise
   await completePendingHandoffAndStart(board, current, found);
 }
 
+async function pasteLiveCardTerminal(board: Board, task: Task, text: string, beforeSend?: () => void): Promise<boolean> {
+  const ct = board.cardTerminals;
+  const ready = () => !!ct?.has?.(task.id) && !!ct.takesInput?.(task.id);
+  if (!ready()) return false;
+  const clean = text.replace(/\u001b/g, "");
+  beforeSend?.();
+  ct.write(task.id, clean.includes("\n") ? `\u001b[200~${clean}\u001b[201~` : clean);
+  await new Promise((r) => setTimeout(r, 200));
+  beforeSend?.();
+  if (!ready()) return false;
+  ct.write(task.id, "\r");
+  board.update(task, { status: "running", interrupted: undefined, repeatStop: undefined });
+  return true;
+}
+
 async function sendOrPaste(board: Board, task: Task, prompt: string, what = "the fix prompt"): Promise<"sent" | "copied"> {
   const outgoing = task.provider === "codex" ? attachmentsMod().translateAttachmentText(prompt, (p) => codexMod().toCodexPath(p)) : prompt;
   if (await board.sendPrompt(task, outgoing) !== "paste") return "sent";
+  if (isAcpProvider(task.provider) && task.cardTerminalStarted) {
+    if (!board.live?.().includes(task.id)) {
+      await board.startCardTerminal(task, true, outgoing);
+      return "sent";
+    }
+    if (await pasteLiveCardTerminal(board, task, outgoing)) return "sent";
+  }
   await vscode.env.clipboard.writeText(outgoing);
   if (task.sessionId && wrapperIsOn() && board.canResumeInPanel(task) && task.panel) await board.openInPanel(task, panelHistoryDir());
   else if (task.codexEditor && task.sessionId) await board.resume(task);
@@ -4440,11 +4481,22 @@ async function finishFailed(board: Board, id: string, error: unknown, how: "butt
 async function askCard(board: Board, task: Task, prompt: string, beforeSend?: () => void): Promise<void> {
   board.mustOwn(); beforeSend?.();
   if (task.providerPanel && !task.cardTerminalStarted) { await board.sendToProviderPanel(task, prompt, beforeSend); return; }
-  if (!task.sessionId) throw new Error("it has no session");
-  if (task.provider === "grok" || task.provider === "antigravity" || ((task.headless || task.openedBy || task.planRun?.review === "model") && !task.takenOver)) { await board.followUpManaged(task, prompt, true, beforeSend); return; }
-  if (board.terminal(task)) { await board.send(task, prompt, true, undefined, beforeSend); return; }
+  const acp = isAcpProvider(task.provider);
+  const managed = (typeof board.isManaged === "function" ? board.isManaged(task) : !!(task.headless || task.unattended || task.openedBy || task.watchedBy || task.orchestrator || task.planRun)) && !task.takenOver;
+  if (board.panelControlsCard?.(task) || board.terminal(task)) { await board.send(task, prompt, true, undefined, beforeSend); return; }
+  if (!task.sessionId && !(acp && task.cardTerminalStarted)) throw new Error("it has no session");
+  if (managed && (task.headless || task.unattended || task.openedBy || task.planRun?.review === "model" || acp)) {
+    await board.followUpManaged(task, prompt, true, beforeSend);
+    return;
+  }
+  if (acp && task.cardTerminalStarted) {
+    if (board.live?.().includes(task.id) && await pasteLiveCardTerminal(board, task, prompt, beforeSend)) return;
+    if (!board.live?.().includes(task.id)) { await board.startCardTerminal(task, true, prompt, beforeSend); return; }
+    throw new Error("its terminal is busy or cannot take input");
+  }
+  if (acp) { await board.followUpManaged(task, prompt, true, beforeSend); return; }
   if (task.panel && !task.cardTerminal && wrapperIsOn() && board.canResumeInPanel(task)) {
-    const found = board.external.get(task.sessionId);
+    const found = board.external.get(task.sessionId!);
     if (found) {
       if (found.status === "busy" || found.status === "waiting") throw new Error("its session is busy in its Claude tab");
       if (!(await ancestors(found)).includes(process.pid)) throw new Error("its session is open in another window");
@@ -4782,7 +4834,11 @@ async function dictateTo(owner: DictationOwner, text: (sentence: string) => void
     if ("postMessage" in owner) {
       const problem = await ss.speechSetupProblem(speechSecrets);
       if (!active()) return;
-      if (problem) { void vscode.window.showWarningMessage(`Entomatical: speech is not set up. ${problem}`); await vscode.commands.executeCommand("entomatical.speechSettings"); return; }
+      if (problem) {
+        if (dictation === d) { dictation = undefined; setDictatingContext(false); focusGuard?.setDictating?.(false); }
+        await vscode.commands.executeCommand("entomatical.setupLocalSpeech", problem);
+        return;
+      }
     }
     d.post = post; setDictatingContext(true); post("starting");
     const options = await ss.speechOptions(speechSecrets);
@@ -4791,7 +4847,8 @@ async function dictateTo(owner: DictationOwner, text: (sentence: string) => void
       recording: () => { if (active()) post("recording"); }, transcribing: () => { if (active()) { d.stopping = true; post("stopping"); } },
       error: (message: string) => { if (active()) void vscode.window.showErrorMessage(`Entomatical: ${message}`); } };
     const v = voiceMod();
-    d.voice = options.provider === "local" ? v.dictateStream(options, events, recorder) : v.dictate(options, events, recorder);
+    const useStream = options.provider === "local" && (!options.executable || !v.streamSibling || fs.existsSync(v.streamSibling(options.executable)));
+    d.voice = useStream ? v.dictateStream(options, events, recorder) : v.dictate(options, events, recorder);
     await d.voice.closed;
   } catch (error) { if (active()) throw error; }
   finally { if (dictation === d) { dictation = undefined; setDictatingContext(false); focusGuard?.setDictating?.(false); if (!d.cancelled) d.post?.(false); } }

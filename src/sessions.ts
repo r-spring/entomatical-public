@@ -7,8 +7,8 @@ import { execFile } from "child_process";
 import { promisify } from "util";
 import type { Account, Status } from "./board";
 import { findProgram, programCommand, programPath } from "./program";
-import { closingQuestion } from "./metalord-question";
-import { errMsg, readJson, tryOr } from "./util";
+import { cardCompletionMarker, closingQuestion, type CardMarker } from "./metalord-question";
+import { errMsg, readJson, renameSyncRetry, tryOr } from "./util";
 
 export interface LiveSession {
   pid: number; processStart?: string; sessionId: string; cwd: string; status?: string; configDir: string;
@@ -221,13 +221,8 @@ export function writeFileAtomic(filePath: string, data: string | Buffer, durable
       created = true;
       try { writeWhole(fd, data); if (mode !== undefined) fs.fchmodSync(fd, mode); if (durable) fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
     } else { created = true; fs.writeFileSync(tmp, data); }
-    for (let attempt = 1; ; attempt++) {
-      try { fs.renameSync(tmp, filePath); renamed = true; return; } catch (err) {
-        const code = (err as NodeJS.ErrnoException).code;
-        if (attempt >= 4 || (code !== "EPERM" && code !== "EBUSY" && code !== "EACCES")) throw err;
-        syncSleep(50 * attempt);
-      }
-    }
+    renameSyncRetry(tmp, filePath);
+    renamed = true;
   } finally { if (created && !renamed) tryOr(() => fs.rmSync(tmp, { force: true }), undefined); }
 }
 
@@ -931,7 +926,7 @@ function transcriptTurnsNow(file: string): { exchanges: Exchange[]; times: numbe
   const st = statInPass(file);
   if (!st) { cacheDelete(file); return { exchanges: [], times: [] }; }
   const key = `${st.size}:${st.mtimeMs}`, identity = `${st.dev}:${st.ino}`, hit = lruGet(cache, file);
-  if (hit?.key === key) return hit.view;
+  if (hit?.identity === identity && hit.key === key) return hit.view;
   let fd: number;
   try { fd = fs.openSync(file, "r"); } catch (e) { if ((e as NodeJS.ErrnoException)?.code === "ENOENT") cacheDelete(file); return { exchanges: [], times: [] }; }
   try {
@@ -1034,22 +1029,34 @@ function parseUsageFile(file: string): Usage | undefined {
   lruSet(usageCache, file, { key: cacheKey, usage }, USAGE_CACHE_LIMIT);
   return { ...usage };
 }
+function supportsLegacyUsage(configDir: string, key: string): boolean {
+  if (/^(?:grok|antigravity)-/.test(key)) return false;
+  const trimmed = (configDir || "").replace(/[\\/]+$/, "");
+  if (!trimmed) return !key.startsWith("codex-");
+  const resolved = norm(trimmed), accountsRoot = norm(ACCOUNTS_ROOT);
+  if (resolved === norm(defaultCodexDirFn()) || path.basename(resolved) === ".codex") return true;
+  if (key.startsWith("codex-")) return false;
+  return resolved === norm(DEFAULT_DIR)
+    || (resolved !== accountsRoot && inside(accountsRoot, resolved))
+    || path.basename(path.dirname(resolved)) === ".claude-accounts";
+}
 export function readUsage(configDir: string, dir = USAGE_DIR, key = usageKey(configDir), options?: { knownDirs?: readonly string[] }): Usage | undefined {
   const direct = parseUsageFile(path.join(dir, `${key}.json`));
   if (direct) return direct;
+  if (!supportsLegacyUsage(configDir, key)) return undefined;
   const legacy = legacyUsageKey(configDir);
   if (legacy === key || (options?.knownDirs && new Set(options.knownDirs.filter((d) => legacyUsageKey(d) === legacy).map((d) => norm(d || DEFAULT_DIR))).size > 1)) return undefined;
   return parseUsageFile(path.join(dir, `${legacy}.json`));
 }
-const replyCache = new Map<string, { key: string; text?: string; closing?: string }>();
-export function lastAssistantText(file: string, part: "text" | "closing" = "text"): string | undefined {
+const replyCache = new Map<string, { key: string; text?: string; closing?: string; marker?: CardMarker }>();
+function readLastAssistant(file: string): { key: string; text?: string; closing?: string; marker?: CardMarker } | undefined {
   const st0 = statInPass(file);
   if (!st0) { replyCache.delete(file); return undefined; }
   const key0 = `${st0.size}:${st0.mtimeMs}`, hit0 = lruGet(replyCache, file);
-  if (hit0?.key === key0) return hit0[part];
+  if (hit0?.key === key0) return hit0;
   const tail = readTailLines(file, 256 * 1024, () => replyCache.delete(file));
   if (!tail) return undefined;
-  let reply: string | undefined, closing: string | undefined, newerTurn = false;
+  let reply: string | undefined, closing: string | undefined, marker: CardMarker | undefined, newerTurn = false;
   for (let i = tail.lines.length - 1; i >= 0; i--) {
     const line = tail.lines[i];
     if (!line.includes('"type":"assistant"') && !line.includes('"type":"user"')) continue;
@@ -1060,12 +1067,22 @@ export function lastAssistantText(file: string, part: "text" | "closing" = "text
       if (e.type !== "assistant") continue;
       const content = e.message?.content, text = Array.isArray(content) ? msgText(content) : "";
       if (Array.isArray(content) && content.some((p) => p.type === "tool_use")) newerTurn = true;
-      if (text.trim()) { reply = text.trim().split("\n")[0].slice(0, 160); if (!newerTurn && e.message?.stop_reason === "end_turn") closing = closingQuestion(text); break; }
+      if (text.trim()) {
+        reply = text.trim().split("\n")[0].slice(0, 160);
+        if (!newerTurn && e.message?.stop_reason === "end_turn") { closing = closingQuestion(text); marker = cardCompletionMarker(text); }
+        break;
+      }
     } catch { /* partial line */ }
   }
-  const entry = { key: `${tail.size}:${tail.mtimeMs}`, text: reply, closing };
+  const entry = { key: `${tail.size}:${tail.mtimeMs}`, text: reply, closing, marker };
   lruSet(replyCache, file, entry, REPLY_CACHE_LIMIT);
-  return entry[part];
+  return entry;
+}
+export function lastAssistantText(file: string, part: "text" | "closing" = "text"): string | undefined {
+  return readLastAssistant(file)?.[part];
+}
+export function lastAssistantMarker(file: string): CardMarker | undefined {
+  return readLastAssistant(file)?.marker;
 }
 export function transitionNote(from: Status, to: Status, adopted: boolean | undefined, error?: string): "input" | "done" | undefined {
   if (adopted) return undefined;
@@ -1090,9 +1107,9 @@ export function eventsTranscriptExchanges(eventsFile: string): Exchange[] {
     if (!ev) continue;
     const kind = ev.hook_event_name;
     if (kind === "UserPromptSubmit" && typeof ev.prompt === "string" && ev.prompt.trim()) out.push({ text: ev.prompt.trim() });
-    else if ((kind === "Stop" || kind === "AgentReply" || kind === "TurnComplete" || kind === "StopFailure")
-      && ["last_assistant_message", "reply", "message", "error"].some((k) => typeof ev[k] === "string")) {
-      const replyText = String(ev.last_assistant_message ?? ev.reply ?? ev.message ?? ev.error ?? "").trim();
+    else if (kind === "Stop" || kind === "AgentReply" || kind === "TurnComplete" || kind === "StopFailure") {
+      const replyText = (["last_assistant_message", "reply", "message", "error"] as const)
+        .map((k) => (typeof ev[k] === "string" ? ev[k].trim() : "")).find(Boolean) ?? "";
       if (!replyText) continue;
       const last = out[out.length - 1];
       if (!last) out.push({ text: "(turn)", reply: replyText });

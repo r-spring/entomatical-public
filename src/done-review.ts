@@ -10,10 +10,11 @@ import { spawn } from "child_process";
 import type { Board, Task } from "./board";
 import type { CodexModel } from "./codex";
 import type { ActionPick } from "./action-picks";
-import { git, gitRaw, gitWorktreeState, sanitizedGitEnv } from "./git";
+import { git, gitRaw, gitWorktreeState, porcelainZ, sanitizedGitEnv } from "./git";
 import type { Receipt } from "./jobs";
 import type { HelperOutput, TextVia } from "./worker";
 import { programPath } from "./program";
+import { errMsg } from "./util";
 import { samePath } from "./workspace";
 
 const actionPicks = () => require("./action-picks") as typeof import("./action-picks");
@@ -74,6 +75,9 @@ export const REVIEW_WORK_SCHEMA = { type: "object", additionalProperties: false,
       properties: { question: S, suggested: S }, required: ["question", "suggested"] } } },
   required: ["findings", "other", "explanation", "verdict", "prompt", "questions"] };
 
+const text = (x: unknown) => (typeof x === "string" ? x : "");
+const norm = (x: unknown) => { const s = text(x).trim().toLowerCase().replace(/[\s_]+/g, "-"); return s.startsWith("left-to-child") ? "left-to-child" : s; };
+
 /**
  * The reviewer's answer, checked. Enums are normalised first ("Not done", "cannot_tell", "left to child card X"), since Grok and
  * Antigravity get the schema as text only. At most three questions are kept. A Done comes back with no prompt and no questions.
@@ -85,8 +89,6 @@ export function validReview(value: unknown, spec: string[] | ReviewInput = []): 
   const conditions = Array.isArray(spec) ? spec : declarations ? declarations.map(declaredText) : doneWhenConditions(spec.doneWhen);
   const noDoneWhenChildren = run ? new Set(run.children.filter((c) => !doneWhenConditions(c.doneWhen).length).map((c) => c.id)) : undefined;
   const v = (value ?? {}) as Record<string, any>;
-  const text = (x: unknown) => (typeof x === "string" ? x : "");
-  const norm = (x: unknown) => { const s = text(x).trim().toLowerCase().replace(/[\s_]+/g, "-"); return s.startsWith("left-to-child") ? "left-to-child" : s; };
   let verdict = norm(v.verdict) as Verdict;
   if (!VERDICTS.includes(verdict)) throw new Error("The reviewer returned an invalid verdict.");
   if (!Array.isArray(v.findings) || !v.findings.length) throw new Error("The reviewer returned no findings.");
@@ -160,11 +162,12 @@ export function repairReview(value: unknown, spec: string[] | ReviewInput, reaso
   const run = !Array.isArray(spec) && spec.kind === "orchestrator" ? spec : undefined;
   const conditions = Array.isArray(spec) ? spec : reviewConditions(spec);
   const v = (value && typeof value === "object" ? value : {}) as Record<string, any>;
-  const text = (x: unknown) => (typeof x === "string" ? x : "");
-  const norm = (x: unknown) => { const s = text(x).trim().toLowerCase().replace(/[\s_]+/g, "-"); return (s.startsWith("left-to-child") ? "left-to-child" : s) as ConditionStatus; };
   const given = (Array.isArray(v.findings) ? v.findings : []).filter((f: any) => f && typeof f === "object");
-  const read = (f: any, condition: string, conditionIndex?: number): ReviewFinding => ({ ...(conditionIndex ? { conditionIndex } : {}), condition,
-    status: STATUSES.includes(norm(f?.status)) ? norm(f.status) : "cannot-tell", evidence: text(f?.evidence).trim() || "The reviewer gave no evidence for this condition." });
+  const read = (f: any, condition: string, conditionIndex?: number): ReviewFinding => {
+    const status = norm(f?.status) as ConditionStatus;
+    return { ...(conditionIndex ? { conditionIndex } : {}), condition,
+      status: STATUSES.includes(status) ? status : "cannot-tell", evidence: text(f?.evidence).trim() || "The reviewer gave no evidence for this condition." };
+  };
   const byIndex = new Map<number, any>();
   for (const x of given) if (Number.isInteger(x.conditionIndex) && !byIndex.has(x.conditionIndex)) byIndex.set(x.conditionIndex, x);
   const findings: ReviewFinding[] = conditions.map((condition, i) => {
@@ -180,7 +183,10 @@ export function repairReview(value: unknown, spec: string[] | ReviewInput, reaso
   if (run || !Array.isArray(spec)) for (const [i, f] of findings.entries()) {
     if (!(run && (f.status === "met" || f.status === "left-to-child") && !supportsFinding(run, f)) &&
         !(!Array.isArray(spec) && spec.kind === "card" && f.status === "left-to-child" && !supportsDelegation(spec, f))) continue;
-    findings[i] = { ...f, status: "cannot-tell", evidence: `No evidence the board accepts (a File or Check line with its Quote and Why, or an approved Waive). The reviewer wrote: ${f.evidence}` };
+    const reason = run
+      ? "No evidence the board accepts (a File or Check line with its Quote and Why, or an approved Waive)."
+      : "No accepted child card with the same Done when condition (Child: <card id>).";
+    findings[i] = { ...f, status: "cannot-tell", evidence: `${reason} The reviewer wrote: ${f.evidence}` };
   }
   const open = findings.map((f, i) => ({ f, n: f.conditionIndex ?? i + 1 })).filter(({ f }) => f.status === "not-met" || f.status === "cannot-tell");
   const oneLine = (s: string) => s.replace(/\s+/g, " ").trim();
@@ -400,7 +406,7 @@ export async function maybeAutoReview(
   if (!board.isOwner()) return undefined;
   const check = canAutoReview(task, board.tasks);
   if (!check.ok) return undefined;
-  board.update(task, { autoReviewedAt: check.entryAt });
+  board.update(task, { autoReviewedAt: check.entryAt, ...(task.statusAt ? {} : { statusAt: check.entryAt }) });
   const review = await deps.review(task, { auto: true });
   deps.notify?.(board.get(task.id) ?? task, review);
   return review;
@@ -1019,12 +1025,7 @@ export function editedConditions(text: string): { text: string; check: string }[
 }
 /** The box's text for a card's conditions: the inverse of editedConditions. */
 export function editableDoneWhen(conditions: { text: string; check?: string }[]): string {
-  return conditions.map((c, i) => `${i + 1}. ${c.text}${c.check?.trim() ? ` [check: ${c.check.trim()}]` : ""}`).join("\n");
-}
-/** The first working prompt for that record: the prompt as applied, then the same goal and condition texts, each with its evidence. */
-export function withDoneRecord(prompt: string, c: NonNullable<Task["completion"]>): string {
-  return [prompt.trimEnd(), "", "Done when (added by Entomatical)", `Goal: ${c.goal}`, "Done when:",
-    ...(c.conditions ?? []).flatMap((x, i) => [`${i + 1}. ${x.text}`, ...(x.evidence ? [`   Evidence: ${x.evidence}`] : [])])].join("\n");
+  return numberedDoneWhen(conditions.map((c) => `${c.text.replace(/\s+/g, " ").trim()}${c.check?.trim() ? ` [check: ${c.check.trim()}]` : ""}`).filter(Boolean));
 }
 
 /**
@@ -1089,7 +1090,7 @@ export async function reviewWork(dir: string, prompt: string, route: ReviewRoute
       let result: ReviewResult;
       try { result = validReview(r.value, meta.input); } catch (e) {
         if (signal.aborted) throw e;
-        const reason = e instanceof Error ? e.message : String(e);
+        const reason = errMsg(e);
         if (call === 1) {
           earlier = [...earlier, ...(r.attempts ?? [])];
           refused = reason;
@@ -1133,15 +1134,7 @@ export async function worktreeSnapshot(worktree: string): Promise<string> {
   const [status, head] = await allInOrder([gitRaw(worktree, ["status", "--porcelain", "-z", "--untracked-files=all"]), git(worktree, ["rev-parse", "HEAD"])] as const);
   h.update(head).update("\0");
   h.update(status).update("\0");
-  const untracked: string[] = [];
-  const entries = status.split("\0");
-  for (let i = 0; i < entries.length; i++) {
-    const entry = entries[i];
-    if (!entry) continue;
-    // git status --porcelain -z emits two NUL-separated paths for rename/copy records (`R  new\0old\0`).
-    if (entry.length >= 2 && (entry[0] === "R" || entry[0] === "C" || entry[1] === "R" || entry[1] === "C")) { i++; continue; }
-    if (entry.startsWith("?? ")) untracked.push(entry.slice(3));
-  }
+  const untracked = porcelainZ(status).filter((e) => e.status === "??").map((e) => e.path);
   // The untracked files' sizes and times are read while git produces the diff; they go into the hash after it, in status order.
   const stats = mapConcurrent(untracked, 32, f => fs.promises.lstat(path.join(worktree, f)).catch(() => undefined));
   // Stream the binary diff directly into the hash so large modified binaries never spike memory or exceed git()'s maxBuffer.

@@ -26,9 +26,11 @@ function readInner(name) {
 
 function findBinary(binName, inner, self, launcher, pathSep = path.delimiter) {
   if (inner && runnable(inner, self, launcher)) return inner;
+  const winSep = process.platform === "win32" || pathSep === ";";
   for (const dir of (process.env.PATH ?? "").split(pathSep)) {
-    if (!path.isAbsolute(dir)) continue;
-    const file = path.join(dir, binName);
+    const d = winSep ? dir.trim().replace(/^"+|"+$/g, "") : dir;
+    if (!d || !path.isAbsolute(d)) continue;
+    const file = path.join(d, binName);
     if (runnable(file, self, launcher)) return file;
   }
   return undefined;
@@ -164,7 +166,7 @@ function passthrough(command, args, { cwd, env, name, win, onError } = {}) {
   }
 }
 
-function makeStop(child, { win, onStop } = {}) {
+function makeStop(child, { win, onStop, killOnWin = true } = {}) {
   let stopping = false;
   const killGroup = (sig) => {
     try { process.kill(win ? child.pid : -child.pid, sig); } catch { /* already gone */ }
@@ -174,7 +176,7 @@ function makeStop(child, { win, onStop } = {}) {
     stopping = true;
     onStop?.();
     if (win) {
-      killGroup(sig);
+      if (killOnWin) killGroup(sig);
       process.exit(128 + (os.constants.signals[sig] ?? 0));
     }
     killGroup(sig);
@@ -188,6 +190,18 @@ function makeStop(child, { win, onStop } = {}) {
   return stop;
 }
 
+function attachStop(child, { win, onStop, onClose, onStdoutError, killOnWin = true, signalsOnWin = true } = {}) {
+  const stop = makeStop(child, { win, onStop, killOnWin });
+  for (const s of win ? (signalsOnWin ? ["SIGTERM", "SIGINT"] : []) : ["SIGTERM", "SIGINT", "SIGHUP"]) process.on(s, () => stop(s));
+  process.stdout.on("error", (e) => { onStdoutError?.(e); stop("SIGTERM"); });
+  child.on("close", (code, signal) => {
+    if (stop.isStopping() && !win) stop.killGroup("SIGKILL");
+    onClose?.();
+    drainExit(code, signal);
+  });
+  return stop;
+}
+
 function drainExit(code, signal) {
   const exit = () => process.exit(exitCode(code, signal));
   process.stdout.write("", exit);
@@ -196,21 +210,19 @@ function drainExit(code, signal) {
 
 module.exports = {
   NL_RE,
-  MEM_LIMIT_RE,
   waitMs,
   real,
-  runnable,
   readInner,
   findBinary,
   memLimitEnv,
   lines,
   makeWriter,
   parse,
-  exitCode,
   retry,
   writeAtomic,
   writeJsonAtomic,
   passthrough,
   makeStop,
+  attachStop,
   drainExit,
 };

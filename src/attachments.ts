@@ -11,7 +11,8 @@ function safeName(name: unknown): string {
   const base = (typeof name === "string" ? name : "").split(/[\\/]/).pop()!.replace(/[<>:"|?*\u0000-\u001f]/g, "_").replace(/^[. ]+|[. ]+$/g, "");
   if (!base) return "file";
   const ext = path.extname(base).slice(0, 16);
-  return base.length <= 80 ? base : base.slice(0, 80 - ext.length) + ext;
+  const trimmed = (base.length <= 80 ? base : base.slice(0, 80 - ext.length).replace(/[. ]+$/, "") + ext).replace(/[. ]+$/, "");
+  return trimmed || "file";
 }
 
 function prune(dir: string, now: number) {

@@ -174,7 +174,7 @@ export async function isUrlRemote(cwd: string, remote: string): Promise<boolean>
     const raw = await fs.promises.readFile(path.join(dirs.commonDir, "config"), "utf8").catch(() => undefined);
     if (raw !== undefined && !/^\s*\[include(?:if)?[\s\]]/im.test(raw)) {
       const escaped = remote.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      const sec = new RegExp(`^\\s*\\[remote\\s+"${escaped}"\\s*\\]([\\s\\S]*?)(?=^\\s*\\[|$)`, "im").exec(raw);
+      const sec = new RegExp(`^\\s*\\[[rR][eE][mM][oO][tT][eE]\\s+"${escaped}"\\s*\\]([\\s\\S]*?)(?=^\\s*\\[|$)`, "m").exec(raw);
       if (sec && /^\s*url\s*=\s*\S/im.test(sec[1])) return false;
     }
   }
@@ -433,6 +433,15 @@ export function finishFixPrompt(o: { title: string; id: string; branch: string; 
   ].join("\n\n");
 }
 
+/** Picks `base` when `refs/remotes/<base>` matches `FETCH_HEAD`, else `"FETCH_HEAD"`, or `undefined` if `FETCH_HEAD` is absent. */
+async function fetchedRef(cwd: string, base: string): Promise<string | undefined> {
+  const [fetched, tracking] = await Promise.all([
+    git(cwd, ["rev-parse", "--verify", "-q", "FETCH_HEAD"]).catch(() => ""),
+    git(cwd, ["rev-parse", "--verify", "-q", `refs/remotes/${base}`]).catch(() => ""),
+  ]);
+  return fetched ? (tracking === fetched ? base : "FETCH_HEAD") : undefined;
+}
+
 /**
  * Brings the remote's latest (or, with no remote, the local target) into the task branch, in the task's own worktree, so the
  * branch can be pushed or merged without conflict. Returns the ref it merged. Throws MergeConflict, with the worktree as it was.
@@ -452,14 +461,13 @@ export async function integrate(worktree: string, branch: string, plan: FinishPl
       if (!(await ok(git(worktree, ["rev-parse", "--verify", "-q", "FETCH_HEAD"])))) return base;
       mergeRef = "FETCH_HEAD";
     } else {
-      const fetched = await git(worktree, ["rev-parse", "--verify", "-q", "FETCH_HEAD"]).catch(() => "");
-      if (!fetched) return base;
-      const tracking = await git(worktree, ["rev-parse", "--verify", "-q", `refs/remotes/${base}`]).catch(() => "");
-      mergeRef = tracking === fetched ? base : "FETCH_HEAD";
+      const ref = await fetchedRef(worktree, base);
+      if (!ref) return base;
+      mergeRef = ref;
     }
   }
   await assertTaskCheckout(worktree, branch, false);
-  if (await ok(git(worktree, ["merge-base", "--is-ancestor", mergeRef, "HEAD"]))) return base;
+  if (await isAncestor(worktree, mergeRef, "HEAD")) return base;
   try {
     await git(worktree, ["merge", "--no-edit", "--ff", "--no-overwrite-ignore", mergeRef]); // as mergeTask: never over an ignored local file
   } catch (e) {
@@ -476,7 +484,7 @@ export async function integrate(worktree: string, branch: string, plan: FinishPl
     } catch (inner) {
       err = inner instanceof Error ? inner : new Error(errMsg(inner));
     }
-    if (await ok(git(worktree, ["rev-parse", "-q", "--verify", "MERGE_HEAD"]))) {
+    if (await mergeInProgress(worktree)) {
       try {
         await git(worktree, ["merge", "--abort"]);
       } catch (abortErr) {
@@ -587,16 +595,11 @@ export async function updateLocal(repo: string, branch: string, plan: FinishPlan
   if (plan.remote) await git(repo, ["fetch", "-q", "--", plan.remote, plan.remoteBranch!]);
   let source = delivery?.head ?? (urlRemote ? "FETCH_HEAD" : from);
   if (plan.remote && !delivery?.head && !urlRemote) {
-    const [fetched, tracking] = await Promise.all([
-      git(repo, ["rev-parse", "--verify", "-q", "FETCH_HEAD"]).catch(() => ""),
-      git(repo, ["rev-parse", "--verify", "-q", `refs/remotes/${from}`]).catch(() => ""),
-    ]);
-    if (fetched && tracking !== fetched) source = "FETCH_HEAD";
+    source = await fetchedRef(repo, from) ?? from;
   }
   const [head, tip] = (await git(repo, ["rev-parse", "HEAD", `${source}^{commit}`])).split(/\r?\n/);
   if (head === tip) return `${plan.target} already has it.`;
-  const [alreadyHas, ff, merging] = await Promise.all([ok(git(repo, ["merge-base", "--is-ancestor", tip, head])),
-    ok(git(repo, ["merge-base", "--is-ancestor", head, tip])), ok(git(repo, ["rev-parse", "-q", "--verify", "MERGE_HEAD"]))]);
+  const [alreadyHas, ff, merging] = await Promise.all([isAncestor(repo, tip, head), isAncestor(repo, head, tip), mergeInProgress(repo)]);
   if (alreadyHas) return `${plan.target} already has it.`;
   const checkedTarget = delivery?.checkedTarget;
   if (checkedTarget && head !== checkedTarget && !ff)
@@ -620,7 +623,7 @@ export async function updateLocal(repo: string, branch: string, plan: FinishPlan
   const merge = async () => {
     try {
       await git(repo, ["-c", "core.quotePath=false", "merge", "--no-overwrite-ignore", ...how, ...(verifyTree ? ["--no-commit"] : []), ...subject, tip], { LC_ALL: "C" });
-      if (verifyTree && await ok(git(repo, ["rev-parse", "-q", "--verify", "MERGE_HEAD"]))) {
+      if (verifyTree && await mergeInProgress(repo)) {
         const mergeMessage = await git(repo, ["rev-parse", "--path-format=absolute", "--git-path", "MERGE_MSG"]);
         const hookEnv = { GIT_EDITOR: ":" };
         await git(repo, ["hook", "run", "--ignore-missing", "pre-merge-commit"], hookEnv);
@@ -941,7 +944,7 @@ export async function pushConfirmed(repo: string, url: string, branch: string, c
       `--force-with-lease=${ref}:${before ?? ""}`, "--", url, `${candidate}:${ref}`]);
   } catch (e) {
     const said = (e as Error).message;
-    const unpushed = /submodule paths contain changes that can\s+not be found on any remote:[ \t]*\r?\n((?:[ \t]+\S[^\n]*\n?)+)/.exec(said);
+    const unpushed = UNPUSHED.exec(said);
     if (unpushed) {
       const subs = unpushed[1].split("\n").map((l) => l.trim()).filter(Boolean);
       throw new Error(submoduleCommitError(subs, "Finish"));

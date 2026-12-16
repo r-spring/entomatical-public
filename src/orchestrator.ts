@@ -155,7 +155,7 @@ function validateAddLike(r: Record<string, unknown>, op: "add" | "new-task", req
     [r.runtime !== undefined && !(RUNTIMES as readonly unknown[]).includes(r.runtime), () => `runtime must be ${RUNTIMES.slice(0, -1).join(", ")} or ${RUNTIMES.at(-1)}`],
   ]);
   if (r.runtime) request.runtime = r.runtime as Runtime;
-  if (request.model) request.model = normalizeModel(request.model);
+  if (request.model && request.runtime === "claude") request.model = normalizeModel(request.model);
   if (r.profile !== undefined) request.profile = str("profile", 300, true)!.trim();
   if (r.assignment !== undefined) {
     const a = r.assignment;
@@ -374,7 +374,7 @@ export interface RightsContext {
   live?: (task: Task) => boolean; starting?: (id: string) => boolean; unprocessed: (by: string) => number;
   capsOf: (root: Task) => Caps; catalogue?: Catalogue; accountSignedIn: (name: string) => boolean;
   accountUsage: (name: string | null) => Usage | undefined; accountLimitRefusal?: (name: string, model?: string) => string | undefined;
-  models: string[]; efforts: string[]; permissions: string[]; everReady?: (task: Task) => boolean;
+  models: string[]; efforts: string[]; permissions: string[]; provider?: Runtime; everReady?: (task: Task) => boolean;
   alive?: (task: Task) => boolean; wallNow?: number; idleSince?: (task: Task) => number; claimGraceMs?: number;
   menu?: () => { asana: boolean; obsidian: boolean; github: boolean };
 }
@@ -387,7 +387,6 @@ const agoText = (ms: number, now: number) => { const m = Math.max(0, Math.round(
 const wall = (ctx: RightsContext) => ctx.wallNow ?? Date.now();
 const idleFrom = (t: Task, ctx: RightsContext) => ctx.idleSince?.(t) ?? (Date.parse(t.statusAt ?? t.updatedAt) || 0);
 export const isLive = (t: Task, ctx: RightsContext) => t.status === "running" || !!(ctx.alive ?? ctx.live)?.(t);
-export const holdersOf = (task: Task, tasks: Task[]) => holdersIn(taskIndex(tasks), task);
 function holdersIn(g: TaskGraph, task: Task): { id: string; task?: Task }[] {
   const out: { id: string; task?: Task }[] = [], seen = new Set([task.id]);
   for (let id = task.openedBy; id && !seen.has(id) && out.length < 12;) { seen.add(id); const t = g.byId.get(id); out.push({ id, task: t }); id = t?.openedBy; }
@@ -429,7 +428,6 @@ function ancestorOwnerRefusal(g: TaskGraph, by: Task, target: Task): string | un
     if (target.openedBy === owner) return `Card ${target.id} is assigned to ancestor ${owner}; only that coordinator can change this assignment`;
   return undefined;
 }
-export const claimRefusal = (by: Task, target: Task, tasks: Task[], ctx: RightsContext) => claimRefusalIn(taskGraph(tasks), by, target, ctx);
 function claimRefusalIn(g: TaskGraph, by: Task, target: Task, ctx: RightsContext): string | undefined {
   const root = runRootIn(g, by) ?? by, auth = claimAuthority(by, g, ctx, target.id);
   const pre = auth ?? pick([
@@ -470,7 +468,15 @@ function claimTreeIn(g: TaskGraph, by: Task, root: Task, ctx: RightsContext): Cl
   for (const t of cards) if (heldClaim(t, ctx)) blockWithFamily(t);
   for (const t of cards) if (t.status === "done") for (const a of holdersIn(g, t)) blocked.add(a.id);
   const movable = cards.filter((t) => !blocked.has(t.id) && t.status !== "done" && !t.cancelled), ids = new Set(movable.map((t) => t.id));
-  const tops = movable.filter((t) => !t.openedBy || !ids.has(t.openedBy));
+  const hasMovableAncestor = (t: Task) => {
+    const seen = new Set([t.id]);
+    for (let id = t.openedBy; id && !seen.has(id); id = g.byId.get(id)?.openedBy) {
+      seen.add(id);
+      if (ids.has(id)) return true;
+    }
+    return false;
+  };
+  const tops = movable.filter((t) => !hasMovableAncestor(t));
   const moved = [...new Set([...tops, ...tops.flatMap((t) => runOf(g, t.id).cards)].map((t) => t.id))];
   if (moved.length > 0) {
     const myRoot = runRootIn(g, by) ?? by;
@@ -482,7 +488,6 @@ function claimTreeIn(g: TaskGraph, by: Task, root: Task, ctx: RightsContext): Cl
 }
 export const heldBy = (by: Task, tasks: Task[]) => (taskGraph(tasks).children.get(by.id) ?? []).filter((t) => t.status !== "done" && !t.cancelled);
 
-export const ownershipRefusal = (by: Task, target: Task, tasks: Task[], ctx: RightsContext) => ownershipRefusalIn(taskGraph(tasks), by, target, ctx);
 function ownershipRefusalIn(g: TaskGraph, by: Task, target: Task, ctx: RightsContext): string {
   const root = runRootIn(g, by) ?? by;
   if (!target.openedBy && target.orchestrator) {
@@ -504,7 +509,6 @@ const short = (s: string) => s.slice(0, 8);
 export function governedRefusal(req: Request, by: Task, target: Task | undefined, gov: { id: string; root?: Task }, tasks: Task[]): string | undefined {
   const root = gov.root;
   const pre = pick([
-    [by.council, `${req.op}: card ${by.id} is a read-only council member; it sends no board requests (its judgment is its final reply)`],
     [!root, `Governed run ${gov.id} has no root on the board any more; its cards are blocked until the user repairs or cancels them`],
     [["add", "submit", "switch", "resume", "integrate"].includes(req.op) && (req.protocol ?? 1) < GOVERNED_PROTOCOL, () => `This card belongs to governed run ${root!.id}, which needs board.js protocol ${GOVERNED_PROTOCOL} to carry profiles, assignments and submissions; this client sent ${req.protocol ?? 1}. Update board.js (the extension places it at ~/.entomatical/board.js)`],
     [target && target.id !== by.id && root && governedRootOf(target, tasks)?.id !== root.id && !["send", "screen", "type"].includes(req.op), () => `${req.op}: card ${target!.id} is outside governed run ${root!.id}`],
@@ -604,6 +608,7 @@ export function refusal(req: Request, tasks: Task[], ctx: RightsContext): string
     [ctx.unprocessed(req.by) > 20, "Rate: more than 20 requests waiting"],
   ]);
   if (preErr) return preErr;
+  if (by!.council && req.op !== "turn-done") return `${req.op}: card ${by!.id} is a read-only council member; it sends no board requests (its judgment is its final reply)`;
   const target = req.id ? g.byId.get(req.id) : undefined;
   if (req.op === "ui") return uiRefusal(req, by!, target, g, tasks, ctx);
   if (req.op === "new-task" || req.op === "run-plan") { const gr = governedRootIn(g, tasks, by!); return gr ? `${req.op}: governed run ${gr.id} takes new work through its plan` : undefined; }
@@ -689,8 +694,9 @@ export function refusal(req: Request, tasks: Task[], ctx: RightsContext): string
         if (usage?.fiveHour === undefined) return `pointsFiveHour cap (${caps.pointsFiveHour}): five-hour usage is unknown`;
         if (usage.fiveHour >= caps.pointsFiveHour) return `pointsFiveHour cap (${caps.pointsFiveHour}): the account has used ${usage.fiveHour}`;
       }
+      const modelProvider = ctx.provider ?? req.runtime ?? (!req.account ? (by!.provider ?? "claude") : /^(?:antigravity|grok|codex)(?:\s*[·:]|$)/i.test(req.account) ? undefined : "claude");
       return pick([
-        [req.model && !ctx.models.includes(normalizeModel(req.model)), () => `Unknown model ${req.model}. Valid models: ${ctx.models.join(", ")}`],
+        [req.model && !ctx.models.includes(req.model) && !(modelProvider === "claude" && ctx.models.includes(normalizeModel(req.model))), () => `Unknown model ${req.model}. Valid models: ${ctx.models.join(", ")}`],
         [req.effort && !ctx.efforts.includes(req.effort), () => `Unknown effort ${req.effort}. Valid efforts: ${ctx.efforts.join(", ")}`],
         [req.permission && !ctx.permissions.includes(req.permission), () => `Unknown permission ${req.permission}. Valid permissions: ${ctx.permissions.join(", ")}`],
         [(req.after ?? []).find((id) => !g.byId.has(id)), () => `after: no card ${(req.after ?? []).find((id) => !g.byId.has(id))}`],

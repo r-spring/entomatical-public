@@ -78,9 +78,6 @@ function trackedFilesAsync(repo: string): Promise<string[]> {
   return p;
 }
 const readScripts = (raw: string) => tryOr(() => Object.keys(JSON.parse(raw).scripts || {}), [] as string[]);
-export function projectInventory(repo: string): { files: string[]; scripts: string[] } | undefined {
-  return tryOr(() => ({ files: trackedFiles(repo), scripts: tryOr(() => Object.keys(readJson<any>(path.join(repo, "package.json")).scripts || {}), []) }), undefined);
-}
 export async function projectInventoryAsync(repo: string): Promise<{ files: string[]; scripts: string[] } | undefined> {
   try {
     const [files, pkgRaw] = await Promise.all([trackedFilesAsync(repo), fs.promises.readFile(path.join(repo, "package.json"), "utf8").catch(() => "")]);
@@ -122,13 +119,20 @@ export function withLock<T>(file: string, fn: () => T): T {
   const start = Date.now(), hardUntil = start + 45_000;
   let stallUntil = start + 5_000, lastStamp = "";
   for (;;) {
+    let writeCode: string | undefined;
     try { fs.writeFileSync(lock, token, { flag: "wx" }); break; } catch (e) {
-      const code = (e as NodeJS.ErrnoException).code;
-      if (code !== "EEXIST" && !(process.platform === "win32" && (code === "EPERM" || code === "EBUSY"))) throw e;
+      writeCode = (e as NodeJS.ErrnoException).code;
+      if (writeCode !== "EEXIST" && !(process.platform === "win32" && (writeCode === "EPERM" || writeCode === "EBUSY"))) throw e;
     }
     let st: fs.BigIntStats;
     try { st = fs.statSync(lock, { bigint: true }); }
-    catch { stallUntil = Math.min(hardUntil, Date.now() + 5_000); continue; }
+    catch {
+      const now = Date.now();
+      if (writeCode === "EEXIST") stallUntil = Math.min(hardUntil, now + 5_000);
+      if (now > stallUntil || now > hardUntil) throw new Error(`${file} is being saved by another window; try again.`);
+      Atomics.wait(lockSleepBuf, 0, 0, 2 + Math.floor(Math.random() * 6));
+      continue;
+    }
     const stamp = `${st.dev}:${st.ino}:${st.mtimeNs}:${st.ctimeNs}`;
     if (stamp !== lastStamp) { lastStamp = stamp; stallUntil = Math.min(hardUntil, Date.now() + 5_000); }
     const now = Date.now();

@@ -6,7 +6,7 @@
 // Node built-ins only: it runs before Entomatical's own code is loaded.
 "use strict";
 const fs = require("fs"), os = require("os"), path = require("path"), { spawn } = require("child_process");
-const { real, readInner, findBinary, memLimitEnv, lines, makeWriter, parse, writeAtomic, passthrough, makeStop, drainExit } = require("./relay-core.js");
+const { real, readInner, findBinary, memLimitEnv, lines, makeWriter, parse, writeAtomic, passthrough, attachStop } = require("./relay-core.js");
 const win = process.platform === "win32";
 const hostPid = win ? Number(process.env.ENTOMATICAL_CODEX_HOST_PID) : process.ppid;
 delete process.env.ENTOMATICAL_CODEX_HOST_PID;
@@ -155,13 +155,5 @@ if (!args.includes("app-server")) { // --version, login and the like: straight t
     } catch { /* gone */ }
   };
   process.on("exit", cleanup);
-  const stop = makeStop(child, { win, onStop: cleanup });
-  for (const s of win ? ["SIGTERM", "SIGINT"] : ["SIGTERM", "SIGINT", "SIGHUP"]) process.on(s, () => stop(s));
-  process.stdout.on("error", () => stop("SIGTERM"));
-  child.on("close", (code, signal) => {
-    if (stop.isStopping() && !win) stop.killGroup("SIGKILL");
-    cleanup();
-    // Exit once the extension has every line already queued: process.exit drops what is still queued (as entomatical-claude.js).
-    drainExit(code, signal);
-  });
+  attachStop(child, { win, onStop: cleanup, onClose: cleanup });
 }

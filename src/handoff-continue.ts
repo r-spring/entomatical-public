@@ -1,6 +1,7 @@
 // F184: One-click handoff & continue fresh / switch provider. Pure (no VS Code) so node tests can call it.
 import * as fs from "fs";
 import * as path from "path";
+import { fileURLToPath } from "url";
 import { listHandoffs } from "./handoffs";
 import { samePath } from "./workspace";
 
@@ -38,7 +39,17 @@ export function handoffContinuationPrompt(originalPrompt: string, handoffFile: s
 }
 
 function readHandoffCandidate(candidate: string, resolvedDir: string, sinceMs: number): { file: string; text: string } | undefined {
-  const trimmed = candidate.trim().replace(/^file:\/\/\/?/i, (m) => (/^[A-Za-z]:/.test(candidate.trim().slice(m.length)) ? "" : "/"));
+  let trimmed = candidate.trim();
+  if (/^file:\/\//i.test(trimmed)) {
+    try {
+      trimmed = fileURLToPath(trimmed);
+    } catch {
+      const rawPath = trimmed.replace(/^file:\/\/\/?/i, "");
+      let decoded = rawPath;
+      try { decoded = decodeURIComponent(rawPath); } catch {}
+      trimmed = /^[A-Za-z]:/.test(decoded) ? decoded : `/${decoded.replace(/^\/+/, "")}`;
+    }
+  }
   let abs: string;
   if (path.isAbsolute(trimmed)) abs = path.resolve(trimmed);
   else {
@@ -61,7 +72,7 @@ export function findWrittenHandoff(handoffDir: string, sinceMs: number, replyTex
     const candidates: string[] = [], normDir = resolvedDir.replace(/\\/g, "/").replace(/\/+$/, "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     for (const m of replyText.replace(/\\/g, "/").matchAll(new RegExp(`${normDir}/[^\\r\\n\`"'<>()\\[\\]]+?\\.md`, process.platform === "win32" ? "gi" : "g"))) candidates.push(m[0]);
     for (const m of replyText.matchAll(/[`"']([^`"'\r\n]+?\.md)[`"']/gi)) candidates.push(m[1]);
-    for (const m of replyText.matchAll(/(?:^|[\s`"'(<\[]|file:\/\/\/?)([^\r\n\s`"'<>()[\]]+?\.md)(?=$|[\s`"',;:.)>\]])/gi)) candidates.push(m[1]);
+    for (const m of replyText.matchAll(/(?:^|[\s`"'(<\[]|(?=file:\/\/))([^\r\n\s`"'<>()[\]]+?\.md)(?=$|[\s`"',;:.)>\]])/gi)) candidates.push(m[1]);
     for (let i = candidates.length - 1; i >= 0; i--) { const hit = readHandoffCandidate(candidates[i], resolvedDir, sinceMs); if (hit) return hit; }
   }
   for (const h of listHandoffs(resolvedDir).filter((h) => h.mtimeMs >= sinceMs - 2000).sort((a, b) => b.mtimeMs - a.mtimeMs || a.name.localeCompare(b.name))) {

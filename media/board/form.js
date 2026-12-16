@@ -53,30 +53,24 @@ const agyChoices = (account) => {
   const listed = split.size ? [...split].map(([v, m]) => [v, m.label]) : (state.antigravityModels || []);
   return [...seen, ...listed.filter(([v]) => !seen.some(([s]) => s === v))];
 };
-const agyModelHasFixedEffort = (_account, model) => {
-  if (!model) return false;
-  if (AGY_EFFORT_IN_ID.test(model)) return true;
-  if (state.antigravityEfforts && Object.prototype.hasOwnProperty.call(state.antigravityEfforts, model)) return state.antigravityEfforts[model].length === 0;
-  const split = agyListedSplit().get(model);
-  return split ? split.efforts.length === 0 : false;
-};
-const agyEffortsOf = (model) => {
-  if (!model || AGY_EFFORT_IN_ID.test(model)) return [];
+function agyKnownEfforts(model) {
+  if (!model) return null;
+  if (AGY_EFFORT_IN_ID.test(model)) return [];
   if (state.antigravityEfforts && Object.prototype.hasOwnProperty.call(state.antigravityEfforts, model)) return state.antigravityEfforts[model];
   const split = agyListedSplit().get(model);
-  if (split) return AGY_EFFORT_ORDER.filter((e) => split.efforts.includes(e));
-  if (AGY_FALLBACK.some(([m]) => m === model)) return model === "neon" ? ["low", "medium", "high", "xhigh"] : ["low", "medium", "high"];
-  return [];
-};
+  return split ? AGY_EFFORT_ORDER.filter((e) => split.efforts.includes(e)) : null;
+}
+const agyModelHasFixedEffort = (_account, model) => agyKnownEfforts(model)?.length === 0;
+const agyEffortsOf = (model) => agyKnownEfforts(model)
+  ?? (AGY_FALLBACK.some(([m]) => m === model) ? (model === "neon" ? ["low", "medium", "high", "xhigh"] : ["low", "medium", "high"]) : []);
 const agyEffortChoices = (account, model) => {
   if (model) {
-    if (AGY_EFFORT_IN_ID.test(model)) return [];
-    const list = agyEffortsOf(model);
-    if (list.length || state.antigravityEfforts?.[model] || agyListedSplit().has(model)) return list.map((e) => [e, agyEffortLabel(e)]);
-    return (acpCatalog(account)?.efforts || []).map(([v, label]) => [v, agyEffortLabel(v, label)]);
+    const known = agyKnownEfforts(model), list = known ?? agyEffortsOf(model);
+    if (known || list.length) return list.map((e) => [e, agyEffortLabel(e)]);
+  } else {
+    const all = state.antigravityEfforts ? [...new Set(Object.values(state.antigravityEfforts).flat())] : [...agyListedSplit().values()].flatMap((m) => m.efforts);
+    if (all.length) return AGY_EFFORT_ORDER.filter((e) => all.includes(e)).map((e) => [e, agyEffortLabel(e)]);
   }
-  const all = state.antigravityEfforts ? [...new Set(Object.values(state.antigravityEfforts).flat())] : [...agyListedSplit().values()].flatMap((m) => m.efforts);
-  if (all.length) return AGY_EFFORT_ORDER.filter((e) => all.includes(e)).map((e) => [e, agyEffortLabel(e)]);
   return (acpCatalog(account)?.efforts || []).map(([v, label]) => [v, agyEffortLabel(v, label)]);
 };
 const GROK_EFFORT_FALLBACK = { "grok-4.5": [["low", "Low"], ["medium", "Medium"], ["high", "High"]], default: [["low", "Low"], ["medium", "Medium"], ["high", "High"], ["xhigh", "Extra High"]] };
@@ -85,7 +79,7 @@ const grokEffortChoices = (account, model, terminal = false) => {
   if (fromHost?.length) return fromHost;
   return terminal && (state.grokModels?.[account] || []).length ? (GROK_EFFORT_FALLBACK[model] || GROK_EFFORT_FALLBACK.default) : [];
 };
-const CLAUDE_EFFORTS = ["low", "medium", "high", "xhigh", "max"];
+const CLAUDE_EFFORTS = AGY_EFFORT_ORDER;
 const claudeEffortsOf = (model) => (model && state.claudeEfforts?.[model]) || CLAUDE_EFFORTS;
 const isCodex = (account) => (state.codex?.accounts || []).includes(account);
 const externalProvider = (account) => state.externalProviders?.[account];
@@ -120,7 +114,6 @@ function permissionLabel(provider, permission) {
   return permissionChoicesFor(provider).find(([v]) => v === key)?.[1] || PERMISSION_CHOICES.find(([v]) => v === key)?.[1] || permission;
 }
 const ACP_TERMINAL_DEFAULTS = "A card opened in the provider's own terminal uses the agent's default model and effort; this choice applies to its unattended runs and follow-ups.";
-const ACP_PERMISSION_CHOICES = PERMISSION_CHOICES.filter(([p]) => p === "ask" || p === "bypass");
 const permissionBox = withFeatureSettings("bypass", Object.assign(choose("Permission mode for new task", []), { id: "new-permission" }));
 const permissionHint = withFeatureSettings("bypass", el("span", { className: "hint", hidden: true }, icon("shield"), "Skips every check"));
 function syncPermissionHint() {
@@ -138,8 +131,21 @@ function setChoices(box, options, fallback = "") {
   box.dataset.choices = key;
 }
 
-const ANTIGRAVITY_EFFORTS = ["low", "medium", "high", "xhigh", "max"];
+const WANT_FIELDS = [
+  ["model", modelBox], ["effort", effortBox], ["permission", permissionBox],
+  ["agyPlanner", agyPlannerBox, "planner"], ["agyPlannerEffort", agyPlannerEffortBox, "plannerEffort"],
+  ["agyExecutor", agyExecutorBox, "executor"], ["agyExecutorEffort", agyExecutorEffortBox, "executorEffort"],
+];
+const readWants = () => Object.fromEntries(WANT_FIELDS.map(([k, box]) => [k, box.dataset.want]));
+function applyWants(src, resetChoices = true) {
+  const orch = src?.agyOrchestrator;
+  for (const [k, box, ok] of WANT_FIELDS) {
+    box.dataset.want = (ok && orch ? orch[ok] : src?.[k]) || "";
+    if (resetChoices) delete box.dataset.choices;
+  }
+}
 const codexShort = (name) => (state.codex?.short || []).find((n) => n.name === name);
+const codexEffortsOf = (model) => model ? codexModel(codexShort(model)?.id || model)?.efforts || [] : [...new Set((state.codex?.models || []).flatMap((m) => m.efforts))];
 const modelText = (t) => t.runModel ? `${t.model || "Default model"} → ${t.runModel}` : t.model;
 const AGY_FALLBACK = [["neon", "Neon (newest)"], ["opus", "Opus (newest)"], ["argon", "Argon (newest)"], ["carbon", "Carbon (newest)"]];
 const agyModels = () => (state.antigravityModels?.length ? state.antigravityModels : AGY_FALLBACK);
@@ -163,11 +169,8 @@ function activeLimitsKey(now = Date.now()) {
   return parts.join("|");
 }
 const choiceStateRefs = (limitsSig) => [
-  accountBox.value, modelBox.value, modelBox.dataset.want, effortBox.dataset.want, permissionBox.dataset.want,
-  agyPlannerBox.value, agyPlannerEffortBox.value, agyExecutorBox.value, agyExecutorEffortBox.value,
-  agyPlannerBox.dataset.want, agyPlannerEffortBox.dataset.want, agyExecutorBox.dataset.want, agyExecutorEffortBox.dataset.want,
-  modelBox.dataset.choices, effortBox.dataset.choices, permissionBox.dataset.choices,
-  agyPlannerBox.dataset.choices, agyPlannerEffortBox.dataset.choices, agyExecutorBox.dataset.choices, agyExecutorEffortBox.dataset.choices,
+  accountBox.value, modelBox.value, agyPlannerBox.value, agyPlannerEffortBox.value, agyExecutorBox.value, agyExecutorEffortBox.value,
+  ...WANT_FIELDS.map(([, b]) => b.dataset.want), ...WANT_FIELDS.map(([, b]) => b.dataset.choices),
   planFirst.box.checked, cardTerminal.box.checked, goalMode.box.checked, !!selectedPlan, state.boardVisibility,
   state.codex, state.claudeModels, state.claudeEfforts, state.defaultModels, state.externalProviders,
   state.acpCatalogs, state.grokModels, state.grokEfforts, state.antigravityModels, state.antigravityEfforts, state.antigravityListed, state.antigravityOrchestrator,
@@ -177,7 +180,7 @@ let lastChoicesRefs = null;
 function syncChoices() {
   const now = Date.now(), limitsSig = activeLimitsKey(now), cRefs = choiceStateRefs(limitsSig);
   if (sameRefs(cRefs, lastChoicesRefs)) { if (planFirst.box.checked) syncPlanPrompt(); return; }
-  const codex = isCodex(accountBox.value), acp = externalProvider(accountBox.value), models = state.codex?.models || [];
+  const codex = isCodex(accountBox.value), acp = externalProvider(accountBox.value);
   goalSlot.hidden = !codex || !!selectedPlan || !boardControlVisible("goalMode");
   if (goalSlot.hidden) goalMode.label.remove();
   else if (!goalMode.label.parentElement) goalSlot.append(goalMode.label);
@@ -219,7 +222,7 @@ function syncChoices() {
       const mark = `${acct}\0${wantModel}`;
       if (modelBox.dataset.limited !== mark) { modelBox.dataset.limited = mark; effortBox.dataset.want = ""; }
     }
-    const efforts = acp ? [] : !codex ? claudeEffortsOf(modelBox.value) : modelBox.value ? codexModel(codexShort(modelBox.value)?.id || modelBox.value)?.efforts || [] : [...new Set(models.flatMap((m) => m.efforts))];
+    const efforts = acp ? [] : !codex ? claudeEffortsOf(modelBox.value) : codexEffortsOf(modelBox.value);
     setChoices(effortBox, [["", "Default effort"], ...(acp ? grokEffortChoices(acct, modelBox.value, true) : efforts.map((e) => [e, `${e} effort`]))]);
     if (modelLimited && !effortBox.dataset.want && effortBox.value) effortBox.value = "";
   }
@@ -262,16 +265,21 @@ const toggle = (id, label, title, on = false) => {
 const AUTO_TITLE_TIP = "When the title box is empty, a Claude task takes the title Claude Code gives its session after the first reply, and shows its prompt's first line until then. A Codex task is named by Luna, and a Grok or Antigravity task by the agent's default model on its own account, before it starts automatically.";
 const autoTitle = toggle("autoTitle", "Auto title", AUTO_TITLE_TIP, true);
 const helperName = (model) => claudeModels().find(([m]) => m === model)?.[1] || model;
-function helperToggle(t, action, name, def, text) {
-  const menuLabel = `Provider, model and effort for ${name}`;
-  const arrow = el("button", { type: "button", className: "split-arrow", ariaLabel: menuLabel, title: menuLabel, attr: { "aria-haspopup": "menu" } }, icon("down"));
-  const wrap = el("span", { className: "split" }, t.label, arrow);
+function makeSplitArrow(action, label, own, disabled = false) {
+  const arrow = el("button", { type: "button", className: "split-arrow", ariaLabel: label, title: label, disabled, attr: { "aria-haspopup": "menu" } }, icon("down"));
   arrow.onclick = (e) => {
     e.stopPropagation();
+    if (arrow.disabled) return;
     if (!actionMenu.hidden && menuFor?.anchor === arrow) return shutActionMenu(false);
     const r = arrow.getBoundingClientRect();
-    openActionMenu(action, arrow, accountBox.value, r.left, r.bottom + 2);
+    openActionMenu(action, arrow, own(), r.left, r.bottom + 2);
   };
+  return arrow;
+}
+function helperToggle(t, action, name, def, text) {
+  const menuLabel = `Provider, model and effort for ${name}`;
+  const arrow = makeSplitArrow(action, menuLabel, () => accountBox.value);
+  const wrap = el("span", { className: "split" }, t.label, arrow);
   wrap.addEventListener("contextmenu", (e) => {
     if (arrow.disabled) return;
     e.preventDefault(); e.stopPropagation();
@@ -324,9 +332,7 @@ function startOnLastUsed() {
   if (!used || promptBox.value.trim() || selectedPlan) return;
   if (draftAccount !== null) draftAccount = undefined;
   delete accountBox.dataset.names;
-  for (const [box, value] of [[modelBox, used.model], [effortBox, used.effort], [permissionBox, used.permission],
-    [agyPlannerBox, used.agyOrchestrator?.planner], [agyPlannerEffortBox, used.agyOrchestrator?.plannerEffort],
-    [agyExecutorBox, used.agyOrchestrator?.executor], [agyExecutorEffortBox, used.agyOrchestrator?.executorEffort]]) { box.dataset.want = value || ""; delete box.dataset.choices; }
+  applyWants(used);
 }
 
 const OPEN_IN = [["panel", "Panel"], ["terminal", "Terminal"]];
@@ -493,7 +499,7 @@ const refusedCreates = new Map((savedDrafts.refusedCreates || []).slice(-MAX_SAV
 let latestCreate = pendingCreates.has(savedDrafts.latestCreate) ? savedDrafts.latestCreate : undefined;
 const createFormKey = () => JSON.stringify([
   promptBox.value, pendingTitle, parentId, draftAccount, draftProfile,
-  ...[modelBox, effortBox, permissionBox, agyPlannerBox, agyPlannerEffortBox, agyExecutorBox, agyExecutorEffortBox, asanaBox, obsidianBox, githubBox].map((box) => box.dataset.want || ""),
+  ...[...WANT_FIELDS.map(([, box]) => box), asanaBox, obsidianBox, githubBox].map((box) => box.dataset.want || ""),
   autoTitle.box.checked, planFirst.box.checked, goalMode.box.checked, cardTerminal.box.checked, helperChain("new"),
 ]);
 const submitTask = (type) => {
@@ -526,16 +532,15 @@ promptBox.onkeydown = (e) => {
 };
 
 let recording = "", liveText = "", dropDictation = false;
-const micOff = () => "";
 const syncProvider = choose("Provider to sync models for", AGENT_PROVIDERS);
 const syncRow = withFeatureSettings("accounts", el("div", { className: "row" }, el("label", { textContent: "Models" }, syncProvider),
   button("Sync models", () => send("syncModels", { provider: syncProvider.value }), "Ask this provider which models it lists now and update its model list")));
 const paintMic = (b) => {
-  const on = recording, off = micOff(b.box);
+  const on = recording;
   b.hidden = !on && !boardControlVisible("dictate");
   b.replaceChildren(icon(on ? "stop" : "mic"), on && recording !== "recording" ? "…" : on ? "Stop" : "Dictate");
-  b.disabled = !on && (!!off || !!recording);
-  b.title = !on ? off || state.dictation || "" : recording === "starting" ? "Starting microphone…" : recording === "stopping" ? "Finishing dictation…" : "Stop and put the text here";
+  b.disabled = false;
+  b.title = !on ? state.dictation || "" : recording === "starting" ? "Starting microphone…" : recording === "stopping" ? "Finishing dictation…" : "Stop and put the text here";
 };
 const paintMics = () => document.querySelectorAll(".dictate button:not(.attach)").forEach(paintMic);
 const mic = (box) => {

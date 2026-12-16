@@ -10,12 +10,13 @@
 .pr-dialog .pr-toolbar { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; margin-bottom: 8px; }
 .pr-dialog .pr-toolbar input[type="search"] { flex: 1 1 160px; min-width: 120px; }
 .pr-dialog .pr-list { display: flex; flex-direction: column; gap: 8px; max-height: 58vh; overflow: auto; padding-right: 2px; }
-.pr-dialog .pr-item { border: 1px solid var(--hair); border-radius: 6px; padding: 8px 10px; background: var(--bg); display: flex; flex-direction: column; gap: 5px; }
+.pr-dialog .pr-item { border: 1px solid var(--hair); border-radius: 6px; padding: 8px 10px; background: var(--bg, var(--editor)); display: flex; flex-direction: column; gap: 5px; }
 .pr-dialog .pr-item-head { display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap; }
 .pr-dialog .pr-item-num { font-weight: 600; color: var(--muted); font-size: 12px; }
 .pr-dialog .pr-item-title { font-weight: 600; font-size: 12.5px; word-break: break-word; }
 .pr-dialog .pr-item-meta { font-size: 11px; color: var(--muted); display: flex; gap: 6px; flex-wrap: wrap; }
 .pr-dialog .pr-item-acts { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 2px; }
+.pr-dialog form { display: flex; flex-direction: column; gap: 8px; }
 .pr-dialog .pr-fields { display: flex; flex-direction: column; gap: 8px; border: 0; margin: 0; padding: 0; min-width: 0; }
 .pr-dialog textarea { min-height: 6em; max-height: 40vh; width: 100%; box-sizing: border-box; font-family: inherit; }
 .pr-dialog .pr-commits { margin: 4px 0; padding-left: 16px; font-size: 11.5px; color: var(--muted); max-height: 110px; overflow: auto; }

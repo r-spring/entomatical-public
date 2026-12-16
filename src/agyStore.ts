@@ -1,9 +1,10 @@
 // Antigravity conversation store, transcript extraction, and subagent inspection.
+import * as crypto from "crypto";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import { normalFolder } from "./providerPanel";
-import { closingQuestion } from "./metalord-question";
+import { agyFinishMatch, cardCompletionMarker, closingQuestion, type AgyFinishSignalKind, type CardMarker } from "./metalord-question";
 import { sqlite } from "./providerUsage";
 import { lruGet, lruSet, readTailLines, type Subagent } from "./sessions";
 import { readJson, tryOr } from "./util";
@@ -39,9 +40,9 @@ const agyRunningCache = new Map<string, { stamp: string; running: boolean | unde
 const agySinceCache = new Map<string, { key: string; value: AgyTurnOutput | undefined }>();
 const agySubagentsCache = new Map<string, { stamp: string; rows: Subagent[] }>();
 
-export function sqliteFileStamp(file: string): string | undefined {
+export function sqliteFileStamp(file: string, onStatError?: () => void): string | undefined {
   let st: fs.Stats;
-  try { st = fs.statSync(file); } catch { return undefined; }
+  try { st = fs.statSync(file); } catch { onStatError?.(); return undefined; }
   if (!st.isFile()) return undefined;
   const wal = tryOr(() => { const ws = fs.statSync(`${file}-wal`); return `${ws.size}:${ws.mtimeMs}`; }, "");
   return `${st.ino}:${st.size}:${st.mtimeMs}|${wal}`;
@@ -50,11 +51,10 @@ export function sqliteFileStamp(file: string): string | undefined {
 export function agyConversationFileWaiting(file: string): boolean {
   const Db = sqlite()?.DatabaseSync;
   if (!Db) return false;
-  let st: fs.Stats;
-  try { st = fs.statSync(file); } catch { agyWaitCache.delete(file); return false; }
-  if (!st.isFile() || !st.size) return false;
-  const walStamp = tryOr(() => { const ws = fs.statSync(`${file}-wal`); return `${ws.size}:${ws.mtimeMs}`; }, "");
-  const stamp = `${st.ino}:${st.size}:${st.mtimeMs}|${walStamp}`, hit = lruGet(agyWaitCache, file);
+  const stamp = sqliteFileStamp(file, () => { agyWaitCache.delete(file); });
+  if (!stamp) return false;
+  if (!Number(stamp.split(":")[1])) return false;
+  const hit = lruGet(agyWaitCache, file);
   if (hit && hit.stamp === stamp) return hit.waiting;
   let waiting = false;
   try {
@@ -77,8 +77,15 @@ export function agyRunningAncestors(db: { prepare(sql: string): { all(...args: u
   const busy = new Set<string>();
   try {
     let active: { conversation_id?: unknown; parent_conversation_id?: unknown; status?: unknown; not_fully_idle?: unknown }[];
-    try { active = db.prepare("SELECT conversation_id, parent_conversation_id, status, not_fully_idle FROM conversation_summaries WHERE ((status != 'CASCADE_RUN_STATUS_IDLE' AND status != '') OR not_fully_idle = 1) AND killed = 0 AND parent_conversation_id != ''").all() as typeof active; }
-    catch { active = db.prepare("SELECT conversation_id, parent_conversation_id, status FROM conversation_summaries WHERE status != 'CASCADE_RUN_STATUS_IDLE' AND status != '' AND killed = 0 AND parent_conversation_id != ''").all() as typeof active; }
+    try { active = db.prepare("SELECT conversation_id, parent_conversation_id, status, not_fully_idle FROM conversation_summaries WHERE ((status != 'CASCADE_RUN_STATUS_IDLE' AND status != '') OR not_fully_idle = 1) AND (killed IS NULL OR killed = 0) AND parent_conversation_id != ''").all() as typeof active; }
+    catch {
+      const cols = new Set((db.prepare("PRAGMA table_info(conversation_summaries)").all() as { name?: string }[]).map((c) => c.name));
+      if (!cols.has("conversation_id") || !cols.has("parent_conversation_id") || !cols.has("status")) return busy;
+      const hasNfi = cols.has("not_fully_idle"), hasKilled = cols.has("killed");
+      const activeCond = hasNfi ? "((status != 'CASCADE_RUN_STATUS_IDLE' AND status != '') OR not_fully_idle = 1)" : "(status != 'CASCADE_RUN_STATUS_IDLE' AND status != '')";
+      const killedCond = hasKilled ? " AND (killed IS NULL OR killed = 0)" : "";
+      active = db.prepare(`SELECT conversation_id, parent_conversation_id, status${hasNfi ? ", not_fully_idle" : ""} FROM conversation_summaries WHERE ${activeCond}${killedCond} AND parent_conversation_id != ''`).all() as typeof active;
+    }
     if (!active.length) return busy;
     const parentOf = db.prepare("SELECT parent_conversation_id FROM conversation_summaries WHERE conversation_id = ?");
     for (const row of active) {
@@ -146,12 +153,43 @@ export function agyLogConversation(log: string): string | undefined {
 }
 
 export interface AgyTurnOutput {
-  prompt?: string; promptAt?: number; output: string; errors: string[]; waiting?: string; activity?: string; closingQuestion?: string;
+  prompt?: string; promptAt?: number; output: string; errors: string[]; waiting?: string; activity?: string; closingQuestion?: string; cardMarker?: CardMarker; finishSignal?: string; finishSignalKind?: AgyFinishSignalKind;
+}
+
+const altStore = (s: string) => (s === AGY_HUB_STORE ? AGY_CLI_STORE : AGY_HUB_STORE);
+const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
+const asList = (v: unknown): unknown[] => (Array.isArray(v) ? v : isObj(v) ? [v] : []);
+const parseObj = (s: string): Record<string, unknown> | undefined => tryOr(() => { const p = JSON.parse(s); return p && typeof p === "object" ? p as Record<string, unknown> : undefined; }, undefined);
+
+type TailRead = NonNullable<ReturnType<typeof readTailLines>>;
+
+function cachedTranscriptTail<T>(
+  cache: Map<string, { key: string; value: T }>,
+  store: string, id: string, home: string | undefined,
+  maxBytes: number, limit: number,
+  fallback: () => T,
+  parse: (tail: TailRead) => T,
+  cacheMissingTail = true,
+): T {
+  const file = agyTranscriptFile(store, id, home) ?? agyTranscriptFile(altStore(store), id, home);
+  if (!file) return fallback();
+  let st: fs.Stats;
+  try { st = fs.statSync(file); } catch { cache.delete(file); return fallback(); }
+  const key = `${st.dev}:${st.ino}:${st.size}:${st.mtimeMs}`, hit = lruGet(cache, file);
+  if (hit?.key === key) return hit.value;
+  const tail = readTailLines(file, maxBytes);
+  if (!tail) {
+    const empty = fallback();
+    if (cacheMissingTail) lruSet(cache, file, { key, value: empty }, limit);
+    return empty;
+  }
+  const value = parse(tail);
+  lruSet(cache, file, { key, value }, limit);
+  return value;
 }
 
 function extractToolNames(toolCalls: unknown, seen: Set<string>, out: string[]): void {
-  const list = Array.isArray(toolCalls) ? toolCalls : (toolCalls && typeof toolCalls === "object" ? [toolCalls] : []);
-  for (const raw of list) {
+  for (const raw of asList(toolCalls)) {
     if (!raw || typeof raw !== "object") continue;
     const tc = raw as Record<string, unknown>, fn = tc.function && typeof tc.function === "object" ? (tc.function as Record<string, unknown>) : undefined;
     const name = typeof tc.name === "string" ? tc.name : typeof tc.tool_name === "string" ? tc.tool_name : typeof fn?.name === "string" ? fn.name : undefined;
@@ -159,55 +197,52 @@ function extractToolNames(toolCalls: unknown, seen: Set<string>, out: string[]):
   }
 }
 
-const altStore = (s: string) => (s === AGY_HUB_STORE ? AGY_CLI_STORE : AGY_HUB_STORE);
-const isObj = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
-const parseObj = (s: string): Record<string, unknown> | undefined => tryOr(() => { const p = JSON.parse(s); return p && typeof p === "object" ? p as Record<string, unknown> : undefined; }, undefined);
-
 export function agySinceLastPrompt(store: string, id: string, home?: string): AgyTurnOutput | undefined {
-  const file = agyTranscriptFile(store, id, home) ?? agyTranscriptFile(altStore(store), id, home);
-  if (!file) return undefined;
-  let st: fs.Stats;
-  try { st = fs.statSync(file); } catch { agySinceCache.delete(file); return undefined; }
-  const cacheKey = `${st.dev}:${st.ino}:${st.size}:${st.mtimeMs}`, hit = lruGet(agySinceCache, file);
-  if (hit?.key === cacheKey) return hit.value;
-  const tail = readTailLines(file, TRANSCRIPT_TAIL_BYTES);
-  if (!tail) return undefined;
-  const entries = tail.lines.map((l) => l.trim()).filter(Boolean).map(parseObj).filter((p): p is Record<string, unknown> => !!p);
-  if (!entries.length) { lruSet(agySinceCache, file, { key: cacheKey, value: undefined }, AGY_WAIT_CACHE_LIMIT); return undefined; }
-  let lastUser = -1;
-  for (let i = entries.length - 1; i >= 0; i--) if (entries[i].type === "USER_INPUT") { lastUser = i; break; }
-  const prompt = lastUser >= 0 && typeof entries[lastUser].content === "string" ? (entries[lastUser].content as string).trim() || undefined : undefined;
-  const after = entries.slice(lastUser + 1), texts: string[] = [], errors: string[] = [], waitingNotes: string[] = [], toolNames: string[] = [], seenTools = new Set<string>();
-  let lastStepAt: string | undefined;
-  for (const e of after) {
-    if (typeof e.created_at === "string" && e.created_at.trim()) lastStepAt = e.created_at.trim();
-    if (e.tool_calls !== undefined) extractToolNames(e.tool_calls, seenTools, toolNames);
-    if (e.type === "PLANNER_RESPONSE" && typeof e.content === "string" && e.content.trim()) texts.push(e.content.trim());
-    else if (e.type === "ERROR_MESSAGE" && e.error !== undefined && e.error !== null) {
-      const err = typeof e.error === "string" ? e.error.trim() : JSON.stringify(e.error);
-      if (err) errors.push(err.slice(0, 600));
+  return cachedTranscriptTail<AgyTurnOutput | undefined>(agySinceCache, store, id, home, TRANSCRIPT_TAIL_BYTES, AGY_WAIT_CACHE_LIMIT, () => undefined, (tail) => {
+    const entries = tail.lines.map((l) => l.trim()).filter(Boolean).map(parseObj).filter((p): p is Record<string, unknown> => !!p);
+    if (!entries.length) return undefined;
+    let lastUser = -1;
+    for (let i = entries.length - 1; i >= 0; i--) if (entries[i].type === "USER_INPUT") { lastUser = i; break; }
+    const prompt = lastUser >= 0 ? extractAgyText(entries[lastUser].content) || undefined : undefined;
+    const after = entries.slice(lastUser + 1), texts: string[] = [], errors: string[] = [], waitingNotes: string[] = [], toolNames: string[] = [], seenTools = new Set<string>();
+    let lastStepAt: string | undefined;
+    for (const e of after) {
+      if (typeof e.created_at === "string" && e.created_at.trim()) lastStepAt = e.created_at.trim();
+      if (e.tool_calls !== undefined) extractToolNames(e.tool_calls, seenTools, toolNames);
+      if (e.type === "PLANNER_RESPONSE") {
+        const text = extractAgyText(e.content);
+        if (text) texts.push(text);
+      } else if (e.type === "ERROR_MESSAGE" && e.error !== undefined && e.error !== null) {
+        const err = typeof e.error === "string" ? e.error.trim() : JSON.stringify(e.error);
+        if (err) errors.push(err.slice(0, 600));
+      }
+      if (e.status === AGY_STEP_STATUS_WAITING || (typeof e.status === "string" && /WAIT/i.test(e.status))) {
+        const toolText = Array.isArray(e.tool_calls) || (e.tool_calls && typeof e.tool_calls === "object") ? JSON.stringify(e.tool_calls) : "";
+        const body = extractAgyText(e.content) || toolText || (typeof e.type === "string" ? e.type : "waiting step");
+        if (body) waitingNotes.push(body.slice(0, 800));
+      }
     }
-    if (e.status === AGY_STEP_STATUS_WAITING || (typeof e.status === "string" && /WAIT/i.test(e.status))) {
-      const toolText = Array.isArray(e.tool_calls) || (e.tool_calls && typeof e.tool_calls === "object") ? JSON.stringify(e.tool_calls) : "";
-      const body = typeof e.content === "string" && e.content.trim() ? e.content.trim() : toolText || (typeof e.type === "string" ? e.type : "waiting step");
-      if (body) waitingNotes.push(body.slice(0, 800));
+    if (!texts.length && lastUser < 0) {
+      for (let i = entries.length - 1; i >= 0; i--) {
+        if (entries[i].type === "PLANNER_RESPONSE") {
+          const text = extractAgyText(entries[i].content);
+          if (text) { texts.push(text); break; }
+        }
+      }
     }
-  }
-  if (!texts.length && lastUser < 0) {
-    for (let i = entries.length - 1; i >= 0; i--) {
-      if (entries[i].type === "PLANNER_RESPONSE" && typeof entries[i].content === "string" && (entries[i].content as string).trim()) { texts.push((entries[i].content as string).trim()); break; }
-    }
-  }
-  const activity = after.length > 0 ? `${after.length} step${after.length === 1 ? "" : "s"} since prompt${lastStepAt ? ` (last at ${lastStepAt})` : ""}${toolNames.length ? `; tools: ${toolNames.join(", ")}` : ""}` : undefined;
-  const output = texts.join("\n\n").slice(-12_000) || (activity ? `[Turn active or interrupted before final reply: ${activity}]` : "");
-  const waiting = waitingNotes.length ? waitingNotes.join("; ").slice(0, 800) : undefined, ending = after.at(-1);
-  const question = lastUser >= 0 && !waiting && !errors.length && ending?.type === "PLANNER_RESPONSE"
-    && typeof ending.content === "string" && !(Array.isArray(ending.tool_calls) ? ending.tool_calls.length : ending.tool_calls) ? closingQuestion(ending.content) : undefined;
-  if (!output && !errors.length && !waiting && !activity) { lruSet(agySinceCache, file, { key: cacheKey, value: undefined }, AGY_WAIT_CACHE_LIMIT); return undefined; }
-  const created = lastUser >= 0 ? entries[lastUser].created_at : undefined, promptAt = typeof created === "string" ? Date.parse(created) : NaN;
-  const result: AgyTurnOutput = { ...(prompt ? { prompt } : {}), ...(Number.isFinite(promptAt) ? { promptAt } : {}), output, errors, ...(waiting ? { waiting } : {}), ...(activity ? { activity } : {}), ...(question ? { closingQuestion: question } : {}) };
-  lruSet(agySinceCache, file, { key: cacheKey, value: result }, AGY_WAIT_CACHE_LIMIT);
-  return result;
+    const activity = after.length > 0 ? `${after.length} step${after.length === 1 ? "" : "s"} since prompt${lastStepAt ? ` (last at ${lastStepAt})` : ""}${toolNames.length ? `; tools: ${toolNames.join(", ")}` : ""}` : undefined;
+    const output = texts.join("\n\n").slice(-12_000) || (activity ? `[Turn active or interrupted before final reply: ${activity}]` : "");
+    const waiting = waitingNotes.length ? waitingNotes.join("; ").slice(0, 800) : undefined, ending = after.at(-1);
+    const endingText = ending?.type === "PLANNER_RESPONSE" ? extractAgyText(ending.content) : "";
+    const settledEnding = (lastUser >= 0 || tail.size > TRANSCRIPT_TAIL_BYTES) && !waiting && !errors.length && endingText
+      && !(Array.isArray(ending?.tool_calls) ? ending.tool_calls.length : ending?.tool_calls) ? endingText : "";
+    const question = settledEnding ? closingQuestion(settledEnding) : undefined;
+    const cardMarker = settledEnding ? cardCompletionMarker(settledEnding) : undefined;
+    const finishMatch = settledEnding ? agyFinishMatch(settledEnding) : undefined;
+    if (!output && !errors.length && !waiting && !activity) return undefined;
+    const created = lastUser >= 0 ? entries[lastUser].created_at : undefined, promptAt = typeof created === "string" ? Date.parse(created) : NaN;
+    return { ...(prompt ? { prompt } : {}), ...(Number.isFinite(promptAt) ? { promptAt } : {}), output, errors, ...(waiting ? { waiting } : {}), ...(activity ? { activity } : {}), ...(question ? { closingQuestion: question } : {}), ...(cardMarker ? { cardMarker } : {}), ...(finishMatch ? { finishSignal: finishMatch.signal, finishSignalKind: finishMatch.kind } : {}) };
+  }, false);
 }
 export function agyBrainArtifacts(store: string, id: string, home?: string, cap = 20): string[] {
   if (!ID.test(id)) return [];
@@ -268,27 +303,28 @@ export function extractAgyTranscriptEvents(file: string, maxBytes = 2 * 1024 * 1
     if (!e) continue;
     const parsedT = typeof e.created_at === "string" ? Date.parse(e.created_at) : typeof e.t === "number" ? e.t : NaN;
     const t = Number.isFinite(parsedT) ? parsedT : baseMs + idx;
+    const lineHash = crypto.createHash("sha256").update(line).digest("hex").slice(0, 16);
     if (e.type === "USER_INPUT") {
       const prompt = extractAgyText(e.content);
-      if (prompt) out.push({ key: `agy:${idx}:UserPromptSubmit:0:${t}`, t, hook_event_name: "UserPromptSubmit", prompt: prompt.slice(0, 8000) });
+      if (prompt) out.push({ key: `agy:${lineHash}:UserPromptSubmit:0`, t, hook_event_name: "UserPromptSubmit", prompt: prompt.slice(0, 8000) });
       continue;
     }
-    const rawCalls = e.tool_calls, calls = Array.isArray(rawCalls) ? rawCalls : (rawCalls && typeof rawCalls === "object" ? [rawCalls] : []);
+    const calls = asList(e.tool_calls);
     for (let tcIdx = 0; tcIdx < calls.length; tcIdx++) {
       if (!calls[tcIdx] || typeof calls[tcIdx] !== "object") continue;
       const info = parseAgyToolCallInfo(calls[tcIdx] as Record<string, unknown>);
-      out.push({ key: `agy:${idx}:PostToolUse:${tcIdx}:${t}`, t, hook_event_name: "PostToolUse", tool_name: info.name, desc: info.desc, ...(info.filePath ? { file_path: info.filePath } : {}) });
+      out.push({ key: `agy:${lineHash}:PostToolUse:${tcIdx}`, t, hook_event_name: "PostToolUse", tool_name: info.name, desc: info.desc, ...(info.filePath ? { file_path: info.filePath } : {}) });
     }
     if (e.status === AGY_STEP_STATUS_WAITING || (typeof e.status === "string" && /WAIT/i.test(e.status))) {
       const waitName = calls.length > 0 && calls[0] && typeof calls[0] === "object" ? parseAgyToolCallInfo(calls[0] as Record<string, unknown>).name : "Waiting on user";
-      out.push({ key: `agy:${idx}:PermissionRequest:0:${t}`, t, hook_event_name: "PermissionRequest", tool_name: waitName });
+      out.push({ key: `agy:${lineHash}:PermissionRequest:0`, t, hook_event_name: "PermissionRequest", tool_name: waitName });
     }
     if (e.type === "PLANNER_RESPONSE" && !calls.length) {
       const reply = extractAgyText(e.content);
-      if (reply) { const clipped = reply.slice(0, 12_000); out.push({ key: `agy:${idx}:Stop:0:${t}`, t, hook_event_name: "Stop", last_assistant_message: clipped, last_message: clipped.split("\n")[0].slice(0, 160) }); }
+      if (reply) { const clipped = reply.slice(0, 12_000); out.push({ key: `agy:${lineHash}:Stop:0`, t, hook_event_name: "Stop", last_assistant_message: clipped, last_message: clipped.split("\n")[0].slice(0, 160) }); }
     } else if (e.type === "ERROR_MESSAGE" && e.error !== undefined && e.error !== null) {
       const err = typeof e.error === "string" ? e.error.trim() : JSON.stringify(e.error);
-      if (err) out.push({ key: `agy:${idx}:StopFailure:0:${t}`, t, hook_event_name: "StopFailure", error: err.slice(0, 600) });
+      if (err) out.push({ key: `agy:${lineHash}:StopFailure:0`, t, hook_event_name: "StopFailure", error: err.slice(0, 600) });
     }
   }
   return out;
@@ -303,8 +339,8 @@ export function agyConversationEvents(store: string, id: string, home?: string):
   return [{ key: `agy:fallback:Stop:${id}`, t, hook_event_name: "Stop", last_assistant_message: last, last_message: last.split("\n")[0].slice(0, 160) }];
 }
 
-const agyParentRolesCache = new Map<string, { key: string; roles: Map<string, { role?: string; type?: string; prompt?: string }> }>();
-const agyChildStateCache = new Map<string, { key: string; state: { doing?: string; model?: string } }>();
+const agyParentRolesCache = new Map<string, { key: string; value: Map<string, { role?: string; type?: string; prompt?: string }> }>();
+const agyChildStateCache = new Map<string, { key: string; value: { doing?: string; model?: string } }>();
 
 function parseAgyTimestamp(raw: unknown): number {
   if (typeof raw === "number") return Number.isFinite(raw) ? raw : NaN;
@@ -328,20 +364,12 @@ function unquoteArg(v: unknown): string | undefined {
 }
 
 function agyParentSubagentRoles(store: string, parentId: string, home?: string): Map<string, { role?: string; type?: string; prompt?: string }> {
-  const file = agyTranscriptFile(store, parentId, home) ?? agyTranscriptFile(altStore(store), parentId, home);
-  if (!file) return new Map();
-  let st: fs.Stats;
-  try { st = fs.statSync(file); } catch { agyParentRolesCache.delete(file); return new Map(); }
-  const key = `${st.dev}:${st.ino}:${st.size}:${st.mtimeMs}`, hit = lruGet(agyParentRolesCache, file);
-  if (hit?.key === key) return hit.roles;
-  const roles = new Map<string, { role?: string; type?: string; prompt?: string }>(), pending: { role?: string; type?: string; prompt?: string }[] = [];
-  const tail = readTailLines(file, 2 * 1024 * 1024);
-  if (tail) {
+  return cachedTranscriptTail(agyParentRolesCache, store, parentId, home, 2 * 1024 * 1024, AGY_WAIT_CACHE_LIMIT, () => new Map(), (tail) => {
+    const roles = new Map<string, { role?: string; type?: string; prompt?: string }>(), pending: { role?: string; type?: string; prompt?: string }[] = [];
     for (const raw of tail.lines) {
       const e = raw.trim() ? parseObj(raw.trim()) : undefined;
       if (!e) continue;
-      const calls = Array.isArray(e.tool_calls) ? e.tool_calls : isObj(e.tool_calls) ? [e.tool_calls] : [];
-      for (const tc of calls) {
+      for (const tc of asList(e.tool_calls)) {
         if (!isObj(tc)) continue;
         const name = String(tc.name ?? tc.tool_name ?? "").trim();
         if (name !== "invoke_subagent") continue;
@@ -361,26 +389,18 @@ function agyParentSubagentRoles(store: string, parentId: string, home?: string):
         }
       }
     }
-  }
-  lruSet(agyParentRolesCache, file, { key, roles }, AGY_WAIT_CACHE_LIMIT);
-  return roles;
+    return roles;
+  });
 }
 
 function agyChildTranscriptState(store: string, cid: string, home?: string): { doing?: string; model?: string } {
-  const file = agyTranscriptFile(store, cid, home) ?? agyTranscriptFile(altStore(store), cid, home);
-  if (!file) return {};
-  let st: fs.Stats;
-  try { st = fs.statSync(file); } catch { agyChildStateCache.delete(file); return {}; }
-  const key = `${st.dev}:${st.ino}:${st.size}:${st.mtimeMs}`, hit = lruGet(agyChildStateCache, file);
-  if (hit?.key === key) return hit.state;
-  const tail = readTailLines(file, 32 * 1024);
-  let doing: string | undefined, model: string | undefined;
-  if (tail) {
+  return cachedTranscriptTail(agyChildStateCache, store, cid, home, 32 * 1024, AGY_WAIT_CACHE_LIMIT * 2, () => ({}), (tail) => {
+    let doing: string | undefined, model: string | undefined;
     for (const raw of tail.lines) {
       const e = raw.trim() ? parseObj(raw.trim()) : undefined;
       if (!e) continue;
       if (typeof e.model === "string" && e.model.trim()) model = e.model.trim();
-      const calls = Array.isArray(e.tool_calls) ? e.tool_calls : isObj(e.tool_calls) ? [e.tool_calls] : [];
+      const calls = asList(e.tool_calls);
       for (const tc of calls) {
         if (isObj(tc)) doing = parseAgyToolCallInfo(tc).desc;
       }
@@ -389,10 +409,8 @@ function agyChildTranscriptState(store: string, cid: string, home?: string): { d
         if (text) doing = text.split("\n")[0].trim().slice(0, 120);
       }
     }
-  }
-  const state = { ...(doing ? { doing } : {}), ...(model ? { model } : {}) };
-  lruSet(agyChildStateCache, file, { key, state }, AGY_WAIT_CACHE_LIMIT * 2);
-  return state;
+    return { ...(doing ? { doing } : {}), ...(model ? { model } : {}) };
+  });
 }
 
 function agySubagentRows(store: string, parentId: string, home?: string): Subagent[] {
@@ -452,7 +470,7 @@ export function agySubagents(store: string, parentId: string, home?: string): Su
 export function agyLastAssistantMessage(store: string, id: string, home?: string): string | undefined {
   const fromTranscript = agySinceLastPrompt(store, id, home)?.output;
   if (fromTranscript) return fromTranscript;
-  const file = agyConversationFile(store, id, home), Db = sqlite()?.DatabaseSync;
+  const file = agyConversationFile(store, id, home) ?? agyConversationFile(altStore(store), id, home), Db = sqlite()?.DatabaseSync;
   if (!file || !Db) return undefined;
   try {
     const db = new Db(file, { readOnly: true });

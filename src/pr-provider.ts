@@ -6,8 +6,10 @@
  * - Redacts any embedded URL credentials before returning repository URLs.
  */
 import { execFile } from "node:child_process";
+import * as fs from "node:fs";
+import * as path from "node:path";
 import { git } from "./git";
-import { programPath } from "./program";
+import { findProgram, programCommand } from "./program";
 import { errMsg } from "./util";
 
 export type PrHost = "github" | "gitlab" | "azure" | "bitbucket";
@@ -165,10 +167,14 @@ export function parsePrRemoteUrl(
     let org = "", project = "", repoName = "";
     const v3 = /^v3\/([^/]+)\/([^/]+)\/([^/]+)$/i.exec(pathPart);
     const devHttps = /^([^/]+)\/([^/]+)\/_git\/([^/]+)$/i.exec(pathPart);
+    const vsShort = /^(?:DefaultCollection\/)?_git\/([^/]+)$/i.exec(pathPart);
     const vsHttps = /^(?:DefaultCollection\/)?([^/]+)\/_git\/([^/]+)$/i.exec(pathPart);
+    const devShort = /^([^/]+)\/_git\/([^/]+)$/i.exec(pathPart);
     if (v3) [, org, project, repoName] = v3;
     else if (devHttps) [, org, project, repoName] = devHttps;
+    else if (vsShort && hostname.endsWith(".visualstudio.com")) { org = hostname.replace(/\.visualstudio\.com$/i, ""); project = vsShort[1]; repoName = vsShort[1]; }
     else if (vsHttps && hostname.endsWith(".visualstudio.com")) { org = hostname.replace(/\.visualstudio\.com$/i, ""); [, project, repoName] = vsHttps; }
+    else if (devShort) { org = devShort[1]; project = devShort[2]; repoName = devShort[2]; }
     else {
       const segs = pathPart.split("/").filter(Boolean);
       if (segs.length >= 2) [org, project, repoName] = [segs[0], segs[segs.length - 2], segs[segs.length - 1]];
@@ -202,13 +208,29 @@ export function parsePrRemoteUrl(
   };
 }
 
+function resolvePrCliCommand(cmd: string, args: string[], env: NodeJS.ProcessEnv): { file: string; args: string[]; verbatim?: true } {
+  if (process.platform === "win32" && cmd.toLowerCase() === "az") {
+    const azFile = findProgram(cmd, env, "win32", true);
+    if (azFile && /\.(bat|cmd)$/i.test(azFile)) {
+      const azPython = path.win32.resolve(path.win32.dirname(azFile), "..", "python.exe");
+      if (fs.existsSync(azPython)) return { file: azPython, args: ["-IBm", "azure.cli", ...args] };
+    }
+  }
+  return programCommand(cmd, args, env);
+}
+
 /** Default safe CLI runner using `execFile` with array arguments (never shell). */
 export function runPrCli(cmd: string, args: string[], opts: PrCliOptions, baseEnv?: NodeJS.ProcessEnv): Promise<PrCliResult> {
   const signal = opts.signal;
   if (signal?.aborted) return Promise.reject(new PrProviderError(`${cmd} command aborted.`, "unknown"));
   const timeoutMs = opts.timeoutMs ?? DEFAULT_PR_TIMEOUT_MS;
   const env: NodeJS.ProcessEnv = { ...(baseEnv ?? process.env), GH_PROMPT_DISABLED: "1", GLAB_NO_PROMPT: "1", GIT_TERMINAL_PROMPT: "0", NO_COLOR: "1" };
-  const exe = programPath(cmd, env);
+  let resolved: { file: string; args: string[]; verbatim?: true };
+  try { resolved = resolvePrCliCommand(cmd, args, env); }
+  catch (err) {
+    const c = classifyCliError(cmd, err);
+    return Promise.reject(new PrProviderError(c.message, c.kind));
+  }
 
   return new Promise<PrCliResult>((resolve, reject) => {
     let settled = false, timer: ReturnType<typeof setTimeout> | undefined;
@@ -219,7 +241,7 @@ export function runPrCli(cmd: string, args: string[], opts: PrCliOptions, baseEn
       signal?.removeEventListener("abort", onAbort);
       err ? reject(err) : resolve(res!);
     };
-    const child = execFile(exe, args, { cwd: opts.cwd, env, windowsHide: true, maxBuffer: MAX_BUFFER }, (err, stdout, stderr) => {
+    const child = execFile(resolved.file, resolved.args, { cwd: opts.cwd, env, windowsHide: true, maxBuffer: MAX_BUFFER, ...(resolved.verbatim ? { windowsVerbatimArguments: true } : {}) }, (err, stdout, stderr) => {
       if (settled) return;
       const out = typeof stdout === "string" ? stdout : String(stdout ?? "");
       const errText = typeof stderr === "string" ? stderr : String(stderr ?? "");
@@ -450,7 +472,8 @@ function normGlabMr(raw: any): PrSummary {
   };
 }
 
-const azArgs = (repo: PrRepoInfo) => ["--org", `https://dev.azure.com/${repo.org}`, "--project", repo.project!, "--output", "json"];
+const azOrgArgs = (repo: PrRepoInfo) => ["--org", `https://dev.azure.com/${encodeURIComponent(repo.org!)}`, "--output", "json"];
+const azProjectArgs = (repo: PrRepoInfo) => [...azOrgArgs(repo), "--project", repo.project!];
 
 function normAzPr(raw: any, repo: PrRepoInfo): PrSummary {
   const number = Number(raw?.pullRequestId ?? raw?.number);
@@ -484,12 +507,17 @@ function normBbPr(raw: any): PrSummary {
   };
 }
 
+const basicAuthHeader = (user: string, pass: string): Record<string, string> => ({
+  Authorization: `Basic ${Buffer.from(`${user}:${pass}`, "utf8").toString("base64")}`,
+});
+
+const createdPrResult = (host: PrHost, url: string, number?: number): CreatedPr =>
+  number !== undefined ? { host, url, number } : { host, url };
+
 async function bbAuth(ctx: HostCtx): Promise<Record<string, string>> {
   const e = ctx.env ?? process.env;
   if (e.BITBUCKET_TOKEN) return { Authorization: `Bearer ${e.BITBUCKET_TOKEN}` };
-  if (e.BITBUCKET_USERNAME && e.BITBUCKET_APP_PASSWORD) {
-    return { Authorization: `Basic ${Buffer.from(`${e.BITBUCKET_USERNAME}:${e.BITBUCKET_APP_PASSWORD}`, "utf8").toString("base64")}` };
-  }
+  if (e.BITBUCKET_USERNAME && e.BITBUCKET_APP_PASSWORD) return basicAuthHeader(e.BITBUCKET_USERNAME, e.BITBUCKET_APP_PASSWORD);
   try {
     const res = await ctx.cli("git", ["credential", "fill"], { cwd: ctx.cwd, timeoutMs: 5_000, input: `protocol=https\nhost=${ctx.repo.hostname || "bitbucket.org"}\n\n` });
     let u = "", p = "";
@@ -497,7 +525,7 @@ async function bbAuth(ctx: HostCtx): Promise<Record<string, string>> {
       if (l.startsWith("username=")) u = l.slice(9);
       else if (l.startsWith("password=")) p = l.slice(9);
     }
-    if (u && p) return { Authorization: `Basic ${Buffer.from(`${u}:${p}`, "utf8").toString("base64")}` };
+    if (u && p) return basicAuthHeader(u, p);
   } catch { /* unauthenticated */ }
   return {};
 }
@@ -536,17 +564,27 @@ const ADAPTERS: Record<PrHost, HostAdapter> = {
     },
     async getDetail(ctx, number) {
       const raw = await cliJson(ctx, "github", ["pr", "view", String(number), "--json", GH_VIEW_FIELDS], `pr #${number}`);
+      const summary = normGhPr(raw);
       const checks: PrCheckItem[] = Array.isArray(raw?.statusCheckRollup) ? raw.statusCheckRollup.map(normGhCheck) : [];
-      const comments: PrCommentItem[] = (Array.isArray(raw?.comments) ? raw.comments : []).slice(-MAX_PR_COMMENTS).map((c: any) => ({
+      const rawComments: any[] = Array.isArray(raw?.comments) ? raw.comments : [];
+      const baseCommentsCount = summary.commentCount ?? 0;
+      const comments: PrCommentItem[] = rawComments.slice(-MAX_PR_COMMENTS).map((c: any) => ({
         author: pickAuthor(c?.author), body: String(c?.body ?? "").trim(), ...(typeof c?.createdAt === "string" ? { createdAt: c.createdAt } : {}),
       }));
+      let inlineTotal = 0;
       if (ctx.repo.nameWithOwner?.includes("/")) {
         try {
-          const inline = await cliJson(ctx, "github", ["api", `repos/${ctx.repo.nameWithOwner}/pulls/${number}/comments?per_page=30`], "pr review comments", "[]");
+          const apiArgs = [
+            "api",
+            ...(ctx.repo.hostname && ctx.repo.hostname !== "github.com" ? ["--hostname", ctx.repo.hostname] : []),
+            `repos/${ctx.repo.nameWithOwner}/pulls/${number}/comments?sort=created&direction=desc&per_page=${MAX_PR_COMMENTS}`,
+          ];
+          const inline = await cliJson(ctx, "github", apiArgs, "pr review comments", "[]");
           if (Array.isArray(inline)) {
-            for (const c of inline.slice(-MAX_PR_COMMENTS)) {
+            for (const c of inline) {
               const body = String(c?.body ?? "").trim();
               if (!body) continue;
+              inlineTotal++;
               comments.push({
                 author: pickAuthor(c?.user), body, ...(typeof c?.created_at === "string" ? { createdAt: c.created_at } : {}),
                 ...(typeof c?.path === "string" ? { path: c.path } : {}),
@@ -557,8 +595,9 @@ const ADAPTERS: Record<PrHost, HostAdapter> = {
         } catch { /* best-effort */ }
       }
       comments.sort((a, b) => (a.createdAt ?? "").localeCompare(b.createdAt ?? ""));
+      const totalComments = baseCommentsCount + inlineTotal;
       return {
-        ...normGhPr(raw), commentCount: comments.length, body: String(raw?.body ?? ""), comments: comments.slice(-MAX_PR_COMMENTS), totalComments: comments.length,
+        ...summary, commentCount: totalComments, body: String(raw?.body ?? ""), comments: comments.slice(-MAX_PR_COMMENTS), totalComments,
         reviews: Array.isArray(raw?.reviews) ? raw.reviews.map((r: any) => ({ author: pickAuthor(r?.author), state: String(r?.state ?? ""), body: String(r?.body ?? "").trim(), ...(typeof r?.submittedAt === "string" ? { submittedAt: r.submittedAt } : {}) })) : [],
         checks, files: Array.isArray(raw?.files) ? raw.files.map((f: any) => String(f?.path ?? f ?? "")).filter(Boolean) : [],
       };
@@ -571,8 +610,7 @@ const ADAPTERS: Record<PrHost, HostAdapter> = {
       const args = ["pr", "create", "--head", opts.head, "--title", opts.title, "--body", opts.body ?? "", ...(opts.base ? ["--base", opts.base] : []), ...(opts.draft ? ["--draft"] : [])];
       const { stdout } = await ctx.cli("gh", args, { cwd: ctx.cwd });
       const url = extractUrlFromLines(stdout, /^https?:\/\/\S+\/pull\/\d+/i);
-      const number = parsePrNumberFromUrl(url);
-      return number !== undefined ? { host: "github", url, number } : { host: "github", url };
+      return createdPrResult("github", url, parsePrNumberFromUrl(url));
     },
     async mergePr(ctx, number, opts) {
       const flag = opts.method === "squash" ? "--squash" : opts.method === "rebase" ? "--rebase" : "--merge";
@@ -596,15 +634,17 @@ const ADAPTERS: Record<PrHost, HostAdapter> = {
     async getDetail(ctx, number) {
       const raw = await cliJson(ctx, "gitlab", ["mr", "view", String(number), "--comments", "-F", "json"], `mr !${number}`);
       const rawNotes: any[] = Array.isArray(raw?.Notes) ? raw.Notes : Array.isArray(raw?.notes) ? raw.notes : [];
-      const comments: PrCommentItem[] = rawNotes.filter((n) => !n?.system && String(n?.body ?? "").trim()).slice(-MAX_PR_COMMENTS).map((n) => ({
+      const userNotes = rawNotes.filter((n) => !n?.system && String(n?.body ?? "").trim());
+      const comments: PrCommentItem[] = userNotes.slice(-MAX_PR_COMMENTS).map((n) => ({
         author: pickAuthor(n?.author), body: String(n?.body ?? "").trim(),
         ...(typeof n?.created_at === "string" ? { createdAt: n.created_at } : {}),
         ...(typeof n?.position?.new_path === "string" ? { path: n.position.new_path } : {}),
         ...(Number.isInteger(n?.position?.new_line) ? { line: Number(n.position.new_line) } : {}),
         ...(typeof n?.resolved === "boolean" ? { resolved: n.resolved } : {}),
       }));
+      const totalComments = typeof raw?.user_notes_count === "number" ? Math.max(raw.user_notes_count, userNotes.length) : userNotes.length;
       return {
-        ...normGlabMr(raw), body: String(raw?.description ?? ""), comments, totalComments: comments.length, reviews: [],
+        ...normGlabMr(raw), commentCount: totalComments, body: String(raw?.description ?? ""), comments, totalComments, reviews: [],
         checks: normGlabPipe(raw).checks, files: Array.isArray(raw?.changes) ? raw.changes.map((c: any) => String(c?.new_path ?? c?.old_path ?? "")).filter(Boolean) : [],
       };
     },
@@ -617,8 +657,7 @@ const ADAPTERS: Record<PrHost, HostAdapter> = {
         ...(opts.base ? ["--target-branch", opts.base] : []), ...(opts.draft ? ["--draft"] : [])];
       const { stdout } = await ctx.cli("glab", args, { cwd: ctx.cwd });
       const url = extractUrlFromLines(stdout, /^https?:\/\/\S+\/-\/merge_requests\/\d+/i);
-      const number = parsePrNumberFromUrl(url);
-      return number !== undefined ? { host: "gitlab", url, number } : { host: "gitlab", url };
+      return createdPrResult("gitlab", url, parsePrNumberFromUrl(url));
     },
     async mergePr(ctx, number, opts) {
       const args = ["mr", "merge", String(number), "--yes",
@@ -631,21 +670,21 @@ const ADAPTERS: Record<PrHost, HostAdapter> = {
 
   azure: {
     async detectRepo(ctx) {
-      const p = await cliJson(ctx, "azure", ["repos", "show", "--repository", ctx.repo.repoName!, ...azArgs(ctx.repo)], "repos show");
+      const p = await cliJson(ctx, "azure", ["repos", "show", "--repository", ctx.repo.repoName!, ...azProjectArgs(ctx.repo)], "repos show");
       const def = typeof p?.defaultBranch === "string" ? p.defaultBranch.replace(/^refs\/heads\//, "") : "";
       return { ...ctx.repo, url: p?.webUrl ? stripUrlCredentials(str(p.webUrl, ctx.repo.url)) : ctx.repo.url, defaultBranch: def || ctx.repo.defaultBranch };
     },
     async listPrs(ctx, opts) {
       const status = opts.state === "closed" ? "abandoned" : opts.state === "merged" ? "completed" : opts.state === "all" ? "all" : "active";
-      const p = await cliJson(ctx, "azure", ["repos", "pr", "list", "--repository", ctx.repo.repoName!, "--status", status, "--top", String(clampLimit(opts.limit)), ...azArgs(ctx.repo)], "pr list", "[]");
+      const p = await cliJson(ctx, "azure", ["repos", "pr", "list", "--repository", ctx.repo.repoName!, "--status", status, "--top", String(clampLimit(opts.limit)), ...azProjectArgs(ctx.repo)], "pr list", "[]");
       const prs = Array.isArray(p) ? p.filter((x) => x && Number.isFinite(Number(x.pullRequestId))).map((x) => normAzPr(x, ctx.repo)) : [];
       return filterSearch(prs, opts.search);
     },
     async getDetail(ctx, number) {
-      const raw = await cliJson(ctx, "azure", ["repos", "pr", "show", "--id", String(number), ...azArgs(ctx.repo)], `pr #${number}`);
+      const raw = await cliJson(ctx, "azure", ["repos", "pr", "show", "--id", String(number), ...azOrgArgs(ctx.repo)], `pr #${number}`);
       const checks: PrCheckItem[] = [];
       try {
-        const list = await cliJson(ctx, "azure", ["repos", "pr", "policy", "list", "--id", String(number), ...azArgs(ctx.repo)], "pr policy list", "[]");
+        const list = await cliJson(ctx, "azure", ["repos", "pr", "policy", "list", "--id", String(number), ...azOrgArgs(ctx.repo)], "pr policy list", "[]");
         if (Array.isArray(list)) {
           for (const p of list) {
             const s = String(p?.status ?? "").toLowerCase();
@@ -660,19 +699,18 @@ const ADAPTERS: Record<PrHost, HostAdapter> = {
       return { ...normAzPr(raw, ctx.repo), checksState, ...(checksSummary ? { checksSummary } : {}), body: String(raw?.description ?? ""), comments: [], totalComments: 0, reviews, checks, files: [] };
     },
     async findForBranch(ctx, branch) {
-      const p = await cliJson(ctx, "azure", ["repos", "pr", "list", "--repository", ctx.repo.repoName!, "--source-branch", branch, "--status", "all", "--top", "5", ...azArgs(ctx.repo)], "pr list", "[]");
+      const p = await cliJson(ctx, "azure", ["repos", "pr", "list", "--repository", ctx.repo.repoName!, "--source-branch", branch, "--status", "all", "--top", "5", ...azProjectArgs(ctx.repo)], "pr list", "[]");
       return Array.isArray(p) && p.length ? pickBranchPr(p.map((x) => normAzPr(x, ctx.repo))) : undefined;
     },
     async createPr(ctx, opts) {
-      const args = ["repos", "pr", "create", "--repository", ctx.repo.repoName!, "--source-branch", opts.head, "--title", opts.title, "--description", opts.body ?? "", ...azArgs(ctx.repo),
+      const args = ["repos", "pr", "create", "--repository", ctx.repo.repoName!, "--source-branch", opts.head, "--title", opts.title, "--description", opts.body ?? "", ...azProjectArgs(ctx.repo),
         ...(opts.base ? ["--target-branch", opts.base] : []), ...(opts.draft ? ["--draft", "true"] : [])];
       const raw = await cliJson(ctx, "azure", args, "pr create");
       const n = Number(raw?.pullRequestId), valid = Number.isInteger(n) && n > 0 ? n : undefined;
-      const url = valid ? `${ctx.repo.url}/pullrequest/${valid}` : ctx.repo.url;
-      return valid !== undefined ? { host: "azure", url, number: valid } : { host: "azure", url };
+      return createdPrResult("azure", valid ? `${ctx.repo.url}/pullrequest/${valid}` : ctx.repo.url, valid);
     },
     async mergePr(ctx, number, opts) {
-      await ctx.cli("az", ["repos", "pr", "update", "--id", String(number), "--status", "completed", ...azArgs(ctx.repo),
+      await ctx.cli("az", ["repos", "pr", "update", "--id", String(number), "--status", "completed", ...azOrgArgs(ctx.repo),
         ...(opts.method === "squash" ? ["--squash", "true"] : []), ...(opts.deleteBranch ? ["--delete-source-branch", "true"] : [])], { cwd: ctx.cwd });
       return { merged: true, message: `Completed pull request #${number}.` };
     },
@@ -732,7 +770,7 @@ const ADAPTERS: Record<PrHost, HostAdapter> = {
       const body = { title: opts.title, description: opts.body ?? "", source: { branch: { name: opts.head } }, ...(opts.base ? { destination: { branch: { name: opts.base } } } : {}), ...(opts.draft ? { draft: true } : {}) };
       const raw = await bbFetch(ctx, "/pullrequests", { method: "POST", body });
       const n = Number(raw?.id), url = String(raw?.links?.html?.href ?? "");
-      return Number.isInteger(n) && n > 0 ? { host: "bitbucket", url, number: n } : { host: "bitbucket", url };
+      return createdPrResult("bitbucket", url, Number.isInteger(n) && n > 0 ? n : undefined);
     },
     async mergePr(ctx, number, opts) {
       const merge_strategy = opts.method === "squash" ? "squash" : opts.method === "rebase" ? "fast_forward" : "merge_commit";

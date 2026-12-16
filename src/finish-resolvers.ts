@@ -2,7 +2,7 @@
 import { spawn, type ChildProcess } from "child_process";
 import { git } from "./git";
 import { codexCommand, rpcClient, toCodexPath } from "./codex";
-import { acpModelChoice, startAcp, type AcpOption, type AcpProvider, type AcpSession } from "./acp";
+import { acpEffortChoice, acpModelChoice, startAcp, type AcpOption, type AcpProvider } from "./acp";
 import { tryOr } from "./util";
 
 export interface ResolverResult { code: number | null; output: string; by: string }
@@ -129,12 +129,7 @@ export async function acpResolver(o: AcpResolverOptions): Promise<ResolverResult
       const who = `${by} on ${o.account}`, pick = acpModelChoice(o.provider, session.options(), o.model || undefined, who);
       await session.configure(pick.option.id, pick.value);
       o.onModel?.(pick.value);
-      if (o.effort) {
-        const option = session.options().find((x) => x.category === "thought_level");
-        if (!option) throw new Error(`${who} advertises no effort choice; leave the effort empty to use its default.`);
-        if (!option.values.some((v) => v.value === o.effort)) throw new Error(`${who} does not advertise effort ${o.effort}. It offers: ${option.values.map((v) => v.value).join(", ") || "none"}.`);
-        await session.configure(option.id, o.effort);
-      }
+      if (o.effort) await session.configure(acpEffortChoice(session.options(), o.effort, who).id, o.effort);
       const mode = permissiveMode(session.options());
       if (mode && mode.option.currentValue !== mode.value) await session.configure(mode.option.id, mode.value);
       const reason = await session.prompt(o.prompt);

@@ -12,7 +12,6 @@ export type SetupMemento = Pick<vscode.Memento, "get" | "update">;
 export type RepoVisibility = "local" | "private" | "public";
 export const REPO_VISIBILITIES: readonly RepoVisibility[] = ["local", "private", "public"];
 export type RepoHost = "github" | "gitlab" | "forgejo" | "bitbucket" | "radicle";
-export const REPO_HOSTS: readonly RepoHost[] = ["github", "gitlab", "forgejo", "bitbucket", "radicle"];
 export type RepoSystem = "local" | RepoHost;
 export const REPO_SYSTEMS: readonly RepoSystem[] = ["local", "github", "gitlab", "forgejo", "bitbucket", "radicle"];
 export interface SetUpOptions { visibility?: RepoVisibility; repoSystem?: RepoSystem; remoteUrl?: string }
@@ -134,10 +133,14 @@ export async function setUp(folder: string, progress: (step: string) => void, ex
         else {
           const name = repoName(folder);
           try {
+            let pushed = isGitHub;
             if (isGitHub) await exec("gh", ["repo", "create", name, visFlag, "--source", folder, "--remote", "origin", "--push"], folder);
-            else { await exec("glab", ["repo", "create", name, visFlag, "--defaultBranch", "main"], folder); if (await hasRemote("origin")) await exec("git", ["push", "-u", "origin", "main"], folder); }
+            else {
+              await exec("glab", ["repo", "create", name, visFlag, "--defaultBranch", "main"], folder);
+              if (await hasRemote("origin")) { await exec("git", ["push", "-u", "origin", "main"], folder); pushed = true; }
+            }
             const url = await exec("git", ["remote", "get-url", "origin"], folder).catch(() => name);
-            notes.push(`made the ${visWord} ${label} repository ${url.replace(/\.git$/, "")} and pushed main`);
+            notes.push(`made the ${visWord} ${label} repository ${url.replace(/\.git$/, "")}${pushed ? " and pushed main" : ""}`);
           } catch (e) { notes.push(`no ${label} repository (${errMsg(e)})`); }
         }
       }
@@ -176,7 +179,17 @@ export async function setUpWorkspace(options?: SetUpOptions): Promise<void> {
         const pickedHost = await vscode.window.showQuickPick(SETUP_HOST_PICKS, { title: "Entomatical: choose host or network", placeHolder: `Choose where to host this ${pickedVis.visibility} repository` });
         if (!pickedHost) return;
         let remoteUrl: string | undefined;
-        if (pickedHost.system === "forgejo" || pickedHost.system === "bitbucket") {
+        if (pickedHost.system === "github" || pickedHost.system === "gitlab") {
+          const isGitHub = pickedHost.system === "github", label = isGitHub ? "GitHub" : "GitLab", cli = isGitHub ? "gh" : "glab";
+          const rawUrl = await vscode.window.showInputBox({
+            title: `Entomatical: ${label} remote URL (optional)`,
+            prompt: `Enter an existing ${label} remote URL to add as origin, or press Enter to create a ${pickedVis.visibility} repository with ${cli}`,
+            placeHolder: isGitHub ? "https://github.com/user/repo.git (leave empty to use gh)" : "https://gitlab.com/user/repo.git (leave empty to use glab)",
+            ignoreFocusOut: true,
+          });
+          if (rawUrl === undefined) return;
+          remoteUrl = sanitizeRemoteUrl(rawUrl);
+        } else if (pickedHost.system === "forgejo" || pickedHost.system === "bitbucket") {
           const meta = URL_FORGE_LABELS[pickedHost.system];
           const rawUrl = await vscode.window.showInputBox({
             title: `Entomatical: ${meta.label} remote URL (optional)`, prompt: `Enter a ${meta.hint} remote URL to add as origin, or press Enter to set up local Git only`,

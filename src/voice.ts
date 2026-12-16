@@ -88,12 +88,14 @@ export async function transcribe(wav: Buffer, options: SpeechOptions, signal: Ab
     else url.searchParams.set("language", options.language || "en");
     headers["Content-Type"] = "audio/wav"; body = wavView;
   } else {
+    const model = options.model || provider.model;
     body = new FormData();
     body.append("file", new Blob([wavView], { type: "audio/wav" }), "dictation.wav");
-    body.append("model", options.model || provider.model);
-    if (options.provider === "openai") {
-      if (options.language && options.language !== "auto") body.append("languages[]", options.language);
-    } else if (options.language && options.language !== "auto") body.append("language", options.language);
+    body.append("model", model);
+    if (options.language && options.language !== "auto") {
+      const langField = options.provider === "openai" && !/^(?:whisper-1|gpt-4o-)/i.test(model) ? "languages[]" : "language";
+      body.append(langField, options.language);
+    }
   }
   // Never follow a redirect carrying a credential. The endpoint is fixed by provider, not a workspace setting.
   let response: Response;
@@ -120,6 +122,23 @@ function startRecorder(recorder: string) {
   return spawn(programPath(recorder), args, { env: speechEnv(recorder), stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
 }
 
+function createSilenceTracker(silenceSeconds?: number) {
+  const defaultMs = (silenceSeconds ?? 4) * 1000;
+  let lastSpeech = Date.now(), carry: Buffer = Buffer.alloc(0);
+  return {
+    reset() { lastSpeech = Date.now(); },
+    push(chunk: Buffer, overrideSeconds?: number): boolean {
+      const buf = carry.length ? Buffer.concat([carry, chunk]) : chunk, usable = buf.length - (buf.length % 2);
+      carry = Buffer.from(buf.subarray(usable));
+      let sum = 0;
+      for (let i = 0; i < usable; i += 2) { const s = buf.readInt16LE(i); sum += s * s; }
+      const now = Date.now();
+      if (usable && Math.sqrt(sum / (usable / 2)) >= SPEECH_LEVEL) lastSpeech = now;
+      return now - lastSpeech >= (overrideSeconds !== undefined ? overrideSeconds * 1000 : defaultMs);
+    },
+  };
+}
+
 /** Bounded record-then-transcribe. Audio is uploaded only after Stop. Parakeet with `on.partial` also transcribes the recording so far, locally, while it runs. */
 export function dictate(options: SpeechOptions, on: VoiceEvents, recorder = "arecord"): Voice {
   validateSpeech(options); // refuse missing configuration before microphone access
@@ -128,7 +147,7 @@ export function dictate(options: SpeechOptions, on: VoiceEvents, recorder = "are
   const capture = trackSpeechChild(rec);
   let stopping = false, bytes = 0;
   let timer: NodeJS.Timeout | undefined, deadline: NodeJS.Timeout | undefined;
-  let lastSpeech = Date.now(), carry = Buffer.alloc(0);
+  const silence = createSilenceTracker(options.silenceSeconds);
   let wavBuf: Buffer | undefined = Buffer.allocUnsafe(INITIAL_WAV_CAPACITY);
   let live: Promise<void> | undefined, liveAbort: AbortController | undefined, liveBytes = 0, nextLiveAt = 0;
   const cancel = () => {
@@ -145,7 +164,7 @@ export function dictate(options: SpeechOptions, on: VoiceEvents, recorder = "are
   };
   rec.once("spawn", () => {
     if (stopping || controller.signal.aborted) return;
-    lastSpeech = Date.now();
+    silence.reset();
     timer = setTimeout(() => void stop(), 120_000);
     timer.unref?.();
     on.recording();
@@ -170,12 +189,7 @@ export function dictate(options: SpeechOptions, on: VoiceEvents, recorder = "are
       bytes += kept.length;
     }
     if (options.provider === "parakeet") {
-      const buf = Buffer.concat([carry, chunk]), usable = buf.length - buf.length % 2;
-      carry = Buffer.from(buf.subarray(usable));
-      let sum = 0;
-      for (let i = 0; i < usable; i += 2) sum += buf.readInt16LE(i) ** 2;
-      if (usable && Math.sqrt(sum / (usable / 2)) >= SPEECH_LEVEL) lastSpeech = Date.now();
-      if (Date.now() - lastSpeech >= (options.silenceSeconds ?? 4) * 1000) void stop();
+      if (silence.push(chunk, options.silenceSeconds ?? 4)) void stop();
       // Live text: one pass at a time over everything recorded so far, so each result replaces the last. A failed pass is skipped; the final pass reports errors.
       // Step adapts with recording length and pass duration to avoid quadratic copying and cold-load thrashing.
       if (on.partial && !live && !stopping) {
@@ -296,8 +310,8 @@ export function dictateStream(options: SpeechOptions, on: VoiceEvents, recorder 
     on.error(meterError);
     return { stop: () => recognizer.closed, cancel: recognizer.terminate, closed: recognizer.closed };
   }
-  const silenceMs = (options.silenceSeconds ?? 4) * 1000;
-  let lastSpeech = Date.now(), ready = false;
+  const silence = createSilenceTracker(options.silenceSeconds);
+  let ready = false;
   monitor = trackSpeechChild(meter);
   const stop = () => {
     if (!stopping && !cancelled) {
@@ -305,22 +319,17 @@ export function dictateStream(options: SpeechOptions, on: VoiceEvents, recorder 
     }
     return closed;
   };
-  let meterCarry: Buffer = Buffer.alloc(0);
   meter.stdout?.on("data", (chunk: Buffer) => {
     if (cancelled || stopping) return;
-    const buf = Buffer.concat([meterCarry, chunk]), usable = buf.length - (buf.length % 2);
-    meterCarry = Buffer.from(buf.subarray(usable));
-    let sum = 0;
-    for (let i = 0; i < usable; i += 2) { const s = buf.readInt16LE(i); sum += s * s; }
-    if (usable && Math.sqrt(sum / (usable / 2)) >= SPEECH_LEVEL) lastSpeech = Date.now();
-    if (ready && Date.now() - lastSpeech >= silenceMs) void stop(); // silence long enough after recognizer is ready: stop, keep the text already shown, put the rest in the box
+    const silent = silence.push(chunk);
+    if (ready && silent) void stop(); // silence long enough after recognizer is ready: stop, keep the text already shown, put the rest in the box
   });
   meter.once("error", () => fail(meterError));
   meter.once("close", () => { if (!stopping) fail("The microphone stopped unexpectedly. Check the selected input device and permissions."); });
   meter.stderr?.resume();
   proc.once("spawn", () => {
     if (stopping || cancelled) return;
-    lastSpeech = Date.now();
+    silence.reset();
     timer = setTimeout(() => void stop(), 120_000);
     timer.unref?.();
     on.recording();
@@ -329,12 +338,12 @@ export function dictateStream(options: SpeechOptions, on: VoiceEvents, recorder 
   proc.stderr?.on("data", (chunk: Buffer) => {
     const text = chunk.toString();
     diagnostic = (diagnostic + text).slice(-8192); // bounded, never persisted or displayed verbatim
-    if (!ready && /\[Start speaking\]/i.test(text)) { ready = true; lastSpeech = Date.now(); }
+    if (!ready && /\[Start speaking\]/i.test(diagnostic)) { ready = true; silence.reset(); }
   });
   proc.stdout?.setEncoding("utf8");
   proc.stdout?.on("data", (chunk: string) => {
     if (cancelled) return;
-    if (!ready) { ready = true; lastSpeech = Date.now(); }
+    if (!ready) { ready = true; silence.reset(); }
     for (const sentence of streamLines(state, chunk)) {
       if (cancelled) break;
       on.text(sentence);

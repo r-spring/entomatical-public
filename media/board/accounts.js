@@ -14,7 +14,7 @@ const addAccount = el("select", {
   },
 }, el("option", { value: "", textContent: "Add account" }), ...AGENT_PROVIDERS.map(([value, textContent]) =>
   el("option", { value, textContent, title: value === "antigravity" ? "Uses Antigravity's Google sign-in" : "" })));
-let accountsChoice = savedDrafts.accountsOpen, accountsKnownOpen = true;
+let accountsChoice = savedDrafts.accountsOpen;
 let accountsAge = el("span", { className: "age", hidden: true });
 syncRow.querySelector("button")?.classList.add("b", "b-sec");
 const accountsTabs = el("div", { className: "ac-tabs", ariaLabel: "Filter accounts by provider", attr: { role: "tablist" } });
@@ -131,7 +131,7 @@ function providerPillEl(entry, rail = false) {
     indicator, entry.signedCount > 1 ? el("span", { className: "up-count", textContent: `×${entry.signedCount}` }) : null));
 }
 
-let lastUsageStripSig = "", lastUsageRailSig = "";
+let lastUsageStripSig = "";
 function paintUsage() {
   const showSummary = boardControlVisible("usageSummary");
   horizonButton.hidden = state.longHorizon !== true;
@@ -152,9 +152,6 @@ function paintUsage() {
     const summaryParts = entries.filter((e) => e.signedCount > 0).map((e) => e.tip);
     usageButton.ariaLabel = summaryParts.length ? `Accounts and usage. ${summaryParts.join(". ")}` : "Accounts and usage";
     usageStrip.replaceChildren(showTaskPill() ? taskPill : "", ...(state.longHorizon === true ? [horizonButton] : []), ...entries.map((e) => providerPillEl(e, false)), usageButton);
-  }
-  if (fullSig !== lastUsageRailSig) {
-    lastUsageRailSig = fullSig;
     usageRail.querySelectorAll(".up-pill").forEach((n) => n.remove());
     allAccounts.before(...entries.map((e) => providerPillEl(e, true)));
   }
@@ -193,11 +190,11 @@ function accountHead(r, provider, name, plan, ...rest) {
 }
 function formatBurnEta(ms, tz, now = Date.now()) {
   if (typeof ms !== "number" || !Number.isFinite(ms) || ms <= now) return "";
-  try { return `runs out ~${new Intl.DateTimeFormat("en-GB", { hour: "2-digit", minute: "2-digit", hour12: false, ...(tz ? { timeZone: tz } : {}) }).format(new Date(ms))}`; }
-  catch { return `runs out ~${new Intl.DateTimeFormat("en-GB", { hour: "2-digit", minute: "2-digit", hour12: false }).format(new Date(ms))}`; }
+  const clock = tz && typeof tz === "object" ? tz : { hostTimezone: tz ?? state.hostTimezone, hostTimeOffsets: state.hostTimeOffsets };
+  return `runs out ~${formatHostDate(ms, clock, "toLocaleTimeString", { hour: "2-digit", minute: "2-digit", hour12: false })}`;
 }
 function meterRow({ label, word, q, burnEta }) {
-  const eta = q.value !== undefined && q.value >= 20 && q.value < 100 ? formatBurnEta(burnEta, state.hostTimezone) : "";
+  const eta = q.value !== undefined && q.value >= 20 && q.value < 100 ? formatBurnEta(burnEta, state) : "";
   const title = [`${label}: ${q.text}`, eta, q.reset].filter(Boolean).join(" · ");
   const name = el("span", { textContent: word });
   if (q.value === undefined) return withFeatureSettings("usageSummary", el("div", { className: "ac-m", title }, name, el("span", { className: "ac-x", textContent: q.text })));
@@ -302,7 +299,7 @@ function findAccountRowByName(name) {
     const id = (r.email || r.folder || "").toLowerCase(), fold = (r.folder || "").toLowerCase();
     const folderShort = fold === "main (~/.claude)" ? "~/.claude" : fold === "default (~/.grok)" ? "~/.grok" : fold;
     return fold === low || id === low || accountShortName(r).toLowerCase() === low
-      || (r.provider === "codex" && (r.removable ? low === `codex · ${r.email ? r.email.toLowerCase() : "api key"} (${fold})` : low === `codex · ${r.email ? r.email.toLowerCase() : "api key"}` || low === `codex · ${id}` || low === `codex (${fold})`))
+      || (r.provider === "codex" && (r.removable ? low === `codex · ${r.email ? r.email.toLowerCase() : "api key"} (${fold})` : low === "codex" || low === `codex · ${r.email ? r.email.toLowerCase() : "api key"}` || low === `codex · ${id}` || low === `codex (${fold})`))
       || (r.provider === "grok" && (low === `grok · ${folderShort}` || low === `grok · ${fold}` || low === `grok · ${id}`))
       || (r.provider === "antigravity" && (low === "antigravity" || low === "antigravity · shared" || low === `antigravity · ${id}`))
       || (!r.provider && ((low === "~/.claude" && !r.configDir) || (!!r.email && low === `${r.email.toLowerCase()} (${folderShort})`)));

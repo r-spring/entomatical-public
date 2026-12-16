@@ -14,7 +14,6 @@
 .vs .refinement .refine-result > :not(.b) { flex: 1 1 100%; }
 .vs .refinement .refine-result > .row { display: contents; }
 .vs .refinement label + label { margin-top: 4px; }
-.vs .refinement .done-pin { padding-left: 11px; border-left: 2px solid var(--done); }
 
 .vs .refinement textarea { display: block; width: 100%; margin: 0; padding: 6px 8px; border: 1px solid var(--inb); border-radius: 4px; background: var(--input); color: var(--fg); font-size: 12px; line-height: 1.45; }
 .vs .refinement textarea:focus { border-color: var(--focus); }
@@ -23,13 +22,6 @@
 .vs .refinement details > summary { width: fit-content; cursor: pointer; color: var(--muted); }
 .vs .refinement details[open] > summary { margin-bottom: 4px; }
 .vs .refinement details > p + p { margin-top: 4px; }
-
-.vs .refinement .done-proposal { display: flex; flex-direction: column; gap: 4px; padding-top: 8px; border-top: 1px solid var(--hair); }
-.vs .refinement .done-proposal > p:first-child { font-weight: 600; color: var(--strong); }
-.vs .refinement .done-list { display: flex; flex-direction: column; gap: 4px; color: var(--fg); }
-.vs .refinement .done-list > p { color: var(--strong); }
-.vs .refinement .done-list ol { padding-inline-start: 18px; }
-.vs .refinement .done-list li + li { margin-top: 4px; }
 
 .split-menu.action-menu { min-width: min(180px, calc(100vw - 16px)); gap: 0; padding: 4px; font-size: 13px; color: var(--fg);
   background: var(--raise); border: 1px solid var(--hair2); border-radius: 6px; box-shadow: 0 8px 24px -4px var(--shadow);

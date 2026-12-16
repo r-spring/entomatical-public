@@ -56,22 +56,27 @@ function lastInFile(file: string): Usage | undefined {
   return undefined;
 }
 
-/** Keeps a reading in the account's history when it is new: different windows, or the same ones 15 minutes later. */
-export function recordUsage(key: string, usage: Usage | undefined, dir = USAGE_DIR) {
-  if (!usage) return;
-  const file = historyFile(key, dir), last = lastInFile(file);
-  if (last && (usage.at <= last.at || (sameReading(last, usage) && usage.at - last.at < REPEAT_AFTER))) return;
-  if (!last) fs.mkdirSync(dir, { recursive: true });
-  fs.appendFileSync(file, JSON.stringify(usage) + "\n");
+/** Appends one JSONL line and compacts the file in place once it exceeds `COMPACT_BYTES`. */
+export function appendBoundedJsonl(file: string, line: string, writeAtomic = writeFileAtomic): void {
+  fs.appendFileSync(file, line);
   try {
     if (fs.statSync(file).size > COMPACT_BYTES) {
       const kept = fs.readFileSync(file, "utf8").split("\n").filter(Boolean).slice(-KEEP_LINES);
       const lens = kept.map((l) => Buffer.byteLength(l, "utf8") + 1);
       let totalBytes = lens.reduce((a, b) => a + b, 0), start = 0;
       if (totalBytes >= COMPACT_BYTES - 8 * 1024) while (start < kept.length - 1 && totalBytes > COMPACT_TARGET_BYTES) totalBytes -= lens[start++];
-      writeFileAtomic(file, (start ? kept.slice(start) : kept).join("\n") + "\n");
+      writeAtomic(file, (start ? kept.slice(start) : kept).join("\n") + "\n");
     }
   } catch {}
+}
+
+/** Keeps a reading in the account's history when it is new: different windows, or the same ones 15 minutes later. */
+export function recordUsage(key: string, usage: Usage | undefined, dir = USAGE_DIR) {
+  if (!usage) return;
+  const file = historyFile(key, dir), last = lastInFile(file);
+  if (last && (usage.at <= last.at || (sameReading(last, usage) && usage.at - last.at < REPEAT_AFTER))) return;
+  if (!last) fs.mkdirSync(dir, { recursive: true });
+  appendBoundedJsonl(file, JSON.stringify(usage) + "\n");
 }
 
 const HISTORY_CACHE_LIMIT = 64;

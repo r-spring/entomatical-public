@@ -117,7 +117,7 @@ function tree(all: Proc[], root: number): Proc[] {
 function lastAssistant(stop: HookEvent | undefined): string | undefined {
   if (typeof stop?.last_assistant_message === "string") return stop.last_assistant_message;
   if (typeof stop?.transcript_path !== "string") return undefined;
-  const lines = fs.readFileSync(stop.transcript_path, "utf8").trim().split("\n");
+  const lines = fs.readFileSync(stop.transcript_path, "utf8").trim().split("\n").filter((l) => l.trim());
   for (let i = lines.length - 1; i >= 0; i--) {
     const e = JSON.parse(lines[i]), text = e.type === "assistant" && e.message?.content?.find?.((c: { type: string }) => c.type === "text")?.text;
     if (text) return text;
@@ -366,7 +366,7 @@ export async function selfTest(board: Board) {
     term3.sendText(paste("Reply with the word OK."), false);
     await sleep(30_000);
     term3.dispose(); term3 = undefined;
-    const lines = fs.existsSync(statusFile) ? fs.readFileSync(statusFile, "utf8").trim().split("\n").map((l) => JSON.parse(l)) : [];
+    const lines = fs.existsSync(statusFile) ? fs.readFileSync(statusFile, "utf8").trim().split("\n").filter((l) => l.trim()).map((l) => JSON.parse(l)) : [];
     const withLimits = lines.filter((l) => l.rate_limits);
     log("statusline", { calls: lines.length, withRateLimits: withLimits.length, rateLimits: withLimits.at(-1)?.rate_limits, keys: Object.keys(lines.at(-1) ?? {}) });
   } catch (e) { logError(log, e); }

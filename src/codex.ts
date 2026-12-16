@@ -9,10 +9,11 @@ import { CodexWsl, fromWsl, rememberCodexHome, toWsl, WSL_PREFIX, wslCommand, ws
 import { isTempRoot } from "./workspace";
 import { Exchange, inRepo, inside, LiveSession, lruGet, lruSet, perPass, readUsage, REPLY_CAP, setDefaultCodexDir, Subagent, Usage, USAGE_DIR, usageKey, UsageWindow, writeFileAtomic } from "./sessions";
 import { exactModel } from "./models";
-import { closingQuestion } from "./metalord-question";
+import { cardCompletionMarker, closingQuestion, type CardMarker } from "./metalord-question";
 import { argvFits } from "./cardTerminal";
-import { codexShellEnv, programPath } from "./program";
+import { codexShellEnv, killProcessTree, programPath } from "./program";
 import { errMsg, tryOr } from "./util";
+export { killProcessTree };
 
 export let CODEX_DIR = process.env.CODEX_HOME || path.join(os.homedir(), ".codex");
 setDefaultCodexDir(() => CODEX_DIR);
@@ -23,7 +24,6 @@ const listCodexHomes = perPass(() => tryOr(
 ));
 export const codexHomes = (): string[] => (wsl ? [] : listCodexHomes("").slice());
 export const isCodexHome = (dir: unknown): dir is string => typeof dir === "string" && !!dir && codexHomes().includes(dir);
-export const codexHomeOf = (configDir: string | undefined) => configDir || CODEX_DIR;
 
 export function codexHomeEnv(configDir: string | undefined): Record<string, string> {
   if (!configDir || configDir === CODEX_DIR) return {};
@@ -174,19 +174,6 @@ export function rpcClient(child: ChildProcess, onNotification?: (method: string,
   });
   return { request, notify: (method, params) => { write(params === undefined ? { method } : { method, params }); }, close };
 }
-export function killProcessTree(child: ChildProcess, detached: boolean, escalateMs = 3000): void {
-  const pid = child.pid, aliveChild = () => child.exitCode === null && child.signalCode === null;
-  if (!pid || !aliveChild()) { tryOr(() => child.kill(), undefined); return; }
-  if (process.platform === "win32") {
-    execFile(programPath("taskkill"), ["/PID", String(pid), "/T", "/F"], { windowsHide: true }, (e) => { if (e && aliveChild()) tryOr(() => child.kill(), undefined); });
-    return;
-  }
-  const send = (sig: NodeJS.Signals) => { if (!detached || tryOr(() => { process.kill(-pid, sig); return false; }, true)) tryOr(() => child.kill(sig), undefined); };
-  send("SIGTERM");
-  const escalate = setTimeout(() => { if (aliveChild()) send("SIGKILL"); }, escalateMs);
-  escalate.unref?.();
-  child.once("exit", () => clearTimeout(escalate));
-}
 export function appServer<T>(work: (request: Request) => Promise<T>,
   { file, env = process.env, timeoutMs = 30_000, signal, args = [] }: { file?: string; env?: NodeJS.ProcessEnv; timeoutMs?: number; signal?: AbortSignal; args?: string[] } = {}): Promise<T> {
   return new Promise((resolve, reject) => {
@@ -220,13 +207,16 @@ export function appServer<T>(work: (request: Request) => Promise<T>,
   });
 }
 
-export function nameCodexThread(threadId: string, name: string, opts: { file?: string; signal?: AbortSignal } = {}): Promise<void> {
-  return appServer(async (request) => { await request("thread/name/set", { threadId, name }); }, { timeoutMs: 20_000, ...opts });
-}
-
-export function archiveCodexThread(threadId: string, opts: { file?: string; signal?: AbortSignal; env?: NodeJS.ProcessEnv; codexHome?: string } = {}): Promise<void> {
+type ThreadAppServerOpts = { file?: string; signal?: AbortSignal; env?: NodeJS.ProcessEnv; codexHome?: string };
+function codexThreadRequest(method: string, params: Record<string, unknown>, opts: ThreadAppServerOpts = {}): Promise<void> {
   const env = opts.env ?? (opts.codexHome ? homeEnv(opts.codexHome) : undefined);
-  return appServer(async (request) => { await request("thread/archive", { threadId }); }, { timeoutMs: 20_000, ...opts, ...(env ? { env } : {}) });
+  return appServer(async (request) => { await request(method, params); }, { timeoutMs: 20_000, ...opts, ...(env ? { env } : {}) });
+}
+export function nameCodexThread(threadId: string, name: string, opts?: ThreadAppServerOpts): Promise<void> {
+  return codexThreadRequest("thread/name/set", { threadId, name }, opts);
+}
+export function archiveCodexThread(threadId: string, opts?: ThreadAppServerOpts): Promise<void> {
+  return codexThreadRequest("thread/archive", { threadId }, opts);
 }
 
 const MAX_MODEL_PAGES = 100;
@@ -254,12 +244,13 @@ export const codexModels = () => status?.models ?? [];
 export const codexDefaultModel = (models: readonly CodexModel[] = codexModels()) => models.find((m) => m.isDefault && !m.hidden)?.model;
 export const codexHiddenIds = (models: readonly CodexModel[] = codexModels()) => models.filter((m) => m.hidden).map((m) => m.model);
 
-export async function codexConfigModel(cwd: string): Promise<string | undefined> {
+export async function codexConfigModel(cwd: string, codexHome?: string): Promise<string | undefined> {
   try {
+    const env = codexHome ? homeEnv(codexHome) : undefined;
     return await appServer(async (request) => {
       const model = (await request("config/read", { cwd: toCodexPath(cwd) }))?.config?.model;
       return typeof model === "string" && model.trim() ? model.trim() : undefined;
-    }, { timeoutMs: 20_000 });
+    }, { timeoutMs: 20_000, ...(env ? { env } : {}) });
   } catch { return undefined; }
 }
 
@@ -541,7 +532,7 @@ export function rolloutTerminalFact(row: unknown): RolloutTerminalFact | undefin
 export interface Rollout {
   file: string; thread: string; cwd?: string; startedAt?: number; source?: string; parent?: string;
   nickname?: string; role?: string; agentPath?: string; model?: string; exchanges: Exchange[];
-  lastUserPromptAt?: number; lastReply?: string; closingQuestion?: string; turn?: "running" | "review";
+  lastUserPromptAt?: number; lastReply?: string; closingQuestion?: string; cardMarker?: CardMarker; turn?: "running" | "review";
   turnId?: string; turns: number; pending: Map<string, boolean>; at?: number; rateLimits?: unknown;
   agents: Map<string, { path?: string; kind: string; updated: number; nickname?: string; model?: string; effort?: string }>;
   steps: number; doing: string; done: boolean;
@@ -556,6 +547,10 @@ interface RolloutEntry {
 }
 const rollouts = new Map<string, RolloutEntry>();
 const rolloutIdentity = (st: fs.BigIntStats) => `${st.dev}:${st.ino}:${st.birthtimeNs}`;
+const emptyRollout = (file: string): Rollout => ({
+  file, thread: path.basename(file, ".jsonl").slice(-36), exchanges: [], turns: 0,
+  pending: new Map(), agents: new Map(), steps: 0, doing: "starting", done: false,
+});
 
 function readRolloutRange(fd: number, position: number, length: number): Buffer {
   const buffer = Buffer.alloc(length);
@@ -648,12 +643,13 @@ function apply(s: Rollout, r: any) {
     else if (p.source && typeof p.source === "object") s.source = Object.keys(p.source)[0];
   } else if (r.type === "turn_context") { if (typeof p.model === "string") s.model = p.model; }
   else if (r.type === "event_msg") {
-    if (p.type === "task_started") { s.turn = "running"; s.turnId = p.turn_id; s.turns++; s.done = false; s.closingQuestion = undefined; s.pending.clear(); }
+    if (p.type === "task_started") { s.turn = "running"; s.turnId = p.turn_id; s.turns++; s.done = false; s.closingQuestion = undefined; s.cardMarker = undefined; s.pending.clear(); }
     else if (p.type === "task_complete") {
       if (p.turn_id && s.turnId && p.turn_id !== s.turnId) return;
       s.turn = "review"; s.done = true; s.pending.clear();
       if (typeof p.last_agent_message === "string" && p.last_agent_message.trim()) {
         s.closingQuestion = closingQuestion(p.last_agent_message);
+        s.cardMarker = cardCompletionMarker(p.last_agent_message);
         const reply = p.last_agent_message.trim().slice(0, REPLY_CAP);
         s.lastReply = reply;
         const last = s.exchanges.at(-1);
@@ -693,7 +689,9 @@ function apply(s: Rollout, r: any) {
     }
   } else if (r.type === "response_item") {
     if (p.type === "message" && p.role === "assistant" && p.phase === "final_answer" && Array.isArray(p.content)) {
-      s.closingQuestion = closingQuestion(p.content.filter((c: any) => c?.type === "output_text" && typeof c.text === "string").map((c: any) => c.text).join("\n"));
+      const finalText = p.content.filter((c: any) => c?.type === "output_text" && typeof c.text === "string").map((c: any) => c.text).join("\n");
+      s.closingQuestion = closingQuestion(finalText);
+      s.cardMarker = cardCompletionMarker(finalText);
     }
     if ((p.type === "custom_tool_call" || p.type === "function_call") && typeof p.call_id === "string") {
       const input = typeof p.input === "string" ? p.input : typeof p.arguments === "string" ? p.arguments : "";
@@ -719,8 +717,7 @@ function readRolloutNow(file: string): Rollout | undefined {
       if (!buf.subarray(0, c.end.length).equals(c.end)) { c = undefined; position = 0; } else firstChunk = buf;
     }
     if (!c) {
-      c = { identity, offset: 0, modified: st.mtimeNs, changed: st.ctimeNs, head: Buffer.alloc(0), end: Buffer.alloc(0), fragments: [], fragmentBytes: 0, skipping: false,
-        state: { file, thread: path.basename(file, ".jsonl").slice(-36), exchanges: [], turns: 0, pending: new Map(), agents: new Map(), steps: 0, doing: "starting", done: false } };
+      c = { identity, offset: 0, modified: st.mtimeNs, changed: st.ctimeNs, head: Buffer.alloc(0), end: Buffer.alloc(0), fragments: [], fragmentBytes: 0, skipping: false, state: emptyRollout(file) };
       lruSet(rollouts, file, c, ROLLOUT_CACHE_LIMIT);
     }
     const consume = (bytes: Buffer) => {
@@ -759,8 +756,8 @@ function readRolloutNow(file: string): Rollout | undefined {
   } finally { if (fd !== undefined) fs.closeSync(fd); }
 }
 
-export async function pruneCodexHelpers(repo: string, folder: string, thread: string): Promise<void> {
-  const file = rolloutFor(thread);
+export async function pruneCodexHelpers(repo: string, folder: string, thread: string, codexHome?: string): Promise<void> {
+  const file = rolloutFor(thread), home = codexHome || (file ? homeOfRollout(file) : CODEX_DIR);
   let size = "-1", mtime = "-1";
   if (file) {
     const before = fs.statSync(file, { bigint: true, throwIfNoEntry: false }), r = readRollout(file);
@@ -771,7 +768,7 @@ export async function pruneCodexHelpers(repo: string, folder: string, thread: st
     }
   }
   const script = path.join(__dirname, "..", "tools", "prune-codex-helpers.py");
-  const args = ["-I", ...[script, repo, folder, CODEX_DIR].map(toCodexPath), thread, file ? toCodexPath(file) : "", size, mtime];
+  const args = ["-I", ...[script, repo, folder, home].map(toCodexPath), thread, file ? toCodexPath(file) : "", size, mtime];
   const executable = wsl ? "wsl.exe" : process.platform === "win32" ? "python.exe" : "python3";
   if (wsl) args.unshift("-d", wsl.distro, "--exec", "python3");
   await new Promise<void>((resolve, reject) => {
@@ -872,10 +869,7 @@ function readChildRollout(file: string): { state: Rollout; stepsKnown: boolean }
   const key = `${rolloutIdentity(st)}:${size}:${st.mtimeNs}:${st.ctimeNs}`;
   const hit = lruGet(childRolloutSummaries, file);
   if (hit?.key === key) return { state: hit.state, stepsKnown: hit.stepsKnown };
-  const state: Rollout = {
-    file, thread: path.basename(file, ".jsonl").slice(-36), exchanges: [], turns: 0,
-    pending: new Map(), agents: new Map(), steps: 0, doing: "starting", done: false,
-  };
+  const state = emptyRollout(file);
   const meta = tryOr(() => firstRolloutMeta(file), undefined);
   if (meta) apply(state, { type: "session_meta", payload: meta });
   let fd: number | undefined;
@@ -966,7 +960,11 @@ export function liveCodexSessions(repo: string, account?: string, processes = co
       }
     } catch { /* rollout disappeared */ }
     if (!r) { unresolved?.add(p.cwd); continue; }
-    out.push({ pid: p.pid, processStart: p.startTicks, sessionId: r.thread, cwd: p.cwd, configDir: CODEX_DIR, account, provider: "codex", cardStatus: rolloutStatus(r) ?? "review", transcript: file });
+    const home = homeOfRollout(file!);
+    const hs = home === CODEX_DIR ? undefined : codexHomeStatus(home);
+    const homeAccount = home === CODEX_DIR ? account
+      : (codexAccounts().find((a) => a.configDir === home)?.name ?? (hs?.loggedIn ? codexAccountName(hs.email, home) : undefined));
+    out.push({ pid: p.pid, processStart: p.startTicks, sessionId: r.thread, cwd: p.cwd, configDir: home, account: homeAccount, provider: "codex", cardStatus: rolloutStatus(r) ?? "review", transcript: file });
   }
   return out.sort((a, b) => a.pid - b.pid);
 }

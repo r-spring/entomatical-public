@@ -32,7 +32,7 @@ function setBoardThemeBusy(busy) {
 }
 function openBoardThemeEditor() {
   if (themeEditor.open) { themeChoice.focus(); return; }
-  shutActionMenu(false); themeCatalog = themeDraft = themePreview = undefined;
+  shutActionMenu(false); themeCatalog = themeDraft = themePreview = undefined; themePreviewRequest = 0;
   if (!themeEditor.isConnected) document.body.append(themeEditor);
   themeEditor.show(); themeClose.focus();
   themeContrast.hidden = !(themeEditorContrast = isHighContrast());
@@ -43,7 +43,7 @@ themeEditor.addEventListener("keydown", (e) => { if (e.key === "Escape") { e.pre
 themeEditor.addEventListener("cancel", (e) => { e.preventDefault(); closeBoardThemeEditor(); });
 themeEditor.addEventListener("close", () => {
   if (themeEditor.open) return;
-  clearTimeout(themePreviewTimer); themePending = themePreview = undefined; render(); reportFocusState();
+  clearTimeout(themePreviewTimer); themePending = themePreview = undefined; themePreviewRequest = 0; render(); reportFocusState();
 });
 function boardThemePreview() {
   if (!themeEditor.open) return;
@@ -164,6 +164,7 @@ function applyBoardThemeResult(result) {
     if (result.request !== themePreviewRequest) return;
     if (themeFields.disabled && !themePending) { setBoardThemeBusy(false); themeChoice.focus(); }
     if (result.error) { showBoardThemeError(result.error); return; }
+    if (!themeDraft || !themeCatalog) return;
     themePreview = result.preview; render();
     sampleBoardThemeColors(themeDraft.legacy && !isHighContrast() ? themeCatalog.seed.capture : []);
     return;

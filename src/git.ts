@@ -1,9 +1,9 @@
 // Git operations for task worktrees. No VS Code imports.
-import { execFile, execFileSync, spawn, type ChildProcess } from "child_process";
+import { execFileSync, spawn } from "child_process";
 import * as fs from "fs";
 import * as path from "path";
 import { StringDecoder } from "string_decoder";
-import { programPath } from "./program";
+import { killProcessTree, programPath } from "./program";
 import { errMsg, tryOr } from "./util";
 
 export interface GitOptions { timeoutMs?: number; signal?: AbortSignal }
@@ -30,17 +30,6 @@ function defaultTimeout(args: string[]): number {
   return HOOK_SUBCOMMANDS.has(sub) ? HOOK_TIMEOUT_MS : LONG_SUBCOMMANDS.has(sub) ? LONG_TIMEOUT_MS : LOCAL_TIMEOUT_MS;
 }
 
-function killGitChild(child: ChildProcess, detachedPosix: boolean) {
-  const pid = child.pid;
-  if (process.platform === "win32") {
-    if (pid) execFile(programPath("taskkill"), ["/PID", String(pid), "/T", "/F"], { windowsHide: true }, () => {});
-    else tryOr(() => child.kill(), undefined);
-    return;
-  }
-  const send = (sig: NodeJS.Signals) => { if (!detachedPosix || !pid || tryOr(() => { process.kill(-pid, sig); return false; }, true)) tryOr(() => child.kill(sig), undefined); };
-  send("SIGTERM");
-  setTimeout(() => { if (child.exitCode === null && child.signalCode === null) send("SIGKILL"); }, 1500).unref?.();
-}
 const GIT_OVERRIDE_ENV = ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES"] as const;
 export function sanitizedGitEnv(env?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   const base: NodeJS.ProcessEnv = { ...process.env };
@@ -147,25 +136,46 @@ function runGit(cwd: string, args: string[], trim: boolean, env?: NodeJS.Process
     const childEnv = sanitizedGitEnv(env), sub = gitSubcommand(args) ?? "";
     const changesWorktrees = sub === "worktree" ? !args.includes("list") : !READ_ONLY.has(sub);
     if (changesWorktrees) invalidateWorktrees(cwd);
-    const detachedPosix = process.platform !== "win32";
-    const execOpts = { cwd, windowsHide: true, detached: detachedPosix, maxBuffer: 1 << 26, env: childEnv, encoding: "utf8" as const };
-    const child = execFile(programPath("git", childEnv), args, execOpts, (err, stdout, stderr) => {
-      if (changesWorktrees) invalidateWorktrees(cwd);
-      if (settled) return;
-      if (abortMsg) return settle(new Error(abortMsg));
-      if (err) settle(new Error(`${stdout ?? ""}\n${stderr ?? ""}`.trim() || err.message));
-      else settle(undefined, trim ? stdout.trim() : stdout);
-    });
+    const detachedPosix = process.platform !== "win32", maxBuffer = 1 << 26;
+    const child = spawn(programPath("git", childEnv), args, { cwd, windowsHide: true, detached: detachedPosix, stdio: ["ignore", "pipe", "pipe"], env: childEnv });
+    const stdoutChunks: Buffer[] = [], stderrChunks: Buffer[] = [];
+    let stdoutBytes = 0, stderrBytes = 0;
     const abortWith = (message: string) => {
       if (settled || abortMsg) return;
       abortMsg = message;
-      const done = () => settle(new Error(message));
+      const done = () => { if (changesWorktrees) invalidateWorktrees(cwd); settle(new Error(message)); };
       (closeWait = setTimeout(done, 2000)).unref?.();
       child.once("close", done);
-      killGitChild(child, detachedPosix);
+      killProcessTree(child, detachedPosix, 1500, { killGroupWhenExited: true, winFallback: false });
       child.stdout?.destroy(); child.stderr?.destroy();
       if (child.exitCode !== null || child.signalCode !== null) done();
     };
+    child.stdout.on("data", (buf: Buffer) => {
+      if (settled || abortMsg) return;
+      stdoutBytes += buf.length;
+      if (stdoutBytes > maxBuffer) return abortWith("git stdout maxBuffer exceeded");
+      stdoutChunks.push(buf);
+    });
+    child.stderr.on("data", (buf: Buffer) => {
+      if (settled || abortMsg) return;
+      stderrBytes += buf.length;
+      if (stderrBytes > maxBuffer) return abortWith("git stderr maxBuffer exceeded");
+      stderrChunks.push(buf);
+    });
+    child.on("error", (err) => {
+      if (changesWorktrees) invalidateWorktrees(cwd);
+      if (settled) return;
+      settle(abortMsg ? new Error(abortMsg) : err);
+    });
+    child.on("close", (code, sig) => {
+      if (changesWorktrees) invalidateWorktrees(cwd);
+      if (settled) return;
+      if (abortMsg) return settle(new Error(abortMsg));
+      const stdout = Buffer.concat(stdoutChunks).toString("utf8");
+      const stderr = Buffer.concat(stderrChunks).toString("utf8");
+      if (code === 0 && !sig) settle(undefined, trim ? stdout.trim() : stdout);
+      else settle(new Error(`${stdout}\n${stderr}`.trim() || (sig ? `git killed by ${sig}` : `git exited with ${code}`)));
+    });
     const onAbort = () => abortWith("git command aborted");
     signal?.addEventListener("abort", onAbort, { once: true });
     if (timeoutMs > 0 && Number.isFinite(timeoutMs)) (timer = setTimeout(() => abortWith(`git ${sub || args[0] || ""} timed out after ${Math.round(timeoutMs / 1000)}s`.trim()), timeoutMs)).unref?.();
@@ -239,7 +249,7 @@ export function gitHead(cwd: string, args: string[], maxChars: number, env?: Nod
       signal?.removeEventListener("abort", onAbort);
       if (err) reject(err); else resolve(value!);
     };
-    const stopChild = () => { killGitChild(child, detachedPosix); child.stdout?.destroy(); child.stderr?.destroy(); };
+    const stopChild = () => { killProcessTree(child, detachedPosix, 1500, { killGroupWhenExited: true, winFallback: false }); child.stdout?.destroy(); child.stderr?.destroy(); };
     const append = (str: string) => {
       if (!str || settled) return;
       if (length + str.length > maxChars) {
@@ -368,19 +378,20 @@ export async function warmSpareWorktree(repo: string, sparePath: string, signal?
 }
 export async function claimSpareWorktree(repo: string, sparePath: string, worktree: string, branch: string): Promise<boolean> {
   if (branch.startsWith("-") || !fs.existsSync(path.join(sparePath, ".git")) || fs.existsSync(worktree)) return false;
-  let moved = false;
+  let moved = false, branchCreated = false;
   try {
     const [repoSha, spareSha] = await Promise.all([readHeadSha(repo), readHeadSha(sparePath)]);
     if (!repoSha || !spareSha) return false;
     await git(repo, ["worktree", "move", sparePath, worktree]); moved = true;
-    await git(worktree, repoSha === spareSha ? ["checkout", "-q", "-b", branch] : ["checkout", "-q", "-f", "-B", branch, repoSha]);
+    await git(worktree, repoSha === spareSha ? ["checkout", "-q", "-b", branch] : ["checkout", "-q", "-f", "-b", branch, repoSha]);
+    branchCreated = true;
     await linkModulesAsync(repo, worktree).catch(() => false);
     return true;
   } catch {
     if (moved) {
       await git(repo, ["worktree", "remove", "-f", "-f", "--", worktree]).catch(() => undefined);
       await fs.promises.rm(worktree, { recursive: true, force: true }).catch(() => undefined);
-      await git(repo, ["branch", "-D", "--", branch]).catch(() => undefined);
+      if (branchCreated) await git(repo, ["branch", "-D", "--", branch]).catch(() => undefined);
     }
     return false;
   }
@@ -461,14 +472,14 @@ export function worktreePath(folder: string): string {
 }
 
 export function inWorktreeRoot(repo: string, folder: string, dirs = [".entomatical", ".entomatical-speech"]): boolean {
-  const candidate = path.resolve(folder);
-  const inside = (root: string) => dirs.some((d) => {
+  const inside = (root: string, candidate: string) => dirs.some((d) => {
     const relative = path.relative(path.join(root, d, "wt"), candidate);
     return !!relative && relative !== ".." && !relative.startsWith(".." + path.sep) && !path.isAbsolute(relative);
   });
-  if (inside(path.resolve(repo))) return true;
-  const expanded = worktreePath(repo);
-  return expanded !== path.resolve(repo) && inside(expanded);
+  const repoResolved = path.resolve(repo), folderResolved = path.resolve(folder);
+  if (inside(repoResolved, folderResolved)) return true;
+  const repoExpanded = worktreePath(repo), folderExpanded = worktreePath(folder);
+  return (repoExpanded !== repoResolved || folderExpanded !== folderResolved) && inside(repoExpanded, folderExpanded);
 }
 
 export interface BranchRecord { commit: string; files: string[] }
@@ -492,12 +503,17 @@ async function recordBranch(repo: string, branch: string): Promise<void> {
   while (branchRecords.size > 64) branchRecords.delete(branchRecords.keys().next().value as string);
 }
 
-export async function discardWorktree(repo: string, worktree: string, branch: string, legacySpeech = false): Promise<void> {
-  if (typeof branch !== "string" || !/^task\/[A-Za-z0-9_-]{1,128}$/.test(branch)) throw new Error(`${JSON.stringify(String(branch).slice(0, 60))} is not a card's branch (task/<id>), so nothing was deleted.`);
+const CARD_BRANCH = /^(?:task\/[A-Za-z0-9_-]{1,128}|pr\/\d+-[A-Za-z0-9_-]{1,128})$/;
+
+export async function discardWorktree(repo: string, worktree: string, branch: string, legacySpeech = false, opts?: { keepBranch?: boolean }): Promise<void> {
+  const keepBranch = !!opts?.keepBranch;
+  if (!keepBranch && (typeof branch !== "string" || !CARD_BRANCH.test(branch))) {
+    throw new Error(`${JSON.stringify(String(branch).slice(0, 60))} is not a card's branch (task/<id>), so nothing was deleted.`);
+  }
   if (!inWorktreeRoot(repo, worktree, [legacySpeech ? ".entomatical-speech" : ".entomatical"])) throw new Error(`${worktree} is not a task worktree of this repo.`);
-  await recordBranch(repo, branch).catch(() => undefined);
+  if (typeof branch === "string" && branch && !branch.startsWith("-")) await recordBranch(repo, branch).catch(() => undefined);
   unlinkModules(path.resolve(worktree));
-  await git(repo, ["worktree", "remove", "--force", "--", worktree]).catch(() => undefined);
-  if (await hasBranch(repo, branch)) await git(repo, ["branch", "-D", "--", branch]);
+  await git(repo, ["worktree", "remove", "-f", "-f", "--", worktree]).catch(() => undefined);
+  if (!keepBranch && await hasBranch(repo, branch)) await git(repo, ["branch", "-D", "--", branch]);
   await fs.promises.rm(path.resolve(worktree), { recursive: true, force: true, maxRetries: 10, retryDelay: 400 });
 }

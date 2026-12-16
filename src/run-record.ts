@@ -8,7 +8,7 @@ import { taskCost } from "./usage-history";
 import { codexHarness } from "./codex";
 import { acpHarness } from "./acp";
 import { standingJudgePermission } from "./plan";
-import { tryOr } from "./util";
+import { sha256File, tryOr } from "./util";
 import { samePath } from "./workspace";
 
 export const MANIFEST_VERSION = 1, EXPORT_VERSION = 1;
@@ -59,20 +59,11 @@ export function evidenceOf(dir: string, cards: Task[], ops: Operation[], eventsF
 }
 
 const copyPath = (e: Evidence, to: string) => path.join(to, e.kind, `${e.card ?? "run"}-${sha256(e.path).slice(0, 8)}-${path.basename(e.path)}`);
-const HASH_CHUNK = 1 << 20;
-function hashFile(p: string): string {
-  const h = crypto.createHash("sha256"), fd = fs.openSync(p, "r");
-  try {
-    const buf = Buffer.allocUnsafe(HASH_CHUNK);
-    for (let n: number; (n = fs.readSync(fd, buf, 0, buf.length, null)) > 0;) h.update(n === buf.length ? buf : buf.subarray(0, n));
-  } finally { fs.closeSync(fd); }
-  return h.digest("hex");
-}
 function hashOf(p: string): string {
-  if (!fs.statSync(p).isDirectory()) return hashFile(p);
+  if (!fs.statSync(p).isDirectory()) return sha256File(p);
   const h = crypto.createHash("sha256");
   const entries = (fs.readdirSync(p, { recursive: true }) as string[]).map((f) => [f, f.split(path.sep).join("/")] as const).sort((a, b) => (a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0));
-  for (const [f, norm] of entries) { const full = path.join(p, f); if (fs.statSync(full).isFile()) h.update(`${norm}\0${hashFile(full)}\0`); }
+  for (const [f, norm] of entries) { const full = path.join(p, f); if (fs.statSync(full).isFile()) h.update(`${norm}\0${sha256File(full)}\0`); }
   return h.digest("hex");
 }
 export function retain(evidence: Evidence[], to: string): Evidence[] {
@@ -92,17 +83,25 @@ export function verifiedCopy(evidenceDir: string, e: Evidence): string | undefin
   const f = path.resolve(evidenceDir, e.copy);
   return tryOr(() => (within(evidenceDir, f) && hashOf(f) === e.sha256 ? f : undefined), undefined);
 }
-export function verifyEvidence(evidenceDir: string, evidence: Evidence[]): string[] {
+function verifyEvidenceCopies(evidenceDir: string, evidence: Evidence[], onVerified?: (e: Evidence, bytes: Buffer) => void, captureKinds?: readonly EvidenceKind[]): string[] {
   const gaps: string[] = [];
   for (const e of evidence) {
     if (e.gap) { gaps.push(e.gap); continue; }
     if (!e.copy) continue;
     const file = path.resolve(evidenceDir, e.copy);
     if (!within(evidenceDir, file)) { gaps.push(`${e.kind} copy ${e.copy} is outside the archive`); continue; }
-    try { if (hashOf(file) !== e.sha256) gaps.push(`${e.kind} copy altered: ${file}`); }
-    catch { gaps.push(`${e.kind} copy missing: ${file}`); }
+    try {
+      if (onVerified && (!captureKinds || captureKinds.includes(e.kind)) && fs.statSync(file).isFile()) {
+        const bytes = fs.readFileSync(file);
+        if (sha256(bytes) !== e.sha256) { gaps.push(`${e.kind} copy altered: ${file}`); continue; }
+        onVerified(e, bytes);
+      } else if (hashOf(file) !== e.sha256) gaps.push(`${e.kind} copy altered: ${file}`);
+    } catch { gaps.push(`${e.kind} copy missing: ${file}`); }
   }
   return gaps;
+}
+export function verifyEvidence(evidenceDir: string, evidence: Evidence[]): string[] {
+  return verifyEvidenceCopies(evidenceDir, evidence);
 }
 
 const ARCHIVE_CACHE_MAX = 512;
@@ -263,20 +262,8 @@ export function exportRun(dir: string, rec: { master: string; title?: string; ar
   const legacy = !rec.manifest, verifiedJson = new Map<Evidence, unknown>();
   let ops: Operation[], gaps: string[], evidence: Evidence[];
   if (rec.manifest && o.evidenceDir) {
-    evidence = rec.manifest.evidence; gaps = [];
-    for (const e of evidence) {
-      if (e.gap) { gaps.push(e.gap); continue; }
-      if (!e.copy) continue;
-      const file = path.resolve(o.evidenceDir, e.copy);
-      if (!within(o.evidenceDir, file)) { gaps.push(`${e.kind} copy ${e.copy} is outside the archive`); continue; }
-      try {
-        if ((e.kind === "operation" || e.kind === "helper-receipt") && fs.statSync(file).isFile()) {
-          const buf = fs.readFileSync(file);
-          if (sha256(buf) !== e.sha256) { gaps.push(`${e.kind} copy altered: ${file}`); continue; }
-          try { verifiedJson.set(e, JSON.parse(buf.toString("utf8"))); } catch {}
-        } else if (hashOf(file) !== e.sha256) gaps.push(`${e.kind} copy altered: ${file}`);
-      } catch { gaps.push(`${e.kind} copy missing: ${file}`); }
-    }
+    evidence = rec.manifest.evidence;
+    gaps = verifyEvidenceCopies(o.evidenceDir, evidence, (e, bytes) => { try { verifiedJson.set(e, JSON.parse(bytes.toString("utf8"))); } catch {} }, ["operation", "helper-receipt"]);
     if (rec.manifest.tasksSha256 && sha256(JSON.stringify(rec.tasks)) !== rec.manifest.tasksSha256) gaps.push("the card records were edited after archiving (their hash differs from the manifest)");
     ops = o.ops ?? evidence.filter((e) => e.kind === "operation" && !e.gap && verifiedJson.has(e)).map((e) => verifiedJson.get(e) as Operation);
   } else {

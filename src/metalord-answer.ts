@@ -1,4 +1,5 @@
-export type IdleDecision = { answer: string } | { leave: string };
+export type IdleHold = "plan" | "remove" | "outside" | "install" | "spend";
+export type IdleDecision = { answer: string } | { leave: string; hold?: IdleHold };
 
 const OFFERS: RegExp[] = [
   /^(?:would you like|do you want|did you want|would you want|want)\s+(?:me|us)\s+to\s+(.+)$/i,
@@ -9,14 +10,14 @@ const OFFERS: RegExp[] = [
   /^((?:proceed|continue|go ahead)(?:\s+with\s+.+)?)$/i,
 ];
 
-const HOLDS: [RegExp, string][] = [
+const HOLDS: [RegExp, string, IdleHold][] = [
   // the user, 15 December 2026: "Meta Lord can not tell cards to proceed with running plans" (it said yes to "Want me to start that 7-step
   // account ledger plan now?", and the card ran it). The board also refuses run-plan from such a turn: metaLordTurnRefusal below.
-  [/\b(?:run-plan|(?:run|start|launch|kick|begin|execut|approv|proceed|go ahead|resum|continu)\w*\b[^.?!]*?\b(?:plans?|workflows?)\b)/i, "it starts a plan, which only you can approve"],
-  [/\b(?:delet\w*|remov\w*|eras(?:e|es|ed|ing)\b|wip(?:e|es|ed|ing)\b|purg\w*|destroy\w*|drop(?:s|ped|ping)?\b|discard\w*|truncat\w*|overwrit\w*|prun\w*|reset\w*|revert\w*|roll ?back\w*|rewrit\w*\s+(?:the\s+)?(?:git\s+)?history|force\w*|kill\w*|terminat\w*|cancel\w*|close[sd]?\b|archiv\w*|rm\b|clean ?up\w*)/i, "it removes or undoes something"],
-  [/\b(?:send(?:s|ing)?\b(?!\s+(?:you|me)\b)|sent\b|post(?:s|ed|ing)?\b|publish\w*|deploy\w*|release(?!\s+notes)\w*|push\w*|merg\w*|upload\w*|submit\w*|invit\w*|forward\w*|announc\w*|pull requests?\b|PRs?\b|(?:file|open|raise|create)\s+(?:(?:an?|new|the)\s+)*issues?\b|comment\w*\s+on\b|(?<!\b(?:the|an?|this|that|your|my)\s)email (?:it|them|him|her|the|this|that|to)\b)/i, "it sends, publishes or merges outside this card"],
-  [/\b(?:re|un)?install(?:s|ed|ing)?\b/i, "it installs or uninstalls software"],
-  [/\b(?:pay(?:s|ing|ment\w*)?\b|paid\b|purchas\w*|buy\w*|spend\w*|charg(?:e|es|ed|ing)\b|subscrib\w*|sign(?:s|ed|ing)? ?up\b|log(?:s|ged|ging)? ?in(?:to)?\b|sign(?:s|ed|ing)? ?in(?:to)?\b|password\w*|credential\w*|api keys?\b)/i, "it spends money or uses an account"],
+  [/\b(?:run-plan|(?:run|start|launch|kick|begin|execut|approv|proceed|go ahead|resum|continu)\w*\b.*?\b(?:plans?|workflows?)\b)/i, "it starts a plan, which only you can approve", "plan"],
+  [/\b(?:delet\w*|remov\w*|eras(?:e|es|ed|ing)\b|wip(?:e|es|ed|ing)\b|purg\w*|destroy\w*|drop(?:s|ped|ping)?\b|discard\w*|truncat\w*|overwrit\w*|prun\w*|reset\w*|revert\w*|roll ?back\w*|rewrit\w*\s+(?:the\s+)?(?:git\s+)?history|force\w*|kill\w*|terminat\w*|cancel\w*|close[sd]?\b|archiv\w*|rm\b|clean ?up\w*)/i, "it removes or undoes something", "remove"],
+  [/\b(?:send(?:s|ing)?\b(?!\s+(?:you|me)\b)|sent\b|post(?:s|ed|ing)?\b|publish\w*|deploy\w*|release(?!\s+notes)\w*|push\w*|merg\w*|upload\w*|submit\w*|invit\w*|forward\w*|announc\w*|pull requests?\b|PRs?\b|(?:file|open|raise|create)\s+(?:(?:an?|new|the)\s+)*issues?\b|comment\w*\s+on\b|(?<!\b(?:the|an?|this|that|your|my)\s)email (?:it|them|him|her|the|this|that|to)\b)/i, "it sends, publishes or merges outside this card", "outside"],
+  [/\b(?:re|un)?install(?:s|ed|ing)?\b/i, "it installs or uninstalls software", "install"],
+  [/\b(?:pay(?:s|ing|ment\w*)?\b|paid\b|purchas\w*|buy\w*|spend\w*|charg(?:e|es|ed|ing)\b|subscrib\w*|sign(?:s|ed|ing)? ?up\b|log(?:s|ged|ging)? ?in(?:to)?\b|sign(?:s|ed|ing)? ?in(?:to)?\b|password\w*|credential\w*|api keys?\b)/i, "it spends money or uses an account", "spend"],
 ];
 
 const VAGUE = /\b(?:anything|something|whichever|either)\b|\bany (?:of|other)\b|\bor\b/i;
@@ -24,14 +25,14 @@ const VAGUE = /\b(?:anything|something|whichever|either)\b|\bany (?:of|other)\b|
 export function decideIdleAnswer(question: string | undefined): IdleDecision {
   if (!question?.trim()) return { leave: "its reply does not end with a question" };
   if (question.includes("\n")) return { leave: "it asks you to choose between options" };
-  const sentence = question.trim().replace(/^(?:\*\*|__)|(?:\*\*|__)$/g, "").replace(/[?？.!]+$/u, "").trim();
+  const sentence = question.trim().replace(/^(?:\*\*|__)/, "").replace(/[?？.!]+$/u, "").trim().replace(/(?:\*\*|__)$/, "").replace(/[?？.!]+$/u, "").trim();
   const offered = OFFERS.map((re) => re.exec(sentence)).find(Boolean);
   if (!offered) return { leave: "it is not a simple offer to do something" };
   const action = (offered[1] ?? "").trim();
   if (VAGUE.test(action)) return { leave: "it does not offer one specific action" };
-  for (const [word, why] of HOLDS) {
+  for (const [word, why, hold] of HOLDS) {
     const hit = word.exec(sentence);
-    if (hit) return { leave: `${why} ("${hit[0]}")` };
+    if (hit) return { leave: `${why} ("${hit[0]}")`, hold };
   }
   return { answer: answerFor(action) };
 }

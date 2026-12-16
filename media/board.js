@@ -63,7 +63,7 @@ function mountLook() {
   return mounted;
 }
 
-let lastSyncedHostState = null, lastSyncedBoardVisibility = undefined;
+let lastSyncedHostState = null, lastSyncedBoardVisibility = undefined, hadThemePreview = false;
 function syncAccountSelect(now, limitsSig) {
   const acctRefs = [state.accounts, state.activeAccount, state.externalProviders, draftAccount === null, accountBox.dataset.names, limitsSig, state.hostTimezone, state.hostTimeOffsets];
   if (sameRefs(acctRefs, lastAccountRefs)) return;
@@ -113,7 +113,8 @@ function render(fromHost = false) {
   const hostChanged = fromHost || state !== lastSyncedHostState;
   lastSyncedHostState = state;
   const preview = boardThemePreview();
-  if (hostChanged || preview) {
+  if (hostChanged || preview || hadThemePreview) {
+    hadThemePreview = !!preview;
     applyAgentColors(preview?.agentColors ?? state.agentColors);
     applyUsageMeterSettings(state.usageMeter);
     if (applyAppearance(preview?.appearance ?? state.appearance)) { drawnKey = ""; if (lastWidth) lastMode = lastWidth < NARROW_BELOW ? "narrow" : "wide"; }
@@ -154,7 +155,8 @@ function render(fromHost = false) {
   LOOK_IMPLS[frame.look].sync?.(frame.mode, frame.slots);
   reportHostSearch(); showLayer(accountsPop, boardUi.accounts);
   const open = renderTasksById.get(boardUi.sel), hr = open?.status === "queued" && !open.sessionId && typeof accountHeadroomFor === "function" ? accountHeadroomFor(open.account || state.activeAccount) : undefined;
-  const key = `${currentColumnsKey()}\0${state.setup ? 1 : 0}${snapshotReady ? 1 : 0}\0${hr?.text || ""}\0${hr?.nextResetAt || ""}\0${limitsSig}`;
+  const openAsk = open ? state.metaLord?.finishAsks?.find((a) => a.cardId === open.id) : undefined;
+  const key = `${currentColumnsKey()}\0${state.setup ? 1 : 0}${snapshotReady ? 1 : 0}\0${hr?.text || ""}\0${hr?.nextResetAt || ""}\0${openAsk?.turn || ""}\0${limitsSig}`;
   if (fromHost && state.tasks === lastDrawnTasks && key === drawnKey) { if (typeof syncMetaLord === "function") syncMetaLord(null); if (typeof syncChatBoard === "function") syncChatBoard(); cardTerminals?.retryPending?.(lastVisibleCards); placeAccounts(); placeFilters(); return; }
   prepareRenderSigs(); activeVisibleCards = new Set();
   keepFocus(() => keepScroll(() => LOOK_IMPLS[frame.look].update(boardModel(frame.look, frame.mode), frame.mode, frame.slots)));
@@ -197,7 +199,7 @@ window.addEventListener("message", (e) => {
   }
   if (d.boardAction) {
     const a = d.boardAction;
-    if (a === "metaLordSettings") { if (snapshotReady) mlOpenPanel("params"); else pendingMetaLordSettings = true; }
+    if (a === "metaLordSettings") { if (snapshotReady) mlOpenPanel(); else pendingMetaLordSettings = true; }
     else if (a === "newTask") openComposer();
     else if (a === "focus") {
       const target = (boardUi.compose && isShown(promptBox) ? promptBox : null) || (boardUi.sel && firstShown(`[data-id="${cssEsc(boardUi.sel)}"] button.tt`)) || firstShown("[data-id] button.tt");
@@ -230,7 +232,7 @@ window.addEventListener("message", (e) => {
   if (d.finishActionComplete) { if (finishClicked.delete(d.finishActionComplete)) { drawnKey = ""; render(); } return; }
   if (d.selectedPlan) {
     if (!planSetup) return;
-    selectedPlan ||= { draft: promptBox.value, account: accountBox.value, model: modelBox.dataset.want, effort: effortBox.dataset.want, permission: permissionBox.dataset.want, agyPlanner: agyPlannerBox.dataset.want, agyPlannerEffort: agyPlannerEffortBox.dataset.want, agyExecutor: agyExecutorBox.dataset.want, agyExecutorEffort: agyExecutorEffortBox.dataset.want, planFirst: planFirst.box.checked, cardTerminal: cardTerminal.box.checked, profile: profileBox.dataset.want };
+    selectedPlan ||= { draft: promptBox.value, account: accountBox.value, ...readWants(), planFirst: planFirst.box.checked, cardTerminal: cardTerminal.box.checked, profile: profileBox.dataset.want };
     try { planSetup.load(d.selectedPlan, planSetupState()); delete planSetup.element.dataset.choices; taskForm.hidden = true; saveDrafts(); openComposer(); }
     catch (error) { send("cancelPlan"); leavePlan(); errorBox.textContent = `Cannot load this plan: ${error.message}`; syncNotice(); }
     return;
@@ -243,7 +245,8 @@ window.addEventListener("message", (e) => {
     const m = d.failed;
     if (m.type === "accountUse") { switchingAccount = undefined; renderAccounts(); }
     if (m.type === "finish") { if (finishClicked.delete(m.id)) { drawnKey = ""; render(); } return; }
-    if (["start", "stop", "resume"].includes(m.type)) { drawnKey = ""; render(); return; }
+    if (["start", "stop", "resume"].includes(m.type)) { if (m.id) actionResetRev.set(m.id, (actionResetRev.get(m.id) || 0) + 1); drawnKey = ""; render(); return; }
+    if (m.type === "chatPost") { if (typeof cbRestoreFailed === "function") cbRestoreFailed(m); return; }
     if (m.type === "create" && m.createId) {
       const pending = pendingCreates.get(m.createId);
       if (!pending) return;
@@ -312,7 +315,7 @@ window.addEventListener("message", (e) => {
   if (d.type === "statePatch" && !("look" in d) && !pendingMetaLordSettings && typeof requestAnimationFrame === "function") {
     if (hostRenderFrame === undefined) hostRenderFrame = requestAnimationFrame(() => { hostRenderFrame = undefined; render(true); });
   } else render(true);
-  if (pendingMetaLordSettings && snapshotReady) { pendingMetaLordSettings = false; mlOpenPanel("params"); }
+  if (pendingMetaLordSettings && snapshotReady) { pendingMetaLordSettings = false; mlOpenPanel(); }
   let prunedCreates = false;
   if (pendingCreates.size) {
     const cutoff = Date.now() - PENDING_CREATE_TTL_MS;
@@ -325,11 +328,11 @@ window.addEventListener("message", (e) => {
 });
 function forgetDeleted() {
   if (state.error) return;
-  const hasCardState = agentToggle.size || startIn.size || resumeIn.size || approvalDrafts.size || openPrompts.size || showAll.size || finishClicked.size || detailOpen.size || runOpen.size || profileOpen.size || briefOpen.size || openWhy.size;
+  const hasCardState = agentToggle.size || startIn.size || resumeIn.size || approvalDrafts.size || planAnswerDrafts.size || actionResetRev.size || openPrompts.size || showAll.size || finishClicked.size || detailOpen.size || profileOpen.size || briefOpen.size || openWhy.size;
   const kept = hasCardState || boardUi.pinned.length ? new Set((state.tasks || []).map((t) => t.id)) : null;
   if (hasCardState) {
-    for (const map of [agentToggle, startIn, resumeIn, approvalDrafts]) if (map.size) for (const id of map.keys()) if (!kept.has(id)) map.delete(id);
-    for (const set of [openPrompts, showAll, finishClicked, detailOpen, runOpen, profileOpen, briefOpen]) if (set.size) for (const id of set) if (!kept.has(id)) set.delete(id);
+    for (const map of [agentToggle, startIn, resumeIn, approvalDrafts, planAnswerDrafts, actionResetRev]) if (map.size) for (const id of map.keys()) if (!kept.has(id)) map.delete(id);
+    for (const set of [openPrompts, showAll, finishClicked, detailOpen, profileOpen, briefOpen]) if (set.size) for (const id of set) if (!kept.has(id)) set.delete(id);
     for (const key of openWhy) { const sp = key.indexOf(" "); if (sp > 0 && !kept.has(key.slice(0, sp))) openWhy.delete(key); }
   }
   if (loginOpen.size && Array.isArray(state.accountRows)) {

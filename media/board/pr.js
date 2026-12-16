@@ -80,13 +80,13 @@ const prListDialog = hdrDialog("pr-dialog", "Pull Requests", null,
   el("div", { className: "pr-toolbar" }, prListStateSelect, prListSearchInput, prListRefreshBtn), prListStatus, prListError, prListItems);
 prListDialog.querySelector("header h3").after(prListRepoBadge);
 
-let prListSearchTimer;
+let prListSearchTimer, lastPrStateFilter;
 const requestPrListRefresh = () => send("prRefresh", { state: prListStateSelect.value, search: prListSearchInput.value.trim(), includeCards: true });
 prListStateSelect.onchange = requestPrListRefresh;
 prListSearchInput.oninput = () => { clearTimeout(prListSearchTimer); prListSearchTimer = setTimeout(syncPrListDialog, 120); };
 prListSearchInput.onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); clearTimeout(prListSearchTimer); requestPrListRefresh(); } };
 function openPrListDialog() {
-  shutActionMenu(false); openDialog(prListDialog); syncPrListDialog();
+  shutActionMenu(false); lastPrStateFilter = undefined; openDialog(prListDialog); syncPrListDialog();
   if (!state.pr?.loading) requestPrListRefresh();
   prListSearchInput.focus(); reportFocusState();
 }
@@ -96,10 +96,10 @@ function syncPrListDialog() {
   prListRepoBadge.hidden = !p?.repo;
   if (p?.repo) prListRepoBadge.textContent = `${prHostName(p.repo.host)} · ${p.repo.nameWithOwner}`;
   prListRefreshBtn.disabled = !!p?.loading;
-  if (p?.stateFilter && prListStateSelect.value !== p.stateFilter) prListStateSelect.value = p.stateFilter;
+  if (p?.stateFilter && p.stateFilter !== lastPrStateFilter) { lastPrStateFilter = p.stateFilter; prListStateSelect.value = p.stateFilter; }
   prListError.textContent = p?.error || ""; prListError.hidden = !p?.error;
-  const q = prListSearchInput.value.trim().toLowerCase(), all = p?.prs || [];
-  const filtered = q ? all.filter((i) => String(i.number) === q || [i.title, i.headRefName, i.author].some((s) => (s || "").toLowerCase().includes(q))) : all;
+  const q = prListSearchInput.value.trim().toLowerCase(), numQ = q.replace(/^[#!]+/, ""), all = p?.prs || [];
+  const filtered = q ? all.filter((i) => (numQ && String(i.number) === numQ) || [i.title, i.headRefName, i.author].some((s) => (s || "").toLowerCase().includes(q))) : all;
   prListStatus.textContent = p?.loading ? "Loading pull requests…"
     : !p?.available && !p?.error ? "No PR remote detected for this repository. Configure a GitHub, GitLab, Azure DevOps, or Bitbucket remote (or set entomatical.pr.host)."
     : `${filtered.length} ${filtered.length === 1 ? "pull request" : "pull requests"}`;
@@ -135,11 +135,12 @@ const prCreateCancelBtn = Object.assign(button("Cancel", () => prCreateDialog.cl
 const prCreateFields = el("fieldset", { className: "pr-fields" },
   field("Target base branch", prCreateBaseSelect), field("Title", prCreateTitleInput), field("Description", prCreateBodyInput),
   el("div", { className: "pr-toggles" }, el("label", { className: "toggle" }, prCreatePushBox, prCreatePushLabel), el("label", { className: "toggle" }, prCreateDraftBox, "Draft")),
-  prCreateWarnings, prCreateCommits, prCreateExisting, el("div", { className: "row" }, prCreateSubmitBtn, prCreateCancelBtn));
+  prCreateWarnings, prCreateCommits, prCreateExisting);
 const prCreateDialog = hdrDialog("pr-dialog", "Create Pull Request", null, prCreateRepoInfo,
-  el("form", { onsubmit: (e) => { e.preventDefault(); submitPrCreate(); } }, prCreateFields, prCreateError));
+  el("form", { onsubmit: (e) => { e.preventDefault(); submitPrCreate(); } }, prCreateFields, prCreateError, el("div", { className: "row" }, prCreateSubmitBtn, prCreateCancelBtn)));
 
-let prCreateTaskId = null, prCreatePreview = null, prCreateSubmitting = false;
+let prCreateTaskId = null, prCreatePreview = null, prCreateSubmitting = false, prPreviewSeq = 0;
+prCreateDialog.addEventListener("close", () => { prPreviewSeq++; prCreateSubmitting = false; });
 function syncPrCreateButtonLabel() {
   const push = prCreatePushBox.checked, draft = prCreateDraftBox.checked, short = prShortOf(prCreatePreview?.repo?.host);
   prCreateSubmitBtn.textContent = prCreateSubmitting ? (push ? `Pushing & creating ${short}…` : `Creating ${short}…`)
@@ -148,20 +149,23 @@ function syncPrCreateButtonLabel() {
 prCreateDraftBox.onchange = prCreatePushBox.onchange = syncPrCreateButtonLabel;
 prCreateBaseSelect.onchange = () => {
   if (!prCreateTaskId || prCreateSubmitting) return;
+  prCreateSubmitBtn.disabled = true;
   prCreateRepoInfo.textContent = "Updating preview for base branch…";
-  send("prPreview", { id: prCreateTaskId, base: prCreateBaseSelect.value });
+  send("prPreview", { id: prCreateTaskId, base: prCreateBaseSelect.value, request: ++prPreviewSeq });
 };
 function openPrCreateDialog(taskId) {
   shutActionMenu(false); prCreateTaskId = taskId; prCreatePreview = null; prCreateSubmitting = false;
-  prCreateFields.disabled = prCreateError.hidden = prCreateExisting.hidden = prCreateCommits.hidden = true;
+  prCreateFields.disabled = prCreateSubmitBtn.disabled = prCreateError.hidden = prCreateExisting.hidden = prCreateCommits.hidden = true;
   prCreateWarnings.replaceChildren(); prCreateRepoInfo.textContent = "Loading PR preview…";
-  openDialog(prCreateDialog); send("prPreview", { id: taskId }); reportFocusState();
+  syncPrCreateButtonLabel();
+  openDialog(prCreateDialog); send("prPreview", { id: taskId, request: ++prPreviewSeq }); reportFocusState();
 }
 function applyPrPreview(msg) {
   if (!prCreateDialog.open || msg.taskId !== prCreateTaskId) return;
+  if (msg.request !== undefined && msg.request !== prPreviewSeq) return;
   prCreateSubmitting = false;
   if (msg.error || msg.preview?.error) {
-    prCreateFields.disabled = true; prCreateRepoInfo.textContent = "";
+    prCreateFields.disabled = !prCreatePreview; prCreateSubmitBtn.disabled = true; prCreateRepoInfo.textContent = "";
     prCreateError.textContent = msg.error || msg.preview.error; prCreateError.hidden = false; return;
   }
   const p = msg.preview, firstLoad = !prCreatePreview;
@@ -192,14 +196,14 @@ function submitPrCreate() {
   if (!prCreateDialog.open || prCreateSubmitBtn.disabled || !prCreateTaskId || !prCreatePreview || prCreateSubmitting) return;
   const title = prCreateTitleInput.value.trim();
   if (!title) { prCreateError.textContent = "Enter a pull request title."; prCreateError.hidden = false; prCreateTitleInput.focus(); return; }
-  prCreateSubmitting = prCreateFields.disabled = prCreateError.hidden = true;
+  prCreateSubmitting = prCreateFields.disabled = prCreateSubmitBtn.disabled = prCreateError.hidden = true;
   syncPrCreateButtonLabel();
   send("prSubmitCreate", { id: prCreateTaskId, head: prCreatePreview.head, base: prCreateBaseSelect.value || prCreatePreview.base, title, body: prCreateBodyInput.value, draft: prCreateDraftBox.checked, push: prCreatePushBox.checked });
 }
 function applyPrCreated(msg) { if (msg.taskId === prCreateTaskId) { prCreateSubmitting = false; if (prCreateDialog.open) prCreateDialog.close(); } }
 function applyPrCreateError(msg) {
   if (msg.taskId !== prCreateTaskId) return;
-  prCreateSubmitting = prCreateFields.disabled = prCreateError.hidden = false;
+  prCreateSubmitting = prCreateFields.disabled = prCreateSubmitBtn.disabled = prCreateError.hidden = false;
   prCreateError.textContent = msg.error || "Could not create pull request.";
   syncPrCreateButtonLabel();
 }

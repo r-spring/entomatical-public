@@ -66,7 +66,6 @@ const TEXTS: ReadonlyArray<{ key: string; var: string; def?: string; allowed?: s
 ];
 
 export const SHOW_PARTS = ["ages", "pinMarks", "providerBadges", "providerStrip", "agentKey"] as const;
-export const DENSITIES = ["compact", "comfortable", "spacious"] as const;
 
 type Palette = { needsYou: string; review: string; running: string; queued: string; done: string; claude: string; codex: string; grok: string; antigravity: string };
 export const COLOR_PRESETS: ReadonlyArray<{ id: string; label: string; detail: string; dark?: Palette; light?: Palette }> = [

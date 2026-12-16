@@ -31,6 +31,7 @@ const ICON_MARKUP = {
   send: '<path d="M2.5 8 13.5 3l-3 10-2.5-4.2L2.5 8Z"/>',
   pin: '<path d="M5.5 2.5h5l-.8 3.6 2 2v1.2H4.3V8.1l2-2-.8-3.6ZM8 9.3v4.4"/>',
   chat: '<path d="M2.5 3.2h11v7.6h-5l-3.2 2.4v-2.4H2.5V3.2Z"/>',
+  branch: '<circle cx="4.5" cy="3.8" r="1.6"/><circle cx="11.5" cy="12" r="1.6"/><path d="M4.5 5.4v3.4c0 1.8 1.4 3.2 3.2 3.2h2.2"/>',
 };
 const ICONS = Object.fromEntries(Object.entries(ICON_MARKUP).map(([name, markup]) => [name,
   [...markup.matchAll(/<(\w+)([^>]*)\/>/g)].map(([, tag, list]) => [tag, Object.fromEntries([...list.matchAll(/([\w-]+)="([^"]*)"/g)].map(([, k, v]) => [k, v]))])]));
@@ -296,14 +297,14 @@ function goalProgress(t, compact) {
     icon("goal"), compact ? meter || elapsed : info, compact ? null : meter, control), { keepCard: true });
   return compact ? mark : withFeatureSettings("goalMode", el("div", { className: "goal-details" }, mark, el("div", { textContent: g.objective })), { keepCard: true });
 }
-function summaryLine(m, inRow) {
-  const { text, kind, title, doingText, doingAt, liveHeartbeat } = m.line;
-  const mark = kind === "err" || (kind === "warn" && !(inRow && m.status === "needs-input")) ? icon("alert") : kind === "live" && !inRow ? statusIcon("running") : null;
+function statusLineEl(line, progress, { inRow = false, status = "" } = {}) {
+  const { text, kind, title, doingText, doingAt, liveHeartbeat } = line;
+  const mark = kind === "err" || (kind === "warn" && !(inRow && status === "needs-input")) ? icon("alert") : kind === "live" && !inRow && !progress ? statusIcon("running") : null;
   const span = el("span", { textContent: text });
   if (kind === "live" && (doingAt || liveHeartbeat)) writeLiveDataset(span, doingText || "", doingAt, liveHeartbeat);
-  const progress = goalProgress(m.t, true);
-  return el("p", { className: `ln ${kind}`, ...(title ? { title } : {}) }, progress, progress && kind === "live" ? null : mark, span);
+  return el("p", { className: `ln ${kind}`, ...(title ? { title } : {}) }, progress, mark, span);
 }
+const summaryLine = (m, inRow) => statusLineEl(m.line, goalProgress(m.t, true), { inRow, status: m.status });
 function summaryKids(kids) {
   return el("ul", { className: "kids", ariaLabel: "Cards in this run" }, ...kids.map((k) => {
     const status = columnOf(k), { word, cls } = STATUS_INFO[status];
@@ -312,26 +313,80 @@ function summaryKids(kids) {
       goalProgress(k, true));
   }));
 }
-function summaryTile(m) {
-  return summaryRoot("article", "tile", m,
+const TREE_TONE_COUNT = 6, TREE_MAX_DEPTH = 4;
+function treeGutter(tree) {
+  if (!tree || tree.depth <= 0) return null;
+  const vis = Math.min(tree.depth, TREE_MAX_DEPTH), parts = [];
+  for (let lvl = 0; lvl < vis - 1; lvl++) {
+    if (tree.guides[lvl]) parts.push(el("i", { className: "tg-v", attr: { style: `--lvl:${lvl}` } }));
+  }
+  if (!tree.isLast) parts.push(el("i", { className: "tg-v", attr: { style: `--lvl:${vis - 1}` } }));
+  parts.push(el("i", { className: "tg-b", attr: { style: `--lvl:${vis - 1}` } }));
+  return el("span", { className: "tree-g", attr: { "aria-hidden": "true" } }, ...parts);
+}
+function treeOrigin(tree, always = false) {
+  if (!tree?.parentId || (!always && !tree.detached)) return null;
+  const chain = tree.ancestors?.length ? tree.ancestors : [{ id: tree.parentId, title: tree.parentTitle || tree.parentId }];
+  const shown = chain.length > 2 ? [chain[0], { id: "", title: "…" }, chain[chain.length - 1]] : chain;
+  const label = shown.map((a) => a.title).join(" › "), fullPath = chain.map((a) => a.title).join(" › ");
+  return el("button", {
+    type: "button", className: "tree-of", title: `Open parent: ${fullPath}`, ariaLabel: `Open parent: ${fullPath}`,
+    onclick: (e) => { e.stopPropagation(); openCard(tree.parentId, { focus: true }); },
+  }, icon("branch"), el("span", { className: "tree-of-name", textContent: label }));
+}
+function treeRootBadge(tree) {
+  if (!tree || !tree.totalKids) return null;
+  const n = tree.totalKids, text = n === 1 ? "1 subtask" : `${n} subtasks`;
+  return el("span", { className: "tree-tag", title: tree.kidSummary ? `Subtasks in this tree: ${tree.kidSummary}` : text },
+    icon("branch"), el("span", { textContent: text }));
+}
+function applyTreeAttrs(node, tree) {
+  if (!tree) return node;
+  if (tree.rootId) {
+    node.dataset.treeRoot = tree.rootId;
+    if (tree.tone >= 0) node.dataset.treeTone = String(tree.tone);
+    if (typeof hoveredTreeRoot === "string" && hoveredTreeRoot === tree.rootId) node.classList.add("tree-hi");
+  }
+  if (tree.depth > 0) {
+    node.classList.add("kid");
+    const vis = Math.min(tree.depth, TREE_MAX_DEPTH);
+    node.dataset.treeDepth = String(vis);
+    node.style.setProperty("--tree-depth", String(vis));
+    if (tree.isLast) node.classList.add("tree-last");
+  }
+  if (tree.hasLocalKids) node.classList.add("tree-has-kids");
+  if (tree.detached) node.classList.add("tree-detached");
+  return node;
+}
+
+function summaryTile(m, { tree = null } = {}) {
+  const tile = summaryRoot("article", "tile", m,
+    treeGutter(tree), treeOrigin(tree),
     el("div", { className: "t-h" }, ...summaryBadges(m), el("h3", {}, summaryTitle(m)), ageSpan(m.age, "short")),
     summaryLine(m, false), m.kids.length ? summaryKids(m.kids) : null,
-    el("div", { className: "t-m" }, agentTag(m.t, "short"), ...titledChips(m.chips)),
+    el("div", { className: "t-m" }, treeRootBadge(tree), agentTag(m.t, "short"), ...titledChips(m.chips)),
     m.t.nativeSubagent ? null : actionRow(m.main, [], m.stop));
+  return applyTreeAttrs(tile, tree);
 }
-function summaryRow(m, { narrow = false, kid = false } = {}) {
-  return summaryRoot("li", kid ? "srow kid" : "srow", m, statusIcon(m.status), el("span", { className: "vh", textContent: STATUS_INFO[m.status].word }),
-    el("div", { className: "row-m" }, el("div", { className: "row-t" }, ...summaryBadges(m), summaryTitle(m), ageSpan(m.age, "short")),
-      el("div", { className: "row-s" }, summaryLine(m, true), kid ? null : agentTag(m.t, narrow ? "mini" : "short"))));
+function summaryRow(m, { narrow = false, kid = false, tree = null } = {}) {
+  const isKid = kid || (tree?.depth > 0);
+  const row = summaryRoot("li", isKid ? "srow kid" : "srow", m,
+    treeGutter(tree), statusIcon(m.status), el("span", { className: "vh", textContent: STATUS_INFO[m.status].word }),
+    el("div", { className: "row-m" }, treeOrigin(tree),
+      el("div", { className: "row-t" }, ...summaryBadges(m), summaryTitle(m), ageSpan(m.age, "short")),
+      el("div", { className: "row-s" }, summaryLine(m, true), treeRootBadge(tree), isKid ? null : agentTag(m.t, narrow ? "mini" : "short"))));
+  return applyTreeAttrs(row, tree);
 }
-function summaryCells(m, { kid = false } = {}) {
-  return summaryRoot("tr", kid ? "r kid" : "r", m,
+function summaryCells(m, { kid = false, tree = null } = {}) {
+  const isKid = kid || (tree?.depth > 0);
+  const tr = summaryRoot("tr", isKid ? "r kid" : "r", m,
     el("td", { className: "c-st" }, statusPill(m.status)),
-    el("td", { className: "c-task" }, el("div", {}, ...summaryBadges(m), summaryTitle(m), ...(kid ? [] : titledChips(m.chips)))),
-    el("td", { className: "c-agent" }, kid ? null : agentTag(m.t, "short")),
+    el("td", { className: "c-task" }, treeGutter(tree), treeOrigin(tree), el("div", {}, ...summaryBadges(m), summaryTitle(m), treeRootBadge(tree), ...(isKid ? [] : titledChips(m.chips)))),
+    el("td", { className: "c-agent" }, isKid ? null : agentTag(m.t, "short")),
     el("td", { className: "c-now" }, summaryLine(m, true)),
     el("td", { className: "c-age" }, ageSpan(m.age, "short")),
-    el("td", { className: "c-act" }, kid || m.t.nativeSubagent ? null : actionRow(m.main.slice(0, m.main[1]?.classList?.contains("split") ? 2 : 1), [], m.stop)));
+    el("td", { className: "c-act" }, isKid || m.t.nativeSubagent ? null : actionRow(m.main.slice(0, m.main[1]?.classList?.contains("split") ? 2 : 1), [], m.stop)));
+  return applyTreeAttrs(tr, tree);
 }
 
 // Shared UI builders across looks and dialogs.
@@ -347,15 +402,20 @@ function withToggle(node, set, id) {
   node.ontoggle = () => set[node.open ? "add" : "delete"](id);
   return node;
 }
-function syncEmptyArchive(slots, model) {
-  if (!model.empty || model.setup) { syncChildren(slots.body, []); return; }
-  const emptyEl = slots.emptyEl || (slots.emptyEl = emptyState());
-  let archEl = null;
-  if (renderArchivedSig) {
-    if (slots.emptyArchSig !== renderArchivedSig || !slots.emptyArchEl) { slots.emptyArchEl = archivedRuns(); slots.emptyArchSig = renderArchivedSig; }
-    archEl = slots.emptyArchEl;
+function cachedArchivedRuns(holder, elKey = "archEl", sigKey = "archSig") {
+  if (!renderArchivedSig) return null;
+  if (holder[sigKey] !== renderArchivedSig || !holder[elKey]) {
+    if (holder[elKey]?.parentNode) holder[elKey].remove();
+    holder[elKey] = archivedRuns();
+    holder[sigKey] = renderArchivedSig;
   }
-  syncChildren(slots.body, archEl ? [emptyEl, archEl] : [emptyEl]);
+  return holder[elKey];
+}
+function syncEmptyArchive(slots, model, prefix = []) {
+  if (!model.empty || model.setup) { syncChildren(slots.body, prefix); return; }
+  const emptyEl = slots.emptyEl || (slots.emptyEl = emptyState());
+  const archEl = cachedArchivedRuns(slots, "emptyArchEl", "emptyArchSig");
+  syncChildren(slots.body, archEl ? [...prefix, emptyEl, archEl] : [...prefix, emptyEl]);
 }
 function syncDoneToggle(rec, open, btnProp, openProp, chevProp) {
   if (rec[openProp] === open) return;

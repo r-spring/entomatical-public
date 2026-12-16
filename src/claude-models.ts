@@ -1,52 +1,25 @@
 // Which models the claude binary lists (28 November 2026: every feature lists every model each provider's binary lists).
 // Claude Code answers the control protocol's `initialize` request with its model picker's list (src/usage.ts); no prompt is sent.
-import { execFile, spawn } from "child_process";
-import { createInterface } from "readline";
-import * as os from "os";
-import { claudeBinary, claudeCommand } from "./worker";
-import { programPath } from "./program";
+import { claudeBinary } from "./worker";
 import { claudeListedModels, parseClaudeModels, readClaudeModels, setClaudeListed, type ClaudeModel } from "./models";
-import { tryOr } from "./util";
-
-const ENV_STRIP = new Set(["CLAUDE_CONFIG_DIR", "CLAUDECODE", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"]);
+import { claudeControlSession } from "./usage";
 
 /** One account folder's answer ("" is ~/.claude). Rejects when Claude Code does not start, does not answer in time or lists nothing. */
 export function askClaudeModels(configDir: string, timeoutMs = 30_000): Promise<ClaudeModel[]> {
-  return new Promise((resolve, reject) => {
-    const env = { ...process.env };
-    for (const k of Object.keys(env)) if (ENV_STRIP.has(k.toUpperCase())) delete env[k];
-    if (configDir) env.CLAUDE_CONFIG_DIR = configDir;
-    const run = claudeCommand(claudeBinary(), ["--print", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--safe-mode", "--no-session-persistence"], env);
-    const child = spawn(run.file, run.args, { cwd: os.homedir(), env, windowsHide: true, ...(run.verbatim ? { windowsVerbatimArguments: true } : {}) });
-    const reader = createInterface({ input: child.stdout });
-    let done = false;
-    const finish = (error?: Error, models?: ClaudeModel[]) => {
-      if (done) return;
-      done = true; clearTimeout(timer); reader.close();
-      for (const s of [child.stdin, child.stdout, child.stderr]) tryOr(() => s.destroy(), undefined);
-      if (process.platform === "win32" && typeof execFile === "function" && child.pid && child.exitCode === null && child.signalCode === null) {
-        execFile(programPath("taskkill"), ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true }, (err) => { if (err && child.exitCode === null && child.signalCode === null) tryOr(() => child.kill(), undefined); });
-      } else tryOr(() => child.kill(), undefined);
-      if (error) reject(error); else resolve(models!);
-    };
-    const timer = setTimeout(() => finish(new Error("Claude Code did not list its models in time.")), timeoutMs); timer.unref?.();
-    child.on("error", () => finish(new Error("Could not start Claude Code to list its models. Check that Claude Code is installed.")));
-    child.on("exit", () => finish(new Error("Claude Code closed before listing its models.")));
-    child.stdin.on("error", () => finish(new Error("Claude Code could not receive the request for its models.")));
-    child.stdout.on("error", () => finish(new Error("Claude Code closed before listing its models.")));
-    child.stderr.on("error", () => { /* drained */ }); child.stderr.resume();
-    reader.on("line", (line) => {
-      if (done) return;
-      const msg = tryOr(() => JSON.parse(line) as any, null), res = msg?.response;
-      if (msg?.type !== "control_response" || res?.request_id !== "initialize") return;
-      if (res.subtype !== "success") return finish(new Error("Claude Code refused the request for its models."));
-      const models = parseClaudeModels(res.response?.models);
-      if (models.length) finish(undefined, models); else finish(new Error("This Claude Code version lists no models in its initialize answer."));
-    });
-    try {
-      if (child.stdin.destroyed || !child.stdin.writable) throw new Error("stdin closed");
-      child.stdin.write(JSON.stringify({ type: "control_request", request_id: "initialize", request: { subtype: "initialize" } }) + "\n");
-    } catch { finish(new Error("Claude Code could not receive the request for its models.")); }
+  return claudeControlSession({
+    configDir, binary: claudeBinary(), timeoutMs, acceptIds: ["initialize"],
+    errors: {
+      timeout: "Claude Code did not list its models in time.",
+      start: "Could not start Claude Code to list its models. Check that Claude Code is installed.",
+      exit: "Claude Code closed before listing its models.",
+      write: "Claude Code could not receive the request for its models.",
+      refused: "Claude Code refused the request for its models.",
+    },
+    onResponse(_id, response, { resolve, reject }) {
+      const models = parseClaudeModels(response?.models);
+      if (models.length) resolve(models);
+      else reject(new Error("This Claude Code version lists no models in its initialize answer."));
+    },
   });
 }
 

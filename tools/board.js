@@ -346,7 +346,16 @@ const opt = (argv, name) => {
 };
 const csvOpt = (v) => (v ?? "").split(",").map((s) => s.trim()).filter(Boolean);
 const jsonOpt = (argv, k) => { const f = opt(argv, k); return f ? readJson(f) : undefined; };
-const allOpt = (argv, k) => argv.flatMap((a, i) => a === k && argv[i + 1] ? [argv[i + 1]] : []);
+const allOpt = (argv, k) => {
+  const out = [], prefix = `${k}=`;
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === "--") break;
+    if (arg.startsWith(prefix)) out.push(arg.slice(prefix.length));
+    else if (arg === k) { if (i + 1 >= argv.length) throw new Error(`${k} requires a value.`); out.push(argv[++i]); }
+  }
+  return out;
+};
 const intOpt = (raw, msg, min = 1) => {
   if (raw === undefined) return undefined;
   const n = Number(raw);
@@ -542,10 +551,8 @@ const UI_VERBS = { focus: "open", rename: "rename", "generate-title": "generateT
 const ID_VERBS = new Set(["send", "stop", "start", "resume", "done", "cancel", "cancel-card", "adopt", "discard", "switch", "claim", "claim-tree", "request-takeover", "approve", "deny", "integrate", "readiness", "read", ...Object.keys(UI_VERBS)]);
 const COUNCIL_ACTIONS = new Set(["convene", "reconcile", "retry", "show"]);
 const READ_VERBS = new Set(["list", "show", "wait", "watch", "listen", "mcp", "events", "models", "accounts", "capabilities", "overview", "search", "index", "features", "chat"]);
-const WRITE_VERBS = new Set(["add", "new-task", "run-plan", "send", "receive", "stop", "start", "resume", "done", "cancel", "adopt", "rebind", "ready", "note", "plan", "discard", "switch", "finish", "screen", "type",
-  "claim", "claim-tree", "request-takeover", "transfer", "handoff", "turn-done", "submit", "integrate", "readiness", "council", "read", "approve", "deny",
-  "cancel-card", "focus", "rename", "generate-title", "write-handoff", "switch-account", "asana-task", "obsidian-note", "new-subtask", "mark-done", "reopen",
-  "create-pull-request", "merge", "discard-worktree", "delete-task", "pause-run", "resume-run", "stop-run", "archive-run"]);
+const WRITE_VERBS = new Set(["add", "new-task", "run-plan", "send", "receive", "stop", "start", "resume", "done", "cancel", "cancel-card", "adopt", "rebind", "ready", "note", "plan", "discard", "switch", "finish", "screen", "type",
+  "claim", "claim-tree", "request-takeover", "transfer", "handoff", "turn-done", "submit", "integrate", "readiness", "council", "read", "approve", "deny", ...Object.keys(UI_VERBS)]);
 const LOG_LEVELS = new Map([["debug", 0], ["info", 1], ["notice", 2], ["warning", 3], ["error", 4], ["critical", 5], ["alert", 6], ["emergency", 7]]);
 /**
  * F95: the verb `transfer` was `handoff` until 27 November 2026; both are accepted. The request says "transfer" to a host that lists it
@@ -574,7 +581,7 @@ const sessionOf = (env) => env.ENTOMATICAL_RUNTIME === "claude" ? env.CLAUDE_COD
 function priorityMail(dir, session) {
   if (!session) return;
   const mail = tryReadJson(path.join(dir, "priority.json"));
-  if (mail && mail.session === (typeof session === "function" ? session() : session) && typeof mail.key === "string" && typeof mail.hint === "string") return mail;
+  if (mail && mail.session === session && typeof mail.key === "string" && typeof mail.hint === "string") return mail;
 }
 const LISTEN_FRESH_MS = 10_000, LISTEN_BEAT_MS = 4_000, NOTICE_FILE = /^\d{15}-\d{4}\.txt$/;
 async function listen(repo, env, write, sleep, stop = () => false) {
@@ -677,14 +684,14 @@ async function request(repo, body, env, timeoutMs = 20_000, sleep, token, starte
     const pendingRoot = path.join(inbox, "pending-adds"), dir = pendingDir = path.join(pendingRoot, key);
     fs.mkdirSync(dir, { recursive: true });
     prunePendingAdds(pendingRoot, key);
-    pendingGen = fs.readdirSync(dir).reduce((n, f) => ACK_RE.test(f) ? Math.max(n, parseInt(f, 10) + 1) : n, 0);
+    pendingGen = fs.readdirSync(dir).reduce((n, f) => ACK_RE.test(f) ? Math.max(n, parseInt(f, 10) + 1) : NUM_RE.test(f) ? Math.max(n, parseInt(f, 10)) : n, 0);
     const slot = path.join(dir, String(pendingGen)), fresh = path.join(dir, nonce);
     pending = slot + ".ack";
     fs.writeFileSync(fresh, JSON.stringify({ nonce, at: req.at, protocol: req.protocol }), { flag: "wx", mode: 0o600 });
     try { fs.linkSync(fresh, slot); } catch (e) {
       if (e.code !== "EEXIST") throw e;
-      const prior = readJson(slot);
-      if (!NONCE_RE.test(prior.nonce) || !Number.isFinite(Date.parse(prior.at)))
+      const prior = tryReadJson(slot);
+      if (!prior || typeof prior !== "object" || typeof prior.nonce !== "string" || !NONCE_RE.test(prior.nonce) || !Number.isFinite(Date.parse(prior.at)))
         throw new Error("The unfinished add has an unreadable request record. Check board.js list --mine before retrying.");
       nonce = prior.nonce;
       const priorAtMs = Date.parse(prior.at);
@@ -1375,10 +1382,21 @@ function findDuplicateCards(tasks, draft, opts = {}) {
   }
   return hits.sort((a, b) => b.score - a.score).slice(0, 3);
 }
+function printWriteResult(io, result, verb) {
+  if (result.noAnswer) { io.write(`no answer yet: ${result.error}\n`); return 2; }
+  if (result.uncertain) { io.write(`uncertain: ${result.error ?? "whether the request took effect is uncertain"}\n`); return 2; }
+  if (result.error) { io.write(`refused: ${result.error}\n`); return 1; }
+  if (verb === "screen") { io.write(`${result.text ?? ""}\n-- ${result.live ? "live" : "ended"}, ${result.cols}x${result.rows}; the user last typed here: ${result.userInputAt ?? "never"}\n`); return 0; }
+  if (verb === "receive") { io.write(JSON.stringify(result.messages || [], null, 2) + "\n"); return 0; }
+  if (verb === "readiness") { io.write(JSON.stringify(result.readiness, null, 2) + "\n"); return 0; }
+  if (verb === "council") { io.write(JSON.stringify(result.council ?? result, null, 2) + "\n"); return 0; }
+  if (verb === "read") { io.write((result.text ?? JSON.stringify(result.packet ?? result, null, 2)) + "\n"); return 0; }
+  io.write(`${result.id ? result.id : "ok"}${result.note ? `  ${result.note}` : ""}\n`); return result.launchError ? 1 : 0;
+}
 async function main(argv, io = { cwd: process.cwd(), env: process.env, write: (s) => process.stdout.write(s), written: (s) => new Promise((done, fail) => process.stdout.write(s, (e) => (e ? fail(e) : done()))) }) {
   const verb = argv[0];
   if (verb === "reload-windows") return reloadWindows(io);
-  if (!verb || flag(argv, "--help") || !(READ_VERBS.has(verb) || WRITE_VERBS.has(verb) || OPERATOR_VERB_SET.has(verb))) {
+  if (!verb || flag(argv, "--help") || !(READ_VERBS.has(verb) || WRITE_VERBS.has(verb))) {
     io.write(fs.readFileSync(__filename, "utf8").split("\n").filter((l) => l.startsWith("//   ")).map((l) => l.slice(5)).join("\n") + "\n");
     return !verb || flag(argv, "--help") ? 0 : 1;
   }
@@ -1485,11 +1503,7 @@ async function main(argv, io = { cwd: process.cwd(), env: process.env, write: (s
         const token = operatorToken(argv, io.env, io.home);
         if (token) throw new Error(`From the user's terminal: ${OPERATOR_VERBS.filter((v) => v !== "handoff").join(", ")}. chat post needs a card's session (ENTOMATICAL_TASK).`);
         const result = await submitRequest(repo, { op: "chat-post", text: text.trim(), ...(targets.length ? { targets } : {}), ...(priority ? { priority: true } : {}) }, io.env, io.timeoutMs);
-        if (result.noAnswer) { io.write(`no answer yet: ${result.error}\n`); return 2; }
-        if (result.uncertain) { io.write(`uncertain: ${result.error ?? "whether the request took effect is uncertain"}\n`); return 2; }
-        if (result.error) { io.write(`refused: ${result.error}\n`); return 1; }
-        io.write(`${result.id ? result.id : "ok"}${result.note ? `  ${result.note}` : ""}\n`);
-        return 0;
+        return printWriteResult(io, result);
       }
       throw new Error("chat needs `read` or `post`.");
     }
@@ -1504,15 +1518,7 @@ async function main(argv, io = { cwd: process.cwd(), env: process.env, write: (s
         for (const h of dupHits) errOut(`Warning: overlaps active card ${h.id} ("${h.title}", ${h.status}) on ${h.reasons.join("; ")}.\n`);
       }
       if (verb === "add" && flag(argv, "--json")) { io.write(JSON.stringify(result) + "\n"); return result.noAnswer || result.uncertain ? 2 : result.error || result.launchError ? 1 : 0; }
-      if (result.noAnswer) { io.write(`no answer yet: ${result.error}\n`); return 2; }
-      if (result.uncertain) { io.write(`uncertain: ${result.error ?? "whether the request took effect is uncertain"}\n`); return 2; }
-      if (result.error) { io.write(`refused: ${result.error}\n`); return 1; }
-      if (verb === "screen") { io.write(`${result.text ?? ""}\n-- ${result.live ? "live" : "ended"}, ${result.cols}x${result.rows}; the user last typed here: ${result.userInputAt ?? "never"}\n`); return 0; }
-      if (verb === "receive") { io.write(JSON.stringify(result.messages || [], null, 2) + "\n"); return 0; }
-      if (verb === "readiness") { io.write(JSON.stringify(result.readiness, null, 2) + "\n"); return 0; }
-      if (verb === "council") { io.write(JSON.stringify(result.council ?? result, null, 2) + "\n"); return 0; }
-      if (verb === "read") { io.write((result.text ?? JSON.stringify(result.packet ?? result, null, 2)) + "\n"); return 0; }
-      io.write(`${result.id ? result.id : "ok"}${result.note ? `  ${result.note}` : ""}\n`); return result.launchError ? 1 : 0;
+      return printWriteResult(io, result, verb);
     }
   }
 }

@@ -151,15 +151,17 @@ function pullComposer(xDir, yDir, cursor) {
   return (composer, from) => {
     const scale = uiScale(), rect = composer.getBoundingClientRect(), startW = rect.width / scale, startH = rect.height / scale;
     const centered = composer.classList.contains("modal"), css = getComputedStyle(composer), mult = centered ? 2 : 1;
-    const maxW = Math.max(260, boardRoot.clientWidth - (centered ? 24 : 2 * (parseFloat(css.left) || 10)));
-    const maxH = Math.max(180, boardRoot.clientHeight - (centered ? 48 : 2 * (parseFloat(css.top) || 10)));
+    const padX = centered ? 2 * (parseFloat(css.getPropertyValue("--modal-gap")) || 12) : 2 * (parseFloat(css.left) || 10);
+    const padY = centered ? 48 : (parseFloat(css.top) || 10) + 36;
+    const maxW = Math.max(140, boardRoot.clientWidth - padX), maxH = Math.max(140, boardRoot.clientHeight - padY);
+    const minW = Math.min(260, maxW), minH = Math.min(180, maxH);
     let w = startW, h = startH;
     if (yDir) composer.classList.add("sized-h");
     return {
       cursor,
       move: (e) => {
-        if (xDir) { w = Math.round(between(startW + xDir * mult * (e.clientX - from.x) / scale, 260, maxW)); composer.style.width = `${w}px`; }
-        if (yDir) { h = Math.round(between(startH + yDir * (e.clientY - from.y) / scale, 180, maxH)); composer.style.height = `${h}px`; }
+        if (xDir) { w = Math.round(between(startW + xDir * mult * (e.clientX - from.x) / scale, minW, maxW)); composer.style.width = `${w}px`; }
+        if (yDir) { h = Math.round(between(startH + yDir * (e.clientY - from.y) / scale, minH, maxH)); composer.style.height = `${h}px`; }
         if (composer.classList.contains("sized-h")) fitComposerPrompt(composer); else if (xDir) grow(promptBox);
       },
       end: (done) => { if (!done) { render(); return; } const next = {}; if (xDir) next.w = w; if (yDir) next.h = h; saveLayout({ composer: next }); },

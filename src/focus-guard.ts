@@ -26,7 +26,7 @@ export class FocusGuard {
   constructor(private readonly editorTypingGraceMs = 2500) {}
 
   isProtected(): boolean {
-    if (this.dictating || Date.now() < this.editorTypingUntil) return true;
+    if (this.dictating || performance.now() < this.editorTypingUntil) return true;
     for (const w of this.webviews.values()) {
       if (w.dictating || (w.visible && (w.composeOpen || w.typing || w.promptFocused))) return true;
     }
@@ -48,11 +48,20 @@ export class FocusGuard {
     this.sync();
   }
 
-  noteEditorTyping(): void {
-    this.editorTypingUntil = Date.now() + this.editorTypingGraceMs;
+  private armEditorTimer(delayMs: number): void {
     if (this.editorTimer) clearTimeout(this.editorTimer);
-    this.editorTimer = setTimeout(() => { this.editorTimer = undefined; this.sync(); }, this.editorTypingGraceMs + 25);
+    this.editorTimer = setTimeout(() => {
+      this.editorTimer = undefined;
+      const remaining = this.editorTypingUntil - performance.now();
+      if (remaining > 0) { this.armEditorTimer(Math.ceil(remaining) + 10); return; }
+      this.sync();
+    }, delayMs);
     this.editorTimer.unref?.();
+  }
+
+  noteEditorTyping(): void {
+    this.editorTypingUntil = performance.now() + this.editorTypingGraceMs;
+    this.armEditorTimer(this.editorTypingGraceMs + 25);
     this.sync();
   }
 
@@ -65,8 +74,6 @@ export class FocusGuard {
     this.deferred.set(key, action);
     return false;
   }
-
-  cancelDeferred(key: string): void { this.deferred.delete(key); }
 
   waitUntilUnprotected(signal?: AbortSignal): Promise<void> {
     if (!this.isProtected() || signal?.aborted) return Promise.resolve();

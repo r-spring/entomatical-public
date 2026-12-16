@@ -304,7 +304,9 @@ export class CardTerminals {
   private finalizeEntryExit(entry: Entry, retired: boolean, exitCode?: number) {
     // Reset ANSI mouse-tracking (X10/button/any/SGR) and bracketed paste so killed TUIs never leave xterm selection broken.
     if (!retired && this.entries.get(entry.state.id) === entry) {
-      entry.pendingData += "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l";
+      const reset = "\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l";
+      entry.output.push(reset);
+      entry.pendingData += reset;
       this.flushData(entry);
     }
     entry.state.state = "exited";
@@ -425,7 +427,7 @@ export class CardTerminals {
       entry.waitTimer = undefined;
       if (this.entries.get(entry.state.id) !== entry || entry.state.state !== "running" || entry.waitBlock !== block || !this.owned(entry.state.id)) return;
       const { lines, visible } = this.screenAndVisible(entry), text = lines.replace(/\s+/g, " "), lower = text.toLowerCase(), autoTrust = this.autoTrustFolder();
-      if (this.waitingBlock(entry, lines, visible) !== block || AUTO_ANSWERS.some(([key, needle, pattern]) => (autoTrust || !FOLDER_TRUST_KEYS.has(key)) && lower.includes(needle) && pattern.test(text))) return;
+      if (this.waitingBlock(entry, lines, visible) !== block || this.autoAnswerRows(text, lower, autoTrust, undefined).some(([, shown]) => shown)) return;
       (entry.waited ??= new Set()).add(block);
       for (const listener of this.waitingListeners) listener({ id: entry.state.id, lines: block });
     }, WAITING_MS);
@@ -446,10 +448,7 @@ export class CardTerminals {
       const { lines, visible } = this.screenAndVisible(entry), text = lines.replace(/\s+/g, " "), lower = text.toLowerCase();
       const autoTrust = this.autoTrustFolder(), withinAutoWindow = this.isUnattended(entry.state.id) || Date.now() - entry.started < AUTO_ANSWER_MS;
       const grokCut = grokTrustWaiting(visible);
-      const willAutoAnswer = withinAutoWindow && (
-        (autoTrust && grokCut !== undefined && !entry.answered?.has("grok-trust-cut"))
-        || AUTO_ANSWERS.some(([key, needle, pattern]) => (autoTrust || !FOLDER_TRUST_KEYS.has(key)) && !entry.answered?.has(key) && lower.includes(needle) && pattern.test(text))
-      );
+      const willAutoAnswer = withinAutoWindow && this.autoAnswerRows(text, lower, autoTrust, grokCut).some(([key, shown]) => shown && !entry.answered?.has(key));
       const block = willAutoAnswer ? undefined : this.waitingBlock(entry, lines, visible, grokCut);
       if (block && block !== entry.promptWaiting) {
         entry.promptWaiting = block;
@@ -472,11 +471,9 @@ export class CardTerminals {
   }
 
   write(id: string, data: string, generation?: string) {
-    this.check(id);
-    const entry = this.entries.get(id);
-    if (!entry || !entry.process || entry.state.state !== "running" || (generation !== undefined && entry.state.generation !== generation)) throw new Error("That terminal has ended or been replaced.");
+    const entry = this.running(id, generation, generation !== undefined);
     if (typeof data !== "string" || data.length > INPUT_LIMIT) throw new Error("Terminal input is too large.");
-    entry.process.write(data);
+    entry.process!.write(data);
     entry.writtenAt = Date.now();
   }
 
@@ -505,10 +502,10 @@ export class CardTerminals {
     entry.state.cols = cols; entry.state.rows = rows;
   }
 
-  private running(id: string, generation: string) {
+  private running(id: string, generation?: string, checkGen = true) {
     this.check(id);
     const entry = this.entries.get(id);
-    if (!entry || !entry.process || entry.state.state !== "running" || entry.state.generation !== generation) throw new Error("That terminal has ended or been replaced.");
+    if (!entry || !entry.process || entry.state.state !== "running" || (checkGen && entry.state.generation !== generation)) throw new Error("That terminal has ended or been replaced.");
     return entry;
   }
 

@@ -19,13 +19,17 @@ body {
   --queued: var(--status-queued); --done: var(--status-done); --err: var(--vscode-errorForeground);
   --meter-ok: var(--vscode-charts-green, #3fa95a); --meter-warn: var(--vscode-charts-yellow, #cca700);
   --meter-hot: var(--vscode-errorForeground, #f14c4c); --bypass: #ff7f8a;
+  --tree-0: #4ec9b0; --tree-1: #7b9cf5; --tree-2: #c084fc; --tree-3: #dcb252; --tree-4: #e57da8; --tree-5: #6cc48c;
   --font-ui: var(--vscode-font-family); --font-mono: var(--vscode-editor-font-family);
 }
 body.vscode-light {
   --needs: color-mix(in srgb, var(--vscode-charts-orange, #d18616) 65%, var(--strong));
   --meter-ok: #1a7f37; --meter-warn: #9a6700; --meter-hot: var(--vscode-errorForeground, #cf222e); --bypass: #c4314b;
+  --tree-0: #0f7b6c; --tree-1: #3657c8; --tree-2: #7c3aed; --tree-3: #9a6700; --tree-4: #b8326a; --tree-5: #1f7a4c;
 }
-.vs[data-mode="narrow"] { --bg: var(--side); --card: var(--card-side); --pad: 8px; }
+.vs { --col-gap: 6px; --tree-step: 18px; --tree-x: 8px; --tree-w: 2px; --tree-y: 19px; --row-pad-l: 10px; --tree-row-y: 16px; --tree-stem-top: 24px; --td-x: 8px;
+  --tree-line: color-mix(in srgb, var(--tree-c, var(--fg)) 72%, transparent); }
+.vs[data-mode="narrow"] { --bg: var(--side); --card: var(--card-side); --pad: 8px; --tree-step: 15px; --tree-x: 7px; }
 .vs[data-mode="wide"] { --bg: var(--editor); --card: var(--card-ed); --pad: 10px; }
 body:is(.vscode-high-contrast, .vscode-high-contrast-light) {
   --hair: var(--vscode-contrastBorder); --hair2: var(--vscode-contrastBorder);
@@ -57,8 +61,6 @@ body.page-hidden .vs .spin { animation-play-state: paused; }
 .vs .b.b-ghost:enabled:hover { background: var(--sec); }
 .vs .b.b-danger { background: none; border-color: color-mix(in srgb, var(--err) 55%, transparent); color: var(--err); }
 .vs .b.b-danger:enabled:hover { background: color-mix(in srgb, var(--err) 12%, transparent); }
-.vs .b.b-warn { background: none; border-color: color-mix(in srgb, var(--needs) 55%, transparent); color: var(--needs); }
-.vs .b.b-warn:enabled:hover { background: color-mix(in srgb, var(--needs) 12%, transparent); }
 .vs .b.b-ico { width: 24px; padding: 0; }
 .vs .b:disabled { opacity: .5; cursor: default; }
 
@@ -92,6 +94,14 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .task-btn.task-b
 .vs [data-provider="codex"] { --p: var(--codex-color); }
 .vs [data-provider="grok"] { --p: var(--grok-color); }
 .vs [data-provider="antigravity"] { --p: var(--antigravity-color); }
+.vs [data-tree-tone="0"] { --tree-c: var(--tree-0); }
+.vs [data-tree-tone="1"] { --tree-c: var(--tree-1); }
+.vs [data-tree-tone="2"] { --tree-c: var(--tree-2); }
+.vs [data-tree-tone="3"] { --tree-c: var(--tree-3); }
+.vs [data-tree-tone="4"] { --tree-c: var(--tree-4); }
+.vs [data-tree-tone="5"] { --tree-c: var(--tree-5); }
+.vs [data-tree-tone] { --tree-line: color-mix(in srgb, var(--tree-c) 68%, transparent); }
+.vs .tree-hi { --tree-line: var(--tree-c, var(--focus)); }
 .vs .lv-ok { --c: var(--meter-ok); }
 .vs .lv-warm { --c: var(--meter-warn); }
 .vs .lv-hot { --c: var(--meter-hot); }
@@ -213,16 +223,42 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .task-btn.task-b
 .vs[data-mode="narrow"] .srow .tt { -webkit-line-clamp: 2; }
 .vs .row-s { display: flex; gap: 6px; align-items: center; }
 .vs .row-s > .ln { flex: 1; }
-.vs .srow.kid { padding-left: 32px; }
+.vs .tree-g { position: absolute; pointer-events: none; z-index: 0; }
+.vs .tree-g > .tg-v { position: absolute; left: calc(var(--lvl, 0) * var(--tree-step) + var(--tree-x)); top: 0; bottom: 0; width: var(--tree-w); background: var(--tree-line); transition: background-color .14s ease; }
+.vs .tree-g > .tg-b { position: absolute; left: calc(var(--lvl, 0) * var(--tree-step) + var(--tree-x)); right: 0; top: 0; box-sizing: border-box;
+  border-left: var(--tree-w) solid var(--tree-line); border-bottom: var(--tree-w) solid var(--tree-line); border-bottom-left-radius: 7px; transition: border-color .14s ease; }
+.vs .tree-of { display: inline-flex; align-items: center; gap: 4px; align-self: flex-start; max-width: 100%; min-height: 18px;
+  margin: 0; padding: 1px 6px 1px 4px; border: 1px solid color-mix(in srgb, var(--tree-c, var(--hair2)) 38%, transparent); border-radius: 4px;
+  background: color-mix(in srgb, var(--tree-c, var(--fg)) 10%, transparent); color: var(--tree-c, var(--muted));
+  cursor: pointer; font: inherit; font-size: 11px; font-weight: 500; line-height: 15px; text-align: left; }
+.vs .tree-of:hover { background: color-mix(in srgb, var(--tree-c, var(--fg)) 18%, transparent); border-color: color-mix(in srgb, var(--tree-c, var(--hair2)) 68%, transparent); }
+.vs .tree-of > .ic { width: 12px; height: 12px; stroke-width: 1.6; flex: none; }
+.vs .tree-of-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--fg); }
+.vs .tree-of:hover .tree-of-name { color: var(--strong); text-decoration: underline; text-underline-offset: 2px; }
+.vs .tree-tag { display: inline-flex; align-items: center; gap: 4px; min-height: 20px; max-width: 100%; box-sizing: border-box; padding: 0 6px 0 4px;
+  border: 1px solid color-mix(in srgb, var(--tree-c, var(--hair2)) 45%, transparent); border-radius: 4px;
+  background: color-mix(in srgb, var(--tree-c, var(--fg)) 12%, transparent); color: var(--tree-c, var(--muted));
+  font-size: 11px; font-weight: 600; line-height: 16px; white-space: nowrap; flex: none; }
+.vs .tree-tag > .ic { width: 12px; height: 12px; stroke-width: 1.6; flex: none; }
+.vs .tree-tag > span { color: var(--fg); }
+.vs .tree-hi .tree-tag { border-color: var(--tree-c, var(--focus)); background: color-mix(in srgb, var(--tree-c, var(--fg)) 20%, transparent); }
+.vs .tile.tree-hi:not(.on) { border-color: color-mix(in srgb, var(--tree-c, var(--focus)) 62%, var(--hair2)); border-left-color: var(--c); }
+.vs .srow.tree-hi:not(.on) { box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--tree-c, var(--focus)) 45%, transparent); }
+.vs .srow .tree-tag { min-height: 16px; padding: 0 5px 0 3px; font-size: 10.5px; line-height: 14px; }
+.vs .srow .tree-of { margin-bottom: 1px; }
+.vs .srow.kid { padding-left: calc(var(--row-pad-l) + var(--tree-depth, 1) * var(--tree-step)); }
 .vs .srow.kid .tt { font-weight: 500; }
-.vs .rows { background: var(--card); border: 1px solid var(--hair); border-radius: 6px; overflow: hidden; }
+.vs .srow.kid > .tree-g { left: var(--row-pad-l); top: -1px; bottom: 0; width: calc(var(--tree-depth, 1) * var(--tree-step)); }
+.vs .srow.kid > .tree-g > .tg-b { right: 4px; height: var(--tree-row-y); }
+.vs .srow.tree-has-kids::after { content: ""; position: absolute; left: calc(var(--row-pad-l) + var(--tree-depth, 0) * var(--tree-step) + var(--tree-x));
+  top: var(--tree-stem-top); bottom: 0; width: var(--tree-w); background: var(--tree-line); pointer-events: none; transition: background-color .14s ease; }
+.vs .rows { --row-pad-l: 8px; background: var(--card); border: 1px solid var(--hair); border-radius: 6px; overflow: hidden; }
 .vs .rows > .srow { padding: 6px 8px; }
 .vs .rows > .srow + .srow { border-top: 1px solid var(--hair); }
-.vs .rows > .srow.kid { padding-left: 30px; }
+.vs .rows > .srow.kid { padding-left: calc(var(--row-pad-l) + var(--tree-depth, 1) * var(--tree-step)); }
 
 body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs :is(.b-pri, .b-sec) { border-color: var(--vscode-contrastBorder); }
 body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .b-danger { border-color: var(--err); }
-body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .b-warn { border-color: var(--needs); }
 body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .chip.bypass { background: transparent; }
 body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .chip:is(.warn, .err) { border-color: currentColor; }
 body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .pill { background: none; border: 1px solid var(--c); }
@@ -238,6 +274,12 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .ak-dot { backgr
 body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs :is(.b, .fc, .grp-btn, .k-open, .newbar, .agent-key, .usage-btn, .rail, .dock-set):enabled:hover,
 body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs :is(.tile, .srow):hover { outline: 1px dashed var(--vscode-contrastActiveBorder); outline-offset: -1px; }
 body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs :is(.tile, .srow).on { outline: 1px solid var(--vscode-contrastActiveBorder); outline-offset: -1px; }
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs { --tree-line: var(--vscode-contrastBorder); }
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs [data-tree-tone] { --tree-c: var(--vscode-contrastBorder); --tree-line: var(--vscode-contrastBorder); }
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .tree-hi { --tree-line: var(--vscode-contrastActiveBorder); }
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs :is(.tree-of, .tree-tag) { background: transparent; border-color: var(--vscode-contrastBorder); color: var(--fg); }
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs .tree-hi :is(.tree-of, .tree-tag) { border-color: var(--vscode-contrastActiveBorder); }
+body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs :is(.tile, .srow).tree-hi:not(.on) { box-shadow: none; outline: 1px dashed var(--vscode-contrastActiveBorder); outline-offset: -1px; }
 
 .vs .pin-mark { display: inline-flex; align-items: center; color: var(--muted); flex: none; }
 .vs .pin-mark .ic { width: 13px; height: 13px; }

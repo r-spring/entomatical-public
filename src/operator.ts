@@ -10,9 +10,7 @@ import * as os from "os";
 import * as path from "path";
 import { withLock } from "./jobs";
 import { programPath } from "./program";
-
-const WAIT_BUF = new Int32Array(new SharedArrayBuffer(4));
-let tokenTmpSeq = 0;
+import { writeFileAtomic } from "./sessions";
 
 export const OPERATOR_TOKEN_FILE = () => path.join(os.homedir(), ".entomatical", "operator-token");
 /** What the operator may do from a terminal: what the card's own buttons do, plus answering a takeover request. Never Discard or Finish. */
@@ -74,19 +72,8 @@ export function ensureOperatorToken(file = OPERATOR_TOKEN_FILE()): void {
     try { raw = fs.readFileSync(file, "utf8"); }
     catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") try { writeNew(); } catch (we) { if ((we as NodeJS.ErrnoException).code !== "EEXIST") throw we; } return; }
     if (/^[0-9a-f]{64}$/.test(raw.trim())) { hardenTokenPermissions(file); return; }
-    const tmp = `${file}.${process.pid}.${++tokenTmpSeq}.tmp`;
-    let renamed = false;
-    try {
-      fs.writeFileSync(tmp, token, { mode: 0o600 });
-      for (let attempt = 1; ; attempt++) {
-        try { fs.renameSync(tmp, file); renamed = true; break; } catch (re) {
-          const code = (re as NodeJS.ErrnoException).code;
-          if (attempt >= 4 || (code !== "EPERM" && code !== "EBUSY" && code !== "EACCES")) throw re;
-          Atomics.wait(WAIT_BUF, 0, 0, 50 * attempt);
-        }
-      }
-      hardenTokenPermissions(file, true);
-    } finally { if (!renamed) try { fs.rmSync(tmp, { force: true }); } catch {} }
+    writeFileAtomic(file, token, false, 0o600);
+    hardenTokenPermissions(file, true);
   });
 }
 export function readOperatorToken(file = OPERATOR_TOKEN_FILE()): string | undefined {

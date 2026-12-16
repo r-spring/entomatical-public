@@ -1,4 +1,5 @@
 // Entomatical board, shared agent chat board drawer with parent-only priority injection.
+const CB_TEXT_CAP = 8000, CB_MAX_TARGETS = 10;
 let cbExtraTargets = [], cbLastListSig = "", cbLastOpen = false, cbLastParentSig = "";
 
 function cbParentCards() {
@@ -37,7 +38,7 @@ const cbExtraWrap = el("div", { className: "cb-extra", hidden: true });
 const cbPriorityBox = el("input", { type: "checkbox" });
 const cbPriorityLabel = el("label", { className: "cb-pri-toggle" }, cbPriorityBox, el("span", { textContent: "Priority (inject)" }));
 const cbHint = el("div", { className: "cb-hint", hidden: true });
-const cbInput = el("textarea", { className: "cb-input", rows: 2, placeholder: "Leave a message for agents..." });
+const cbInput = el("textarea", { className: "cb-input", rows: 2, maxLength: CB_TEXT_CAP, placeholder: "Leave a message for agents..." });
 const cbSendBtn = button("Send", () => cbSubmit(), "", "b-pri", "send");
 const cbForm = el("form", {
   className: "cb-form",
@@ -82,9 +83,13 @@ function cbSyncFormState() {
     else cbTargetSelect.value = parents[0]?.id || "";
   }
   const primary = cbTargetSelect.value;
-  if (primary) cbExtraTargets = cbExtraTargets.filter((id) => id !== primary);
+  if (primary) {
+    cbExtraTargets = cbExtraTargets.filter((id) => id !== primary);
+    if (cbExtraTargets.length >= CB_MAX_TARGETS) cbExtraTargets = cbExtraTargets.slice(0, CB_MAX_TARGETS - 1);
+  }
   const remaining = parents.filter((t) => t.id !== primary && !cbExtraTargets.includes(t.id));
-  const showExtra = !!primary && (cbExtraTargets.length > 0 || remaining.length > 0);
+  const canAddMore = cbSelectedTargets().length < CB_MAX_TARGETS;
+  const showExtra = !!primary && (cbExtraTargets.length > 0 || (remaining.length > 0 && canAddMore));
   cbExtraWrap.hidden = !showExtra;
   if (showExtra) {
     const byId = new Map(parents.map((t) => [t.id, t.title]));
@@ -94,8 +99,8 @@ function cbSyncFormState() {
         type: "button", className: "cb-chip-x", ariaLabel: `Remove ${byId.get(id) || id}`, textContent: "×",
         onclick: () => { cbExtraTargets = cbExtraTargets.filter((x) => x !== id); cbSyncFormState(); },
       })));
-    cbAddSelect.hidden = !remaining.length;
-    if (remaining.length) {
+    cbAddSelect.hidden = !remaining.length || !canAddMore;
+    if (remaining.length && canAddMore) {
       cbAddSelect.replaceChildren(
         el("option", { value: "", textContent: "+ Add target" }),
         ...remaining.map((t) => el("option", { value: t.id, textContent: t.title })),
@@ -104,16 +109,18 @@ function cbSyncFormState() {
     }
     cbExtraWrap.replaceChildren(...chips, cbAddSelect);
   }
+  const trimmedLen = cbInput.value.trim().length, tooLong = trimmedLen > CB_TEXT_CAP;
   const priMissing = cbPriorityBox.checked && !cbSelectedTargets().length;
-  cbHint.hidden = !priMissing;
-  setText(cbHint, priMissing ? (parents.length ? "Choose a parent card for a priority message." : "No open parent cards available for priority injection.") : "");
-  cbSendBtn.disabled = priMissing || !cbInput.value.trim();
+  cbHint.hidden = !priMissing && !tooLong;
+  setText(cbHint, priMissing ? (parents.length ? "Choose a parent card for a priority message." : "No open parent cards available for priority injection.")
+    : tooLong ? `Message exceeds the ${CB_TEXT_CAP}-character limit.` : "");
+  cbSendBtn.disabled = priMissing || tooLong || !trimmedLen;
 }
 
 cbTargetSelect.addEventListener("change", () => cbSyncFormState());
 cbAddSelect.addEventListener("change", () => {
   const id = cbAddSelect.value;
-  if (id && !cbExtraTargets.includes(id)) cbExtraTargets.push(id);
+  if (id && !cbExtraTargets.includes(id) && cbSelectedTargets().length < CB_MAX_TARGETS) cbExtraTargets.push(id);
   cbAddSelect.value = "";
   cbSyncFormState();
 });
@@ -127,7 +134,7 @@ cbPriorityBox.addEventListener("change", () => {
 });
 cbInput.addEventListener("input", () => cbSyncFormState());
 cbInput.addEventListener("keydown", (e) => {
-  if (e.key === "Enter" && !e.shiftKey) {
+  if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
     e.preventDefault();
     cbSubmit();
   }
@@ -137,12 +144,31 @@ function cbSubmit() {
   const text = cbInput.value.trim();
   const targets = cbSelectedTargets();
   const priority = cbPriorityBox.checked;
-  if (!text || (priority && !targets.length)) return;
+  if (!text || text.length > CB_TEXT_CAP || targets.length > CB_MAX_TARGETS || (priority && !targets.length)) return;
   send("chatPost", { text, targets, priority });
   cbInput.value = "";
   cbExtraTargets = [];
   cbSyncFormState();
   cbInput.focus();
+}
+function cbRestoreFailed(m) {
+  if (!m || cbInput.value.trim()) return;
+  if (typeof m.text === "string") cbInput.value = m.text;
+  cbPriorityBox.checked = !!m.priority;
+  const targets = Array.isArray(m.targets) ? m.targets.filter((x) => typeof x === "string" && x) : [];
+  cbLastParentSig = "";
+  cbSyncFormState();
+  if (targets.length) {
+    const parents = new Set(cbParentCards().map((t) => t.id));
+    const valid = targets.filter((id) => parents.has(id)).slice(0, CB_MAX_TARGETS);
+    if (valid.length) { cbTargetSelect.value = valid[0]; cbExtraTargets = valid.slice(1); }
+    else cbExtraTargets = [];
+  } else if (!m.priority) {
+    cbTargetSelect.value = "";
+    cbExtraTargets = [];
+  }
+  cbSyncFormState();
+  if (boardUi.chatOpen && !cbDrawer.hidden) cbInput.focus();
 }
 
 function cbOpenCardLink(id) {

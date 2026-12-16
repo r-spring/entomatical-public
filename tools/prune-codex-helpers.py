@@ -273,7 +273,7 @@ def console_host(p):
 
 def same_executable(path, exe):
     try: return bool(path) and os.path.samefile(path, exe)
-    except FileNotFoundError: return False
+    except OSError: return False
 
 def codex_server(parent, cli):
     exe = parent.exe()
@@ -387,8 +387,8 @@ def main():
     codex = shutil.which("codex.exe" if os.name == "nt" else "codex")
     if not codex: raise RuntimeError("Codex is unavailable for identifying its configured helpers.")
     result = subprocess.run([codex, "mcp", "list", "--json"], cwd=a.home, capture_output=True, env={**os.environ, "CODEX_HOME": str(a.home)}, timeout=15, check=True)
-    servers = [(s["name"], t["command"], t.get("args", [])) for s in json.loads(result.stdout)
-               if (t := s.get("transport", {})).get("type") == "stdio" and not t.get("cwd") and s.get("enabled", True)]
+    servers = [(s["name"], t["command"], t.get("args") or []) for s in json.loads(result.stdout)
+               if (t := s.get("transport") or {}).get("type") == "stdio" and not t.get("cwd") and s.get("enabled", True)]
     groups = owned_groups(folder, servers)
     if not groups: return
     db = sqlite3.connect((a.home / "state_5.sqlite").resolve().as_uri() + "?mode=ro", uri=True)

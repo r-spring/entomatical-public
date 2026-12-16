@@ -44,18 +44,21 @@ const { waitMs, readStdin, readJsonSafe, parseJsonSafe, writeAtomic } = (() => {
     const parseJsonSafe = (text, fallback = {}, allowArray = false) => {
       try { const v = JSON.parse(text); return v && typeof v === "object" && (allowArray || !Array.isArray(v)) ? v : fallback; } catch { return fallback; }
     };
+    const retryFile = (fn) => {
+      for (let a = 1; ; a++) {
+        try { return fn(); }
+        catch (e) { if (a >= 5 || (e.code !== "EPERM" && e.code !== "EBUSY" && e.code !== "EACCES")) throw e; waitMs(25 * a); }
+      }
+    };
     const readJsonSafe = (file, fallback = undefined) => {
-      try { const v = JSON.parse(fs.readFileSync(file, "utf8")); return v && typeof v === "object" ? v : fallback; } catch { return fallback; }
+      try { const v = JSON.parse(retryFile(() => fs.readFileSync(file, "utf8"))); return v && typeof v === "object" ? v : fallback; } catch { return fallback; }
     };
     const writeAtomic = (file, text, dir) => {
       const tmp = `${file}.${process.pid}.${++seq}.tmp`;
       let renamed = false;
       try {
         try { fs.writeFileSync(tmp, text); } catch (e) { if (!dir || e.code !== "ENOENT") throw e; fs.mkdirSync(dir, { recursive: true }); fs.writeFileSync(tmp, text); }
-        for (let a = 1; ; a++) {
-          try { fs.renameSync(tmp, file); renamed = true; break; }
-          catch (e) { if (a >= 5 || (e.code !== "EPERM" && e.code !== "EBUSY" && e.code !== "EACCES")) throw e; waitMs(25 * a); }
-        }
+        retryFile(() => { fs.renameSync(tmp, file); renamed = true; });
       } finally { if (!renamed) try { fs.rmSync(tmp, { force: true }); } catch {} }
     };
     return { waitMs, readStdin, readJsonSafe, parseJsonSafe, writeAtomic };
@@ -163,8 +166,23 @@ const notifiedAgent = (prompt) => {
  * question mark once trailing whitespace and closing markdown are ignored, or when its last 600 characters hold an option list (two
  * numbered or lettered lines at least) together with a question. A "?" inside code, or a question mid-text in a statement, is not one.
  */
+const CARD_MARKER_LINE_RE = /^(?:\*\*|__)?\[CARD:(READY|NEEDS_YOU|BLOCKED)\](?:\*\*|__)?$/i;
+const EXAMPLE_LEAD_RE = /^(?:example|sample|quote|draft)(?:\s+\w+)?\s*:/i;
 function asks(text) {
   if (typeof text !== "string") return false;
+  const raw = text.replace(/<oai-mem-citation>[\s\S]*?<\/oai-mem-citation>/gi, "").trimEnd();
+  if (raw) {
+    const rawLines = raw.split(/\r?\n/);
+    let end = rawLines.length - 1;
+    while (end >= 0 && !rawLines[end].trim()) end--;
+    if (end >= 0) {
+      const lastLine = rawLines[end].trim();
+      let prev = end - 1;
+      while (prev >= 0 && !rawLines[prev].trim()) prev--;
+      const m = !(prev >= 0 && EXAMPLE_LEAD_RE.test(rawLines[prev].trim())) ? CARD_MARKER_LINE_RE.exec(lastLine) : null;
+      if (m) return m[1].toUpperCase() !== "READY";
+    }
+  }
   // Fenced blocks go first, an unclosed last one too: a regex or a ternary ending in "?" is not a question to the user.
   const prose = text.replace(/(^|\n)[ \t]*(```|~~~)[\s\S]*?(\n[ \t]*\2[^\n]*|$)/g, "$1");
   // O(N) backward scan avoids backtracking on long trailing punctuation/whitespace runs.
@@ -216,6 +234,7 @@ const boardControl = (id, home = getOs().homedir(), codex = false) => {
     `- Subcards: ${cli} add --title "..." --prompt "..." (or --prompt-file F) [--runtime claude|codex|grok|antigravity] [--model M] [--effort E] [--account A] [--permission P] opens a subtask card under yours, with its own worktree and session; it may open its own subtasks. Only you and the cards above you control your subtasks.${codex ? "" : " Claude's Agent tool works too: the board tracks that agent automatically."}`,
     `- What the user does on the board, you may do when told: ${cli} new-task (the Add task form: same options, plus --handoff F, --attach a,b, --plan-first; no --title and the board names it) makes a card that stands on its own, as one the user made: you do not control it. ${cli} run-plan <plan.json> is Run a plan…: prepare it as ${cli} help says, and run it with --preview first. Run or approve a plan only on the user's own word: a Meta Lord answer is not it, and the board refuses.`,
     `- Neither gets wider permission than yours, and the caps in Settings (entomatical.orchestrator.caps) hold. For a plan the user approves once, use ${cli} plan.`,
+    `- Completion marker (ordinary standalone cards): when all requested work is done with no remaining work or user decision, end your final reply with [CARD:READY] on its own last line (never emit [CARD:READY] while still offering more work like "Want me to X?"). If blocked or waiting on a user decision, end with [CARD:NEEDS_YOU] on its own last line.`,
     `"refused: ..." means the board said no and why. Finish, Merge, Delete task, Discard worktree, Stop run and Archive run ask the user to confirm, as the buttons do. A card's holder is told what you did. Do not act on other cards unless you were told to.`].join("\n");
 };
 const MAX_LESSONS = 12_000;

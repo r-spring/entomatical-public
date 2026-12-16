@@ -65,9 +65,10 @@ const WRITERS = new Set(["rm", "mv", "mkdir", "tee", "touch", "truncate"]);
 
 /** The git verb of a segment's words: the first word after "git" that is not an option, skipping the value of -C and -c. */
 function gitVerb(words) {
-  if (!GIT_BIN_RE.test(words[0] ?? "")) return undefined;
+  if (!GIT_BIN_RE.test(cmdBaseName(words[0] ?? ""))) return undefined;
   for (let i = 1; i < words.length; i++) {
-    if (words[i] === "-C" || words[i] === "-c") {
+    const tok = stripOuterQuotes(words[i]);
+    if (tok === "-C" || tok === "-c") {
       const w = words[++i] ?? "";
       const dq = w.indexOf('"'), sq = w.indexOf("'");
       const quote = dq >= 0 && (sq < 0 || dq < sq) ? '"' : sq >= 0 ? "'" : undefined;
@@ -76,7 +77,7 @@ function gitVerb(words) {
         const close = words.findIndex((t, j) => j > i && t.includes(quote));
         i = close < 0 ? words.length : close;
       }
-    } else if (!words[i].startsWith("-")) return words[i];
+    } else if (tok && !tok.startsWith("-")) return tok;
   }
   return undefined;
 }
@@ -227,15 +228,16 @@ function bypassHazard(command) {
     // 2. Recursive delete on root, bare drive, home, or bare wildcard.
     const isRm = base === "rm" || base === "rm.exe";
     const isPsRemove = BYPASS_PS_REMOVE.has(base);
+    const isCmdRemove = base === "rd" || base === "rmdir" || base === "del" || base === "erase";
     if (isRm || isPsRemove) {
       let recursive = false, afterOpts = false;
       const targets = [];
       for (let i = 1; i < words.length; i++) {
         const w = words[i], clean = stripOuterQuotes(w);
         if (!afterOpts && clean === "--") { afterOpts = true; continue; }
-        if (!afterOpts && (clean.startsWith("-") || (isPsRemove && /^\/[a-z]/i.test(clean)))) {
+        if (!afterOpts && (clean.startsWith("-") || (isCmdRemove && /^\/[a-z]$/i.test(clean)))) {
           if (isRm && (/^-[A-Za-z]*[rR][A-Za-z]*$/.test(clean) || /^--recursive$/i.test(clean) || /^-Recurse$/i.test(clean))) recursive = true;
-          if (isPsRemove && (/^-Recurse$/i.test(clean) || /^-r$/i.test(clean) || ((base === "rd" || base === "rmdir") && /^\/s$/i.test(clean)))) recursive = true;
+          if (isPsRemove && (/^-Recurse$/i.test(clean) || /^-r$/i.test(clean) || (isCmdRemove && /^\/s$/i.test(clean)))) recursive = true;
           const pathVal = /^-(?:Literal)?Path:(.+)$/i.exec(clean)?.[1];
           if (pathVal) targets.push(pathVal);
           continue;
@@ -250,7 +252,7 @@ function bypassHazard(command) {
 
     // 3. Force-push (`git push --force`, `git push -f`, `git push --force-with-lease`).
     if (gitVerb(words) === "push") {
-      const pushAt = words.findIndex((w, i) => i > 0 && w === "push");
+      const pushAt = words.findIndex((w, i) => i > 0 && stripOuterQuotes(w) === "push");
       for (let i = pushAt + 1; i < words.length; i++) {
         const w = stripOuterQuotes(words[i]);
         if (w === "--") break;
@@ -292,7 +294,18 @@ function bypassHazard(command) {
         const w = words[i], clean = stripOuterQuotes(w);
         if (!afterOpts && clean === "--") { afterOpts = true; continue; }
         if (!afterOpts && clean.startsWith("-")) {
-          if (clean === "-e" || clean === "--regexp" || clean === "-f" || clean === "--file") sawExpr = true;
+          if (clean === "-e" || clean === "--regexp" || clean === "-f" || clean === "--file") {
+            sawExpr = true;
+            if ((clean === "-f" || clean === "--file") && i + 1 < words.length && isSecretReadPath(words[i + 1])) {
+              return `[bypass guardrail] Blocked reading secret file (${stripOuterQuotes(words[i + 1])}).`;
+            }
+          } else if (clean.startsWith("--regexp=") || clean.startsWith("--file=") || /^-[ef].+/.test(clean)) {
+            sawExpr = true;
+            const fileArg = clean.startsWith("--file=") ? clean.slice(7) : clean.startsWith("-f") ? clean.slice(2) : "";
+            if (fileArg && isSecretReadPath(fileArg)) {
+              return `[bypass guardrail] Blocked reading secret file (${stripOuterQuotes(fileArg)}).`;
+            }
+          }
           if (BYPASS_SEARCH_VAL_FLAGS.has(clean) || (base === "awk" && BYPASS_AWK_VAL_FLAGS.has(clean))) i++;
           continue;
         }

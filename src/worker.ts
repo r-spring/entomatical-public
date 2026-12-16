@@ -7,10 +7,10 @@ import { isDeepStrictEqual } from "util";
 import { execFile, spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from "child_process";
 import { readJson, saveJson, type Receipt } from "./jobs";
 import { codexHomeIn, toWsl, wslCommand, WSL_PREFIX } from "./wsl";
-import { acpModelChoice, startAcp, type AcpProvider } from "./acp";
+import { acpEffortChoice, acpModelChoice, startAcp, type AcpProvider } from "./acp";
 import { claudeModelId, exactModel, isExactModel, newestOf, parseModel } from "./models";
 import { isTempRoot, makeTemp, tempRoot, workspaceRepo } from "./workspace";
-import { programPath } from "./program";
+import { codexShellEnv, programPath } from "./program";
 import { claudeBinary as _claudeBinary, claudeCommand as _claudeCommand } from "./sessions";
 import { CODEX_DIR, codexHomeStatus, codexStatus } from "./codex";
 import { formatRefusalFor, limitOf, loginOf, parseLimitMessage, recordRefusal, recordSuccess, type LimitAccount, type LimitInfo } from "./limits";
@@ -158,7 +158,7 @@ const accountLabel = (configDir: string) => (configDir ? path.basename(configDir
 
 function completedCodexAnswer(stdout: string, stderr = "") {
   let pending: string | undefined, error: string | undefined, completed: { text?: string; usage: unknown } | undefined;
-  const stopped = (line: string) => { const f = providerFailure(line, stderr, false); return Object.assign(new Error(`Codex stopped: ${f.message || line}`), { limited: f.limited }); };
+  const stopped = (line: string) => { const f = providerFailure(line, stderr, false); return Object.assign(new Error(`Codex stopped: ${f.message || line}`), { limited: f.limited, reason: f.message, failure: f }); };
   for (const line of stdout.split("\n")) {
     const e = tryOr<any>(() => JSON.parse(line), null);
     if (!e) continue;
@@ -261,8 +261,8 @@ async function call(job: Job, dir: string, model: string, prompt: string, schema
   const aside = (file: string) => fs.renameSync(file, file.replace(/(\.[a-z]+)$/, `-${Date.now()}$1`));
 
   if (fs.existsSync(output)) {
-    const saved = readJson<CallResult>(output);
-    if (saved.inputKey === inputKey) {
+    const saved = tryOr(() => readJson<CallResult | null>(output), null);
+    if (saved && typeof saved === "object" && saved.inputKey === inputKey) {
       if (provider !== "codex") return saved;
       const attempt = saved.attempts?.at(-1);
       if (sameInput() && attempt?.outcome === "answered" && attempt.exitCode === 0) {
@@ -367,10 +367,11 @@ async function call(job: Job, dir: string, model: string, prompt: string, schema
     ? { name: accountLabel(d), provider: "claude", configDir: d }
     : { name: codexEmail ? `Codex · ${codexEmail}${codexHomeDir ? ` (${path.basename(codexHomeDir)})` : ""}` : "Codex", provider: "codex", configDir: codexDir, ...(codexEmail ? { email: codexEmail } : {}) };
 
+  const runLabel = (d: string) => claude ? accountLabel(d) : d ? path.basename(d) : "Codex";
   for (const configDir of accounts) {
     const hit = limitOf(limitAcct(configDir), claude ? model : undefined);
     if (hit) {
-      const lbl = claude ? accountLabel(configDir) : "Codex";
+      const lbl = runLabel(configDir);
       limitedOn.push(lbl); skippedLimit ??= { label: lbl, limit: hit };
       if (claude) out?.(`Skipping ${lbl} (${hit.window}); trying the next signed-in account.`);
     } else runnableAccounts.push(configDir);
@@ -383,16 +384,16 @@ async function call(job: Job, dir: string, model: string, prompt: string, schema
   for (const configDir of runnableAccounts) {
     try {
       const run = await attemptOnce(configDir);
-      return finishCall({ ...run, ...(limitedOn.length ? { note: `${limitedOn.join(", ")} hit a usage limit, so ${accountLabel(configDir)} answered instead.` } : {}) }, configDir);
+      return finishCall({ ...run, ...(limitedOn.length ? { note: `${limitedOn.join(", ")} hit a usage limit, so ${runLabel(configDir)} answered instead.` } : {}) }, configDir);
     } catch (e) {
       const limited = !!(e as { limited?: boolean }).limited;
       if (!limited || configDir === runnableAccounts.at(-1)) {
-        const labels = [...limitedOn, accountLabel(configDir)], reason = errMsg(e);
-        const message = !limitedOn.length ? undefined : limited ? `Every signed-in Claude account hit a usage limit (${labels.join(", ")}). ${reason}` : `${limitedOn.join(", ")} hit a usage limit; ${accountLabel(configDir)} then failed: ${reason}`;
+        const labels = [...limitedOn, runLabel(configDir)], reason = errMsg(e);
+        const message = !limitedOn.length ? undefined : limited ? `Every signed-in Claude account hit a usage limit (${labels.join(", ")}). ${reason}` : `${limitedOn.join(", ")} hit a usage limit; ${runLabel(configDir)} then failed: ${reason}`;
         throw wrapAttemptErr(message ? new Error(message) : e, { allLimited: limited, accounts: labels, reason: (e as { reason?: string }).reason, ...(message ? { cause: e } : {}) });
       }
-      limitedOn.push(accountLabel(configDir));
-      out?.(`${accountLabel(configDir)} hit a usage limit; trying the next signed-in account.`);
+      limitedOn.push(runLabel(configDir));
+      out?.(`${runLabel(configDir)} hit a usage limit; trying the next signed-in account.`);
     }
   }
   throw new Error("No runnable account.");
@@ -411,7 +412,7 @@ async function call(job: Job, dir: string, model: string, prompt: string, schema
       if (agents) out?.(agents);
       if (read) out?.(claude ? `It may read files in ${read} with Read, Grep and Glob. It has no tool that writes or runs a command.` : `It may run commands in ${read} in Codex's read-only sandbox. It cannot write there.`);
       const exec = read ? undefined : neutralExecutionDir(), cwd = read ?? exec!.dir;
-      const baseEnv = claude ? environment(configDir) : { ...environment(""), ...(codexHomeDir ? { CODEX_HOME: codexHomeDir } : {}) }, spawnEnv = wslDistro ? { ...baseEnv, WSL_UTF8: "1" } : baseEnv;
+      const baseEnv = claude ? environment(configDir) : { ...environment(""), ...(codexHomeDir ? { CODEX_HOME: codexHomeDir } : {}) }, spawnEnv = wslDistro ? { ...baseEnv, WSL_UTF8: "1" } : !claude ? codexShellEnv(baseEnv) : baseEnv;
       let run: { file: string; args: string[]; verbatim?: true }, child: ChildProcessWithoutNullStreams, ctx: ReturnType<typeof createAttempt> | undefined;
       try {
         run = wslDistro ? wslCommand({ distro: wslDistro }, args, cwd) : claude ? claudeCommand(binary, args, spawnEnv) : { file: binary, args };
@@ -506,7 +507,13 @@ async function call(job: Job, dir: string, model: string, prompt: string, schema
             }
             value = answer.value; actual = answer.model; usage = answer.usage;
           } else {
-            const answer = completedCodexAnswer(stdout, stderr);
+            let answer;
+            try { answer = completedCodexAnswer(stdout, stderr); }
+            catch (e) {
+              const f = (e as { failure?: ProviderFailure }).failure;
+              if (f?.limited) recordLimit("codex", limitAcct(configDir), f);
+              throw e;
+            }
             value = answer.value; usage = answer.usage;
             if (record.outcome === "running") { out?.(answer.text, "answer"); out?.("Answer received."); }
           }
@@ -549,12 +556,7 @@ async function call(job: Job, dir: string, model: string, prompt: string, schema
         // The model first: a model change may change the thought levels on offer. Always an exact id (the user, 17 November 2026).
         const pick = acpModelChoice(provider, s.options(), model || undefined, `${name} on ${account}`);
         await s.configure(pick.option.id, pick.value);
-        if (effort) {
-          const opt = s.options().find((o) => o.category === "thought_level");
-          if (!opt) throw new Error(`${name} on ${account} advertises no effort choice; leave the effort empty to use its default.`);
-          if (!opt.values.some((v) => v.value === effort)) throw new Error(`${name} on ${account} does not advertise effort ${effort}. It offers: ${opt.values.map((v) => v.value).join(", ") || "none"}.`);
-          await s.configure(opt.id, effort);
-        }
+        if (effort) await s.configure(acpEffortChoice(s.options(), effort, `${name} on ${account}`).id, effort);
         record.reported.model = s.options().find((o) => o.category === "model")?.currentValue ?? null;
         stopReason = await s.prompt(sent);
       };

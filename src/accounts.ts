@@ -8,8 +8,8 @@ import { randomUUID } from "crypto";
 import { promisify } from "util";
 import { ACCOUNTS_ROOT, sameFolder, Usage, accountFolders, accountKey, moveAccount, orderAccounts, accountStatuses, authStatus, claudeAccountEnv, discoverAccounts, forgetAuthStatus, freshAuthStatus, legacyUsageKey, meantFor, perPass, readUsage, USAGE_DIR, usageKey, writeFileAtomic } from "./sessions";
 import { queryUsage } from "./usage";
-import { accountBurnEtas, readHistory, recordUsage } from "./usage-history";
-import { acpBinary, acpProgram, discoverAntigravityModels, queryAntigravityUsage, queryGrokWeeklyQuota, type GrokWeeklyQuota } from "./acp";
+import { accountBurnEtas, appendBoundedJsonl, readHistory, recordUsage } from "./usage-history";
+import { ACP_SHARED_STRIP, acpBinary, acpProgram, ANTIGRAVITY_AUTH_ENV, discoverAntigravityModels, queryAntigravityUsage, queryGrokWeeklyQuota, type GrokWeeklyQuota } from "./acp";
 import { acceptClaudeModelsFromInit, claudeModelsFresh, discoverClaudeModels } from "./claude-models";
 import { claudeListedModels } from "./models";
 import { CODEX_DIR, codexAccountsRoot, codexCommand, codexHomes, codexHomeStatus, codexStatus, codexUsage, codexWsl, discoverCodex, discoverCodexHome, forgetCodexHome } from "./codex";
@@ -74,17 +74,7 @@ function waitForTerminalExit(term: vscode.Terminal, timeoutMs = 10 * 60_000): Pr
   });
 }
 
-const READINGS_COMPACT_BYTES = 1 << 20, READINGS_KEEP_LINES = 2000, READINGS_TARGET_BYTES = 512 * 1024;
-function appendBoundedReading(file: string, line: string) {
-  fs.appendFileSync(file, line);
-  tryOr(() => {
-    if (fs.statSync(file).size <= READINGS_COMPACT_BYTES) return;
-    const kept = fs.readFileSync(file, "utf8").split("\n").filter(Boolean).slice(-READINGS_KEEP_LINES);
-    let totalBytes = kept.reduce((n, l) => n + Buffer.byteLength(l, "utf8") + 1, 0), start = 0;
-    if (totalBytes >= READINGS_COMPACT_BYTES - 8 * 1024) while (start < kept.length - 1 && totalBytes > READINGS_TARGET_BYTES) totalBytes -= Buffer.byteLength(kept[start++], "utf8") + 1;
-    writeFileAtomic(file, kept.slice(start).join("\n") + "\n");
-  }, undefined);
-}
+const appendBoundedReading = (file: string, line: string) => appendBoundedJsonl(file, line, writeFileAtomic);
 
 let changed = new vscode.EventEmitter<void>(), changedDisposed = false;
 export const onAccountsChanged: vscode.Event<void> = (listener, thisArgs, disposables) => changed.event(listener, thisArgs, disposables);
@@ -107,7 +97,7 @@ async function scanCodexHomes(refreshUsage: boolean): Promise<void> {
   await Promise.all(extraCodexHomes().map(async (home) => {
     const prevStatus = codexStatusOf(home), prev = prevStatus?.email, found = await discoverCodexHome(home, refreshUsage || staleUsage(readUsage(home)));
     const next = codexStatusOf(home), switched = !!prevStatus?.loggedIn && (!next?.loggedIn || next.email !== prev);
-    if (switched) clearAccountQuota("codex", home, [usageKey(home, "codex"), prev]);
+    if (switched) { cancelUsage(home); clearAccountQuota("codex", home, [usageKey(home, "codex"), prev]); }
     if (found?.usage) saveCodexUsage(found.usage, home);
     else if (switched && next?.loggedIn) void refreshAccountUsage(home);
     else if (found?.usageError) usageErrors.set(home, found.usageError);
@@ -122,7 +112,7 @@ async function doRescan(refreshUsage: boolean, oneAtATime: boolean) {
     ...(agyEnabled ? [discoverAntigravityModels()] : []),
   ]);
   const nextCodex = codexStatus(), codexSwitched = !!prevCodexEmail && (!nextCodex?.loggedIn || nextCodex.email !== prevCodexEmail);
-  if (codexSwitched) clearAccountQuota("codex", CODEX_DIR, ["codex", prevCodexEmail]);
+  if (codexSwitched) { cancelUsage(CODEX_DIR); clearAccountQuota("codex", CODEX_DIR, ["codex", prevCodexEmail]); }
   const codexUsageHandled = !!(codexCombined && (codexCombined.usage || codexCombined.usageError));
   if (codexCombined?.usage) saveCodexUsage(codexCombined.usage);
   else if (codexCombined?.usageError) usageErrors.set(CODEX_DIR, codexCombined.usageError);
@@ -270,8 +260,7 @@ export function accountRows(): AccountRow[] {
       };
     }),
     ...(state?.get<boolean>("antigravityAccount", false) ? [(() => {
-      const { email, at } = providerInfo("antigravity", () => antigravitySignIn()), u = usageRow(AGY_DIR, "antigravity"), out = state?.get<number>("antigravityLoggedOutAt") ?? 0;
-      const signedOut = out > 0 && (!at || at <= out);
+      const { email, at, signedOut } = antigravityAccountState(), u = usageRow(AGY_DIR, "antigravity");
       return {
         configDir: "", provider: "antigravity" as const, active: false, folder: "Google sign-in",
         loggedIn: !signedOut && (!!email || !!u), email: signedOut ? undefined : email, seenAt: at,
@@ -447,7 +436,7 @@ const lifecycleTarget: Record<LimitProvider, (dir: unknown, removing: boolean) =
       loggedIn: !!status?.loggedIn, signOutLabel: isExtra ? codexName(home) : "Codex", ...(isExtra ? { trashDir: home } : {}),
       before: () => cancelUsage(home), signOut: () => execLogout(codexCommand(["logout"], undefined, { ...process.env, ...codexHomeVars(home) })),
       afterLogout: () => { forgetCodex(home, prevEmail); return rescan(); },
-      async afterRemove() { forgetCodex(home, prevEmail); if (isExtra) return rescan(); await state?.update("codexRemoved", true); changed.fire(); },
+      async afterRemove() { forgetCodex(home, prevEmail); if (!isExtra) await state?.update("codexRemoved", true); return rescan(); },
     };
   },
 };
@@ -594,18 +583,25 @@ function pruneGrokCaches(currentFolders: readonly string[]) {
   for (const dir of [...usageErrors.keys()]) if ((dir === GROK_DEFAULT || dir.startsWith(managedPrefix)) && !active.has(dir)) usageErrors.delete(dir);
 }
 
+function antigravityAccountState() {
+  const { email, at } = providerInfo("antigravity", () => antigravitySignIn()), out = state?.get<number>("antigravityLoggedOutAt") ?? 0;
+  return { email, at, signedOut: out > 0 && (!at || at <= out) };
+}
+
 export const externalProviderAccounts = (): { name: string; configDir: string; provider: "grok" | "antigravity"; weeklyQuota?: GrokWeeklyQuota }[] => [
   ...grokFolders().map((dir) => {
     const q = grokQuotaState(dir), weeklyQuota = usageErrors.has(dir) ? undefined : q?.reading;
     return { name: `Grok · ${dir === GROK_DEFAULT ? "~/.grok" : path.basename(dir)}`, configDir: dir, provider: "grok" as const, ...(weeklyQuota && { weeklyQuota }) };
   }),
-  ...(state?.get<boolean>("antigravityAccount", false) ? [{ name: providerInfo("antigravity", () => antigravitySignIn()).email ? `Antigravity · ${providerInfo("antigravity", () => antigravitySignIn()).email}` : "Antigravity", configDir: "", provider: "antigravity" as const }] : []),
+  ...(state?.get<boolean>("antigravityAccount", false) ? [(() => {
+    const { email, signedOut } = antigravityAccountState();
+    return { name: !signedOut && email ? `Antigravity · ${email}` : "Antigravity", configDir: "", provider: "antigravity" as const };
+  })()] : []),
 ];
 
 const knownGrok = (dir: unknown): string => { if (typeof dir !== "string" || !grokFolders().includes(dir)) throw new Error("Unknown Grok account folder."); return dir; };
-const SHARED_STRIP = ["ENTOMATICAL_OPERATOR_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "OPENAI_API_KEY", "ASANA_PAT"];
 function providerTermOpts(provider: "grok" | "antigravity", dir: string, login: boolean) {
-  const cleared = clearedEnv([...(provider === "grok" ? ["XAI_API_KEY", "GROK_DEPLOYMENT_KEY"] : ["GEMINI_HOME", "GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_APPLICATION_CREDENTIALS", "AGY_ADC_AUTH"]), ...SHARED_STRIP]);
+  const cleared = clearedEnv([...(provider === "grok" ? ["XAI_API_KEY", "GROK_DEPLOYMENT_KEY"] : ANTIGRAVITY_AUTH_ENV), ...ACP_SHARED_STRIP]);
   return {
     name: `${login ? "Sign in" : "Open"} ${provider === "grok" ? `Grok · ${path.basename(dir)}` : "Antigravity"}`,
     shellPath: acpBinary(provider), shellArgs: login ? (provider === "grok" ? ["login"] : ["acp", "--login"]) : [],
@@ -626,6 +622,7 @@ async function providerLogin(provider: "grok" | "antigravity", dir: string): Pro
       prompt: provider === "grok" ? "Follow the Grok sign-in instructions in the terminal. The folder name is a label; Entomatical cannot verify the identity."
         : "Sign in with Google in the browser, then paste the code it shows into the \"Sign in Antigravity\" terminal and press Enter. Antigravity uses its shared local sign-in.",
       async onExit(exit, term) {
+        if (exit?.reason !== undefined && exit.reason === vscode.TerminalExitReason?.User) return void warnMsg("Sign-in was cancelled.");
         if (exit?.code !== 0) return void warnMsg("Sign-in did not finish successfully. Check the terminal.");
         term.dispose();
         if (provider === "antigravity") {
@@ -691,6 +688,7 @@ export async function codexLogIn(dir: unknown = CODEX_DIR): Promise<void> {
   await runLogin({
     name, shellPath: login.file, shellArgs: login.args, env: termEnv, prompt: "Finish signing in to Codex in your browser. Entomatical notices when you are done.",
     async onExit(exit, term) {
+      if (exit?.reason !== undefined && exit.reason === vscode.TerminalExitReason?.User) return void warnMsg(`Entomatical: Sign-in for ${codexName(home)} was cancelled.`);
       const code = exit?.code;
       if (code === 0) { term.dispose(); forgetCodex(home, prevEmail); }
       await rescan();

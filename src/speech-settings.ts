@@ -21,6 +21,10 @@ const keyName = (p: Provider) => `speech.apiKey.${p}`;
 const DISCOVER_CACHE_MS = 5_000, DISCOVER_CACHE_MAX = 16;
 type DiscoverResult = { executable?: string; models: { label: string; path: string }[] };
 const discoverCache = new Map<string, { at: number; mtimeMs: number; result: DiscoverResult }>();
+export function clearDiscoverCache(folder?: string) {
+  if (!folder) { discoverCache.clear(); return; }
+  for (const key of discoverCache.keys()) if (key.endsWith(`\0${folder}`)) discoverCache.delete(key);
+}
 const cloneDiscover = (r: DiscoverResult): DiscoverResult => ({ executable: r.executable, models: r.models.map(m => ({ ...m })) });
 
 export function discoverWhisper(folder: string, engine: "local" | "parakeet" = "local"): DiscoverResult {
@@ -42,7 +46,7 @@ export function discoverWhisper(folder: string, engine: "local" | "parakeet" = "
   const targetName = `${engine === "parakeet" ? "parakeet" : "whisper"}-cli${process.platform === "win32" ? ".exe" : ""}`;
   const executable = files.filter(f => { const base = path.basename(f); return process.platform === "win32" ? base.toLowerCase() === targetName : base === targetName; }).sort((a, b) => a.length - b.length)[0];
   const models = files.filter(f => /^ggml-.+\.bin$/i.test(path.basename(f)) && (engine === "parakeet" ? hasParakeetHeader(f) : hasWhisperHeader(f)))
-    .map(f => ({ label: path.basename(f).replace(/^ggml-/, "").replace(/\.bin$/i, ""), path: f }))
+    .map(f => ({ label: path.basename(f).replace(/^ggml-/i, "").replace(/\.bin$/i, ""), path: f }))
     .sort((a, b) => a.label.localeCompare(b.label) || a.path.localeCompare(b.path));
   const result: DiscoverResult = { executable, models };
   if (discoverCache.size >= DISCOVER_CACHE_MAX) discoverCache.delete(discoverCache.keys().next().value!);
@@ -72,16 +76,16 @@ export async function migrateSpeechSettings() {
   }
 }
 
-const CLOUD_MODEL_OWNERS: ReadonlyArray<[keyof typeof PROVIDERS, RegExp]> = [
-  ["openai", /^(?:gpt-(?:4o-)?(?:mini-)?transcribe|gpt-4o-transcribe-diarize|whisper-1)(?:$|-)/i],
-  ["groq", /^(?:whisper-large-v3(?:-turbo)?|distil-whisper-large-v3-en)$/i],
-  ["deepgram", /^(?:nova(?:-[123])?(?:-|$)|flux(?:-|$)|enhanced(?:-|$)|base(?:-|$)|whisper-cloud$)/i],
-];
+const CLOUD_MODEL_PATTERNS: Record<keyof typeof PROVIDERS, RegExp> = {
+  openai: /^(?:gpt-(?:[0-9a-z.-]+-)?transcribe(?:-[0-9a-z.-]+)?|whisper-1)$/i,
+  groq: /^(?:whisper-large-v3(?:-turbo)?|distil-whisper-large-v3-en)$/i,
+  deepgram: /^(?:nova(?:-[a-z0-9.-]+)?|flux(?:-[a-z0-9.-]+)?|enhanced(?:-[a-z0-9.-]+)?|base(?:-[a-z0-9.-]+)?|whisper-cloud)$/i,
+};
 
 export function cloudSpeechModel(provider: SpeechProvider, configured: string): string {
   const model = configured.trim();
   if (!model || !Object.hasOwn(PROVIDERS, provider)) return model;
-  return CLOUD_MODEL_OWNERS.some(([owner, pattern]) => owner !== provider && pattern.test(model)) ? "" : model;
+  return Object.entries(CLOUD_MODEL_PATTERNS).some(([owner, pattern]) => owner !== provider && pattern.test(model)) ? "" : model;
 }
 
 function localSelection(config: vscode.WorkspaceConfiguration, provider: string) {
@@ -98,12 +102,6 @@ export function speechSnapshot() {
   const config = vscode.workspace.getConfiguration(PREFIX), provider = storedProvider(config), local = localSelection(config, provider);
   return { provider, providers: SPEECH_PROVIDERS, ...local, ready: !!local.executable && local.models.length > 0 };
 }
-
-const CLOUD_MODEL_PATTERNS: Record<keyof typeof PROVIDERS, RegExp> = {
-  openai: /^(?:gpt-(?:[0-9a-z.-]+-)?transcribe|whisper-1)$/i,
-  groq: /^(?:whisper-large-v3(?:-turbo)?|distil-whisper-large-v3-en)$/i,
-  deepgram: /^(?:nova(?:-\d[a-z0-9.-]*)?|enhanced|base|flux(?:-[a-z0-9.-]+)?)$/i,
-};
 
 export function cloudModelFor(provider: SpeechProvider, configured: string): string {
   if (provider === "local" || provider === "parakeet") return "";
@@ -207,6 +205,10 @@ export function registerSpeechSettings(context: vscode.ExtensionContext) {
           }
         } catch (e) { if (!controller.signal.aborted) throw e; } finally { subscription.dispose(); }
       });
+    }),
+    reg("setupLocalSpeech", (reason?: unknown) => {
+      const { runSpeechSetup } = require("./speech-installer") as typeof import("./speech-installer");
+      return runSpeechSetup(typeof reason === "string" ? { reason } : undefined);
     }),
     reg("configureLocalSpeech", async (engine?: unknown) => {
       const config = vscode.workspace.getConfiguration(PREFIX), parakeet = engineOf(config, engine) === "parakeet", name = parakeet ? "Parakeet" : "Whisper";

@@ -15,13 +15,10 @@ function restoreCreate({ message, issue, refinement }) {
   parentId = issue === "parent" ? null : message.parentId;
   draftAccount = issue === "account" ? null : message.account || undefined;
   draftProfile = issue === "profile" ? null : message.profile ? { ref: message.profile, revision: message.profileRevision } : undefined;
+  horizonAttachment = message.longHorizon || undefined;
   delete accountBox.dataset.names;
-  for (const [box, value] of [
-    [modelBox, message.model], [effortBox, message.effort], [permissionBox, message.permission],
-    [asanaBox, message.asana || ""], [obsidianBox, message.obsidian || ""], [githubBox, message.githubIssue ? String(message.githubIssue) : ""],
-    [agyPlannerBox, message.agyOrchestrator?.planner], [agyPlannerEffortBox, message.agyOrchestrator?.plannerEffort],
-    [agyExecutorBox, message.agyOrchestrator?.executor], [agyExecutorEffortBox, message.agyOrchestrator?.executorEffort],
-  ]) { box.dataset.want = value || ""; delete box.dataset.choices; }
+  applyWants(message);
+  for (const [box, value] of [[asanaBox, message.asana], [obsidianBox, message.obsidian], [githubBox, message.githubIssue ? String(message.githubIssue) : ""]]) { box.dataset.want = value || ""; delete box.dataset.choices; }
   if (typeof message.autoTitle === "boolean") autoTitle.box.checked = message.autoTitle;
   planFirst.box.checked = message.planFirst; goalMode.box.checked = !!message.goalMode; cardTerminal.box.checked = !!message.cardTerminal;
   if (refinement && !refinements.has("new")) refinements.set("new", refinement);
@@ -112,10 +109,7 @@ function leavePlan() {
   const previous = selectedPlan; selectedPlan = undefined;
   promptBox.value = previous.draft;
   if (draftAccount !== null && [...accountBox.options].some((o) => o.value === previous.account)) accountBox.value = draftAccount || previous.account;
-  for (const [box, value] of [[modelBox, previous.model], [effortBox, previous.effort], [permissionBox, previous.permission],
-    [agyPlannerBox, previous.agyPlanner], [agyPlannerEffortBox, previous.agyPlannerEffort], [agyExecutorBox, previous.agyExecutor], [agyExecutorEffortBox, previous.agyExecutorEffort]]) {
-    box.dataset.want = value || ""; box.dataset.choices = "";
-  }
+  applyWants(previous);
   planFirst.box.checked = previous.planFirst; cardTerminal.box.checked = previous.cardTerminal;
   profileBox.dataset.want = previous.profile || ""; profileBox.dataset.choices = "";
   if (planSetup) { planSetup.clear(); delete planSetup.element.dataset.choices; }
@@ -142,7 +136,8 @@ function requestPrompt(kind) {
 function setPromptText(text) { promptBox.value = text; grow(promptBox); syncComposerText(); saveDrafts(); }
 
 // The toolbar sits behind the composer in some looks. Offer the same action inside it.
-let horizonRequest, horizonSave, horizonAttachment;
+let horizonRequest, horizonAttachment;
+const horizonSaves = new Map();
 const horizonPrefix = "\n\n[Long Horizon v1]\n", horizonSuffix = "\n[/Long Horizon]";
 function clearHorizonAttachment() { horizonAttachment = undefined; }
 function activeHorizonAttachment(prompt) {
@@ -152,9 +147,10 @@ function activeHorizonAttachment(prompt) {
   return horizonAttachment;
 }
 function finishHorizonSave(reply) {
-  if (!horizonSave || horizonSave.requestId !== reply.requestId || horizonSave.kind !== reply.kind) return;
-  const current = horizonSave;
-  horizonSave = undefined;
+  const key = `${reply.kind}:${reply.requestId}`;
+  const current = horizonSaves.get(key);
+  if (!current) return;
+  horizonSaves.delete(key);
   current.settle(reply.ok === true);
 }
 function requestHorizonCase() {
@@ -299,12 +295,12 @@ function previewHorizonCase(reply) {
     if (!count.checked && procedure.value) selection.reuse = Number(procedure.value);
     const requestId = queueSaveId ?? (queueSaveId = newRequestId());
     queue.disabled = true;
-    horizonSave = { requestId, kind: "queue", owner: dialog, settle(ok) {
+    horizonSaves.set(`queue:${requestId}`, { requestId, kind: "queue", owner: dialog, settle(ok) {
       if (!dialog.open) return;
       if (ok) { queueSaveId = undefined; dialog.close(); return; }
-      queue.disabled = false;
+      queue.disabled = horizonRequest?.owner === dialog;
       question.focus();
-    } };
+    } });
     send("longHorizonQueue", { requestId, prompt: original, question: question.value, selection });
   }, "", "b-sec");
   const finish = (remove) => {
@@ -338,10 +334,10 @@ function previewHorizonCase(reply) {
       dialog.close();
       return;
     }
-    horizonSave = { requestId: data.requestId, kind: "local", owner: dialog, settle(ok) {
+    horizonSaves.set(`local:${data.requestId}`, { requestId: data.requestId, kind: "local", owner: dialog, settle(ok) {
       done(ok);
       if (ok && dialog.open) dialog.close();
-    } };
+    } });
     send("longHorizonLocal", data);
   });
   const dialog = hdrDialog("pr-dialog horizon-case", "Long Horizon", undefined,
@@ -373,14 +369,15 @@ function previewHorizonCase(reply) {
       latestAdvisory = next.advisorySnapshot;
       advisory.textContent = next.advisory + (keepPlan || keepQuestion ? " Edited text kept. Check it against the selected class." : "");
       checkLength();
-      use.disabled = queue.disabled = false;
+      use.disabled = false;
+      if (![...horizonSaves.values()].some((s) => s.owner === dialog && s.kind === "queue")) queue.disabled = false;
     } };
     send("longHorizon", { requestId, prompt: original, selection: selectedClass() });
   }
   for (const control of [...Object.values(selectors), count]) control.addEventListener("change", refreshClass);
   dialog.addEventListener("close", () => {
     if (horizonRequest?.owner === dialog) horizonRequest = undefined;
-    if (horizonSave?.owner === dialog) horizonSave = undefined;
+    for (const [key, entry] of horizonSaves) if (entry.owner === dialog) horizonSaves.delete(key);
     dialog.remove();
   }, { once: true });
   openDialog(dialog);

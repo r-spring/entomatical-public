@@ -14,10 +14,12 @@ body[data-density="compact"] .vs .tile { padding: 5px 8px !important; gap: 3px; 
 body[data-density="compact"] .vs .srow { padding: 3px 8px !important; }
 body[data-density="compact"] .vs .rows > .srow { padding: 3px 6px !important; }
 body[data-density="compact"] .vs .card { padding: 6px 8px !important; }
-body[data-density="compact"] .vs .srow.kid { padding-left: 28px !important; }
-body[data-density="compact"] .vs { --td-pad: 2px 6px; }
+body[data-density="compact"] .vs { --td-pad: 2px 6px; --td-x: 6px; --col-gap: 4px; --tree-step: 14px; --tree-x: 6px; --tree-y: 15px; --row-pad-l: 8px; --tree-row-y: 13px; --tree-stem-top: 20px; }
+body[data-density="compact"] .vs .rows { --row-pad-l: 6px; }
+body[data-density="compact"] .vs .srow.kid { padding-left: calc(var(--row-pad-l) + var(--tree-depth, 1) * var(--tree-step)) !important; }
 body[data-density="compact"] .vs :is(.d, .d-body, .cols, .l-body, .narrow-lanes) { gap: 6px; }
-body[data-density="compact"] .vs .col { gap: 4px; }
+body[data-density="compact"] .vs .col { gap: var(--col-gap); }
+body[data-density="compact"] .vs[data-look="lanes"] .tile.kid + .tile:not(.kid) { margin-top: 4px; }
 body[data-density="compact"] .vs .b { min-height: 24px !important; padding: 1px 4px !important; }
 body[data-density="compact"] .vs .b.b-ico { width: 24px; padding: 0 !important; }
 body[data-density="compact"] .vs .b.split-arrow { padding: 0 !important; }
@@ -28,10 +30,11 @@ body[data-density="spacious"] .vs .scroll { gap: 12px; }
 body[data-density="spacious"] .vs .tile { padding: 12px 14px !important; gap: 8px; }
 body[data-density="spacious"] .vs .srow, body[data-density="spacious"] .vs .rows > .srow { padding: 10px 12px !important; }
 body[data-density="spacious"] .vs .card { padding: 14px 16px !important; }
-body[data-density="spacious"] .vs .srow.kid { padding-left: 38px !important; }
-body[data-density="spacious"] .vs { --td-pad: 9px 10px; }
+body[data-density="spacious"] .vs { --td-pad: 9px 10px; --td-x: 10px; --col-gap: 10px; --tree-step: 20px; --tree-x: 9px; --tree-y: 23px; --row-pad-l: 12px; --tree-row-y: 20px; --tree-stem-top: 29px; }
+body[data-density="spacious"] .vs .srow.kid { padding-left: calc(var(--row-pad-l) + var(--tree-depth, 1) * var(--tree-step)) !important; }
 body[data-density="spacious"] .vs :is(.d, .d-body, .cols, .l-body, .narrow-lanes) { gap: 14px; }
-body[data-density="spacious"] .vs .col { gap: 10px; }
+body[data-density="spacious"] .vs .col { gap: var(--col-gap); }
+body[data-density="spacious"] .vs[data-look="lanes"] .tile.kid + .tile:not(.kid) { margin-top: 8px; }
 body[data-density="spacious"] .vs .b { min-height: 28px !important; padding: 4px 10px !important; }
 body[data-density="spacious"] .vs .b.b-ico { width: 28px; padding: 0 !important; }
 body[data-density="spacious"] .vs .b.split-arrow { padding: 0 !important; }
@@ -64,7 +67,8 @@ body[data-tint="0"]:not(.vscode-high-contrast, .vscode-high-contrast-light) .vs[
 body[data-tile-lines] .vs .tile .tt { -webkit-line-clamp: var(--tile-lines); }
 body[data-drawer] .vs[data-mode="wide"] .drawer { max-width: min(var(--drawer-w), 100%); }
 body[data-drawer] .vs[data-mode="wide"] .drawer:has(.card-terminal) { width: min(var(--drawer-w), 100%); }
-body[data-composer] .vs :is(.cmp-pop, .modal) { width: min(var(--composer-w), calc(100% - 24px)); }
+body[data-composer] .vs .cmp-pop { width: min(var(--composer-w), calc(100% - 2 * var(--cmp-gap, 12px))); }
+body[data-composer] .vs .modal { width: min(var(--composer-w), calc(100% - 2 * var(--modal-gap, 12px))); }
 body[data-composer] .vs .dock-panel { max-width: var(--composer-w); }
 body[data-inbox-list] .vs[data-look="inbox"] .ib { grid-template-columns: 208px min(var(--inbox-list-w), 50%) minmax(0, 1fr); }
 @media (max-width: 1039px) { body[data-inbox-list] .vs[data-look="inbox"] .ib { grid-template-columns: 168px min(var(--inbox-list-w), 50%) minmax(0, 1fr); } }

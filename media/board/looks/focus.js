@@ -42,7 +42,9 @@ function ensureFocusState(slots) {
   return (slots.fState = { grid, firstCol, secondCol, idle, upNextHead, upNextBadge, upNextUl, side, heroCache: null });
 }
 function syncFocusRows(ul, model, tasks) {
-  reconcileKeyed(ul, tasks, (t) => t.id, (t) => summarySig(t, { narrow: true, kid: model.kidOf.has(t.id) }), (t) => summaryRow(summaryOf(t), { narrow: true, kid: model.kidOf.has(t.id) }));
+  const trees = localTreeLayout(tasks, model.treeIndex);
+  reconcileKeyed(ul, tasks, (t) => t.id, (t) => { const tr = trees.get(t.id); return summarySig(t, { narrow: true, kid: (tr?.depth || 0) > 0, tree: tr }); },
+    (t) => { const tr = trees.get(t.id); return summaryRow(summaryOf(t), { narrow: true, kid: (tr?.depth || 0) > 0, tree: tr }); });
 }
 function updateFocusBody(model, mode, slots) {
   if (!model.tasks.length) { syncEmptyArchive(slots, model); return; }
@@ -71,10 +73,8 @@ function updateFocusBody(model, mode, slots) {
     second.push(rec.head);
     if (open) {
       if (rest.length) { syncFocusRows(rec.ul, model, rest); second.push(rec.ul); }
-      if (renderArchivedSig) {
-        if (rec.archSig !== renderArchivedSig || !rec.archEl) { rec.archEl = archivedRuns(); rec.archSig = renderArchivedSig; }
-        if (rec.archEl) second.push(rec.archEl);
-      }
+      const archEl = cachedArchivedRuns(rec);
+      if (archEl) second.push(archEl);
     }
   }
   if (mode === "narrow") syncChildren(slots.body, [...first, ...second]);

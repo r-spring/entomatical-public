@@ -19,9 +19,9 @@ static class Program
 {
     static int Main(string[] argv)
     {
-        KillChildrenWithMe();
         var codex = string.Equals(Path.GetFileNameWithoutExtension(Environment.GetCommandLineArgs()[0]), "entomatical-codex", StringComparison.OrdinalIgnoreCase);
         var name = codex ? "entomatical-codex" : "entomatical-claude";
+        KillChildrenWithMe(name);
         var script = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, name + ".js");
         var node = FindNode();
         if (node == null)
@@ -109,12 +109,12 @@ static class Program
     [DllImport("ntdll.dll")] static extern int NtQueryInformationProcess(IntPtr process, int infoClass, [Out] IntPtr[] info, int size, out int length);
     static IntPtr job; // held open for the life of the process
 
-    static void KillChildrenWithMe()
+    static void KillChildrenWithMe(string name)
     {
         job = CreateJobObject(IntPtr.Zero, null);
         var info = new ExtendedLimits();
         info.Basic.LimitFlags = 0x2000; // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
         if (job == IntPtr.Zero || !SetInformationJobObject(job, 9, ref info, Marshal.SizeOf(typeof(ExtendedLimits))) || !AssignProcessToJobObject(job, GetCurrentProcess()))
-            Console.Error.WriteLine("entomatical-claude: could not set up the job object; child processes may outlive a closed panel");
+            Console.Error.WriteLine(name + ": could not set up the job object; child processes may outlive a closed panel");
     }
 }

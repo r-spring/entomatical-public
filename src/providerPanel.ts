@@ -6,7 +6,7 @@
  */
 import { ANTIGRAVITY_FAMILIES, antigravityChoices, antigravityOrchestratorVariants, antigravityTakesEffort, isAntigravityOrchestrator, normalizeAgyOrchestrator, type AgyOrchestratorConfig } from "./acp";
 import { newestOf } from "./models";
-import { alive as pidAlive, sleep as pause } from "./sessions";
+import { alive as pidAlive, lruGet, lruSet, sleep as pause } from "./sessions";
 import { errMsg, readJson, tryOr } from "./util";
 import { createHash, randomUUID } from "crypto";
 import * as fs from "fs";
@@ -530,13 +530,12 @@ export function grokRelayStates(dir = GROK_RELAY_DIR): Map<string, GrokRelayStat
     let st: fs.Stats;
     try { st = fs.statSync(file); } catch { relayStateCache.delete(file); continue; }
     const stamp = `${st.ino}:${st.mtimeMs}:${st.size}`;
-    let cached = relayStateCache.get(file);
-    if (cached && cached.stamp === stamp) { relayStateCache.delete(file); relayStateCache.set(file, cached); }
-    else {
+    let cached = lruGet(relayStateCache, file);
+    if (!cached || cached.stamp !== stamp) {
       const s = readJson<GrokRelayState | undefined>(file, undefined);
       if (!s || typeof s !== "object") { relayStateCache.delete(file); continue; }
-      cached = { stamp, state: s }; relayStateCache.delete(file); relayStateCache.set(file, cached);
-      while (relayStateCache.size > RELAY_STATE_CACHE_LIMIT) relayStateCache.delete(relayStateCache.keys().next().value!);
+      cached = { stamp, state: s };
+      lruSet(relayStateCache, file, cached, RELAY_STATE_CACHE_LIMIT);
     }
     const s = cached.state, id = name.slice(0, -5);
     if (!s) continue;

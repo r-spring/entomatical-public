@@ -2,7 +2,7 @@ body:has(> .vs) { overflow: hidden; }
 .vs { position: fixed; inset: 0; overflow: hidden; background: var(--bg); color: var(--fg); font-family: var(--font-ui); line-height: 1.45; }
 .vs [hidden] { display: none !important; }
 
-.vs :is(.scroll, .pop, .pop-body, .sheet, .dr-body, .ml-body),
+.vs :is(.scroll, .pop, .pop-body, .dr-body, .ml-body),
 .vs[data-look="inbox"] :is(.ib-rail, .ib-list, .ib-insp),
 .vs[data-look="focus"] .dock, .theme-scroll { scrollbar-width: thin; scrollbar-color: var(--hair2) transparent; }
 
@@ -56,10 +56,12 @@ body:has(> .vs) { overflow: hidden; }
 .vs .pop { position: absolute; z-index: 5; overflow: auto; box-sizing: border-box; background: var(--raise); border: 1px solid var(--hair2);
   border-radius: 8px; box-shadow: 0 12px 32px -6px var(--shadow); }
 .vs .pop-body { flex: 1 1 auto; min-height: 0; overflow: auto; padding: 8px 10px; }
-.vs .sheet { position: absolute; inset: 0; z-index: 5; overflow: auto; padding: 6px 8px; background: var(--bg); }
+.vs[data-mode="narrow"] .pop-body { padding: 6px 8px; }
 .vs .shade { position: absolute; inset: 0; z-index: 4; background: var(--shadow); }
-.vs .modal { top: 28px; left: 50%; transform: translateX(-50%); width: min(740px, calc(100% - 24px)); max-width: calc(100% - 24px); max-height: calc(100% - 48px);
+.vs .modal { --modal-gap: 12px; top: 28px; left: 50%; transform: translateX(-50%); width: min(740px, calc(100% - 2 * var(--modal-gap)));
+  max-width: calc(100% - 2 * var(--modal-gap)); max-height: calc(100% - 48px);
   overflow: hidden; display: flex; flex-direction: column; padding: 0; }
+.vs[data-mode="narrow"] .modal { --modal-gap: 8px; }
 .vs .drawer { position: absolute; top: 0; right: 0; z-index: 3; width: fit-content; min-width: min(260px, 100%); max-width: min(440px, 100%);
   max-height: 100%; box-sizing: border-box; overflow: hidden; display: flex; flex-direction: column; background: var(--raise);
   border-left: 1px solid var(--hair2); border-bottom: 1px solid var(--hair2); border-bottom-left-radius: 8px; box-shadow: -8px 12px 32px -8px var(--shadow); }

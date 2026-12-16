@@ -159,13 +159,16 @@ namespace Entomatical {
       foreach (string token in spec.Split(new char[] { ' ' }, StringSplitOptions.RemoveEmptyEntries)) {
         string[] parts = token.Split(':'); int pid; long created;
         if (parts.Length != 2 || !int.TryParse(parts[0], out pid) || !long.TryParse(parts[1], out created) || pid <= 4 || pid == GetCurrentProcessId()) continue;
+        if (created <= 0) { failed.Add(new KeyValuePair<int, string>(pid, "could not verify process creation time")); continue; }
         IntPtr p = OpenProcess(TERMINATE | QUERY_LIMITED | SYNCHRONIZE, false, pid);
         if (p == IntPtr.Zero) {
           int error = Marshal.GetLastWin32Error();
           if (error == 87) ended.Add(pid); else failed.Add(new KeyValuePair<int, string>(pid, new Win32Exception(error).Message));
           continue;
         }
-        if (Created(p) != created) { CloseHandle(p); ended.Add(pid); continue; }
+        long actual = Created(p);
+        if (actual <= 0) { CloseHandle(p); failed.Add(new KeyValuePair<int, string>(pid, "could not verify process creation time")); continue; }
+        if (actual != created) { CloseHandle(p); ended.Add(pid); continue; }
         if (!TerminateProcess(p, 1)) {
           int error = Marshal.GetLastWin32Error();
           if (WaitForSingleObject(p, 0) != 0) { failed.Add(new KeyValuePair<int, string>(pid, new Win32Exception(error).Message)); CloseHandle(p); continue; }

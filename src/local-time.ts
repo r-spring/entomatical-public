@@ -148,7 +148,7 @@ export function warmHostClock(onRefined?: () => void): HostClock {
 export function hostClock(): HostClock {
   if (cached) return cached;
   cached = { hostTimezone: Intl.DateTimeFormat().resolvedOptions().timeZone };
-  if (process.platform !== "win32" && (process.env.TZ === "" || process.env.TZ === "UTC")) { cached.hostTimezone = "UTC"; return cached; }
+  if (process.platform !== "win32" && (process.env.TZ === "" || process.env.TZ === "UTC")) { cached.hostTimezone = "UTC"; finishRefineNoChange(); return cached; }
   const cp = getCp();
   if (typeof cp.execFile === "function") { startAsyncRefine(cached); return cached; }
   try {
@@ -156,6 +156,7 @@ export function hostClock(): HostClock {
       if (!cached.hostTimezone || cached.hostTimezone === "America/Vancouver") applyTzutil(cached, cp.execFileSync(getProgram().programPath("tzutil.exe"), ["/g"], { encoding: "utf8", windowsHide: true, timeout: 2000 }));
     } else cached.hostTimeOffsets = parseSystemOffsets(cp.execFileSync("zdump", ["-i", "-c", "1970,2100", "--", process.env.TZ ?? "/etc/localtime"], { encoding: "utf8", timeout: 2000, stdio: ["ignore", "pipe", "ignore"] }));
   } catch {}
+  finishRefineNoChange();
   return cached;
 }
 

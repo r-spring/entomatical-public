@@ -87,15 +87,21 @@ const SERVER_RULES: [RegExp, RegExp, RegExp, string][] = [
   [/^(antigravity|agy)(\.exe)?$/i, /(^|[\s"'\\/])(antigravity|agy)(\.(exe|js|cmd))?([\s"']|$)/i, /(^|\s)(--server|acp)(\s|$)/, "Antigravity's shared server"],
 ];
 
+export function isSharedServer(h: Holder): string | undefined {
+  const nodeWrap = NODE_NAME.test(h.name);
+  for (const [bin, cmd, srv, why] of SERVER_RULES) {
+    if ((bin.test(h.name) || (nodeWrap && cmd.test(h.command))) && srv.test(h.command)) return why;
+  }
+  return undefined;
+}
+
 export function spared(h: Holder, self: { pid: number; ancestors: readonly number[] }): string | undefined {
   if (h.pid === self.pid || self.ancestors.includes(h.pid)) return "the VS Code window this board runs in";
   if (h.parent === self.pid && GIT_NAME.test(h.name)) return "a git command of the board's own";
   if (h.window) return "an app with a window";
   if (h.image && h.image.toLowerCase() === h.parentImage.toLowerCase() && CHROME_TYPE.test(h.command)) return "part of an app with a window";
-  const nodeWrap = NODE_NAME.test(h.name);
-  for (const [bin, cmd, srv, why] of SERVER_RULES) {
-    if ((bin.test(h.name) || (nodeWrap && cmd.test(h.command))) && srv.test(h.command) && (h.watching || !h.paths.includes("."))) return why;
-  }
+  const server = isSharedServer(h);
+  if (server && (h.watching || !h.paths.includes("."))) return server;
   return undefined;
 }
 

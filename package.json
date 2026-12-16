@@ -3,7 +3,7 @@
   "displayName": "Entomatical",
   "description": "Manage Claude Code, Codex, Grok and Antigravity tasks in Git worktrees, with checks, orchestration and optional dictation.",
   "publisher": "r-spring",
-  "version": "0.15.4",
+  "version": "0.15.5",
   "license": "GPL-3.0-only",
   "repository": {
     "type": "git",
@@ -213,6 +213,11 @@
         "command": "entomatical.dictateTerminal",
         "category": "Entomatical",
         "title": "Dictate into Terminal"
+      },
+      {
+        "command": "entomatical.setupLocalSpeech",
+        "category": "Entomatical",
+        "title": "Set Up Local Speech (Whisper or Parakeet)"
       },
       {
         "command": "entomatical.configureLocalSpeech",
@@ -428,7 +433,7 @@
           "entomatical.prompts.checkLeads": {
             "type": "boolean",
             "default": true,
-            "description": "After a prompt template button (Fix, Build, Review, Investigate) writes its prompt, one call to Claude Opus at low effort says which of the related cards, register sections, recorded decisions and backlog rows the board found by matching words really bear on the request, and only those are added. About five seconds and 7,000 tokens a press; the prompt itself lands at once. Off: the word matches are added at once, unchecked."
+            "description": "After a prompt template button (Review, Compact Code) writes its prompt, one call to Claude Opus at low effort says which of the related cards, register sections, recorded decisions and backlog rows the board found by matching words really bear on the request, and only those are added. About five seconds and 7,000 tokens a press; the prompt itself lands at once. Off: the word matches are added at once, unchecked."
           },
           "entomatical.memory": {
             "type": "object",
@@ -1790,7 +1795,7 @@
               "Deepgram Nova API. Requires your API key; audio is uploaded to Deepgram."
             ],
             "scope": "application",
-            "markdownDescription": "Speech recognition provider for the board's **Mic** and F8 terminal dictation. Independent local and cloud options do not use Claude or Codex login tokens.\n\nLocal Whisper: [choose the Whisper folder](command:entomatical.configureLocalSpeech?%5B%22local%22%5D), then [choose a Whisper model](command:entomatical.chooseWhisperModel?%5B%22local%22%5D). Local Parakeet: [choose the Parakeet folder](command:entomatical.configureLocalSpeech?%5B%22parakeet%22%5D), then [choose a Parakeet model](command:entomatical.chooseWhisperModel?%5B%22parakeet%22%5D). OpenAI, Groq or Deepgram: [set its speech API key](command:entomatical.setSpeechApiKey), which is kept in VS Code's secret storage, not in settings ([remove a key](command:entomatical.clearSpeechApiKey)).",
+            "markdownDescription": "Speech recognition provider for the board's **Mic** and F8 terminal dictation. Independent local and cloud options do not use Claude or Codex login tokens.\n\nGuided install: [set up Local Parakeet or Local Whisper](command:entomatical.setupLocalSpeech). Local Whisper: [choose the Whisper folder](command:entomatical.configureLocalSpeech?%5B%22local%22%5D), then [choose a Whisper model](command:entomatical.chooseWhisperModel?%5B%22local%22%5D). Local Parakeet: [choose the Parakeet folder](command:entomatical.configureLocalSpeech?%5B%22parakeet%22%5D), then [choose a Parakeet model](command:entomatical.chooseWhisperModel?%5B%22parakeet%22%5D). OpenAI, Groq or Deepgram: [set its speech API key](command:entomatical.setSpeechApiKey), which is kept in VS Code's secret storage, not in settings ([remove a key](command:entomatical.clearSpeechApiKey)).",
             "order": 1
           },
           "entomatical.speech.whisperFolder": {

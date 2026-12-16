@@ -6,10 +6,10 @@
  * and uninstrumented providers stay explicitly unknown.
  */
 import * as fs from "fs";
+import { lruGet, lruSet } from "./sessions";
 
 export type WorkCategory = "read" | "edit" | "shell" | "test" | "web" | "agent" | "other";
 export type TrackedCategory = "read" | "edit" | "shell" | "test" | "web" | "agent";
-export const TRACKED_CATEGORIES: readonly TrackedCategory[] = ["read", "edit", "shell", "test", "web", "agent"];
 
 export interface ActivityEvent {
   t: number; hook_event_name?: string; tool_name?: string; desc?: string; kind?: string; source?: string;
@@ -87,20 +87,15 @@ const makeObservedContext = (tokens: number, rawLimit: unknown, updatedAt?: numb
 const TRANSCRIPT_CACHE_LIMIT = 256;
 const transcriptInsightsCache = new Map<string, { mtimeMs: number; size: number; value: { context?: ObservedContext; todos?: ObservedTodo[] } }>();
 
-function cacheTranscriptInsights(transcriptPath: string, mtimeMs: number, size: number, value: { context?: ObservedContext; todos?: ObservedTodo[] }) {
-  transcriptInsightsCache.delete(transcriptPath);
-  transcriptInsightsCache.set(transcriptPath, { mtimeMs, size, value });
-  while (transcriptInsightsCache.size > TRANSCRIPT_CACHE_LIMIT) transcriptInsightsCache.delete(transcriptInsightsCache.keys().next().value!);
-}
+const cacheTranscriptInsights = (transcriptPath: string, mtimeMs: number, size: number, value: { context?: ObservedContext; todos?: ObservedTodo[] }) =>
+  lruSet(transcriptInsightsCache, transcriptPath, { mtimeMs, size, value }, TRANSCRIPT_CACHE_LIMIT);
 
 export function readTranscriptInsights(transcriptPath?: string): { context?: ObservedContext; todos?: ObservedTodo[] } {
   if (!transcriptPath) return {};
   let st: fs.Stats;
   try { st = fs.statSync(transcriptPath); } catch { transcriptInsightsCache.delete(transcriptPath); return {}; }
-  const hit = transcriptInsightsCache.get(transcriptPath);
-  if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) {
-    transcriptInsightsCache.delete(transcriptPath); transcriptInsightsCache.set(transcriptPath, hit); return hit.value;
-  }
+  const hit = lruGet(transcriptInsightsCache, transcriptPath);
+  if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) return hit.value;
   if (st.size <= 0) { const empty = {}; cacheTranscriptInsights(transcriptPath, st.mtimeMs, 0, empty); return empty; }
   let fd: number | undefined;
   try {
@@ -116,6 +111,7 @@ export function readTranscriptInsights(transcriptPath?: string): { context?: Obs
       if (!line) continue;
       let obj: Record<string, unknown>;
       try { obj = JSON.parse(line); } catch { continue; }
+      if (!obj || typeof obj !== "object" || Array.isArray(obj)) continue;
       const rawTs = typeof obj.timestamp === "string" ? Date.parse(obj.timestamp) : typeof obj.t === "number" ? obj.t : NaN;
       const ts = Number.isFinite(rawTs) ? rawTs : undefined;
       const msg = obj.message as Record<string, unknown> | undefined;
@@ -169,7 +165,7 @@ function summarizeChild(child: ChildActivityInput): ChildActivityLane {
   let total = 0, lastCategory: TrackedCategory | "other" | undefined, lastAt: number | undefined;
   for (const e of child.events) {
     if (Number.isFinite(e.t)) lastAt = Math.max(lastAt ?? 0, e.t);
-    if (e.hook_event_name === "PostToolUse" || (e.tool_name && e.hook_event_name !== "PermissionRequest")) {
+    if (e.hook_event_name === "PostToolUse" || (e.tool_name && e.hook_event_name !== "PermissionRequest" && e.hook_event_name !== "PreToolUse")) {
       const cat = classifyTool(e.tool_name, e.desc, e.kind);
       if (cat !== "other") counts[cat]++;
       total++; lastCategory = cat;
@@ -194,7 +190,7 @@ export function summarizeActivity(events: ActivityEvent[], options: SummarizeOpt
     if (name === "StopFailure" || name === "RefusalStop" || e.failed === true || (typeof e.error === "string" && e.error.trim().length > 0)) {
       markers.errors++; markers.lastError = typeof e.error === "string" && e.error.trim() ? e.error.trim() : name || "Tool error"; isError = true;
     }
-    if (name === "PostToolUse" || name === "SubagentStart" || (e.tool_name && name !== "PermissionRequest")) {
+    if (name === "PostToolUse" || name === "SubagentStart" || (e.tool_name && name !== "PermissionRequest" && name !== "PreToolUse")) {
       cat = isSubagent || name === "SubagentStart" ? "agent" : classifyTool(e.tool_name, e.desc, e.kind);
       if (cat !== "other") counts[cat]++;
       total++;

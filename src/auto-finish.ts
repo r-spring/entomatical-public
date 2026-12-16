@@ -153,7 +153,7 @@ async function finishOnce(board: Board, master: Task, deps: AutoFinishDeps): Pro
       try { await mergeTask(worktree, child.branch!); }
       catch (e) {
         const message = errMsg(e);
-        if (!message.startsWith("Merge failed") || (master.mergeRetries ?? 0) >= AUTO_ROUNDS) throw e;
+        if (!message.startsWith("Merge failed") || !message.includes("\nThe repo is unchanged") || (master.mergeRetries ?? 0) >= AUTO_ROUNDS) throw e;
         const said = message.split("\nThe repo is unchanged")[0].replace(/^Merge failed: /, "").replace(/\s+/g, " ").trim().replace(/\.$/, "");
         return await sendBack(`Merging ${child.title} (${child.branch}) into your branch failed: ${said}. Merge it, resolve the conflict, commit, then call board.js finish self again.`, "mergeRetries");
       }
@@ -199,6 +199,7 @@ async function finishOnce(board: Board, master: Task, deps: AutoFinishDeps): Pro
     let plan: FinishPlan | undefined;
     if (busy()) return leave();
     const expectedTarget = expectedBranch ?? master.baseBranch ?? master.governed?.target?.ref;
+    const prevPrHead = master.pullRequestHead;
     const notes = (await board.completeHeld(master, async (p) => {
       if (expectedBranch && p && p.target !== expectedBranch) {
         throw new Error(`The main checkout is on ${p.target}, not the expected target branch ${expectedBranch}. Switch the main checkout back to ${expectedBranch} before finishing.`);
@@ -207,9 +208,14 @@ async function finishOnce(board: Board, master: Task, deps: AutoFinishDeps): Pro
     }, step, deps.closeTab, limits, { ...deps.helpers, beforePush, ...(expectedTarget ? { expectedTarget } : {}) })) || [];
     landed = true;
     step("Cleaning up");
-    const finished = plan as FinishPlan | undefined, displayRef = finished ? (finished.remote ? `${finished.remote}/${finished.remoteBranch}` : finished.target) : "HEAD";
-    const urlRemote = !!finished?.remote && await isUrlRemote(board.repo, finished.remote);
-    const ref = !finished ? "HEAD" : !finished.remote ? finished.target
+    const finished = plan as FinishPlan | undefined;
+    const prFinished = !!(master.pullRequest && master.pullRequestHead && (!master.merged || master.pullRequestHead !== prevPrHead));
+    const prRemote = master.pullRequestRemote ?? finished?.remote, prBranch = master.pullRequestBranch ?? branch;
+    const displayRef = prFinished ? (prRemote ? `${prRemote}/${prBranch}` : prBranch)
+      : finished ? (finished.remote ? `${finished.remote}/${finished.remoteBranch}` : finished.target) : "HEAD";
+    const urlRemote = !prFinished && !!finished?.remote && await isUrlRemote(board.repo, finished.remote);
+    const ref = prFinished ? master.pullRequestHead!
+      : !finished ? "HEAD" : !finished.remote ? finished.target
       : urlRemote ? ((await remoteSha(board.repo, finished.remote, finished.remoteBranch!).catch(() => null)) ?? finished.target)
         : (await git(board.repo, ["rev-parse", "--verify", "-q", `refs/remotes/${finished.remote}/${finished.remoteBranch}`]).catch(() => "")
           ? `refs/remotes/${finished.remote}/${finished.remoteBranch}`
@@ -225,15 +231,16 @@ async function finishOnce(board: Board, master: Task, deps: AutoFinishDeps): Pro
           try { await board.freeFolder(t); } catch (e) { left.push(`"${t.title}" (${t.id}): ${errMsg(e)} Its worktree was kept.`); continue; }
           const changed = await board.unmergedWork(t, ref) || await childCheckoutProblem(t, board.repo);
           if (changed) { left.push(`"${t.title}" (${t.id}): ${changed}. Its worktree was kept.`); continue; }
-          try { await withRepoLock(() => discardWorktree(board.repo, t.worktree!, t.branch!, !!t.legacySpeechId)); } catch (e) {
+          const keepBranch = !!(t.pullRequest || t.pullRequestMode || t.pullRequestBranch) && !/^(?:task\/|pr\/\d+-)/.test(t.branch!);
+          try { await withRepoLock(() => discardWorktree(board.repo, t.worktree!, t.branch!, !!t.legacySpeechId, keepBranch ? { keepBranch: true } : undefined)); } catch (e) {
             const code = (e as NodeJS.ErrnoException)?.code;
-            if (code !== "EPERM" && code !== "EBUSY" && code !== "ENOTEMPTY" && code !== "EACCES") throw e;
+            if (code !== "EPERM" && code !== "EBUSY" && code !== "ENOTEMPTY" && code !== "EACCES" && !/used by worktree/i.test(errMsg(e))) throw e;
             left.push(`"${t.title}" (${t.id}): ${errMsg(e)} Its worktree was kept.`); continue;
           }
-          cleaned.push(`The worktree and branch ${t.branch} of "${t.title}".`);
+          cleaned.push(keepBranch ? `The worktree of "${t.title}" (kept branch ${t.branch}).` : `The worktree and branch ${t.branch} of "${t.title}".`);
         }
         removeTemp(board, t.id);
-        board.update(t, { ...(t.cancelled ? {} : { status: "done" as const, merged: true }), ...(t.worktree && t.branch ? { worktree: undefined, branch: undefined } : {}) });
+        board.update(t, { ...(t.cancelled ? {} : { status: "done" as const, ...(prFinished ? {} : { merged: true }) }), ...(t.worktree && t.branch ? { worktree: undefined, branch: undefined } : {}) });
       }
       removeTemp(board, master.id);
       cleaned.push("The temporary files of those cards and the master: hooks, launch, wait and checks. Events, stream and metrics are kept for the board's history and cost.");
@@ -242,9 +249,10 @@ async function finishOnce(board: Board, master: Task, deps: AutoFinishDeps): Pro
       notes.push(cleanupError);
     }
     step("Writing the report");
-    const sha = finished ? await git(board.repo, ["rev-parse", ref]).catch(() => "") : "";
+    const sha = prFinished ? master.pullRequestHead! : finished ? await git(board.repo, ["rev-parse", ref]).catch(() => "") : "";
     const vault = finished?.vault ? master.vault : undefined, waits = !!vault && vault.state !== "uploaded";
-    const pushed = !finished ? "Nothing was pushed: its branch was already gone."
+    const pushed = prFinished ? `${displayRef} at ${sha} (pull request: ${master.pullRequest})`
+      : !finished ? "Nothing was pushed: its branch was already gone."
       : `${displayRef} at ${sha}${finished.vault ? ` (merged here; nothing is pushed in a repo with a vault${waits ? `, and the upload to ${vault!.destination.name} is pending: see Notes` : ""})` : finished.remote ? "" : " (no remote is set, so it was merged locally)"}`;
     const file = path.join(board.dir, "reports", `${master.id}.md`);
     fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -256,7 +264,7 @@ async function finishOnce(board: Board, master: Task, deps: AutoFinishDeps): Pro
     if (waits) board.runEvents.fire({ kind: "needsYou", master, task: master, text: vaultStatus(vault!) });
     const show = () => Promise.resolve(vscode.workspace?.openTextDocument?.(vscode.Uri.file(file)))
       .then((doc) => (doc ? vscode.window?.showTextDocument?.(doc, { viewColumn: vscode.ViewColumn.Beside, preview: true, preserveFocus: true }) : undefined));
-    void Promise.resolve(vscode.window.showInformationMessage(`Entomatical: "${master.title}" finished by itself${sha ? `: ${sha.slice(0, 7)} is on ${displayRef}` : ""}${waits ? `; the upload to ${vault!.destination.name} is pending` : ""}.`, "Open report"))
+    void Promise.resolve(vscode.window.showInformationMessage(`Entomatical: "${master.title}" finished by itself${sha ? `: ${sha.slice(0, 7)} is on ${displayRef}` : ""}${prFinished ? ` (${master.pullRequest})` : ""}${waits ? `; the upload to ${vault!.destination.name} is pending` : ""}.`, "Open report"))
       .then((pick) => (pick ? show() : undefined)).catch(() => undefined);
     if (focusGuard?.isProtected?.()) focusGuard.runOrDefer(`report:${master.id}`, () => void Promise.resolve(show()).catch(() => undefined));
     else await Promise.resolve(show()).catch(() => undefined);

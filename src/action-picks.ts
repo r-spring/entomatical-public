@@ -1,5 +1,5 @@
 // Right-click picks for helper buttons (F102, the user, 13 November 2026), kept per profile in globalState.
-import { claudeModelOk, tryResolve, type ModelProvider } from "./models";
+import { CLAUDE_EFFORTS, claudeModelOk, tryResolve, type ModelProvider } from "./models";
 import type { CodexModel } from "./codex";
 
 /** Actions: Refine draft, Review, Finish, Title (the user, 28 November 2026), Plan first. */
@@ -37,7 +37,6 @@ export async function saveActionPick(store: PickStore | undefined, action: unkno
 }
 
 export const HELPER_EFFORT_ORDER = ["low", "medium", "high", "xhigh", "max", "ultra"];
-const CLAUDE_EFFORTS = ["low", "medium", "high", "xhigh", "max"];
 const PROVIDERS: ModelProvider[] = ["claude", "codex", "grok", "antigravity"];
 export const FINISH_PERMISSIONS: Record<string, string> = { edits: "acceptEdits", auto: "auto", bypass: "bypassPermissions" };
 /** Provider-bound Finish resolver Bypass keys (the user, 28 November 2026: only runs when the user picked Bypass for Finish). */

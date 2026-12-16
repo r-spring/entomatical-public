@@ -18,8 +18,14 @@ export function speechImportIds(repo: string): Set<string> {
 export function speechHistory(repo: string, current: Task[], remembered = speechImportIds(repo)): Task[] {
   const raw = readJson<unknown>(path.join(repo, ".entomatical-speech", "tasks.json"), []);
   if (!Array.isArray(raw)) return [];
-  const source = (raw as Task[]).filter(t => t && typeof t.id === "string" && /^[a-zA-Z0-9-]{1,80}$/.test(t.id)
-    && typeof t.prompt === "string" && typeof t.title === "string" && !remembered.has(t.id));
+  const seen = new Set<string>();
+  const source: Task[] = [];
+  for (const t of raw as Task[]) {
+    if (!t || typeof t.id !== "string" || !/^[a-zA-Z0-9-]{1,80}$/.test(t.id)
+      || typeof t.prompt !== "string" || typeof t.title !== "string" || remembered.has(t.id) || seen.has(t.id)) continue;
+    seen.add(t.id);
+    source.push(t);
+  }
   const imported = new Map<string, string>(), existingLegacy = new Set<string>(), ids = new Set<string>();
   for (const t of current) { ids.add(t.id); if (t.legacySpeechId) { imported.set(t.legacySpeechId, t.id); existingLegacy.add(t.legacySpeechId); } }
   for (const task of source) {

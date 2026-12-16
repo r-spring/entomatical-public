@@ -7,7 +7,7 @@ export const oversize = (text: string): { chars: number; limit: number } | undef
 // Canonical usage-limit record (FR-26, docs/plans/2026-12-01-usage-limit-lockout.md).
 import * as fs from "fs";
 import * as path from "path";
-import { accountStatuses, readUsage, sameFolder, USAGE_DIR, usageKey, writeFileAtomic, type Usage, type UsageWindow } from "./sessions";
+import { accountStatuses, readUsage, sameFolder, USAGE_DIR, usageKey, windowName, writeFileAtomic, type Usage, type UsageWindow } from "./sessions";
 import { withLock } from "./jobs";
 import { CODEX_DIR, codexStatus } from "./codex";
 import { hostClock } from "./local-time";
@@ -34,7 +34,7 @@ const SUCCESS_RETENTION_MS = 8 * 86_400_000, D6_QUERY_COOLDOWN_MS = 15 * 60_000;
 export const limitsDir = (dir?: string): string => dir ?? (process.env.ENTOMATICAL_USAGE_DIR || USAGE_DIR);
 export const limitsFile = (dir?: string): string => path.join(limitsDir(dir), "limits.json");
 export const normalizeProvider = (provider?: string): LimitProvider => provider === "codex" || provider === "grok" || provider === "antigravity" ? provider : "claude";
-export const windowNameForMinutes = (m: number): string => m === 300 ? "5-hour limit" : m === 7 * 1440 ? "weekly limit" : m < 1440 ? `${m / 60}-hour limit` : `${m / 1440}-day limit`;
+export const windowNameForMinutes = (m: number): string => `${windowName(m)} limit`;
 
 export function normalizeModelKey(provider: LimitProvider, model?: string): string | undefined {
   const raw = model?.trim();
@@ -57,8 +57,7 @@ export function loginOf(account: LimitAccount, allAccounts?: readonly LimitAccou
     provider === "claude" ? sameFolder(p.configDir ?? "", dir) : provider === "codex" ? (p.configDir || CODEX_DIR) === dir : p.configDir === dir
   );
   const peerEmail = (allAccounts?.find(peerMatch)
-    ?? (provider === "claude" ? accountStatuses().find((s) => s.loggedIn && s.email && sameFolder(s.configDir, dir))
-      : provider === "codex" && dir === CODEX_DIR ? allAccounts?.find((a) => normalizeProvider(a.provider) === "codex" && !!a.email) : undefined))?.email;
+    ?? (provider === "claude" ? accountStatuses().find((s) => s.loggedIn && s.email && sameFolder(s.configDir, dir)) : undefined))?.email;
   if (peerEmail) return peerEmail.trim().toLowerCase();
   if (provider === "claude") {
     const stripped = account.name.replace(/\s*\([^)]*\)\s*$/, "").trim().toLowerCase();
@@ -429,7 +428,7 @@ function computeLoginLimits(provider: LimitProvider, login: string, account: Lim
     }
     if (provider === "codex" && readings.codexUsage && readings.codexUsage.at > r.at) {
       const u = readings.codexUsage;
-      return u.windows?.length ? u.windows.every((w) => isCleared(w.pct, w.resets, now)) : (u.fiveHour === undefined || u.fiveHour < 100) && (u.week === undefined || u.week < 100);
+      return u.windows?.length ? u.windows.every((w) => isCleared(w.pct, w.resets, now)) : isCleared(u.fiveHour, u.fiveHourResets, now) && isCleared(u.week, u.weekResets, now);
     }
     if (provider === "grok" && readings.grokQuota && readings.grokQuota.at > r.at) return readings.grokQuota.pct < 100 || (readings.grokQuota.resetsMs !== undefined && readings.grokQuota.resetsMs <= now);
     if (provider === "antigravity" && readings.antigravityUsage && readings.antigravityUsage.at > r.at && readings.antigravityUsage.windows?.length) {

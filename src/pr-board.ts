@@ -69,6 +69,11 @@ export interface PrPreview {
   error?: string; errorKind?: PrErrorKind;
 }
 
+function toPrSummary(pr: PrSummary | PrDetail): PrSummary {
+  const { body: _body, comments: _comments, totalComments: _totalComments, reviews: _reviews, checks: _checks, files: _files, ...summary } = pr as PrDetail;
+  return summary;
+}
+
 function toCardPrStatus(pr: PrSummary | PrDetail, existing?: CardPrStatus): CardPrStatus {
   const detailChecks = "checks" in pr && Array.isArray(pr.checks) ? pr.checks : existing?.checks;
   const commentCount = pr.commentCount ?? existing?.commentCount;
@@ -115,7 +120,7 @@ export class PrBoard extends AsyncContextBoard<PrRepoInfo, PrErrorKind> {
     const status = toCardPrStatus(pr, this.byNumber.get(pr.number));
     this.byNumber.set(pr.number, status);
     const idx = this.prs.findIndex((p) => p.number === pr.number);
-    if (idx >= 0) this.prs[idx] = { ...this.prs[idx], ...pr };
+    if (idx >= 0) this.prs[idx] = { ...this.prs[idx], ...toPrSummary(pr) };
     return status;
   }
 
@@ -191,11 +196,12 @@ export class PrBoard extends AsyncContextBoard<PrRepoInfo, PrErrorKind> {
   async refreshLinkedCards(cwd: string, tasks: PrTaskInput[], force = false): Promise<void> {
     if (!cwd?.trim()) return;
     const gen = this.refreshGen;
+    const sameCwd = sameOptPath(this.cwd, cwd);
     const numbers = new Set<number>();
     for (const t of tasks) {
       const n = t.pullRequestNumber ?? (t.pullRequest ? parsePrNumberFromUrl(t.pullRequest) : undefined);
       if (!n) continue;
-      const cached = this.byNumber.get(n);
+      const cached = sameCwd ? this.byNumber.get(n) : undefined;
       if (!force && cached && (cached.state === "MERGED" || cached.state === "CLOSED")) continue;
       numbers.add(n);
     }
@@ -206,6 +212,7 @@ export class PrBoard extends AsyncContextBoard<PrRepoInfo, PrErrorKind> {
     if (!repo) {
       const detected = await detectPrRepo(cwd, override, this.runners);
       if (!this.isCurrent(gen) || !detected.repo) return;
+      if (!sameOptPath(this.cwd, cwd)) this.clearRepoState();
       this.available = true;
       this.repo = detected.repo;
       this.cwd = cwd;
@@ -228,9 +235,12 @@ export class PrBoard extends AsyncContextBoard<PrRepoInfo, PrErrorKind> {
   }
 
   async fetchDetail(cwd: string, number: number): Promise<PrDetail> {
+    const gen = this.refreshGen;
     const detail = await fetchPrDetail(cwd, number, this.hostOverride(), this.runners, this.cachedRepo(cwd));
-    this.byNumber.set(detail.number, toCardPrStatus(detail, this.byNumber.get(detail.number)));
-    this.onChange();
+    if (this.isCurrent(gen) && (!this.cwd || sameOptPath(this.cwd, cwd))) {
+      this.recordStatus(detail);
+      this.onChange();
+    }
     return detail;
   }
 
@@ -294,11 +304,21 @@ export class PrBoard extends AsyncContextBoard<PrRepoInfo, PrErrorKind> {
   }
 
   /** Pushes a card branch to the remote (used for auto-push on PR create or pushing follow-up commits). */
-  async pushBranch(gitCwd: string, branch: string, remote = "origin"): Promise<{ headSha: string }> {
+  async pushBranch(gitCwd: string, branch: string, remote = "origin", opts?: { fromHead?: boolean }): Promise<{ headSha: string }> {
     const cleanBranch = branch.trim();
     if (!cleanBranch) throw new PrProviderError("No branch to push.", "unknown");
-    await this.gitRun(gitCwd, ["push", "-u", "--", remote, `HEAD:refs/heads/${cleanBranch}`]);
-    return { headSha: (await this.gitRun(gitCwd, ["rev-parse", "HEAD"])).trim() };
+    let useHead = opts?.fromHead === true;
+    if (!useHead) {
+      const currentHead = await this.gitRun(gitCwd, ["symbolic-ref", "--quiet", "--short", "HEAD"]).then((s) => s.trim(), () => "");
+      useHead = currentHead === cleanBranch;
+    }
+    if (useHead) {
+      await this.gitRun(gitCwd, ["push", "-u", "--", remote, `HEAD:refs/heads/${cleanBranch}`]);
+      return { headSha: (await this.gitRun(gitCwd, ["rev-parse", "HEAD"])).trim() };
+    }
+    const sha = (await this.gitRun(gitCwd, ["rev-parse", "--verify", `refs/heads/${cleanBranch}`])).trim();
+    await this.gitRun(gitCwd, ["push", "--", remote, `refs/heads/${cleanBranch}:refs/heads/${cleanBranch}`]);
+    return { headSha: sha };
   }
 
   /** Explicit user-confirmed PR creation. Optionally pushes the branch first when `push` is true. */

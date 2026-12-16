@@ -12,11 +12,10 @@ def stat_fields(proc):
 
 def release(repo, folder, task, thread, candidates):
     repo_real = repo.resolve(strict=True)
-    wt_real = [p for p in (repo_real / ".entomatical/wt", repo_real / ".entomatical-speech/wt") if p.exists()]
-    if not any(folder.parent == p or (not folder.parent.is_symlink() and folder.parent.resolve(strict=True) == p.resolve(strict=True))
-               for p in (repo / ".entomatical/wt", repo / ".entomatical-speech/wt", *wt_real)):
+    wt_real = [p.resolve(strict=True) for p in (repo_real / ".entomatical/wt", repo_real / ".entomatical-speech/wt") if p.exists()]
+    if not folder.parent.exists() or folder.parent.is_symlink() or folder.parent.resolve(strict=True) not in wt_real:
         raise ValueError("The folder is outside this board's worktree directory.")
-    expected = repo_real / (folder.resolve(strict=True).relative_to(repo_real) if folder.parent.resolve(strict=True) != folder.parent else folder.relative_to(repo))
+    expected = folder.parent.resolve(strict=True) / folder.name
     original, protected, pid = expected.lstat(), {1}, os.getpid()
     while pid > 1 and pid not in protected:
         protected.add(pid)

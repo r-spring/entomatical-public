@@ -204,7 +204,7 @@
           const c = cards.get(message.id);
           if (!c || options?.shouldBlockAutoFocus?.(message)) return true;
           c.node.scrollIntoView({ block: "nearest" });
-          if (message.focus) c.term?.focus();
+          if (message.focus) { if (c.term && c.open) c.term.focus(); else c.wantFocus = true; }
           return true;
         }
         if (message?.type !== "terminalData" && message?.type !== "terminalState") return false;

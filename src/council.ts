@@ -10,6 +10,7 @@ import * as path from "path";
 import type { Selection as ProfileSelection } from "./profiles";
 import { writeFileAtomic } from "./sessions";
 import { withLock } from "./jobs";
+import { canonicalJson, createStatJsonCache, errMsg } from "./util";
 
 export const COUNCIL_FILE = "councils.json";
 export const COUNCIL_FILE_VERSION = 1;
@@ -28,9 +29,7 @@ export interface Council { id: string; archived?: boolean; revisions: CouncilRev
 /** What a governed run keeps: the exact revision, its hash, and each member's judge profile pinned at approval. */
 export interface CouncilSnapshot extends CouncilContent { id: string; revision: number; hash: string; profiles: Record<string, ProfileSelection>; pinnedAt: string }
 
-export const canonical = (v: unknown): string => Array.isArray(v) ? `[${v.map(canonical).join(",")}]`
-  : v && typeof v === "object" ? `{${Object.keys(v).sort().filter((k) => (v as Record<string, unknown>)[k] !== undefined).map((k) => `${JSON.stringify(k)}:${canonical((v as Record<string, unknown>)[k])}`).join(",")}}`
-  : JSON.stringify(v);
+export const canonical = canonicalJson;
 export const sha = (v: unknown) => crypto.createHash("sha256").update(typeof v === "string" ? v : canonical(v)).digest("hex");
 const contentOf = (r: CouncilContent): CouncilContent => ({ name: r.name, ...(r.description !== undefined ? { description: r.description } : {}), members: r.members, rubric: r.rubric, checkpoints: r.checkpoints, passing: r.passing, limits: r.limits, equivalence: r.equivalence });
 export const councilHash = (r: CouncilContent) => sha(contentOf(r));
@@ -82,30 +81,12 @@ export function validCouncil(raw: unknown, where = "council"): CouncilContent {
   return contentOf(o as unknown as CouncilContent);
 }
 
-/** Parsed council files cached by stat stamp; only files >100 ms old are cached so rapid same-tick in-place edits never hit stale data. */
-const COUNCIL_CACHE_MAX = 32;
-const councilCache = new Map<string, { stamp: string; councils: Council[] }>();
-
-/** Reads the workspace council file. Missing: no councils. Unknown version or a malformed council: throws, so nothing in it is selectable. */
-export function readCouncils(file: string): Council[] {
-  let stamp: string | undefined;
-  let cacheable = false;
-  try {
-    const st = fs.statSync(file, { bigint: true });
-    stamp = `${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`;
-    cacheable = Math.abs(Date.now() - Number(st.mtimeNs / 1_000_000n)) >= 100;
-    const hit = councilCache.get(file);
-    if (hit && hit.stamp === stamp && cacheable) return structuredClone(hit.councils);
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === "ENOENT") { councilCache.delete(file); return []; }
-  }
-  let raw: string;
-  try { raw = fs.readFileSync(file, "utf8"); } catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") { councilCache.delete(file); return []; } throw e; }
+const councilCache = createStatJsonCache<Council[]>((raw, file) => {
   const doc = only(JSON.parse(raw), ["version", "councils"], file);
   if (doc.version !== COUNCIL_FILE_VERSION) throw new Error(`${file} has version ${JSON.stringify(doc.version)}, which this Entomatical cannot read`);
   if (!Array.isArray(doc.councils)) throw new Error(`${file}: councils is not a list`);
   const seen = new Set<string>();
-  const parsed = doc.councils.map((c, i) => {
+  return doc.councils.map((c, i) => {
     const o = only(c, ["id", "archived", "revisions"], `councils[${i}]`);
     if (typeof o.id !== "string" || !UUID.test(o.id) || seen.has(o.id)) throw new Error(`councils[${i}].id must be a distinct lower-case UUID`);
     seen.add(o.id);
@@ -121,12 +102,10 @@ export function readCouncils(file: string): Council[] {
     }
     return o as unknown as Council;
   });
-  if (stamp && cacheable) {
-    if (councilCache.size >= COUNCIL_CACHE_MAX) councilCache.delete(councilCache.keys().next().value!);
-    councilCache.set(file, { stamp, councils: structuredClone(parsed) });
-  }
-  return parsed;
-}
+}, () => []);
+
+/** Reads the workspace council file. Missing: no councils. Unknown version or a malformed council: throws, so nothing in it is selectable. */
+export function readCouncils(file: string): Council[] { return councilCache.read(file); }
 /** A new revision (or a new council); earlier revisions are copied unchanged, so a pinned run never sees an edit. Returns the ref. */
 export function saveCouncilRevision(file: string, content: unknown, id?: string): { ref: string; revision: number } {
   const c = validCouncil(content, "the new revision");
@@ -149,7 +128,7 @@ export interface CouncilEntry { ref: string; name: string; revision: number; mem
 export function councilCatalog(file: string): { entries: CouncilEntry[]; error?: string } {
   try {
     return { entries: readCouncils(file).map((c) => { const r = c.revisions.at(-1)!; return { ref: `workspace:${c.id}`, name: r.name, revision: r.revision, members: r.members.length, providers: "", archived: !!c.archived, altered: !!r.hash && r.hash !== councilHash(r) }; }) };
-  } catch (e) { return { entries: [], error: e instanceof Error ? e.message : String(e) }; }
+  } catch (e) { return { entries: [], error: errMsg(e) }; }
 }
 /** Pins a council's newest revision for a governed run, with each member's judge profile pinned too. Archived, edited-in-place or unknown: refused. */
 export function pinCouncil(file: string, ref: string, pinProfile: (id: string) => ProfileSelection, now = new Date()): CouncilSnapshot {
@@ -312,7 +291,7 @@ export interface MemberRun { key: string; account: string; provider?: string; mo
 export type DispositionKind = "confirmed" | "disproved" | "outside-scope" | "unresolved";
 export interface Disposition { finding: string; disposition: DispositionKind; evidence?: string; rationale?: string; by: string; at: string }
 export type Outcome = "reviewing" | "reconciliation" | "passed" | "changes-required" | "unable-to-assess";
-export interface Round { n: number; checkpoint: Checkpoint; package: string; /** sha of the package content without `previous`: the work under review. */ subject?: string; file: string; at: string; /** Older boards stored a round-wide deadline. */ deadline?: string; members: MemberRun[]; dispositions: Disposition[]; outcome?: { state: Outcome; reasons: string[]; degraded?: boolean; dissent: string[]; at: string }; decision?: { kind: "waiver"; by: "user"; reason: string; at: string } }
+export interface Round { n: number; checkpoint: Checkpoint; package: string; /** sha of the package content without `previous`: the work under review. */ subject?: string; councilHash?: string; file: string; at: string; /** Older boards stored a round-wide deadline. */ deadline?: string; members: MemberRun[]; dispositions: Disposition[]; outcome?: { state: Outcome; reasons: string[]; degraded?: boolean; dissent: string[]; at: string }; decision?: { kind: "waiver"; by: "user"; reason: string; at: string } }
 export interface CouncilRun { snapshot: CouncilSnapshot; rounds: Round[] }
 
 const SETTLED: MemberState[] = ["returned", "invalid", "unavailable"];
@@ -382,7 +361,7 @@ export function evaluateRound(snap: CouncilSnapshot, round: Round, gaps: string[
 }
 /** Rounds of a checkpoint since its last pass or waiver: the count the saved round limit bounds. */
 export function roundsSincePass(run: CouncilRun, checkpoint: Checkpoint): Round[] {
-  const rounds = run.rounds.filter((r) => r.checkpoint === checkpoint);
+  const rounds = run.rounds.filter((r) => r.checkpoint === checkpoint && (!r.councilHash || r.councilHash === run.snapshot.hash));
   const last = rounds.findLastIndex((r) => r.outcome?.state === "passed" || r.decision);
   return rounds.slice(last + 1);
 }

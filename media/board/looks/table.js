@@ -1,17 +1,26 @@
-// Entomatical board, Table look: status-sorted table with inline expanded cards (dense list when narrow) and modal/sheet composer.
+// Entomatical board, Table look: status-sorted table with inline expanded cards (dense list when narrow) and modal composer.
 function tableLines(model) {
   const lines = [], all = boardUi.filter === "all";
   for (const g of groupsFor(model, boardUi.filter)) {
     const done = g.key === "done";
     if (done && all && (g.cards.length || renderArchivedSig)) lines.push({ fold: g });
     if (done && all && !boardUi.doneOpen) continue;
-    for (const t of g.cards) lines.push({ t, kid: model.kidOf.has(t.id) });
+    for (const t of g.cards) lines.push({ t, groupKey: g.key });
     if (done && renderArchivedSig) lines.push({ runs: true });
   }
   const open = model.open;
   if (open && !lines.some((l) => l.t?.id === open.id)) {
     const at = lines.findIndex((l) => l.t && foldedKids(l.t).some((c) => c.id === open.id));
-    if (at >= 0) lines.splice(at + 1, 0, { t: open, kid: true });
+    if (at >= 0) lines.splice(at + 1, 0, { t: open, groupKey: lines[at].groupKey });
+  }
+  for (let i = 0; i < lines.length; ) {
+    if (!lines[i].t) { i++; continue; }
+    const gk = lines[i].groupKey;
+    let j = i;
+    while (j < lines.length && lines[j].t && lines[j].groupKey === gk) j++;
+    const slice = lines.slice(i, j), trees = localTreeLayout(slice.map((l) => l.t), model.treeIndex);
+    for (const l of slice) { l.tree = trees.get(l.t.id) || null; l.kid = (l.tree?.depth || 0) > 0; }
+    i = j;
   }
   return lines;
 }
@@ -39,14 +48,14 @@ function updateTableBody(model, mode, slots) {
       if (l.fold) items.push({ kind: "fold", key: "fold:done", sig: `f:${l.fold.cards.length}:${boardUi.doneOpen ? 1 : 0}`, count: l.fold.cards.length, open: !!boardUi.doneOpen });
       else if (l.runs) items.push({ kind: "runs", key: "runs:done", sig: `a:${renderArchivedSig}` });
       else {
-        items.push({ kind: "row", key: `r:${l.t.id}`, sig: summarySig(l.t, { kid: l.kid, narrow: !wide }), t: l.t, kid: l.kid });
+        items.push({ kind: "row", key: `r:${l.t.id}`, sig: summarySig(l.t, { kid: l.kid, narrow: !wide, tree: l.tree }), t: l.t, kid: l.kid, tree: l.tree });
         if (l.t.id === boardUi.sel) { items.push({ kind: "card", key: `x:${l.t.id}`, sig: openCardSig(l.t, cardOpts), t: l.t }); if (cardShowsTerminal(l.t) && activeVisibleCards) activeVisibleCards.add(l.t.id); }
       }
     }
     reconcileKeyed(ts.list, items, (it) => it.key, (it) => it.sig, (it) => {
       if (it.kind === "fold") return wrap("tb-fold", groupHead("done", it.count, () => setUi({ doneOpen: !boardUi.doneOpen }), it.open));
       if (it.kind === "runs") return wrap("tb-runs", archivedRuns());
-      if (it.kind === "row") { const m = summaryOf(it.t); return wide ? summaryCells(m, { kid: it.kid }) : summaryRow(m, { narrow: true, kid: it.kid }); }
+      if (it.kind === "row") { const m = summaryOf(it.t); return wide ? summaryCells(m, { kid: it.kid, tree: it.tree }) : summaryRow(m, { narrow: true, kid: it.kid, tree: it.tree }); }
       return wrap(wide ? "tb-x" : "row-x", card(it.t, cardOpts));
     });
     if (wide) desired.push(ts.table);
@@ -58,19 +67,16 @@ const tableShowComposer = (slots) => slots.layers.forEach((layer) => showLayer(l
 registerLook("table", {
   mount(root, mode) {
     const chips = el("div", { className: "tb-chips" }), body = el("div", { className: "tb-body" }), main = el("div", { className: "scroll tb-main", data: { scroll: "main" } });
-    let slots;
     if (mode === "wide") {
       main.append(el("div", { className: "tb-bar" }, searchBox, chips, el("span", { className: "sp" }), chatTopCtrl(), mlTopCtrl(), themeButton(true), settingsButton(true), newTaskBtn()), usageStrip, noticeBox, mlCrownCtrl(), body);
-      const modal = layerModal("New task", "cmp", closeComposer);
-      modal.box.removeAttribute("data-scroll");
-      modal.box.append(el("div", { className: "pop-body", data: { scroll: "cmp" } }, composerBox), edgeGrip("cmp-wl"), edgeGrip("cmp-w"), edgeGrip("cmp-h"), edgeGrip("cmp-whl"), edgeGrip("cmp-wh"));
-      root.append(main, modal.shade, modal.box);
-      slots = { chips, body, modal: modal.box, layers: [modal.shade, modal.box] };
     } else {
       main.append(el("div", { className: "l-top" }, newTaskBtn(), el("span", { className: "sp" }), chatTopCtrl(), mlTopCtrl(), themeButton(true), settingsButton(true)), searchBox, chips, usageStrip, noticeBox, mlCrownCtrl(), body);
-      const sheet = layerSheet("New task", "cmp"); sheet.append(composerBox); root.append(main, sheet);
-      slots = { chips, body, layers: [sheet] };
     }
+    const modal = layerModal("New task", "cmp", closeComposer);
+    modal.box.removeAttribute("data-scroll");
+    modal.box.append(el("div", { className: "pop-body", data: { scroll: "cmp" } }, composerBox), edgeGrip("cmp-wl"), edgeGrip("cmp-w"), edgeGrip("cmp-h"), edgeGrip("cmp-whl"), edgeGrip("cmp-wh"));
+    root.append(main, modal.shade, modal.box);
+    const slots = { chips, body, modal: modal.box, layers: [modal.shade, modal.box] };
     tableShowComposer(slots);
     return slots;
   },

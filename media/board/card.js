@@ -18,7 +18,7 @@ const deliveryLine = (t) => {
   if (!t.delivers) return t.notInMain > 0 ? withFeatureSettings("delivery", el("div", { className: "muted delivery", textContent: `Not in main folder yet: ${t.notInMain} change${t.notInMain === 1 ? "" : "s"}`, title: NOT_DELIVERED_BY_ITSELF }), { keepDefaults: true }) : null;
   const d = t.delivery, n = state.deliverEveryTurns ?? 3, waiting = t.notInMain;
   if (d?.refused && waiting !== 0) return withFeatureSettings("delivery", el("div", { className: "muted delivery refused", textContent: `Not delivered: ${d.refused}`, title: `Delivery refused ${stamp(d.at)}: ${d.refused}` }), { keepDefaults: true });
-  if (waiting > 0) return withFeatureSettings("delivery", el("div", { className: "muted delivery", textContent: `Not in main folder yet: ${waiting} changes`,
+  if (waiting > 0) return withFeatureSettings("delivery", el("div", { className: "muted delivery", textContent: `Not in main folder yet: ${waiting} change${waiting === 1 ? "" : "s"}`,
     title: n > 0 ? `Next delivery in ${Math.max(n - (t.deliveryTurns || 0), 1)} turns, or when this card reaches Review. Finish delivers it now.` : DELIVERY_OFF }), { keepDefaults: true });
   if (!d?.sha) return null;
   return withFeatureSettings("delivery", el("div", { className: "muted delivery", textContent: "In main folder", title: n > 0
@@ -145,15 +145,15 @@ function resumeFromCard(t) {
   openCard(t.id, { focus });
   if (!focus && (isAcpTask(t) ? t.cardTerminalStarted || t.providerPanel : t.sessionId)) send("resume", { id: t.id });
 }
+const canCreatePr = (t) => (turnEnded(t) || columnOf(t) === "done") && !!t.branch && !t.discarded && !t.adopted && (!!state.pr?.available || !!state.github?.available || state.contextSource === "github");
 function cardContext(t) {
   if (t.nativeSubagent) return JSON.stringify({ webviewSection: "subagent", entomaticalFeatureSettings: "subagents", preventDefaultContextMenuItems: true });
-  const canCreatePr = (turnEnded(t) || columnOf(t) === "done") && !!t.branch && !t.discarded && !t.adopted && (!!state.pr?.available || !!state.github?.available || state.contextSource === "github");
   return JSON.stringify({
     webviewSection: "entomaticalTask", entomaticalFeatureSettings: "cards", taskId: t.id, entomaticalDone: t.status === "done",
     entomaticalCanSwitch: t.status !== "done", entomaticalAsana: (!!state.asana || !!t.asana) && t.status !== "done",
     entomaticalObsidian: (!!state.obsidian && state.contextSource === "obsidian" || !!t.obsidian) && t.status !== "done",
     entomaticalCanMerge: !!t.worktree && !t.adopted && !renderLiveSet.has(t.id), entomaticalCanFinish: !!t.worktree && !t.adopted && !isFinishing(t),
-    entomaticalCanCreatePr: canCreatePr, entomaticalResumeColumn: resumeColumn(t), entomaticalMaster: !!t.run, entomaticalPaused: !!t.paused,
+    entomaticalCanCreatePr: canCreatePr(t), entomaticalResumeColumn: resumeColumn(t), entomaticalMaster: !!t.run, entomaticalPaused: !!t.paused,
     entomaticalCanAsk: !!t.sessionId && t.status !== "done",
     entomaticalHasTranscript: t.status === "done" || t.status === "review" || !!t.sessionId || !!t.transcript || !!t.cardTerminalStarted || !!t.providerPanel,
     entomaticalReviewDiff: columnOf(t) === "review" && !!t.worktree && !!t.branch && !t.adopted,
@@ -203,12 +203,6 @@ function statusLine(t) {
   if (column === "queued") return line("plain", "Not started");
   if (t.planHelp?.ran && !t.reply) { const run = renderTasksById.get(t.planHelp.ran); return run ? line("plain", `Its plan runs as: ${run.title}`) : line("plain", "Its plan was run"); }
   return t.reply ? line("plain", firstLine(t.reply), t.reply) : line("plain", "Finished");
-}
-function cardLine(line, progress) {
-  const span = el("span", { textContent: line.text });
-  if (line.kind === "live" && (line.doingAt || line.liveHeartbeat)) writeLiveDataset(span, line.doingText || "", line.doingAt, line.liveHeartbeat);
-  return el("p", { className: `ln ${line.kind}`, title: line.title },
-    progress, line.kind === "err" || line.kind === "warn" ? icon("alert") : line.kind === "live" && !progress ? statusIcon("running") : null, span);
 }
 
 // Keep cardActions compatible with test/reopen-resume.test.js's minimal VM mocks (button, dress, el, pickable, withArrow, send).
@@ -277,8 +271,7 @@ function cardActions(t, full) {
     finish.classList.add("secondary"); finish.disabled = isFinishing(t);
     add("finish", finish);
   }
-  const canCreatePr = (turnEnded(t) || columnOf(t) === "done") && !!t.branch && !t.discarded && !t.adopted && (!!state.pr?.available || !!state.github?.available || state.contextSource === "github");
-  if (full && canCreatePr && boardControlVisible("createPr") && !t.pullRequest) {
+  if (full && canCreatePr(t) && boardControlVisible("createPr") && !t.pullRequest) {
     add("createPr", Object.assign(withFeatureSettings("createPr", button("Create PR", () => (typeof openPrCreateDialog === "function" ? openPrCreateDialog(t.id) : send("createPr", { id: t.id })), "Preview and create a GitHub pull request for this branch")), { className: "secondary" }));
   }
   if (t.status === "done" && /^https?:\/\//i.test(t.pullRequest || "")) {
@@ -307,7 +300,7 @@ function cardActions(t, full) {
   return { main, rest, stop };
 }
 
-const chipKindOf = (c) => c.matches(".err, .verdict-not-done") ? "err" : c.matches(".warn, .asks, .repeating, .verdict-unsure") ? "warn" : "";
+const chipKindOf = (c) => c.matches(".err") ? "err" : c.matches(".warn, .asks, .repeating") ? "warn" : "";
 const ML_COVERAGE_LABEL = {
   muted: "Muted", stopped: "Stopped by you", governed: "Managed by its run", completing: "Card action in progress",
   landed: "Already delivered", ready: "Ready for review", "needs-human": "Needs your decision",
@@ -332,8 +325,10 @@ function mlCardDecision(t) {
   if (!mode) return null;
   const delivery = t.metaLordDelivery, note = mlNoteOf(t, mode) || "", status = ML_COVERAGE_LABEL[mode] || ML_DELIVERY_LABEL[delivery?.state];
   if (!status || (!state.metaLord?.config?.enabled && !note && !delivery)) return null;
+  const ask = state.metaLord?.finishAsks?.find((a) => a.cardId === t.id);
   return withFeatureSettings("metaLord", el("div", { className: "ml-report-item" },
-    el("strong", { textContent: `Meta Lord · ${status}` }), note ? el("div", { textContent: note }) : null,
+    el("strong", { textContent: `Meta Lord · ${status}` }),
+    ask && typeof makeMlFinishAskItem === "function" ? makeMlFinishAskItem(ask, { hideCard: true }) : (note ? el("div", { textContent: note }) : null),
     delivery ? el("details", {}, el("summary", { textContent: `Last follow-up · ${ML_DELIVERY_LABEL[delivery.state] || delivery.state}` }),
       delivery.question ? el("div", { textContent: delivery.question }) : null, el("div", { textContent: delivery.text }),
       delivery.reason ? el("div", { textContent: delivery.reason }) : null,
@@ -719,14 +714,17 @@ function card(t, opts = {}) {
   const pinBtn = boardControlVisible("pinCards") ? withFeatureSettings("pinCards", Object.assign(iconButton(pinned ? "Unpin card" : "Pin card", "pin", () => togglePin(t.id)),
     { attr: undefined }), undefined) : null;
   if (pinBtn) { attrs(pinBtn, { "aria-pressed": String(pinned), "data-focus-key": `pin:${t.id}` }); if (pinned) pinBtn.classList.add("pinned"); }
+  const treeInfo = typeof taskTreeInfo === "function" ? taskTreeInfo(t) : null;
+  const parentLink = !nohead && treeInfo?.parentId ? treeOrigin(treeInfo, true) : null;
   const head = el("header", { className: "d-head" },
     nohead ? pinBtn && el("div", { className: "d-top" }, el("span", { className: "sp" }), pinBtn)
       : el("div", { className: "d-top" }, statusPill(column), ageSpan(t.updatedAt, live && column === "running" ? "live" : "full"), pinBtn, pager),
+    parentLink,
     sessionId ? el("div", { className: "session-label", textContent: `${sessionName} Session ID: ${sessionId}` }) : null, title,
     el("div", { className: "d-meta" }, agentTag(t, "full"), chips.length ? el("div", { className: "chips" }, ...chips) : null));
   const progress = goalProgress(t, brief);
-  const node = el("div", { className: "card d", data: { task: t.id, status: column, provider: t.provider || "claude" }, attr: { "data-vscode-context": cardContext(t) } },
-    head, brief ? null : progress, cardLine(statusLine(t), brief ? progress : null));
+  const node = el("div", { className: "card d", data: { task: t.id, status: column, provider: t.provider || "claude", ...(treeInfo?.rootId ? { treeRoot: treeInfo.rootId, ...(treeInfo.tone >= 0 ? { treeTone: String(treeInfo.tone) } : {}) } : {}) }, attr: { "data-vscode-context": cardContext(t) } },
+    head, brief ? null : progress, statusLineEl(statusLine(t), brief ? progress : null));
   if (t.nativeSubagent) { node.append(subagentActivity(t.nativeSubagent, t.status === "running")); return node; }
   const { main, rest, stop } = cardActions(t, true), mlOn = state.metaLord?.config?.enabled;
   const mlMuteBtn = mlOn && t.status !== "done" ? withFeatureSettings("metaLord", button(t.metaLordMuted ? "Unmute Meta Lord" : "Mute Meta Lord",
@@ -777,8 +775,11 @@ function syncReplySelectionAction() {
   try {
     const rect = sel.getRangeAt(0).getBoundingClientRect();
     if (rect && (rect.width > 0 || rect.height > 0)) {
-      const left = Math.max(8, Math.min((window.innerWidth || 400) - 196, rect.left));
-      const top = rect.bottom + 36 <= (window.innerHeight || 400) ? rect.bottom + 6 : Math.max(8, rect.top - 34);
+      const s = typeof uiScale === "function" ? uiScale() : 1;
+      const vw = (window.innerWidth || 400) / s, vh = (window.innerHeight || 400) / s;
+      const rLeft = rect.left / s, rTop = rect.top / s, rBottom = rect.bottom / s;
+      const left = Math.max(8, Math.min(vw - 196, rLeft));
+      const top = rBottom + 36 <= vh ? rBottom + 6 : Math.max(8, rTop - 34);
       Object.assign(replySelBar.style, { left: `${Math.round(left)}px`, top: `${Math.round(top)}px`, right: "", bottom: "" });
       return;
     }

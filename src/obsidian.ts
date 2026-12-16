@@ -64,7 +64,7 @@ export async function createNote(folder: string, title: string, prompt: string):
     if (base.length + ch.length > 100 || Buffer.byteLength(base + ch, "utf8") > 200) break;
     base += ch;
   }
-  base = base.replace(/[. ]+$/g, "") || "New note";
+  base = base.replace(/^[. ]+|[. ]+$/g, "") || "New note";
   if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(base)) base = `_${base}`;
   for (let n = 1; n <= 1000; n++) {
     const note = `${base}${n === 1 ? "" : ` (${n})`}.md`;

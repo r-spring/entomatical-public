@@ -10,7 +10,7 @@
 // Node built-ins only: it runs before Entomatical's own code is loaded.
 "use strict";
 const fs = require("fs"), os = require("os"), path = require("path"), { spawn } = require("child_process");
-const { NL_RE, real, readInner, findBinary, memLimitEnv, lines, makeWriter, parse, writeJsonAtomic, passthrough, makeStop, drainExit } = require("./relay-core.js");
+const { NL_RE, real, readInner, findBinary, memLimitEnv, lines, makeWriter, parse, writeJsonAtomic, passthrough, attachStop } = require("./relay-core.js");
 const SAFE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/;
 const RESERVED_PREFIX_RE = /^(taken|failed)-/;
 const PENDING_ID_RE = /^[A-Za-z0-9-]{1,64}$/;
@@ -318,13 +318,5 @@ if (!(args[0] === "agent" && args.includes("stdio"))) { // --version, login and 
     if (pending) try { fs.rmSync(pending.taken, { force: true }); } catch { /* gone */ }
   };
   process.on("exit", cleanup);
-  stop = makeStop(child, { win });
-  for (const s of win ? ["SIGTERM", "SIGINT"] : ["SIGTERM", "SIGINT", "SIGHUP"]) process.on(s, () => stop(s));
-  process.stdout.on("error", () => stop("SIGTERM"));
-  child.on("close", (code, signal) => {
-    if (stop.isStopping() && !win) stop.killGroup("SIGKILL");
-    cleanup();
-    // Exit once the extension has every line already queued: process.exit drops what is still queued (as entomatical-claude.js).
-    drainExit(code, signal);
-  });
+  stop = attachStop(child, { win, onClose: cleanup });
 }

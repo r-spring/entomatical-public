@@ -1,6 +1,8 @@
 // Resolves PATH executables without CWD lookup on Windows. No VS Code imports.
+import { execFile, type ChildProcess } from "child_process";
 import * as fs from "fs";
 import * as path from "path";
+import { tryOr } from "./util";
 
 type Env = NodeJS.ProcessEnv;
 const DIRECT = [".com", ".exe"];
@@ -109,4 +111,25 @@ export function codexShellEnv(env: Env = process.env, platform: NodeJS.Platform 
     out[key] = (out[key] ?? "").split(";").filter((dir) => !STORE_ALIASES.test(dir.trim().replace(/^"(.*)"$/, "$1"))).join(";");
   }
   return out;
+}
+
+/** Terminates a child process tree (Windows `taskkill /T /F`, POSIX process-group SIGTERM -> SIGKILL). */
+export function killProcessTree(
+  child: ChildProcess,
+  detached: boolean,
+  escalateMs = 3000,
+  opts?: { killGroupWhenExited?: boolean; winFallback?: boolean },
+): void {
+  const pid = child.pid, alive = () => child.exitCode === null && child.signalCode === null;
+  if (!pid || (!opts?.killGroupWhenExited && !alive())) { tryOr(() => child.kill(), undefined); return; }
+  if (process.platform === "win32") {
+    const onDone = opts?.winFallback === false ? () => {} : (e: Error | null) => { if (e && alive()) tryOr(() => child.kill(), undefined); };
+    execFile(programPath("taskkill"), ["/PID", String(pid), "/T", "/F"], { windowsHide: true }, onDone);
+    return;
+  }
+  const send = (sig: NodeJS.Signals) => { if (!detached || tryOr(() => { process.kill(-pid, sig); return false; }, true)) tryOr(() => child.kill(sig), undefined); };
+  send("SIGTERM");
+  const escalate = setTimeout(() => { if (alive()) send("SIGKILL"); }, escalateMs);
+  escalate.unref?.();
+  child.once("exit", () => clearTimeout(escalate));
 }

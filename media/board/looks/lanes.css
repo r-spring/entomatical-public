@@ -6,7 +6,7 @@
 .vs[data-look="lanes"] .cols:has(> .col:is(.s-running, .s-review)) > .col,
 .vs[data-look="lanes"] .cols.shared > .col { max-width: none; }
 .vs[data-look="lanes"] .cols > .rail { flex: none; }
-.vs[data-look="lanes"] .col { display: flex; flex-direction: column; gap: 6px; contain: layout style; }
+.vs[data-look="lanes"] .col { display: flex; flex-direction: column; gap: var(--col-gap, 6px); contain: layout style; }
 .vs[data-look="lanes"] .col-h { display: flex; align-items: center; gap: 6px; height: 24px; font-size: 13px; font-weight: 600; color: var(--strong); }
 .vs[data-look="lanes"] .col-h > .sti + span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .vs[data-look="lanes"] .col-h > .sp { margin-left: -6px; }
@@ -23,7 +23,16 @@
 .vs[data-look="lanes"] .tile .t-h > h3 { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
 .vs[data-look="lanes"] .tile .acts .split { max-width: 100%; }
 .vs[data-look="lanes"] .tile .acts .b { max-width: 100%; height: auto; min-height: 24px; white-space: normal; }
-.vs[data-look="lanes"] .tile.kid { margin-left: 12px; }
+.vs[data-look="lanes"] .tile.kid { margin-left: calc(var(--tree-depth, 1) * var(--tree-step)); overflow: visible; contain: style; content-visibility: visible; }
+.vs[data-look="lanes"] .tile.kid::before { border-top-right-radius: max(0px, calc(var(--r-card, 6px) - 1px)); }
+.vs[data-look="lanes"] .tile.kid .tt { font-size: 13px; font-weight: 500; }
+.vs[data-look="lanes"] .tile.kid > .tree-g { right: calc(100% + var(--stripe-w, 3px)); top: calc(-1 * var(--col-gap, 6px) - var(--theme-border-width, 1px) - 1px);
+  bottom: calc(-1 * var(--theme-border-width, 1px)); width: calc(var(--tree-depth, 1) * var(--tree-step)); }
+.vs[data-look="lanes"] .tile.kid > .tree-g > .tg-b { height: calc(var(--col-gap, 6px) + var(--theme-border-width, 1px) + 1px + var(--tree-y)); }
+.vs[data-look="lanes"] .tile.kid > .tree-g > .tg-b::after { content: ""; position: absolute; right: -1px; bottom: -3px; width: 4px; height: 4px;
+  border-radius: 50%; background: var(--tree-line); transition: background-color .14s ease; }
+.vs[data-look="lanes"] .tile.kid + .tile:not(.kid) { margin-top: 6px; }
+.vs[data-look="lanes"] .arranging > .tile.lifted > .tree-g { opacity: .45; }
 .vs[data-look="lanes"] .tile .k-open { flex-wrap: wrap; row-gap: 0; }
 .vs[data-look="lanes"] .tile .k-t { flex: 1 1 48px; }
 .vs[data-look="lanes"] .tile .k-s { margin-left: auto; }
@@ -35,7 +44,8 @@
 .vs[data-look="lanes"] .edge:is([data-edge="lane"], [data-edge="card"])::after { top: 0; bottom: 0; left: 50%; width: 2px; margin-left: -1px; }
 .vs[data-look="lanes"] .col:not(:has(~ .col)) > .edge { display: none; }
 .vs[data-look="lanes"] .tile.sized { flex-wrap: wrap; align-content: flex-start; column-gap: 12px; box-sizing: border-box; overflow: clip; }
-.vs[data-look="lanes"] .tile.sized > :not(.edge) { flex: none; width: 100%; box-sizing: border-box; }
+.vs[data-look="lanes"] .tile.sized.kid { overflow: visible; }
+.vs[data-look="lanes"] .tile.sized > :not(.edge, .tree-g) { flex: none; width: 100%; box-sizing: border-box; }
 .vs[data-look="lanes"] .tile.sized > .t-more { flex: 1 1 1lh; min-height: 0; margin: 0; overflow: hidden; column-count: 1; column-fill: auto;
   color: var(--muted); font-size: 13px; line-height: 1.4; white-space: pre-line; overflow-wrap: anywhere; }
 .vs[data-look="lanes"] .arranging > .tile { content-visibility: visible; transition: transform .12s; }
@@ -64,5 +74,6 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs[data-look="lanes
 body:is(.vscode-high-contrast, .vscode-high-contrast-light) .vs[data-look="lanes"] .lane-pill[aria-pressed="true"] { background: transparent; border-color: var(--vscode-contrastActiveBorder); color: var(--fg); }
 @media (max-width: 259px) { .vs[data-look="lanes"] .ctr span { display: none; } }
 
-.vs[data-look="lanes"] .cmp-pop { top: var(--pad); left: var(--pad); width: min(740px, calc(100% - 24px)); max-width: calc(100% - 2 * var(--pad));
-  max-height: calc(100% - 2 * var(--pad)); overflow: hidden; display: flex; flex-direction: column; padding: 0; }
+.vs[data-look="lanes"] .cmp-pop { --cmp-gap: max(var(--pad), 8px); top: var(--cmp-gap); left: var(--cmp-gap);
+  width: min(740px, calc(100% - 2 * var(--cmp-gap))); max-width: calc(100% - 2 * var(--cmp-gap));
+  max-height: calc(100% - var(--cmp-gap) - 36px); overflow: hidden; display: flex; flex-direction: column; padding: 0; }

@@ -9,7 +9,7 @@ function archivedRuns() {
       button("Export", () => send("exportRun", { key: r.key }), "The run's export as JSON: exact specification, settings, profile, harness, source and review identities, retained evidence with its gaps, and sessions and usage points by role; secrets redacted"),
       button("Restore", () => send("restoreRun", { key: r.key }), "Put this run's cards back on the board, in Done")))), { keepDefaults: true });
 }
-const runOpen = new Set(), approvalDrafts = new Map(), openWhy = new Set();
+const approvalDrafts = new Map(), openWhy = new Set();
 const hiddenInRun = (c, m) => c.status !== "needs-input" && !c.interrupted && !c.held && !c.asked && (m?.status !== "done" || c.status === "done");
 function hiddenChildren() {
   const ids = new Set();

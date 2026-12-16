@@ -1,7 +1,6 @@
 import * as fs from "fs";
 import * as path from "path";
 import { cardIndex, type CardHit, type CardRow } from "./card-index";
-import { logFile } from "./error-log";
 import { tryOr } from "./util";
 
 export const PROMPT_KINDS = ["review", "compact"] as const;
@@ -34,26 +33,6 @@ function ago(iso: string | undefined, now = Date.now()): string {
   const m = Math.max(0, Math.round((now - at) / 60000));
   return m < 1 ? "just now" : m < 60 ? `${m} min ago` : m < 1440 ? `${Math.round(m / 60)} h ago` : `${Math.round(m / 1440)} d ago`;
 }
-
-export function recentErrors(dir: string, n = 15): ErrorEntry[] {
-  const text = tryOr(() => {
-    const file = logFile(dir), size = fs.statSync(file).size, from = Math.max(0, size - 256 * 1024), fd = fs.openSync(file, "r");
-    try { const b = Buffer.alloc(size - from); fs.readSync(fd, b, 0, b.length, from); return b.toString("utf8"); } finally { fs.closeSync(fd); }
-  }, "");
-  if (!text) return [];
-  const out: ErrorEntry[] = [], seen = new Set<string>();
-  for (const line of text.split("\n").reverse()) {
-    if (!line) continue;
-    const e = tryOr(() => JSON.parse(line) as ErrorEntry, undefined);
-    if (!e || typeof e.message !== "string" || !e.message || e.level === "info") continue;
-    const key = `${e.card?.id}|${e.action}|${e.stage}|${e.message.split("\n")[0]}`;
-    if (seen.has(key)) continue;
-    seen.add(key); out.push(e);
-    if (out.length >= n) break;
-  }
-  return out;
-}
-const errorLine = (e: ErrorEntry) => `${e.action} ${e.outcome} at "${e.stage}"${e.card?.title ? ` on "${e.card.title}"` : ""}: ${oneLine(e.message.split("\n")[0])}`;
 
 const CLOSED_RE = /^(?:resolved|built|repair on main|retired|removed|completed|fixed|consolidated|reconciled|retained|intentionally|external|done|closed|dropped|shipped|merged)\b/i;
 export function backlogRows(repo: string): BacklogRow[] {
@@ -192,7 +171,7 @@ export function promptTemplates(value: unknown): PromptTemplate[] {
     const description = typeof item.description === "string" && item.description.trim() ? item.description.trim() : undefined;
     saved.set(item.id, { id: item.id, name: item.name.trim(), ...(description ? { description } : {}), prompt: item.prompt, enabled: item.enabled !== false });
   }
-  return [...DEFAULT_TEMPLATES.map((entry) => ({ ...entry, ...saved.get(entry.id) })), ...[...saved.values()].filter((e) => personalId(e.id)).map((e) => ({ ...e, builtin: false }))];
+  return [...DEFAULT_TEMPLATES.map((entry) => (saved.has(entry.id) ? { ...saved.get(entry.id)!, builtin: true } : entry)), ...[...saved.values()].filter((e) => personalId(e.id)).map((e) => ({ ...e, builtin: false }))];
 }
 
 export function changePromptTemplates(value: unknown, change: Record<string, unknown>, newId: () => string) {
